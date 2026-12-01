@@ -2,6 +2,7 @@
 
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 
 #include <cstdlib>
@@ -375,6 +376,36 @@ static void test_server_pipe(testing & t) {
 }
 
 //
+// server_response
+//
+
+static void test_server_response_terminate(testing & t) {
+    auto is_unavailable = [](const server_task_result_ptr & res) {
+        const auto * err = dynamic_cast<const server_task_result_error *>(res.get());
+        return err != nullptr && err->err_type == ERROR_TYPE_UNAVAILABLE;
+    };
+    auto post_completion = [](server_response_reader & rd) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = rd.get_new_id();
+        rd.post_task(std::move(task));
+    };
+    auto stop_now = []() { return true; };
+
+    server_queue    queue_tasks;
+    server_response queue_results;
+
+    // task loop is not running, so no result will ever be sent
+    server_response_reader rd(queue_tasks, queue_results, 1);
+    post_completion(rd);
+    queue_results.terminate();
+    t.assert_true("waiting reader gets an error", is_unavailable(rd.next(stop_now)));
+
+    server_response_reader rd_late(queue_tasks, queue_results, 1);
+    post_completion(rd_late);
+    t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
+}
+
+//
 // server_decision_escape_special_tokens
 //
 
@@ -516,6 +547,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_pipe",   test_server_pipe);
+    t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);

@@ -94,6 +94,14 @@ struct llama_context {
 
     float * get_embeddings_layer_inp(uint32_t lid);
     int32_t get_embeddings_layer_inp_first() const { return (int32_t) embd_layer_inp_first; }
+    const float * get_layer_inp_dev(uint32_t lid, int64_t * row0, int64_t * n_rows) const {
+        if (lid >= layer_inp_dev.size() || !layer_inp_dev[lid]) {
+            return nullptr;
+        }
+        if (row0)   { *row0   = layer_inp_dev_row0; }
+        if (n_rows) { *n_rows = layer_inp_dev_rows; }
+        return (const float *) layer_inp_dev[lid]->data;
+    }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -152,7 +160,7 @@ struct llama_context {
     // the row from which the KV cache is lent to the MoE expert cache, given to the memory module
     void kv_lent_from_update();
     // a state restore may write anywhere in the KV cache: take the whole of it back from the MoE expert cache, on
-    // rank 0 and (tensor parallel) on rank 1, which has its own session with its own lent KV tail
+    // this context, (pipeline) on the first stage, and (tensor parallel) on rank 1, each with its own lent KV tail
     void kv_release_all();
 
     // process a single ubatch with a specific graph type
@@ -628,6 +636,7 @@ private:
     llama_state_seq_flags snap_flags = 0;
     std::vector<seq_snapshot> snaps;
     std::vector<ggml_backend_buffer_ptr> snap_bufs; // the pinned buffers of the snapshots not requested now
+    std::vector<ggml_backend_buffer_ptr> snap_bufs_outgrown; // the buffers a capture outgrew, freed at the next set_seq_snapshots
 
     ggml_backend_buffer_ptr capture_buf;   // llama_state_seq_capture: pinned, kept from a capture to the next
     size_t capture_size = 0;

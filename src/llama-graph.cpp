@@ -2582,11 +2582,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute buffer the cache lends (977 MiB at -ub 9536: out of memory on a full card, #47)
     static const bool down_sum = (!getenv("LLAMA_MOE_DOWN_SUM") || atoi(getenv("LLAMA_MOE_DOWN_SUM")) != 0) &&
         getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
+    auto has_lora_w = [this](ggml_tensor * w) {
+        if (!w) {
+            return false;
+        }
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(w) != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool moe_has_lora = has_lora_w(down_exps) || has_lora_w(gate_exps) || has_lora_w(up_exps) || has_lora_w(gate_up_exps);
     // and for a packed layer only (its experts a row apart): the ring takes nothing else (#49)
     // and not when only a part of the experts is in registered RAM (ggml_moe_cache.ring_usable: no ring then)
     if (down_sum && n_tokens > 1024 && down_exps->nb[2] > down_exps->nb[1]*down_exps->ne[1] &&
             (!ggml_moe_cache.ring_usable || ggml_moe_cache.ring_usable()) && !weight_before_ffn && !down_exps_b && !down_exps_s && arch != LLM_ARCH_MISTRAL4 &&
-            loras->empty() && hparams.n_expert_used(il) == (uint32_t) n_expert_used && n_expert_used > 1) {
+            !moe_has_lora && hparams.n_expert_used(il) == (uint32_t) n_expert_used && n_expert_used > 1) {
         experts = ggml_mul_mat_id_sum(ctx0, down_exps, cur, selected_experts, weights);   // [n_embd, 1, n_tokens]
         if (prec_policy) {
             prec_policy->apply(experts);
@@ -3029,6 +3041,24 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // split the batch into streams if needed
     const auto n_stream = k->ne[3];
 
+    // a multi-seq batch whose token count is not a multiple of the streams (the fit graph of a context with
+    // parallel > 1 and n_tokens % n_seqs != 0: 512 tokens over 6 streams) floors the split below and silently
+    // drops the tail rows, which aborts later on a mismatched tensor (qwen4exp's attn pregate [4096,510] vs
+    // its gate [4096,512]) or loses tokens: pad the queries so every stream gets the same row count and crop
+    // the padded rows off the output; the padded mask rows are visible, which only the cropped outputs read
+    const int64_t n_tok_rows = q->ne[2];
+    const int64_t n_pad      = n_stream > 1 ? (n_stream - n_tok_rows % n_stream) % n_stream : 0;
+    if (n_pad > 0) {
+        q       = ggml_pad(ctx0, q, 0, 0, n_pad, 0);
+        kq_mask = kq_mask ? ggml_pad(ctx0, kq_mask, 0, n_pad, 0, 0) : nullptr;
+        if (kq_mask && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1) {
+            // the padded per-token mask [n_kv, rows*n_stream, 1, 1] reinterpreted per stream: stream s row r
+            // reads the visibility of its own token s*rows + r, the same mapping as the split below; the
+            // softmax broadcasts the mask per stream too when flash attention is off
+            kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], (n_tok_rows + n_pad)/n_stream, 1, n_stream);
+        }
+    }
+
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
     // q_absorbed where nb[3] != ne[2]*nb[2], so using nb[3] read another head's queries for streams s >= 1.
@@ -3043,6 +3073,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
+
 
         if (v_trans) {
             v = ggml_transpose(ctx0, v);
@@ -3147,6 +3178,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             // all nodes between the KV store and the attention output are run on the CPU
             ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
         }
+    }
+
+    if (n_pad > 0) {
+        // the reshape above is contiguous, so this view drops exactly the padded rows
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tok_rows, cur->nb[1], 0);
     }
 
     ggml_build_forward_expand(gf, cur);
@@ -4294,6 +4330,17 @@ void llm_graph_context::build_sampling() const {
 
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+
+            // with several samplers, outputs whether the chain has a row or not: a graph rebuilt for other sequences has
+            // the same shape, the allocator keeps its plan, and a chain without a row in that plan had lent the place of
+            // its candidates to the next chain (its logits read as token ids by the MTP draft at 4 slots)
+            if (samplers.size() > 1) {
+                for (ggml_tensor * t : { data.sampled, data.probs, data.logits, data.candidates }) {
+                    if (t != nullptr) {
+                        ggml_set_output(t);
+                    }
+                }
+            }
 
             if (data.sampled != nullptr) {
                 if (active) {

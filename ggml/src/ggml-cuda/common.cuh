@@ -246,6 +246,23 @@ static inline cudaError_t ggml_cuda_memset_now(void * ptr, int value, size_t byt
     return err != cudaSuccess ? err : cudaStreamSynchronize(nullptr);
 }
 
+// HRX (ROCm's HIP Runtime Extended, its libamdhip64 preloaded): hipStreamCreate and hipStreamCreateWithFlags put every
+// stream on the context's one hardware queue (ROCm/hrx-system#2968), so a kernel waiting for another stream's work
+// (k_moe_split_wait, the hosted MoE, the prefill ring, a memset of the legacy stream behind them) waits for good. A
+// stream of a non-normal priority gets a queue of its own (a new one each time, uncapped: ROCm/hrx-system#3695), and
+// HRX opens 5 queues by itself: from 9 compute queues on, MES keeps the GPU busy while idle. So under HRX the streams
+// whose kernels wait for another stream (own_queue: the backend's compute stream 0, the prefill ring's copy) get the
+// greatest priority, the cache's fill stream has the least one, the others share the context's queue (8 queues). Under
+// any other runtime: cudaStreamCreateWithFlags / WithPriority
+bool ggml_cuda_runtime_is_hrx();
+cudaError_t ggml_cuda_stream_create(cudaStream_t * stream, unsigned int flags, int priority = 0, bool own_queue = false);
+// A copy-only stream (copies, memsets, host functions; no kernel): under HRX with the local entry point
+// hipHRXStreamCreateTransfer, on an SDMA queue (HRX's HIP streams are all on compute queues, whose copies take CUs from
+// the kernels: 5.7 GB/s against 14 under load); otherwise ggml_cuda_stream_create(stream, flags, 0, true).
+// GGML_CUDA_HRX_SDMA=0 turns it off. *transfer (if given): the stream is on an SDMA queue (no kernel on it); the
+// fallback's own_queue: ggml_cuda_stream_create's
+cudaError_t ggml_cuda_stream_create_copy(cudaStream_t * stream, unsigned int flags, bool * transfer = nullptr, bool own_queue = true);
+
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
     static const char * cublas_get_error_str(const cublasStatus_t err) {
@@ -1633,6 +1650,9 @@ struct ggml_backend_cuda_context {
     // the product's node and the image, until the product has run
     const ggml_tensor * x16_mm = nullptr;
     const void *        x16_p  = nullptr;
+    // a GDN whose output is written in FP16 for its gated norm (GGML_CUDA_GDN_O16): planned at its node, written by it
+    const ggml_tensor * gdn_o16      = nullptr;
+    const ggml_tensor * gdn_o16_done = nullptr;
     ggml_cuda_dense_f16_res x16_res;   // x set: no image, the product from the streams the norm read
     // the last scratch group of the previous graph given to graph_optimize (ggml_cuda_add_mmq_scratch), for a graph
     // that continues it (a prefill's gate in the split after its up, each split taking one prefetched weight)
@@ -1707,6 +1727,8 @@ struct ggml_backend_cuda_context {
     // the l2 norm of q and k (its SCALE node, GGML_TENSOR_FLAG_ELIDED) that a prompt batch's convolution wrote in the
     // q and k channels of its own output (the tensor): the gated delta net reads them there
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> conv_qk_inplace;
+    // those conv outputs written in FP16 (GGML_CUDA_GDN_F16): q, k and v for the chunked gated delta rule of 64 tokens
+    std::unordered_set<const ggml_tensor *> conv_out_f16;
     // GGML_TENSOR_FLAG_ELIDED nodes that had to be computed after all (their fusion refused at run time): device memory
     // of their own until the end of the graph, the data pointers (theirs and their views') to put back
     struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; bool pooled = false; };
@@ -1838,7 +1860,7 @@ struct ggml_backend_cuda_context {
                 CUDA_CHECK(cudaStreamCreateWithPriority(&streams[device][stream], cudaStreamNonBlocking, greatest));
             } else {
                 (void) cudaGetLastError();
-                CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+                CUDA_CHECK(ggml_cuda_stream_create(&streams[device][stream], cudaStreamNonBlocking, 0, stream == 0));
             }
         }
         return streams[device][stream];

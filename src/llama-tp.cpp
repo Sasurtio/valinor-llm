@@ -493,8 +493,8 @@ ggml_tensor * llama_tp_wrap(struct ggml_context * ctx, struct ggml_tensor * cur,
     if (no_sum) {
         return cur;
     }
-    if (!ggml_backend_cuda_tp_init(cur->ne[0], tp_nmax())) {
-        GGML_ABORT("tp: the exchange memory could not be allocated (or n_embd changed)");
+    if (!ggml_backend_cuda_tp_init(cur->ne[0], (int64_t) tp_nmax())) {
+        GGML_ABORT("tp: the exchange memory could not be allocated (or n_embd/n_max exceeded the initial slab)");
     }
     if (!ggml_is_contiguous(cur)) {
         cur = ggml_cont(ctx, cur);

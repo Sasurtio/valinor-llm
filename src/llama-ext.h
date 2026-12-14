@@ -260,3 +260,9 @@ LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_mode
 // if out is nullptr, returns the number of tokens without writing to out
 // caller must allocate enough memory for out before calling
 LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out);
+
+// reads raw rows of the model's full output.weight tensor (handles LLAMA_TP_VOCAB_SPLIT by streaming from the target GGUF shard).
+// if ids == NULL, reads all n_vocab rows (n_ids ignored); otherwise reads ids[0..n_ids-1] in caller order.
+// if dst == NULL, only fills out_type, out_row_bytes, and out_n_vocab without reading data.
+LLAMA_API bool llama_model_read_output_rows(const struct llama_model * model, const int32_t * ids, size_t n_ids,
+                                            void * dst, int32_t * out_type, size_t * out_row_bytes, int64_t * out_n_vocab);

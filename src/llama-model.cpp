@@ -3416,6 +3416,92 @@ bool llama_model_cut_mtp_head(llama_model * draft, const llama_model * target, c
     return true;
 }
 
+bool llama_model_read_output_rows(const llama_model * model, const int32_t * ids, size_t n_ids,
+                                  void * dst, int32_t * out_type, size_t * out_row_bytes, int64_t * out_n_vocab) {
+    if (!model || !model->output || !model->output->buffer || !ggml_is_contiguous(model->output)) {
+        return false;
+    }
+    const ggml_tensor * src = model->output;
+    const int64_t n_vocab = model->vocab.n_tokens();
+    const size_t  row_b   = src->nb[1];
+    std::string full_path;
+    size_t      full_offs = 0;
+    int64_t     full_rows = 0;
+    int         full_type = 0;
+    size_t      full_rb   = 0;
+    bool        from_file = false;
+    if (src->ne[1] != n_vocab) {
+        if (llama_tp_get_output_source(src, full_path, full_offs, full_rows, full_type, full_rb) &&
+                !full_path.empty() && full_rows == n_vocab && full_type == (int) src->type && full_rb == row_b) {
+            from_file = true;
+        } else {
+            return false;
+        }
+    }
+    if (out_type)      { *out_type      = (int32_t) src->type; }
+    if (out_row_bytes) { *out_row_bytes = row_b; }
+    if (out_n_vocab)   { *out_n_vocab   = n_vocab; }
+    if (!dst) {
+        return true;
+    }
+
+    std::unique_ptr<llama_file> src_file;
+    if (from_file) {
+        try {
+            src_file.reset(new llama_file(full_path.c_str(), "rb"));
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: failed to open target shard '%s': %s\n", __func__, full_path.c_str(), err.what());
+            return false;
+        }
+    }
+
+    uint8_t * dst_u8 = (uint8_t *) dst;
+    const int64_t win = std::max<int64_t>(1, (int64_t) ((32u << 20) / row_b));
+    if (!ids) {
+        for (int64_t r0 = 0; r0 < n_vocab; r0 += win) {
+            const int64_t r1 = std::min(n_vocab, r0 + win);
+            const size_t bytes = (size_t) (r1 - r0) * row_b;
+            if (from_file) {
+                src_file->seek(full_offs + (size_t) r0 * row_b, SEEK_SET);
+                src_file->read_raw(dst_u8 + (size_t) r0 * row_b, bytes);
+            } else {
+                ggml_backend_tensor_get(src, dst_u8 + (size_t) r0 * row_b, (size_t) r0 * row_b, bytes);
+            }
+        }
+        return true;
+    }
+
+    std::vector<std::pair<int64_t, size_t>> order;
+    order.reserve(n_ids);
+    for (size_t i = 0; i < n_ids; ++i) {
+        if (ids[i] < 0 || ids[i] >= n_vocab) {
+            return false;
+        }
+        order.emplace_back((int64_t) ids[i], i);
+    }
+    std::sort(order.begin(), order.end());
+
+    std::vector<uint8_t> buf((size_t) win * row_b);
+    size_t k = 0;
+    for (int64_t r0 = 0; r0 < n_vocab && k < order.size(); r0 += win) {
+        const int64_t r1 = std::min(n_vocab, r0 + win);
+        if (order[k].first >= r1) {
+            continue;
+        }
+        const size_t bytes = (size_t) (r1 - r0) * row_b;
+        if (from_file) {
+            src_file->seek(full_offs + (size_t) r0 * row_b, SEEK_SET);
+            src_file->read_raw(buf.data(), bytes);
+        } else {
+            ggml_backend_tensor_get(src, buf.data(), (size_t) r0 * row_b, bytes);
+        }
+        for (; k < order.size() && order[k].first < r1; ++k) {
+            std::memcpy(dst_u8 + order[k].second * row_b, buf.data() + (size_t) (order[k].first - r0) * row_b, row_b);
+        }
+    }
+    return true;
+}
+
 int32_t llama_model_n_ctx_train(const llama_model * model) {
     return model->hparams.n_ctx_train;
 }

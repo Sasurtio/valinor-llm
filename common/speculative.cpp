@@ -1164,9 +1164,9 @@ struct draft_len_rule {
     }
 };
 
-// LLAMA_DFLASH_PACK: the GPU drafter (ggml-cuda/dflash2.cu), made when the draft model is loaded
-// (common_speculative_init_from_params), before the target's expert cache sizes itself on the free VRAM: the drafter's
-// ~1 GiB is then left out of the cache as the weights are. The DFlash implementation, made later, takes it (g_df2_pre)
+// Native GPU DFlash2 drafter (ggml-cuda/dflash2.cu), created when the draft model is loaded
+// (common_speculative_init_result), before the target's expert cache sizes itself on the free VRAM:
+// the drafter's VRAM is reserved cleanly before the cache sizes itself. The DFlash implementation takes it (g_df2_pre).
 static ggml_backend_reg_t df2_reg() {
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("ROCm");
     return reg ? reg : ggml_backend_reg_by_name("CUDA");
@@ -1199,11 +1199,56 @@ static int df2_target_device_index(const llama_model * model_tgt) {
     return ggml_backend_reg_dev_count(reg) > 0 ? 0 : -1;
 }
 
-// LLAMA_DFLASH_PACK when the GPU backend has the drafter (not under HRX, nor without a CUDA / ROCm backend), null otherwise:
-// the draft then stays the ggml one, on the card as -ngld asks
+// Mirrors ggml/src/ggml-cuda/dflash2.cuh ABI structs
+struct df2_c_cfg {
+    int32_t device;
+    int32_t n_embd;
+    int32_t n_layer;
+    int32_t n_head;
+    int32_t n_head_kv;
+    int32_t head_dim;
+    int32_t n_ff;
+    int32_t window;
+    int32_t conv_group;
+    int32_t rank;
+    int32_t mask_token;
+    int32_t causal;
+    int32_t n_taps;
+    int32_t taps[8];
+    float   rope_theta;
+    float   rms_eps;
+    float   logit_scale;
+    float   logit_softcap;
+};
+
+struct df2_c_tensor_desc {
+    const char * name;
+    const void * data;
+    int32_t      fmt;   // 0=F32, 1=BF16, 2=Q8_0, 3=Q4_0
+    int64_t      rows;
+    int64_t      cols;
+    size_t       bytes;
+};
+
+enum df2_c_fmt : int32_t {
+    DF2_C_FMT_F32  = 0,
+    DF2_C_FMT_BF16 = 1,
+    DF2_C_FMT_Q8_0 = 2,
+    DF2_C_FMT_Q4_0 = 3,
+};
+
+enum df2_c_embd_fmt : int32_t {
+    DF2_C_EMBD_NONE = -1,
+    DF2_C_EMBD_F32  = 0,
+    DF2_C_EMBD_F16  = 1,
+    DF2_C_EMBD_BF16 = 2,
+    DF2_C_EMBD_Q8_0 = 3,
+};
+
+// LLAMA_DFLASH_PACK when the GPU backend has the drafter (not under HRX, nor without a CUDA / ROCm backend), null otherwise
 static const char * df2_pack_env() {
     const char * pack = getenv("LLAMA_DFLASH_PACK");
-    if (!pack) {
+    if (!pack || !pack[0]) {
         return nullptr;
     }
     static const bool has = df2_proc("ggml_backend_cuda_dflash2_init") != nullptr;
@@ -1211,11 +1256,19 @@ static const char * df2_pack_env() {
         static bool warned = false;
         if (!warned) {
             warned = true;
-            LOG_WRN("%s: LLAMA_DFLASH_PACK ignored: no GPU drafter in this backend or runtime (HRX), the ggml drafter instead\n", __func__);
+            LOG_WRN("%s: LLAMA_DFLASH_PACK ignored: no GPU drafter in this backend or runtime (HRX), using ggml drafter instead\n", __func__);
         }
         return nullptr;
     }
     return pack;
+}
+
+static bool df2_native_env_on() {
+    const char * e = getenv("LLAMA_DFLASH_NATIVE");
+    if (e && atoi(e) == 0) {
+        return false;
+    }
+    return df2_proc("ggml_backend_cuda_dflash2_init_tensors") != nullptr;
 }
 
 // a token's row of a model's embedding table as floats
@@ -1235,7 +1288,481 @@ static bool df2_embd_row(const ggml_tensor * te, llama_token t, int64_t n_embd, 
     return true;
 }
 
-static void * df2_native_create(const char * pack, const llama_model * model_tgt, const llama_model * model_dft) {
+// Bind target's GPU-resident token_embd.weight to the native drafter for zero-CPU-stall anchor lookup when on the same device
+static bool df2_try_bind_gpu_tok_embd(void * d, int dev_idx, const llama_model * model_tgt, const llama_model * model_dft) {
+    typedef void (*bind_t)(void *, const void *, int64_t, int32_t, float);
+    auto bind_fn = (bind_t) df2_proc("ggml_backend_cuda_dflash2_bind_tok_embd");
+    if (!bind_fn || !d || dev_idx < 0) {
+        return false;
+    }
+    const ggml_tensor * te = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
+    if (!te || !te->buffer || !te->data || ggml_backend_buffer_is_host(te->buffer)) {
+        return false;
+    }
+    ggml_backend_reg_t reg = df2_reg();
+    if (!reg || (size_t) dev_idx >= ggml_backend_reg_dev_count(reg)) {
+        return false;
+    }
+    ggml_backend_dev_t te_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(te->buffer));
+    if (te_dev != ggml_backend_reg_dev_get(reg, (size_t) dev_idx)) {
+        return false;
+    }
+    int32_t fmt = DF2_C_EMBD_NONE;
+    switch (te->type) {
+        case GGML_TYPE_F32:  fmt = DF2_C_EMBD_F32;  break;
+        case GGML_TYPE_F16:  fmt = DF2_C_EMBD_F16;  break;
+        case GGML_TYPE_BF16: fmt = DF2_C_EMBD_BF16; break;
+        case GGML_TYPE_Q8_0: fmt = DF2_C_EMBD_Q8_0; break;
+        default: return false;
+    }
+    float embd_scale = 0.0f;
+    char sbuf[32] = {};
+    if (llama_model_meta_val_str(model_dft, "dflash.embedding_scale", sbuf, sizeof(sbuf)) >= 0) {
+        embd_scale = (float) atof(sbuf);
+    }
+    bind_fn(d, te->data, (int64_t) te->nb[1], fmt, embd_scale);
+    return true;
+}
+
+static bool df2_convert_rows_to_q(const uint8_t * src, ggml_type src_type, size_t src_rb, int64_t rows, int64_t cols,
+                                  ggml_type dst_type, std::vector<uint8_t> & out) {
+    if (src_type == dst_type) {
+        out.assign(src, src + (size_t) rows * src_rb);
+        return true;
+    }
+    const auto * tr_src = ggml_get_type_traits(src_type);
+    const auto * tr_dst = ggml_get_type_traits(dst_type);
+    if (!tr_dst || !tr_dst->from_float_ref) {
+        return false;
+    }
+    if (src_type != GGML_TYPE_F32 && (!tr_src || !tr_src->to_float)) {
+        return false;
+    }
+    const size_t dst_rb = ggml_row_size(dst_type, cols);
+    out.resize((size_t) rows * dst_rb);
+    std::vector<float> tmp((size_t) cols);
+    for (int64_t r = 0; r < rows; ++r) {
+        const float * fptr = nullptr;
+        if (src_type == GGML_TYPE_F32) {
+            fptr = reinterpret_cast<const float *>(src + (size_t) r * src_rb);
+        } else {
+            tr_src->to_float(src + (size_t) r * src_rb, tmp.data(), cols);
+            fptr = tmp.data();
+        }
+        tr_dst->from_float_ref(fptr, out.data() + (size_t) r * dst_rb, cols);
+    }
+    return true;
+}
+
+static bool df2_read_tensor_as_f32(const ggml_tensor * t, std::vector<uint8_t> & out) {
+    if (!t || !t->buffer) {
+        return false;
+    }
+    const int64_t ne = ggml_nelements(t);
+    out.resize((size_t) ne * sizeof(float));
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, out.data(), 0, ggml_nbytes(t));
+        return true;
+    }
+    const auto * tr = ggml_get_type_traits(t->type);
+    if (!tr || !tr->to_float) {
+        return false;
+    }
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    tr->to_float(raw.data(), reinterpret_cast<float *>(out.data()), ne);
+    return true;
+}
+
+static bool df2_read_matrix_tensor(const ggml_tensor * t, bool force_q4, std::vector<uint8_t> & out, int32_t & out_fmt) {
+    if (!t || !t->buffer) {
+        return false;
+    }
+    const int64_t cols = t->ne[0];
+    const int64_t rows = t->ne[1];
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    if (!force_q4 && t->type == GGML_TYPE_Q8_0) {
+        out = std::move(raw);
+        out_fmt = DF2_C_FMT_Q8_0;
+        return true;
+    }
+    if (t->type == GGML_TYPE_Q4_0) {
+        out = std::move(raw);
+        out_fmt = DF2_C_FMT_Q4_0;
+        return true;
+    }
+    const ggml_type dst_type = force_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+    if (!df2_convert_rows_to_q(raw.data(), t->type, t->nb[1], rows, cols, dst_type, out)) {
+        return false;
+    }
+    out_fmt = force_q4 ? DF2_C_FMT_Q4_0 : DF2_C_FMT_Q8_0;
+    return true;
+}
+
+static bool df2_read_codebook_tensor(const ggml_tensor * t, bool force_q4, std::vector<uint8_t> & out, int32_t & out_fmt) {
+    if (!t || !t->buffer) {
+        return false;
+    }
+    const int64_t cols = t->ne[0];
+    const int64_t rows = t->ne[1];
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    if (!force_q4) {
+        if (t->type == GGML_TYPE_Q8_0) {
+            out = std::move(raw);
+            out_fmt = DF2_C_FMT_Q8_0;
+            return true;
+        }
+        if (t->type == GGML_TYPE_Q4_0) {
+            out = std::move(raw);
+            out_fmt = DF2_C_FMT_Q4_0;
+            return true;
+        }
+        if (t->type == GGML_TYPE_BF16) {
+            out = std::move(raw);
+            out_fmt = DF2_C_FMT_BF16;
+            return true;
+        }
+    } else if (t->type == GGML_TYPE_Q4_0) {
+        out = std::move(raw);
+        out_fmt = DF2_C_FMT_Q4_0;
+        return true;
+    }
+    const ggml_type dst_type = force_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+    if (!df2_convert_rows_to_q(raw.data(), t->type, t->nb[1], rows, cols, dst_type, out)) {
+        return false;
+    }
+    out_fmt = force_q4 ? DF2_C_FMT_Q4_0 : DF2_C_FMT_Q8_0;
+    return true;
+}
+
+// Build native GPU DFlash2 directly from a loaded DFlash2 GGUF llama_model (supports Q8_0, Q4_0, Q4_K_M, BF16, etc.,
+// spliced FR65k, --spec-draft-vocab, full 248k vocab, and LLAMA_TP_VOCAB_SPLIT=1).
+static void * df2_native_create_from_model(const llama_model * model_tgt, const llama_model * model_dft,
+                                           const std::vector<int32_t> & cli_vocab, bool & out_gpu_embd) {
+    out_gpu_embd = false;
+    typedef void * (*init_t)(const df2_c_cfg *, const df2_c_tensor_desc *, int, const void *, int32_t,
+                             const int32_t *, int64_t, const float *, char *, size_t);
+    auto init = (init_t) df2_proc("ggml_backend_cuda_dflash2_init_tensors");
+    if (!init || !model_tgt || !model_dft) {
+        return nullptr;
+    }
+    const int dev_idx = df2_target_device_index(model_tgt);
+    if (dev_idx < 0) {
+        return nullptr;
+    }
+
+    // Check DFlash2 selector & geometry compatibility (fallback cleanly to ggml for non-matching architectures)
+    if (llama_model_dflash_selector_top_k(model_dft) != 16) {
+        return nullptr;
+    }
+    char buf[64] = {};
+    int32_t block_size = 16;
+    if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
+        block_size = atoi(buf);
+    }
+    if (block_size != 8) {
+        return nullptr;
+    }
+    // Reject exotic features not modeled by dflash2.cu (fc scales, post norms, attention sinks, shared KV)
+    if (llama_model_get_tensor_by_name(model_dft, "fc.scale") ||
+        llama_model_get_tensor_by_name(model_dft, "fc.input_scale") ||
+        llama_model_get_tensor_by_name(model_dft, "blk.0.attn_post_norm.weight") ||
+        llama_model_get_tensor_by_name(model_dft, "blk.0.ffn_post_norm.weight") ||
+        llama_model_get_tensor_by_name(model_dft, "blk.0.attn_sinks.weight") ||
+        llama_model_get_tensor_by_name(model_dft, "blk.0.out_scale.weight")) {
+        return nullptr;
+    }
+
+    const ggml_tensor * t_fc      = llama_model_get_tensor_by_name(model_dft, "fc.weight");
+    const ggml_tensor * t_hnorm   = llama_model_get_tensor_by_name(model_dft, "enc.output_norm.weight");
+    const ggml_tensor * t_norm    = llama_model_get_tensor_by_name(model_dft, "output_norm.weight");
+    const ggml_tensor * t_sel_h   = llama_model_get_tensor_by_name(model_dft, "selector_hidden.weight");
+    const ggml_tensor * t_sel_p   = llama_model_get_tensor_by_name(model_dft, "selector_predecessor.weight");
+    const ggml_tensor * t_sel_s   = llama_model_get_tensor_by_name(model_dft, "selector_successor.weight");
+    const ggml_tensor * t_qnorm0  = llama_model_get_tensor_by_name(model_dft, "blk.0.attn_q_norm.weight");
+    const ggml_tensor * t_gate0   = llama_model_get_tensor_by_name(model_dft, "blk.0.ffn_gate.weight");
+    const ggml_tensor * t_cbase0  = llama_model_get_tensor_by_name(model_dft, "blk.0.attn_conv_base");
+    const ggml_tensor * t_cproj0  = llama_model_get_tensor_by_name(model_dft, "blk.0.attn_conv_proj.weight");
+    const ggml_tensor * t_v0      = llama_model_get_tensor_by_name(model_dft, "blk.0.attn_v.weight");
+    if (!t_fc || !t_hnorm || !t_norm || !t_sel_h || !t_sel_p || !t_sel_s ||
+        !t_qnorm0 || !t_gate0 || !t_cbase0 || !t_cproj0 || !t_v0) {
+        return nullptr;
+    }
+    if (t_cbase0->ne[1] != 2 || t_sel_h->ne[1] != 256 || t_qnorm0->ne[0] != 128) {
+        return nullptr;
+    }
+
+    const int32_t N   = llama_model_n_embd(model_dft);
+    const int32_t L   = llama_model_n_layer(model_dft);
+    const int32_t NH  = llama_model_n_head(model_dft);
+    const int32_t NKV = llama_model_n_head_kv(model_dft);
+    const int32_t HD  = (int32_t) t_qnorm0->ne[0];
+    const int32_t I   = (int32_t) t_gate0->ne[1];
+    const int32_t dyn_rows = (int32_t) t_cproj0->ne[1];
+    if (dyn_rows <= 0 || dyn_rows % 4 != 0 || N % (dyn_rows / 4) != 0) {
+        return nullptr;
+    }
+    const int32_t conv_group = N / (dyn_rows / 4);
+    const int32_t window     = llama_model_swa_window_all(model_dft);
+    if (N != llama_model_n_embd(model_tgt) || window <= 0 || window > 2048 ||
+        N < 512 || N > 3072 || N % 512 != 0 || I % 512 != 0 ||
+        L < 1 || L > 8 || NH < 4 || NH % 4 != 0 || NKV < 1 || (NH / 4) % NKV != 0) {
+        return nullptr;
+    }
+
+    const int32_t * tap_ids = llama_model_target_layer_ids(model_dft);
+    const uint32_t  n_taps  = llama_model_target_layer_ids_n(model_dft);
+    if (!tap_ids || n_taps == 0 || n_taps > 8 || t_fc->ne[0] != (int64_t) n_taps * N) {
+        return nullptr;
+    }
+
+    df2_c_cfg cfg = {};
+    cfg.device     = dev_idx;
+    cfg.n_embd     = N;
+    cfg.n_layer    = L;
+    cfg.n_head     = NH;
+    cfg.n_head_kv  = NKV;
+    cfg.head_dim   = HD;
+    cfg.n_ff       = I;
+    cfg.window     = window;
+    cfg.conv_group = conv_group;
+    cfg.rank       = (int32_t) t_sel_h->ne[1];
+    cfg.mask_token = (int32_t) llama_vocab_mask(llama_model_get_vocab(model_dft));
+    cfg.n_taps     = (int32_t) n_taps;
+    for (uint32_t i = 0; i < n_taps; ++i) {
+        cfg.taps[i] = tap_ids[i];
+    }
+    cfg.rope_theta = 10000.0f;
+    cfg.rms_eps    = 1e-6f;
+    if (llama_model_meta_val_str(model_dft, "dflash.rope.freq_base", buf, sizeof(buf)) >= 0) {
+        cfg.rope_theta = (float) atof(buf);
+    }
+    if (llama_model_meta_val_str(model_dft, "dflash.attention.layer_norm_rms_epsilon", buf, sizeof(buf)) >= 0) {
+        cfg.rms_eps = (float) atof(buf);
+    }
+    if (llama_model_meta_val_str(model_dft, "dflash.attention.causal", buf, sizeof(buf)) >= 0 && strcmp(buf, "true") == 0) {
+        cfg.causal = 1;
+    }
+    if (llama_model_meta_val_str(model_dft, "dflash.logit_scale", buf, sizeof(buf)) >= 0) {
+        cfg.logit_scale = (float) atof(buf);
+    }
+    if (llama_model_meta_val_str(model_dft, "dflash.final_logit_softcapping", buf, sizeof(buf)) >= 0) {
+        cfg.logit_softcap = (float) atof(buf);
+    }
+
+    const ggml_tensor * te = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
+    if (!te) {
+        return nullptr;
+    }
+    std::vector<float> mask(N);
+    std::vector<uint8_t> tmp_row;
+    if (!df2_embd_row(te, cfg.mask_token, N, tmp_row, mask.data())) {
+        return nullptr;
+    }
+    if (llama_model_meta_val_str(model_dft, "dflash.embedding_scale", buf, sizeof(buf)) >= 0) {
+        const float es = (float) atof(buf);
+        if (es != 0.0f) {
+            for (float & v : mask) { v *= es; }
+        }
+    }
+
+    const bool force_w_q4 = getenv("LLAMA_DFLASH_WEIGHT_Q4") && atoi(getenv("LLAMA_DFLASH_WEIGHT_Q4")) != 0;
+    const bool force_h_q4 = getenv("LLAMA_DFLASH_HEAD_Q4")   && atoi(getenv("LLAMA_DFLASH_HEAD_Q4"))   != 0;
+
+    // Collect all body + selector tensors into contiguous host buffers
+    struct OwnedTensor {
+        std::string          name;
+        std::vector<uint8_t> data;
+        int32_t              fmt  = DF2_C_FMT_F32;
+        int64_t              rows = 0;
+        int64_t              cols = 0;
+    };
+    std::vector<OwnedTensor> owned;
+    owned.reserve((size_t) (6 + L * 15));
+
+    auto add_f32 = [&](const char * canon, const ggml_tensor * t) -> bool {
+        if (!t) { return false; }
+        OwnedTensor o;
+        o.name = canon;
+        o.fmt  = DF2_C_FMT_F32;
+        o.rows = ggml_nelements(t);
+        o.cols = 1;
+        if (!df2_read_tensor_as_f32(t, o.data)) { return false; }
+        owned.push_back(std::move(o));
+        return true;
+    };
+    auto add_mat = [&](const char * canon, const ggml_tensor * t) -> bool {
+        if (!t) { return false; }
+        OwnedTensor o;
+        o.name = canon;
+        o.cols = t->ne[0];
+        o.rows = t->ne[1];
+        if (!df2_read_matrix_tensor(t, force_w_q4, o.data, o.fmt)) { return false; }
+        owned.push_back(std::move(o));
+        return true;
+    };
+    auto add_cb = [&](const char * canon, const ggml_tensor * t) -> bool {
+        if (!t) { return false; }
+        OwnedTensor o;
+        o.name = canon;
+        o.cols = t->ne[0];
+        o.rows = t->ne[1];
+        if (!df2_read_codebook_tensor(t, force_w_q4, o.data, o.fmt)) { return false; }
+        owned.push_back(std::move(o));
+        return true;
+    };
+
+    if (!add_mat("fc.weight", t_fc) ||
+        !add_f32("hidden_norm.weight", t_hnorm) ||
+        !add_f32("norm.weight", t_norm) ||
+        !add_mat("candidate_selector.hidden_projection.weight", t_sel_h) ||
+        !add_cb ("candidate_selector.predecessor_codebook", t_sel_p) ||
+        !add_cb ("candidate_selector.successor_codebook", t_sel_s)) {
+        return nullptr;
+    }
+
+    for (int l = 0; l < L; ++l) {
+        const std::string gp = "blk." + std::to_string(l) + ".";
+        const std::string cp = "layers." + std::to_string(l) + ".";
+        if (!add_f32((cp + "input_layernorm.weight").c_str(),                  llama_model_get_tensor_by_name(model_dft, (gp + "attn_norm.weight").c_str())) ||
+            !add_f32((cp + "post_attention_layernorm.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "ffn_norm.weight").c_str())) ||
+            !add_mat((cp + "self_attn.q_proj.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_q.weight").c_str())) ||
+            !add_mat((cp + "self_attn.k_proj.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_k.weight").c_str())) ||
+            !add_mat((cp + "self_attn.v_proj.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_v.weight").c_str())) ||
+            !add_mat((cp + "self_attn.o_proj.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_output.weight").c_str())) ||
+            !add_f32((cp + "self_attn.q_norm.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_q_norm.weight").c_str())) ||
+            !add_f32((cp + "self_attn.k_norm.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_k_norm.weight").c_str())) ||
+            !add_mat((cp + "mlp.gate_proj.weight").c_str(),                    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_gate.weight").c_str())) ||
+            !add_mat((cp + "mlp.up_proj.weight").c_str(),                      llama_model_get_tensor_by_name(model_dft, (gp + "ffn_up.weight").c_str())) ||
+            !add_mat((cp + "mlp.down_proj.weight").c_str(),                    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_down.weight").c_str())) ||
+            !add_f32((cp + "attention_conv.base_kernel").c_str(),              llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_base").c_str())) ||
+            !add_mat((cp + "attention_conv.kernel_projection.weight").c_str(), llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_proj.weight").c_str())) ||
+            !add_f32((cp + "mlp_conv.base_kernel").c_str(),                    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_base").c_str())) ||
+            !add_mat((cp + "mlp_conv.kernel_projection.weight").c_str(),       llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_proj.weight").c_str()))) {
+            return nullptr;
+        }
+    }
+
+    // Resolve draft LM head rows & vocabulary mapping across all 4 modes:
+    //  1) --spec-draft-vocab (CLI vocab list) -> read from target output (or GGUF shard under LLAMA_TP_VOCAB_SPLIT=1)
+    //  2) model_dft has spliced output.weight + d2t (e.g. FR65k) -> read directly from model_dft->output
+    //  3) model_dft has d2t only -> read d2t rows from target output (or shard under LLAMA_TP_VOCAB_SPLIT=1)
+    //  4) full vocab -> read model_dft->output if present, else full target output (or shard)
+    std::vector<int32_t> vocab;
+    const bool use_vocab_map = !cli_vocab.empty() || llama_model_get_tensor_by_name(model_dft, "d2t") != nullptr;
+    std::vector<uint8_t> head_raw;
+    ggml_type head_src_type = GGML_TYPE_COUNT;
+    size_t    head_src_rb   = 0;
+    int64_t   n_head_rows   = 0;
+
+    const ggml_tensor * dft_out = llama_model_get_tensor_by_name(model_dft, "output.weight");
+    const ggml_tensor * dft_d2t = llama_model_get_tensor_by_name(model_dft, "d2t");
+    const int64_t n_vocab_full  = llama_vocab_n_tokens(llama_model_get_vocab(model_dft));
+
+    if (!cli_vocab.empty()) {
+        vocab = cli_vocab;
+        n_head_rows = (int64_t) vocab.size();
+        int32_t t_int = 0;
+        if (dft_out && !dft_d2t && dft_out->ne[1] == n_vocab_full) {
+            head_src_type = dft_out->type;
+            head_src_rb   = dft_out->nb[1];
+            head_raw.resize((size_t) n_head_rows * head_src_rb);
+            for (int64_t i = 0; i < n_head_rows; ++i) {
+                ggml_backend_tensor_get(dft_out, head_raw.data() + (size_t) i * head_src_rb, (size_t) vocab[(size_t) i] * head_src_rb, head_src_rb);
+            }
+        } else {
+            if (!llama_model_read_output_rows(model_tgt, nullptr, 0, nullptr, &t_int, &head_src_rb, nullptr)) {
+                LOG_ERR("%s: native DFlash2 cannot read target output.weight for --spec-draft-vocab\n", __func__);
+                return nullptr;
+            }
+            head_src_type = (ggml_type) t_int;
+            head_raw.resize((size_t) n_head_rows * head_src_rb);
+            if (!llama_model_read_output_rows(model_tgt, vocab.data(), vocab.size(), head_raw.data(), nullptr, nullptr, nullptr)) {
+                return nullptr;
+            }
+        }
+    } else if (dft_out && dft_d2t && dft_d2t->type == GGML_TYPE_I64 && dft_out->ne[1] == dft_d2t->ne[0]) {
+        std::vector<int64_t> v64((size_t) dft_d2t->ne[0]);
+        ggml_backend_tensor_get(dft_d2t, v64.data(), 0, ggml_nbytes(dft_d2t));
+        vocab.assign(v64.begin(), v64.end());
+        n_head_rows   = dft_out->ne[1];
+        head_src_type = dft_out->type;
+        head_src_rb   = dft_out->nb[1];
+        head_raw.resize(ggml_nbytes(dft_out));
+        ggml_backend_tensor_get(dft_out, head_raw.data(), 0, head_raw.size());
+    } else if (dft_d2t && dft_d2t->type == GGML_TYPE_I64) {
+        std::vector<int64_t> v64((size_t) dft_d2t->ne[0]);
+        ggml_backend_tensor_get(dft_d2t, v64.data(), 0, ggml_nbytes(dft_d2t));
+        vocab.assign(v64.begin(), v64.end());
+        n_head_rows = (int64_t) vocab.size();
+        int32_t t_int = 0;
+        if (!llama_model_read_output_rows(model_tgt, nullptr, 0, nullptr, &t_int, &head_src_rb, nullptr)) {
+            return nullptr;
+        }
+        head_src_type = (ggml_type) t_int;
+        head_raw.resize((size_t) n_head_rows * head_src_rb);
+        if (!llama_model_read_output_rows(model_tgt, vocab.data(), vocab.size(), head_raw.data(), nullptr, nullptr, nullptr)) {
+            return nullptr;
+        }
+    } else if (dft_out && dft_out->ne[1] == n_vocab_full) {
+        n_head_rows   = dft_out->ne[1];
+        head_src_type = dft_out->type;
+        head_src_rb   = dft_out->nb[1];
+        head_raw.resize(ggml_nbytes(dft_out));
+        ggml_backend_tensor_get(dft_out, head_raw.data(), 0, head_raw.size());
+    } else {
+        int32_t t_int = 0;
+        int64_t full_v = 0;
+        if (!llama_model_read_output_rows(model_tgt, nullptr, 0, nullptr, &t_int, &head_src_rb, &full_v) || full_v != n_vocab_full) {
+            return nullptr;
+        }
+        n_head_rows   = full_v;
+        head_src_type = (ggml_type) t_int;
+        head_raw.resize((size_t) n_head_rows * head_src_rb);
+        if (!llama_model_read_output_rows(model_tgt, nullptr, 0, head_raw.data(), nullptr, nullptr, nullptr)) {
+            return nullptr;
+        }
+    }
+
+    int32_t head_fmt = DF2_C_FMT_Q8_0;
+    std::vector<uint8_t> head_q;
+    if (!force_h_q4 && head_src_type == GGML_TYPE_Q8_0) {
+        head_q   = std::move(head_raw);
+        head_fmt = DF2_C_FMT_Q8_0;
+    } else if (head_src_type == GGML_TYPE_Q4_0) {
+        head_q   = std::move(head_raw);
+        head_fmt = DF2_C_FMT_Q4_0;
+    } else {
+        const ggml_type dst_t = force_h_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+        if (!df2_convert_rows_to_q(head_raw.data(), head_src_type, head_src_rb, n_head_rows, N, dst_t, head_q)) {
+            return nullptr;
+        }
+        head_fmt = force_h_q4 ? DF2_C_FMT_Q4_0 : DF2_C_FMT_Q8_0;
+        head_raw.clear();
+        head_raw.shrink_to_fit();
+    }
+
+    std::vector<df2_c_tensor_desc> descs;
+    descs.reserve(owned.size());
+    for (const auto & o : owned) {
+        descs.push_back({ o.name.c_str(), o.data.data(), o.fmt, o.rows, o.cols, o.data.size() });
+    }
+
+    char err[512] = {};
+    void * d = init(&cfg, descs.data(), (int) descs.size(), head_q.data(), head_fmt,
+                    use_vocab_map ? vocab.data() : nullptr, n_head_rows, mask.data(), err, sizeof(err));
+    if (!d) {
+        LOG_WRN("%s: native GGUF GPU DFlash2 unavailable (%s), falling back to ggml drafter\n", __func__, err);
+        return nullptr;
+    }
+    out_gpu_embd = df2_try_bind_gpu_tok_embd(d, dev_idx, model_tgt, model_dft);
+    return d;
+}
+
+static void * df2_native_create(const char * pack, const llama_model * model_tgt, const llama_model * model_dft, bool & out_gpu_embd) {
+    out_gpu_embd = false;
     typedef void * (*init_t)(int, const char *, const void *, int64_t, const int32_t *, int64_t, const float *, int, char *, size_t);
     auto init = (init_t) df2_proc("ggml_backend_cuda_dflash2_init");
     const ggml_tensor * head = llama_model_get_tensor_by_name(model_tgt, "output.weight");
@@ -1245,6 +1772,11 @@ static void * df2_native_create(const char * pack, const llama_model * model_tgt
     if (!init || dev_idx < 0 || !head || head->type != GGML_TYPE_Q8_0 || !d2t || d2t->type != GGML_TYPE_I64 || !te) {
         LOG_ERR("%s: LLAMA_DFLASH_PACK: needs the GPU backend's drafter, the target's Q8_0 head and token table, a draft with a d2t "
                 "(a reduced vocabulary, frspec-sidecar.py)\n", __func__);
+        return nullptr;
+    }
+    if (head->ne[1] != llama_vocab_n_tokens(llama_model_get_vocab(model_dft))) {
+        LOG_ERR("%s: LLAMA_DFLASH_PACK: target output.weight is vocab-split (%lld rows); use native GGUF DFlash2 (unset LLAMA_DFLASH_PACK) or LLAMA_TP_VOCAB_SPLIT=0\n",
+                __func__, (long long) head->ne[1]);
         return nullptr;
     }
     std::vector<int64_t> v64(ggml_nelements(d2t));
@@ -1258,17 +1790,20 @@ static void * df2_native_create(const char * pack, const llama_model * model_tgt
         return nullptr;
     }
     char err[512] = {};
-    // the block's rows attend causally among themselves when the drafter says so (Qwen4's: dflash.attention.causal)
     char cbuf[16] = {};
     const int causal = llama_model_meta_val_str(model_dft, "dflash.attention.causal", cbuf, sizeof(cbuf)) >= 0 && strcmp(cbuf, "true") == 0;
     void * d = init(dev_idx, pack, head->data, (int64_t) head->nb[1], vocab.data(), (int64_t) vocab.size(), mask.data(), causal, err, sizeof(err));
     if (!d) {
         LOG_ERR("%s: LLAMA_DFLASH_PACK: %s\n", __func__, err);
+        return nullptr;
     }
+    out_gpu_embd = df2_try_bind_gpu_tok_embd(d, dev_idx, model_tgt, model_dft);
     return d;
 }
 
-static void * g_df2_pre = nullptr;
+static void * g_df2_pre          = nullptr;
+static bool   g_df2_pre_gpu_embd = false;
+static std::string g_df2_pre_src;
 
 // DIAGNOSTIC LLAMA_DFLASH_NO_TAPS=1: the target extracts no tap (the GPU drafter's rows are zeros, its drafts worthless): what
 // the extraction costs the target's prompt
@@ -1311,15 +1846,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         void * d = nullptr;
         void (*free_)(void *) = nullptr;
         void (*reset)(void *) = nullptr;
+        void (*truncate)(void *, int64_t) = nullptr;
         void (*set_max)(void *, int) = nullptr;
         bool (*ctx_host)(void *, const float *, int64_t, int64_t) = nullptr;
+        bool (*ctx_dev)(void *, const float * const *, int, int64_t, int64_t, int64_t) = nullptr;
         bool (*draft)(void *, const float * const *, int, int64_t, const float *, int, int64_t, int32_t, const float *, int32_t *, float *) = nullptr;
+        bool (*read_dev_taps)(void *, const float * const *, int, int64_t, int, float *) = nullptr;
+        size_t (*state_size)(const void *, int64_t) = nullptr;
+        size_t (*get_state)(void *, int64_t, void *, size_t) = nullptr;
+        bool (*set_state)(void *, const void *, size_t, int64_t *) = nullptr;
         const ggml_tensor * tok_embd = nullptr;
+        bool   gpu_embd = false;
+        float  embd_scale = 0.0f;
         std::vector<uint8_t> row;
         std::vector<float>   embd;
-        int64_t pend_pos0 = -1;    // committed rows not in the ring yet: positions pend_pos0 ..., pend_n of them
-        int     pend_n    = 0;
-        bool    pend_dev  = false; // in the target's last decode, on its device (else pend_host)
+        int64_t pend_pos0     = -1;    // committed rows not in the ring yet: positions pend_pos0 ..., pend_n of them
+        int     pend_n        = 0;
+        bool    pend_dev      = false; // in the target's last decode, on its device (else pend_host)
+        int64_t pend_dev_row0 = 0;     // starting row offset inside target's layer_inp_dev buffers
         std::vector<float> pend_host;
         std::vector<float> taps_buf;
         int64_t ring_hi   = 0;     // one past the highest position committed into the ring
@@ -1330,7 +1874,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // a token's row of the target's embedding table, as floats
     bool nat_embd(llama_token t, float * out) {
-        return df2_embd_row(nat.tok_embd, t, n_embd_tgt, nat.row, out);
+        if (!df2_embd_row(nat.tok_embd, t, n_embd_tgt, nat.row, out)) {
+            return false;
+        }
+        if (nat.embd_scale != 0.0f) {
+            for (int32_t i = 0; i < n_embd_tgt; ++i) {
+                out[i] *= nat.embd_scale;
+            }
+        }
+        return true;
     }
 
     // the taps of batch rows [r0, r1) from the target's host buffers (they hold the batch's rows from row_first on)
@@ -1354,26 +1906,49 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void nat_init(const char * pack, const llama_model * model_tgt, const llama_model * model_dft) {
-        nat.free_    = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_free");
-        nat.reset    = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_reset");
-        nat.set_max  = (void (*)(void *, int)) df2_proc("ggml_backend_cuda_dflash2_set_max_drafts");
-        nat.ctx_host = (bool (*)(void *, const float *, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_host");
-        nat.draft    = (decltype(nat.draft)) df2_proc("ggml_backend_cuda_dflash2_draft");
-        nat.tok_embd = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
+        nat.free_         = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_free");
+        nat.reset         = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_reset");
+        nat.truncate      = (void (*)(void *, int64_t)) df2_proc("ggml_backend_cuda_dflash2_truncate");
+        nat.set_max       = (void (*)(void *, int)) df2_proc("ggml_backend_cuda_dflash2_set_max_drafts");
+        nat.ctx_host      = (bool (*)(void *, const float *, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_host");
+        nat.ctx_dev       = (bool (*)(void *, const float * const *, int, int64_t, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_dev");
+        nat.draft         = (decltype(nat.draft)) df2_proc("ggml_backend_cuda_dflash2_draft");
+        nat.read_dev_taps = (bool (*)(void *, const float * const *, int, int64_t, int, float *)) df2_proc("ggml_backend_cuda_dflash2_read_dev_taps");
+        nat.state_size    = (size_t (*)(const void *, int64_t)) df2_proc("ggml_backend_cuda_dflash2_state_size");
+        nat.get_state     = (size_t (*)(void *, int64_t, void *, size_t)) df2_proc("ggml_backend_cuda_dflash2_get_state");
+        nat.set_state     = (bool (*)(void *, const void *, size_t, int64_t *)) df2_proc("ggml_backend_cuda_dflash2_set_state");
+        nat.tok_embd      = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
+        {
+            char sbuf[32] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.embedding_scale", sbuf, sizeof(sbuf)) >= 0) {
+                nat.embd_scale = (float) atof(sbuf);
+            }
+        }
         if (!nat.draft || !nat.tok_embd) {
             return;
         }
+        std::string src_label;
         if (g_df2_pre) {
-            nat.d = g_df2_pre;
-            g_df2_pre = nullptr;
-        } else {
-            nat.d = df2_native_create(pack, model_tgt, model_dft);
+            nat.d        = g_df2_pre;
+            nat.gpu_embd = g_df2_pre_gpu_embd;
+            src_label    = g_df2_pre_src;
+            g_df2_pre          = nullptr;
+            g_df2_pre_gpu_embd = false;
+            g_df2_pre_src.clear();
+        } else if (pack) {
+            nat.d = df2_native_create(pack, model_tgt, model_dft, nat.gpu_embd);
+            src_label = pack;
+        } else if (df2_native_env_on()) {
+            nat.d = df2_native_create_from_model(model_tgt, model_dft, {}, nat.gpu_embd);
+            src_label = "GGUF";
         }
         if (!nat.d) {
             return;
         }
         nat.set_max(nat.d, this->params.n_max);
-        LOG_INF("%s: - the round on the GPU (Strata's DFlash2 drafter, %s), up to %d drafts\n", __func__, pack, this->params.n_max);
+        LOG_INF("%s: - native GPU DFlash2 drafter (%s, %s anchor lookup), up to %d drafts\n",
+                __func__, src_label.empty() ? "GGUF" : src_label.c_str(),
+                nat.gpu_embd ? "GPU" : "host", this->params.n_max);
     }
 
     bool nat_process(const common_batch & b) {
@@ -1384,22 +1959,30 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         const llama_pos p0 = b.tokens[0].pos[0];
         if (p0 < nat.ring_hi) {
-            // a batch below what the ring holds: a new request or a rewind, every ring slot stale (a verification after a
-            // rejection starts at its anchor, which the ring does not hold yet: not a rewind)
-            nat.reset(nat.d);
+            // New request (p0 == 0) resets the epoch; partial rewind truncates only positions >= p0 so [0, p0) stays warm
+            if (p0 <= 0 || !nat.truncate) {
+                nat.reset(nat.d);
+                nat.ring_hi = 0;
+            } else {
+                nat.truncate(nat.d, p0);
+                nat.ring_hi = p0;
+            }
             nat.pend_n = 0;
             nat.pend_pos0 = -1;
-            nat.ring_hi = 0;
+            nat.pend_dev = false;
+            nat.pend_dev_row0 = 0;
         }
-        // rows still held on the host (a prompt's last, no round since): into the ring first
+        // rows still held on the host (e.g. a prompt's last row or restored pending rows, no round since): into the ring first
         if (nat.pend_n > 0 && !nat.pend_dev && nat.pend_pos0 + nat.pend_n <= p0) {
             nat.ctx_host(nat.d, nat.pend_host.data(), nat.pend_n, nat.pend_pos0);
             nat.ring_hi = std::max<int64_t>(nat.ring_hi, nat.pend_pos0 + nat.pend_n);
         }
         nat.pend_n = 0;
+        nat.pend_dev = false;
+        nat.pend_dev_row0 = 0;
+
         const int32_t row_first = llama_get_embeddings_layer_inp_first(ctx_tgt);
         int64_t dev_row0 = 0, dev_rows = 0;
-        // DIAGNOSTIC LLAMA_DFLASH_NAT_HOST=1: a verification's rows from the target's host copy, not its device rows
         static const bool host_only = getenv("LLAMA_DFLASH_NAT_HOST") && atoi(getenv("LLAMA_DFLASH_NAT_HOST")) != 0;
         if (host_only && n <= 8) {
             nat_gather_host(0, n, row_first, nat.pend_host);
@@ -1408,17 +1991,39 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             nat.pend_dev  = false;
             return true;
         }
-        const bool dev = n <= 8 && llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[0], &dev_row0, &dev_rows) && dev_row0 == 0 &&
-                         dev_rows == n;
-        if (dev) {
-            // a verification: its rows are committed by the next round, those it accepted
-            nat.pend_pos0 = p0;
-            nat.pend_n    = n;
-            nat.pend_dev  = true;
+        const float * dev_layers[8] = {};
+        bool have_dev = !host_only && !df2_no_taps() && target_layer_ids_n > 0 && target_layer_ids_n <= 8;
+        if (have_dev) {
+            for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                int64_t r0 = 0, nr = 0;
+                dev_layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], &r0, &nr);
+                if (!dev_layers[k] || (k > 0 && (r0 != dev_row0 || nr != dev_rows))) {
+                    have_dev = false;
+                    break;
+                }
+                if (k == 0) {
+                    dev_row0 = r0;
+                    dev_rows = nr;
+                }
+            }
+        }
+        if (n <= 8) {
+            if (have_dev && dev_row0 == 0 && dev_rows == n) {
+                // a verification: its accepted rows are committed inside the next round's fused graph
+                nat.pend_pos0     = p0;
+                nat.pend_n        = n;
+                nat.pend_dev      = true;
+                nat.pend_dev_row0 = 0;
+                return true;
+            }
+            nat_gather_host(0, n, row_first, nat.pend_host);
+            nat.pend_pos0     = p0;
+            nat.pend_n        = n;
+            nat.pend_dev      = false;
+            nat.pend_dev_row0 = 0;
             return true;
         }
-        // DIAGNOSTIC / TRAINING DATA LLAMA_DFLASH_CAPTURE=<file> (with LLAMA_DFLASH_TAIL=0): each prompt batch's tokens and
-        // taps appended: int32 n, int32 pos0, int32 tokens[n], fp16 taps[n][n_taps x n_embd] (the rows the host holds)
+        // DIAGNOSTIC / TRAINING DATA LLAMA_DFLASH_CAPTURE=<file>
         static const char * cap_path = getenv("LLAMA_DFLASH_CAPTURE");
         if (cap_path && n > 8) {
             static FILE * cf = fopen(cap_path, "ab");
@@ -1438,23 +2043,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             fwrite(h.data(), sizeof(ggml_fp16_t), h.size(), cf);
             fflush(cf);
         }
-        // a prompt's rows (its tail) into the ring, but the last: the first round's context row (LLAMA_DFLASH_NO_TAPS: none)
-        const int32_t a = df2_no_taps() ? n - 1 : std::max<int32_t>(0, row_first);
-        if (n - 1 > a) {
-            // DIAGNOSTIC LLAMA_DFLASH_NAT_TIMING=1: the gathering of the prompt's tail taps on the host
-            static const bool tm = getenv("LLAMA_DFLASH_NAT_TIMING") && atoi(getenv("LLAMA_DFLASH_NAT_TIMING")) != 0;
-            const int64_t t0 = ggml_time_us();
-            nat_gather_host(a, n - 1, row_first, nat.taps_buf);
-            if (tm) {
-                LOG_INF("dflash2 timing: gather %d rows: %.1f ms\n", n - 1 - a, (ggml_time_us() - t0) / 1e3);
+        // Prompt prefill (all tokens are committed): ingest the entire sliding-window tail directly into the ring so
+        // multi-batch >32k prompts never lose boundary rows and the first draft runs the block-only graph exec[0].
+        const int32_t a = df2_no_taps() ? n : std::max<int32_t>(0, row_first);
+        if (a < n) {
+            if (have_dev && nat.ctx_dev && dev_row0 <= a && dev_row0 + dev_rows >= n) {
+                nat.ctx_dev(nat.d, dev_layers, (int) target_layer_ids_n, a - dev_row0, n - a, b.tokens[a].pos[0]);
+            } else {
+                static const bool tm = getenv("LLAMA_DFLASH_NAT_TIMING") && atoi(getenv("LLAMA_DFLASH_NAT_TIMING")) != 0;
+                const int64_t t0 = ggml_time_us();
+                nat_gather_host(a, n, row_first, nat.taps_buf);
+                if (tm) {
+                    LOG_INF("dflash2 timing: gather %d rows: %.1f ms\n", n - a, (ggml_time_us() - t0) / 1e3);
+                }
+                nat.ctx_host(nat.d, nat.taps_buf.data(), n - a, b.tokens[a].pos[0]);
             }
-            nat.ctx_host(nat.d, nat.taps_buf.data(), n - 1 - a, b.tokens[a].pos[0]);
-            nat.ring_hi = std::max<int64_t>(nat.ring_hi, (int64_t) b.tokens[n - 2].pos[0] + 1);
         }
-        nat_gather_host(n - 1, n, row_first, nat.pend_host);
-        nat.pend_pos0 = b.tokens[n - 1].pos[0];
-        nat.pend_n    = 1;
-        nat.pend_dev  = false;
+        nat.ring_hi = std::max<int64_t>(nat.ring_hi, (int64_t) b.tokens[n - 1].pos[0] + 1);
         return true;
     }
 
@@ -1465,35 +2070,58 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         auto & result = *dp.result;
-        const int64_t apos  = dp.pos0;
-        const int     n_new = (int) (apos - nat.pend_pos0);
-        if (nat.pend_pos0 < 0 || n_new < 1 || n_new > 8 || n_new > nat.pend_n) {
-            if (adapt_on) {
-                adapt.no_draft(0);
+        const int64_t apos = dp.pos0;
+        int n_new = 0;
+        int64_t ctx_pos0 = apos;
+        if (nat.pend_n > 0 && nat.pend_pos0 >= 0) {
+            n_new = (int) (apos - nat.pend_pos0);
+            ctx_pos0 = nat.pend_pos0;
+            if (n_new < 0 || n_new > 8 || n_new > nat.pend_n) {
+                if (adapt_on) {
+                    adapt.no_draft(0);
+                }
+                return;
             }
-            return;
+        } else if (apos != nat.ring_hi) {
+            // No pending rows and anchor isn't right after ring_hi: allow block-only draft if ring has history
+            if (nat.ring_hi <= 0) {
+                if (adapt_on) {
+                    adapt.no_draft(0);
+                }
+                return;
+            }
         }
-        nat.embd.resize(n_embd_tgt);
-        if (!nat_embd(dp.id_last, nat.embd.data())) {
-            return;
+
+        const float * anchor_embd_ptr = nullptr;
+        if (!nat.gpu_embd) {
+            nat.embd.resize(n_embd_tgt);
+            if (!nat_embd(dp.id_last, nat.embd.data())) {
+                return;
+            }
+            anchor_embd_ptr = nat.embd.data();
         }
+
         int32_t drafts[7] = {};
         float   probs[7]  = {};
-        bool ok;
-        if (nat.pend_dev) {
+        bool ok = false;
+        if (n_new == 0) {
+            ok = nat.draft(nat.d, nullptr, 0, 0, nullptr, 0, apos, dp.id_last, anchor_embd_ptr, drafts, probs);
+        } else if (nat.pend_dev) {
             const float * layers[8] = {};
             for (uint32_t k = 0; k < target_layer_ids_n && k < 8; ++k) {
                 layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], nullptr, nullptr);
             }
-            ok = nat.draft(nat.d, layers, (int) target_layer_ids_n, 0, nullptr, n_new, nat.pend_pos0, dp.id_last, nat.embd.data(), drafts, probs);
+            ok = nat.draft(nat.d, layers, (int) target_layer_ids_n, nat.pend_dev_row0, nullptr, n_new, ctx_pos0, dp.id_last, anchor_embd_ptr, drafts, probs);
         } else {
-            ok = nat.draft(nat.d, nullptr, 0, 0, nat.pend_host.data(), n_new, nat.pend_pos0, dp.id_last, nat.embd.data(), drafts, probs);
+            ok = nat.draft(nat.d, nullptr, 0, 0, nat.pend_host.data(), n_new, ctx_pos0, dp.id_last, anchor_embd_ptr, drafts, probs);
         }
-        if (ok) {
-            nat.ring_hi = std::max<int64_t>(nat.ring_hi, nat.pend_pos0 + n_new);   // committed into the ring by the round
+        if (ok && n_new > 0) {
+            nat.ring_hi = std::max<int64_t>(nat.ring_hi, ctx_pos0 + n_new);   // committed into the ring by the round
         }
-        nat.pend_n    = 0;
-        nat.pend_pos0 = -1;
+        nat.pend_n        = 0;
+        nat.pend_pos0     = -1;
+        nat.pend_dev      = false;
+        nat.pend_dev_row0 = 0;
         if (!ok) {
             return;
         }
@@ -1504,9 +2132,6 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         double conf_chain = 1.0;
         const double conf_j = std::max(conf, spec_conf_at(apos));
         for (int j = 0; j < this->params.n_max && j < 7; ++j) {
-            // LLAMA_DFLASH_CONF=<c>: Strata's rule (spec/window_rule.hpp, --draft-conf): the drafts kept while the product
-            // of their probabilities stays >= c, none if the first is below it (alone: our rule off); by depth
-            // (spec_conf_at) beside our rule
             if (conf_j > 0.0 && (conf_chain *= probs[j]) < conf_j) {
                 break;
             }
@@ -1688,12 +2313,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
 
-        if (const char * pack = df2_pack_env()) {
-            if (is_dflash2 && n_seq == 1) {
+        if (is_dflash2 && n_seq == 1) {
+            const char * pack = df2_pack_env();
+            if (g_df2_pre || pack || df2_native_env_on()) {
                 nat_init(pack, model_tgt, model_dft);
-            } else {
-                LOG_WRN("%s: LLAMA_DFLASH_PACK: a DFlash2 draft and one sequence only\n", __func__);
             }
+        } else if (df2_pack_env()) {
+            LOG_WRN("%s: LLAMA_DFLASH_PACK: a DFlash2 draft and one sequence only\n", __func__);
         }
     }
 
@@ -2097,8 +2723,126 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
+    static constexpr uint32_t DF2_STATE_MAGIC   = 0x44463253u; // "DF2S"
+    static constexpr uint32_t DF2_STATE_VERSION = 1u;
+    struct df2_spec_state_hdr {
+        uint32_t magic;
+        uint32_t version;
+        int32_t  n_embd_enc;
+        int32_t  pend_n;
+        int64_t  pend_pos0;
+        int64_t  ring_hi;
+        uint64_t ring_bytes;
+    };
+
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        if (!nat.d || seq_id != 0 || !nat.state_size || !nat.get_state) {
+            return false;
+        }
+        int     pend_n    = nat.pend_n;
+        int64_t pend_pos0 = nat.pend_pos0;
+        std::vector<float> pend_rows;
+        if (pend_n > 0 && pend_n <= 8 && pend_pos0 >= 0) {
+            const size_t need_floats = (size_t) pend_n * (size_t) n_embd_enc;
+            if (!nat.pend_dev) {
+                if (nat.pend_host.size() >= need_floats) {
+                    pend_rows.assign(nat.pend_host.begin(), nat.pend_host.begin() + need_floats);
+                } else {
+                    pend_n = 0;
+                }
+            } else if (nat.read_dev_taps && target_layer_ids_n > 0 && target_layer_ids_n <= 8) {
+                auto * ctx_tgt = this->params.ctx_tgt;
+                const float * layers[8] = {};
+                bool ok_dev = true;
+                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                    int64_t r0 = 0, nr = 0;
+                    layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], &r0, &nr);
+                    if (!layers[k] || nat.pend_dev_row0 + pend_n > nr) {
+                        ok_dev = false;
+                        break;
+                    }
+                }
+                if (ok_dev) {
+                    pend_rows.resize(need_floats);
+                    if (!nat.read_dev_taps(nat.d, layers, (int) target_layer_ids_n, nat.pend_dev_row0, pend_n, pend_rows.data())) {
+                        pend_rows.clear();
+                        pend_n = 0;
+                    }
+                } else {
+                    pend_n = 0;
+                }
+            } else {
+                pend_n = 0;
+            }
+        } else {
+            pend_n = 0;
+        }
+
+        const size_t ring_bytes = nat.state_size(nat.d, nat.ring_hi);
+        const size_t pend_bytes = pend_rows.size() * sizeof(float);
+        data.resize(sizeof(df2_spec_state_hdr) + pend_bytes + ring_bytes);
+        df2_spec_state_hdr hdr = {
+            DF2_STATE_MAGIC,
+            DF2_STATE_VERSION,
+            n_embd_enc,
+            pend_n,
+            pend_n > 0 ? pend_pos0 : -1,
+            nat.ring_hi,
+            (uint64_t) ring_bytes,
+        };
+        uint8_t * p = data.data();
+        std::memcpy(p, &hdr, sizeof(hdr));
+        p += sizeof(hdr);
+        if (pend_bytes > 0) {
+            std::memcpy(p, pend_rows.data(), pend_bytes);
+            p += pend_bytes;
+        }
+        if (ring_bytes > 0) {
+            const size_t written = nat.get_state(nat.d, nat.ring_hi, p, ring_bytes);
+            if (written != ring_bytes) {
+                data.clear();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (!nat.d || seq_id != 0 || !nat.set_state || data.size() < sizeof(df2_spec_state_hdr)) {
+            return;
+        }
+        df2_spec_state_hdr hdr;
+        std::memcpy(&hdr, data.data(), sizeof(hdr));
+        if (hdr.magic != DF2_STATE_MAGIC || hdr.version != DF2_STATE_VERSION ||
+                hdr.n_embd_enc != n_embd_enc || hdr.pend_n < 0 || hdr.pend_n > 8) {
+            return;
+        }
+        const size_t pend_bytes = (size_t) hdr.pend_n * (size_t) n_embd_enc * sizeof(float);
+        if (data.size() != sizeof(df2_spec_state_hdr) + pend_bytes + (size_t) hdr.ring_bytes) {
+            return;
+        }
+        const uint8_t * p = data.data() + sizeof(df2_spec_state_hdr);
+        const uint8_t * p_ring = p + pend_bytes;
+        int64_t restored_hi = 0;
+        if (hdr.ring_bytes > 0 && !nat.set_state(nat.d, p_ring, (size_t) hdr.ring_bytes, &restored_hi)) {
+            return;
+        }
+        nat.ring_hi       = hdr.ring_hi;
+        nat.pend_pos0     = hdr.pend_n > 0 ? hdr.pend_pos0 : -1;
+        nat.pend_n        = hdr.pend_n;
+        nat.pend_dev      = false;
+        nat.pend_dev_row0 = 0;
+        nat.pend_host.resize((size_t) hdr.pend_n * (size_t) n_embd_enc);
+        if (pend_bytes > 0) {
+            std::memcpy(nat.pend_host.data(), p, pend_bytes);
+        }
+    }
+
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (nat.d && !is_other) {
+            if (nat.pend_n > 0) {
+                nat.pend_n = std::min(nat.pend_n, (int) n_accepted + 1);
+            }
             static const char * sf = getenv("LLAMA_DFLASH_STATS");
             if (sf && !nat.stat_f) {
                 nat.stat_f = fopen(sf, "a");
@@ -4063,42 +4807,86 @@ common_speculative_init_result::common_speculative_init_result(
             llama_tp_set_draft_buft_overrides(mparams.tensor_buft_overrides);
         }
 
-        llama_model * model_dft = llama_model_load_from_file(model_path.c_str(), mparams);
-        if (model_dft == NULL) {
-            LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
-            return;
-        }
-
-        pimpl->model.reset(model_dft);
-
         const bool spec_dflash = std::any_of(params.speculative.types.begin(),
                                              params.speculative.types.end(),
                                              [](common_speculative_type t) {
                                                  return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
                                                         t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
                                              });
+
+        // Read optional --spec-draft-vocab list once so both native GPU DFlash2 and ggml/MTP paths can use it
+        std::vector<int32_t> cli_vocab;
         if ((spec_mtp || spec_dflash) && !params.speculative.draft.vocab_path.empty()) {
             const std::string & vpath = params.speculative.draft.vocab_path;
             std::ifstream vf(vpath, std::ios::binary);
-            std::vector<int32_t> ids;
             if (vf) {
                 vf.seekg(0, std::ios::end);
-                ids.resize((size_t) vf.tellg() / sizeof(int32_t));
+                cli_vocab.resize((size_t) vf.tellg() / sizeof(int32_t));
                 vf.seekg(0);
-                vf.read((char *) ids.data(), (std::streamsize) (ids.size() * sizeof(int32_t)));
+                vf.read((char *) cli_vocab.data(), (std::streamsize) (cli_vocab.size() * sizeof(int32_t)));
             }
-            if (!vf || ids.empty()) {
+            if (!vf || cli_vocab.empty()) {
                 LOG_ERR("%s: cannot read the draft vocabulary '%s'\n", __func__, vpath.c_str());
                 return;
             }
-            if (!llama_model_cut_mtp_head(model_dft, model_tgt, ids.data(), ids.size())) {
-                LOG_ERR("%s: cannot cut the draft head to '%s'\n", __func__, vpath.c_str());
+        } else if (!params.speculative.draft.vocab_path.empty()) {
+            LOG_WRN("%s: --spec-draft-vocab applies to MTP / DFlash drafts only: ignored\n", __func__);
+        }
+
+        // For DFlash2 with native GPU drafter (not in LLAMA_DFLASH_CMP side-by-side mode), load the draft GGUF on CPU
+        // first so we avoid duplicating 450-1200 MiB of weights/KV/compute buffers on GPU alongside dflash2.cu.
+        const bool df2_cmp        = getenv("LLAMA_DFLASH_CMP") && atoi(getenv("LLAMA_DFLASH_CMP")) != 0;
+        const char * df2_pack     = df2_pack_env();
+        const bool want_df2_nat   = spec_dflash && cparams.n_seq_max == 1 && !g_df2_pre &&
+                                    (df2_pack != nullptr || df2_native_env_on());
+        bool nat_active           = false;
+
+        llama_model * model_dft = nullptr;
+        if (want_df2_nat && !df2_cmp) {
+            auto mparams_cpu = mparams;
+            mparams_cpu.n_gpu_layers = 0;
+            model_dft = llama_model_load_from_file(model_path.c_str(), mparams_cpu);
+            if (model_dft == NULL) {
+                LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
+                return;
+            }
+            if (llama_model_dflash_selector_top_k(model_dft) > 0) {
+                if (df2_pack) {
+                    g_df2_pre     = df2_native_create(df2_pack, model_tgt, model_dft, g_df2_pre_gpu_embd);
+                    g_df2_pre_src = df2_pack;
+                } else {
+                    g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd);
+                    g_df2_pre_src = model_path;
+                }
+                nat_active = (g_df2_pre != nullptr);
+            }
+            if (!nat_active) {
+                // Not a compatible DFlash2 model (e.g. DFlash1/DSpark) or native init declined: reload with requested -ngld
+                llama_model_free(model_dft);
+                model_dft = nullptr;
+            }
+        }
+
+        if (!model_dft) {
+            model_dft = llama_model_load_from_file(model_path.c_str(), mparams);
+            if (model_dft == NULL) {
+                LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
+                return;
+            }
+        }
+
+        pimpl->model.reset(model_dft);
+
+        if (!nat_active && (spec_mtp || spec_dflash) && !cli_vocab.empty()) {
+            if (!llama_model_cut_mtp_head(model_dft, model_tgt, cli_vocab.data(), cli_vocab.size())) {
+                LOG_ERR("%s: cannot cut the draft head to '%s'\n", __func__, params.speculative.draft.vocab_path.c_str());
                 return;
             }
             LOG_INF("%s: %s draft vocabulary '%s': %zu tokens\n", __func__,
-                    spec_mtp ? "MTP" : "DFlash", vpath.c_str(), ids.size());
-        } else if (!params.speculative.draft.vocab_path.empty()) {
-            LOG_WRN("%s: --spec-draft-vocab applies to MTP / DFlash drafts only: ignored\n", __func__);
+                    spec_mtp ? "MTP" : "DFlash", params.speculative.draft.vocab_path.c_str(), cli_vocab.size());
+        } else if (nat_active && !cli_vocab.empty()) {
+            LOG_INF("%s: DFlash2 native GPU draft vocabulary '%s': %zu tokens\n", __func__,
+                    params.speculative.draft.vocab_path.c_str(), cli_vocab.size());
         }
 
         if (spec_mtp && !llama_model_share_mtp_io(model_dft, model_tgt)) {
@@ -4106,9 +4894,33 @@ common_speculative_init_result::common_speculative_init_result(
             return;
         }
 
-        llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
+        if (want_df2_nat && df2_cmp && !g_df2_pre && llama_model_dflash_selector_top_k(model_dft) > 0) {
+            if (df2_pack) {
+                g_df2_pre     = df2_native_create(df2_pack, model_tgt, model_dft, g_df2_pre_gpu_embd);
+                g_df2_pre_src = df2_pack;
+            } else {
+                g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd);
+                g_df2_pre_src = model_path;
+            }
+        }
+
+        auto cparams_dft = cparams;
+        if (nat_active) {
+            // Native GPU DFlash2 owns its own KV ring & compute scratch; keep ctx_dft as a tiny deferred CPU stub (0 MiB VRAM)
+            cparams_dft.n_ctx           = 64;
+            cparams_dft.n_batch         = 64;
+            cparams_dft.n_ubatch        = 64;
+            cparams_dft.offload_kqv     = false;
+            cparams_dft.op_offload      = false;
+            cparams_dft.defer_reserve   = true;
+            cparams_dft.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            cparams_dft.type_k          = GGML_TYPE_F16;
+            cparams_dft.type_v          = GGML_TYPE_F16;
+        }
+
+        llama_context * ctx_dft = llama_init_from_model(model_dft, cparams_dft);
         if (ctx_dft == nullptr) {
-            LOG_ERR("%s: failed to create MTP context\n", __func__);
+            LOG_ERR("%s: failed to create draft context\n", __func__);
             return;
         }
 
@@ -4139,11 +4951,7 @@ llama_context * common_speculative_init_result::context() {
 }
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
-    auto res = std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
-    if (const char * pack = df2_pack_env(); pack && !g_df2_pre && res->model() && llama_model_dflash_selector_top_k(res->model()) > 0) {
-        g_df2_pre = df2_native_create(pack, model_tgt, res->model());
-    }
-    return res;
+    return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
 }
 
 common_speculative_output_limits common_speculative_get_output_limits(

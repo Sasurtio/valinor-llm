@@ -6,10 +6,10 @@
 >
 > **Headline gains on 2× AMD RX 7900 XT (ROCm 10.2, Qwen3.8-Flash-Next 125B MoE &amp; Qwen4-35B-A3B):**
 > - **Native RDNA3 GPU DFlash2 (`1.66–1.73 ms` draft on Flash-Next, `1.16 ms` on Qwen4 — −42% to −58% vs MTP):**
->   - **[Agnes IQ4_XS (Recommended)](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF)** (`101.8 GiB`, 23/24 eval, **635k total tokens / −23.7% vs IQ3**): **`144.4 t/s` real-world token-weighted decode (+10.7% vs prod MTP D5)**, **`176.4 t/s` (+34.9%) across 10× conv-cache park/restore**, **`142.7` / `139.0` / `135.9 t/s`** at 32k / 131k / 250k (`170.3 mean / 174.4 median` multi-turn).
->   - **[Stock IQ3_KS](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF)** (`89 GiB`, 22/24 eval, 832k tokens): **`184.9 t/s` mean / `207.2 t/s` median** multi-turn (**+9.6% vs MTP D4**), **`185.2 t/s` (+12.8%) across 10× conv-cache**, **`150.7 t/s`** at 250k, and **4,395–4,452 t/s prefill**.
->   - **[Floor-Fix IQ4_KS](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF)** (`97.4 GiB`, 23/24 eval, 794k tokens): **143.5 t/s short / 135–137 t/s up to 250k** (**169.8 mean / 182.9 median** multi-turn, **4,217 t/s prefill**) on MTP, with native GPU DFlash2 supported out of the box.
->   - **Stock [Qwen4-35B-A3B](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF) (1× RX 7900 XT):** **`180.9 t/s` mean / `189.6 t/s` median** (`code 228.6 t/s`, **`204.1 t/s`** at 27.6k, **`151.5 t/s`** at 250k, `1.16 ms` draft+proc, `502 MiB` VRAM, `+413` more cached experts vs MTP).
+>   - **[Agnes IQ4_XS (Recommended)](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF)** (`101.8 GiB`, 23/24 coding &amp; math tasks, **635k completion tokens / −23.7% vs IQ3**): **`144.4 t/s` weighted long-context decode (+10.7% vs MTP)**, **`176.4 t/s` (+34.9%) across multi-turn RAM cache park/restore**, **`142.7` / `139.0` / `135.9 t/s`** at 32k / 131k / 250k (`170.3 mean / 174.4 median` multi-turn).
+>   - **[Stock IQ3_KS](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF)** (`89 GiB`, 22/24 tasks, 832k tokens): **`184.9 t/s` mean / `207.2 t/s` median** multi-turn (**+9.6% vs MTP**), **`185.2 t/s` (+12.8%) across RAM cache park/restore**, **`150.7 t/s`** at 250k, and **4,395–4,452 t/s prefill**.
+>   - **[Floor-Fix IQ4_KS](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF)** (`97.4 GiB`, 23/24 tasks, 794k tokens): **143.5 t/s short / 135–137 t/s up to 250k** (**169.8 mean / 182.9 median** multi-turn, **4,217 t/s prefill**) on MTP, with native GPU DFlash2 supported out of the box.
+>   - **Stock [Qwen4-35B-A3B](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF) (1× RX 7900 XT):** **`180.9 t/s` mean / `189.6 t/s` median** (`228.6 t/s` code, **`204.1 t/s`** at 27.6k, **`151.5 t/s`** at 250k, `1.16 ms` drafter, `502 MiB` VRAM, `+413` more experts cached in VRAM vs MTP).
 > - **+20% to +30% faster OpenAI-API sampled generation** (`top_p`, `min_p`, penalties) via exact GPU vocab-split top-k (`vtopk`, −86% sampler latency, 0 mismatches).
 > - **Zero single-GPU regression:** out-of-the-box single-GPU defaults run **+1.6% to +4.2% faster** than base Avalon (`110.6 t/s` short, `112.2 t/s` at 32k).
 
@@ -80,22 +80,22 @@ of VRAM.
 
 Measured head-to-head on the same host (**2× AMD Radeon RX 7900 XT 20 GiB**, AMD EPYC 7542, 120 GiB DDR4, ROCm 10.2)
 using upstream's exact `README.md` benchmark protocol (`-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`,
-adaptive `FR65k` MTP `n_max=4`, `temp=0`, `top_k=1`, `n_predict=512`, `cache_prompt=false`, 1 warmup + mean of 3 short
-runs; median of 2 runs at 32k / 131k / 250k):
+65k-vocab draft head, `temp=0`, `top_k=1`, `n_predict=512`, `cache_prompt=false`, 1 warmup + mean of 3 short
+runs; median of 2 runs at 32k / 131k / 250k; `--moe-tail-skip` set to `5` on 2-GPU rows vs default `7` on 1-GPU):
 
-| configuration | pack & flags | short decode | 32k filled (pp / tg) | 131k filled (pp / tg) | 250k filled (pp / tg) | multi-turn bench (mean / med) | 10× conv-cache soak |
+| configuration | pack &amp; drafter | short decode | 32k filled (pp / tg) | 131k filled (pp / tg) | 250k filled (pp / tg) | multi-turn bench (mean / med) | RAM cache restore |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Base Avalon (`88ef84c`, 1 GPU)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP `R=7` | 108.9 t/s | 3,564 / 107.7 t/s | 3,475 / 105.8 t/s | 3,333 / 108.0 t/s | 117.1 / 124.6 t/s | — |
-| **This fork (1 GPU, default env)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP `R=7` | **110.6 t/s** *(+1.6%)* | 3,552 / **112.2 t/s** *(+4.2%)* | 3,463 / **107.1 t/s** *(+1.2%)* | 3,320 / 102.6 t/s | 117.1 / 118.1 t/s | — |
-| **This fork — 2-GPU TP (MTP D4)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), `LLAMA_TP=1`, `R=5` | **157.4 t/s** | **4,452 / 157.6 t/s** | **4,291 / 154.4 t/s** | **4,138 / 149.6 t/s** | 177.1 / 189.1 t/s | 164.2 t/s (`81.4%` acc) |
-| **This fork — 2-GPU TP (DFlash2)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), `Q8_0-FR65k`, `R=5` | 153.4 t/s | 4,395 / 152.8 t/s | 4,274 / 147.3 t/s | 4,136 / **150.7 t/s** | **184.9 / 207.2 t/s** *(+9.6% med)* | **185.2 t/s** *(+12.8%, `89.2%` acc)* |
-| **This fork — 2-GPU TP (Floor-Fix MTP)** | [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF) (97.4 GiB), `R=5` | 143.5 t/s | 4,217 / 136.3 t/s | 4,083 / 135.4 t/s | 3,819 / 136.6 t/s | 169.8 / 182.9 t/s | — |
-| **This fork — 2-GPU TP (Agnes MTP D5\*)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (101.8 GiB), prod `G0`, `R=5` | 142.6 t/s | 4,351 / 132.2 t/s | 4,217 / 132.9 t/s | 4,042 / 125.2 t/s | 156.6 / 151.3 t/s | 130.8 t/s (`71.1%` acc) |
-| **This fork — 2-GPU TP (Agnes DFlash2\*)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF), `Q8_0-FR65k`, `n_max=5`, `NT=1` | **143.8 t/s** | 4,317 / **142.7 t/s** *(+7.9%)* | 4,209 / **139.0 t/s** *(+4.6%)* | 3,995 / **135.9 t/s** *(+8.5%)* | **170.3 / 174.4 t/s** *(+15.3% med)* | **176.4 t/s** *(+34.9%, `85.9%` acc)* |
+| **Base Avalon (`88ef84c`, 1 GPU)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP (tail-skip 7) | 108.9 t/s | 3,564 / 107.7 t/s | 3,475 / 105.8 t/s | 3,333 / 108.0 t/s | 117.1 / 124.6 t/s | — |
+| **This fork (1 GPU, default env)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP (tail-skip 7) | **110.6 t/s** *(+1.6%)* | 3,552 / **112.2 t/s** *(+4.2%)* | 3,463 / **107.1 t/s** *(+1.2%)* | 3,320 / 102.6 t/s | 117.1 / 118.1 t/s | — |
+| **This fork — 2-GPU TP (MTP)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP (max 4 drafts) | **157.4 t/s** | **4,452 / 157.6 t/s** | **4,291 / 154.4 t/s** | **4,138 / 149.6 t/s** | 177.1 / 189.1 t/s | 164.2 t/s (`81.4%` acc) |
+| **This fork — 2-GPU TP (DFlash2)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), DFlash2 `Q8_0` (max 7 drafts) | 153.4 t/s | 4,395 / 152.8 t/s | 4,274 / 147.3 t/s | 4,136 / **150.7 t/s** | **184.9 / 207.2 t/s** *(+9.6% med)* | **185.2 t/s** *(+12.8%, `89.2%` acc)* |
+| **This fork — 2-GPU TP (Floor-Fix MTP)** | [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF) (97.4 GiB), MTP (max 4 drafts) | 143.5 t/s | 4,217 / 136.3 t/s | 4,083 / 135.4 t/s | 3,819 / 136.6 t/s | 169.8 / 182.9 t/s | — |
+| **This fork — 2-GPU TP (Agnes MTP\*)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (101.8 GiB), adaptive MTP (max 5 drafts) | 142.6 t/s | 4,351 / 132.2 t/s | 4,217 / 132.9 t/s | 4,042 / 125.2 t/s | 156.6 / 151.3 t/s | 130.8 t/s (`71.1%` acc) |
+| **This fork — 2-GPU TP (Agnes DFlash2\*)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF), DFlash2 `Q8_0` (max 5 drafts, `NT=1`) | **143.8 t/s** | 4,317 / **142.7 t/s** *(+7.9%)* | 4,209 / **139.0 t/s** *(+4.6%)* | 3,995 / **135.9 t/s** *(+8.5%)* | **170.3 / 174.4 t/s** *(+15.3% med)* | **176.4 t/s** *(+34.9%, `85.9%` acc)* |
 
-*\*Agnes rows were measured back-to-back with production headroom (`GGML_CUDA_MOE_CACHE_RESERVE_MB=1024`). Weighted by real-world production context shares (36% 16–48k, 40% 48–128k, 24% 128k+), Native GPU DFlash2 lifts Agnes from **130.5 → 144.4 t/s (+10.7%)** while cutting draft+process latency by **56%** (`4.45 → 1.95 ms/step`).*
+*\*Agnes rows were measured back-to-back with 1 GiB reserved VRAM per GPU (`GGML_CUDA_MOE_CACHE_RESERVE_MB=1024`). Across a long-context workload mix (36% 16–48k, 40% 48–128k, 24% 128k+), Native GPU DFlash2 lifts Agnes from **130.5 → 144.4 t/s (+10.7%)** while cutting drafter time by **56%** (`4.45 → 1.95 ms/step`).*
 
-#### Custom Packs & 24-Task Eval Summary
+#### Custom Packs &amp; 24-Task Eval Summary (18 Coding + 6 Math Tasks, Unbounded Reasoning)
 
 | Pack | Size | 24-Task Eval | Total Completion Tokens | Hugging Face |
 |---|---:|---:|---:|---|
@@ -468,17 +468,17 @@ More than two GPUs is untested.
 ### Native GPU DFlash2 Speculative Decoding (`--spec-type draft-dflash`)
 
 This fork implements a native GPU DFlash2 drafter (`ggml/src/ggml-cuda/dflash2.cu` + `dflash2-kernels.cu`) that loads
-standard DFlash2 GGUF files directly — no custom DF2P sidecar conversion required — while keeping `--spec-type draft-mtp`
+standard DFlash2 GGUF files directly — no custom sidecar packing step required — while keeping `--spec-type draft-mtp`
 unchanged so users can choose either speculative decoding path at launch:
 
-- **RDNA3 kernel suite:** `gfx11` Q8_0 (`W=4, R=1, U=8`, inspired by Carnelian's `rx7900xtx` tuning) and Q4_0 Wave32 GEMMs,
-  FP16 KV ring (halves KV ring VRAM & bandwidth), dynamic split-K attention chunks, native `Q8_0` selector codebooks,
-  strided top-16 supporting non-16-aligned vocabularies (`--spec-draft-vocab data/draft-vocab/en.bin` = 40,525 tokens),
+- **RDNA3 kernel suite:** RDNA3-tuned Wave32 `Q8_0` (inspired by [Carnelian](https://github.com/android-imdad/Carnelian/tree/rx7900xtx)) and `Q4_0` GEMMs,
+  FP16 KV ring (halves KV ring VRAM &amp; bandwidth), dynamic split-K attention chunks, native `Q8_0` selector codebooks,
+  strided top-16 supporting arbitrary draft vocabularies (`--spec-draft-vocab data/draft-vocab/en.bin` = 40,525 tokens),
   in-graph GPU tap gather, fused head+selector GEMM, and parallel pair selection.
-- **Full `LLAMA_TP_VOCAB_SPLIT=1` & conv-cache support:** Reads target LM head rows directly from GGUF shards when vocab
+- **Full `LLAMA_TP_VOCAB_SPLIT=1` &amp; RAM conversation cache support:** Reads target LM head rows directly from GGUF shards when vocab
   split is active, auto-places the drafter on the GPU hosting all tap layers on multi-GPU setups, and serializes the
-  active KV ring window for `--cache-ram` park/restore (`85.9–89.2%` warm post-restore acceptance across 10× soak).
-- **VRAM efficient:** Uses `833 MiB` (`Q8_0-FR65k` on Flash-Next) or `502 MiB` (`Q8_0` + `en.bin` on Qwen4), with optional
+  active KV ring window for `--cache-ram` park/restore (`85.9–89.2%` warm post-restore acceptance across repeated park/restore cycles).
+- **VRAM efficient:** Uses `833 MiB` (`65k-vocab Q8_0` on Flash-Next) or `502 MiB` (`Q8_0` + `en.bin` on Qwen4), with optional
   `LLAMA_DFLASH_WEIGHT_Q4=1` / `LLAMA_DFLASH_HEAD_Q4=1` (`465 MiB` total) for VRAM-constrained setups.
 
 Recommended 2× RX 7900 XT Agnes launch with Native GPU DFlash2:
@@ -513,8 +513,8 @@ without re-prefilling from scratch:
   skipping short or low-gain turns (`--cache-ram-min-tokens 4096`, `--cache-ram-park-gain 2048`).
 - **Live host/cgroup RAM headroom guard:** Inspects `/proc/meminfo` and Linux cgroup memory limits before parking
   (`--cache-ram-headroom-mib 4096`) and evicts LRU entries (`--cache-ram-slots`) so RAM caching never causes OOM.
-- **MTP draft state save & restore:** Serializes the MTP draft's KV cache, `pending_h`, and deferred rows alongside the
-  target conversation state (`MTP1`), restoring **60–79% MTP acceptance immediately** on the first resumed turn with
+- **MTP &amp; DFlash2 draft state save &amp; restore:** Serializes the draft model's KV cache / KV ring and pending rows alongside the
+  target conversation state, restoring **60–89% acceptance immediately** on the first resumed turn with
   zero `pos_max` drift.
 - **Prometheus metrics:** Exposes `avalon:prompt_cache_*` counters and byte gauges on `/metrics`.
 
@@ -578,8 +578,8 @@ Best single values: 151.4 t/s generation and 6,258 t/s prefill on the 7900 XT; 1
 (peak VRAM 11.0 GiB, 262k context). On the 12 GB card, `-ub 32768` does not load yet (the load-time reservation
 takes the full ubatch's compute buffer): use `-ub 16384`.
 
-**Native GPU DFlash2 on Qwen4-35B-A3B (1× RX 7900 XT, ROCm 10.2, same binary, `dflash2-Qwen4-35B-A3B-Q8_0.gguf` + `en.bin`):**
-Cuts draft+process latency in half (`2.30 → 1.16 ms/step`, `−49.6%`), uses only `502 MiB` VRAM (**+413 more cached MoE experts**, `98.5%` vs `97.9%` hit rate), and reaches **`180.9 t/s` mean / `189.6 t/s` median** multi-turn (**+7.7% / +11.3%** vs MTP D3 `168.0 / 170.3`; `code`: **`228.6` vs `188.7 t/s`**), **`204.1 t/s`** at 27.6k (**+14.6%**), and **`151.5 t/s`** at 250k (even full 248k vocab without `--spec-draft-vocab` beats MTP at `178.2 t/s` mean, `code 243.6 t/s`, `1.75 ms` draft).
+**Native GPU DFlash2 on Qwen4-35B-A3B (1× RX 7900 XT, ROCm 10.2, `dflash2-Qwen4-35B-A3B-Q8_0.gguf` + `--spec-draft-vocab data/draft-vocab/en.bin`):**
+Cuts drafter latency in half (`2.30 → 1.16 ms/step`, `−49.6%`), uses only `502 MiB` VRAM (**+413 more experts cached in VRAM**, `98.5%` vs `97.9%` hit rate), and reaches **`180.9 t/s` mean / `189.6 t/s` median** multi-turn (**+7.7% / +11.3%** vs MTP max-3 `168.0 / 170.3`; code: **`228.6` vs `188.7 t/s`**), **`204.1 t/s`** at 27.6k (**+14.6%**), and **`151.5 t/s`** at 250k (even full 248k vocab without `--spec-draft-vocab` beats MTP at `178.2 t/s` mean, `243.6 t/s` code, `1.75 ms` draft).
 
 Same RTX 4070, against [Strata](https://github.com/Niko1221/Strata) 0.2.28 from its main branch at `209be8e` (strata-q4-lite engine 0.1.75.1) with its Balanced package (its MTP
 draft on with 2 tokens, same prompts, one run; Strata has no `ignore_eos`, so a few of its answers stop before 512

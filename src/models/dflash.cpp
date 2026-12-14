@@ -483,34 +483,38 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
     if (!tokens) {
         return;
     }
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
-    const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
-    const int64_t row_used   = top_k + top_k * top_k;
+    const int64_t block_size       = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+    const int64_t row_used         = top_k + top_k * top_k;
+    const int64_t n_logits_rows    = res->t_logits->ne[1];
+    const bool    skip_anchor      = (tokens_per_block > 1) && (n_logits_rows == (tokens_per_block - 1) * n_blocks);
+    GGML_ASSERT(n_logits_rows == n_tokens || skip_anchor);
+    const int64_t tpb_logits       = skip_anchor ? (tokens_per_block - 1) : tokens_per_block;
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_logits_rows);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_logits_rows);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
-    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
-    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block, n_blocks);
+    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tpb_logits,       n_blocks);
+    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tpb_logits,       n_blocks);
     ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block, n_blocks);
 
     // a position's score reads only the candidate sets at pos-1 and pos, so a run
     // of positions has no internal dependency and scores in one batched matmul
     auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * pred_ids) {
+        const int64_t l_beg = skip_anchor ? (beg_pos - 1) : beg_pos;
         ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_pos, n_blocks,
-                    cand_blk->nb[1], cand_blk->nb[2], beg_pos * cand_blk->nb[1]));
+                    cand_blk->nb[1], cand_blk->nb[2], l_beg * cand_blk->nb[1]));
         ggml_tensor * unary_run = ggml_cont(ctx0, ggml_view_3d(ctx0, unary_blk, top_k, n_pos, n_blocks,
-                    unary_blk->nb[1], unary_blk->nb[2], beg_pos * unary_blk->nb[1]));
+                    unary_blk->nb[1], unary_blk->nb[2], l_beg * unary_blk->nb[1]));
         ggml_tensor * gate_run = ggml_cont(ctx0, ggml_view_3d(ctx0, gate_blk, rank, n_pos, n_blocks,
                     gate_blk->nb[1], gate_blk->nb[2], beg_pos * gate_blk->nb[1]));
 
@@ -549,9 +553,10 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
     }
     if (block_size > 2) {
+        const size_t prev_off = skip_anchor ? 0 : cand_blk->nb[1];
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
                 ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+                        cand_blk->nb[1], cand_blk->nb[2], prev_off)),
                 top_k * (block_size - 2) * n_blocks);
         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
     }
@@ -819,11 +824,34 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
         GGML_ASSERT(model_other->output != nullptr && "DFlash decoder requires the target model's output projection");
+        if (!model.d2t && model_other->output->ne[1] != (int64_t) model.vocab.n_tokens()) {
+            LLAMA_LOG_ERROR("%s: DFlash draft has no output.weight and target output.weight has %" PRId64 " != %" PRId64
+                            " rows (LLAMA_TP_VOCAB_SPLIT=1?); pass --spec-draft-vocab, a pre-cut draft model, or LLAMA_TP_VOCAB_SPLIT=0\n",
+                            __func__, model_other->output->ne[1], (int64_t) model.vocab.n_tokens());
+            GGML_ABORT("DFlash decoder cannot share a vocab-split target output projection");
+        }
         output   = model_other->output;
         output_s = model_other->output_s;
     }
 
-    cur = build_lora_mm(output, cur, output_s);
+    // DFlash2 never reads logits for the anchor row (pos 0 of each block): skip it in the LM head matmul
+    ggml_tensor * cur_out = cur;
+    if (model.dflash_selector_hidden != nullptr) {
+        const int64_t n_blocks = ubatch.n_seqs_unq;
+        if (n_blocks > 0 && n_tokens % n_blocks == 0 && (n_tokens / n_blocks) > 1) {
+            const int64_t tpb = n_tokens / n_blocks;
+            if (n_blocks == 1) {
+                cur_out = ggml_view_2d(ctx0, cur, n_embd, tpb - 1, cur->nb[1], cur->nb[1]);
+            } else {
+                cur_out = ggml_reshape_2d(ctx0,
+                        ggml_cont(ctx0, ggml_view_3d(ctx0, cur, n_embd, tpb - 1, n_blocks,
+                                cur->nb[1], tpb * cur->nb[1], cur->nb[1])),
+                        n_embd, (tpb - 1) * n_blocks);
+            }
+        }
+    }
+
+    cur = build_lora_mm(output, cur_out, output_s);
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead

@@ -1021,11 +1021,19 @@ struct draft_len_rule {
         int    win_n = 0, win_h = 0;
         int64_t t_prev = 0;
     };
+    bool warmed = false;
     std::vector<state> st;
 
     void init(int n_seq) {
         st.assign(n_seq, state{});
-        static const double G0[] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
+        warmed = false;
+        double G0[5] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
+        if (const char * g_env = getenv("LLAMA_DFLASH_ADAPT_G0")) {
+            double p[5] = {};
+            if (sscanf(g_env, "%lf,%lf,%lf,%lf,%lf", &p[0], &p[1], &p[2], &p[3], &p[4]) == 5) {
+                for (int k = 0; k < 5; ++k) { G0[k] = p[k]; }
+            }
+        }
         for (int k = 0; k <= KMAX; ++k) {
             T[k] = k <= 4 ? G0[k] : G0[4] + 2.5*(k - 4);
         }
@@ -1114,6 +1122,10 @@ struct draft_len_rule {
         if (dt > 0.0) {
             const int    kk   = std::min(k, KMAX);
             const double x[2] = { T[kk], e_cpu };
+            if (!warmed && x[0] > 0.0) {
+                scale  = std::min(5.0, std::max(0.20, (dt - cexp*x[1]) / x[0]));
+                warmed = true;
+            }
             const double pred = scale*x[0] + cexp*x[1];
             const double obs  = std::min(1.5*pred, std::max(0.67*pred, dt));
             const double lambda = 0.995;
@@ -1121,8 +1133,8 @@ struct draft_len_rule {
             const double den    = lambda + x[0]*Px[0] + x[1]*Px[1];
             const double K[2]   = { Px[0]/den, Px[1]/den };
             const double err    = obs - pred;
-            scale = std::min(1.5,   std::max(0.67, scale + K[0]*err));
-            cexp  = std::min(0.150, std::max(0.020, cexp + K[1]*err));
+            scale = std::min(5.0,   std::max(0.20,  scale + K[0]*err));
+            cexp  = std::min(0.300, std::max(0.005, cexp + K[1]*err));
             for (int i = 0; i < 2; ++i) {
                 for (int j = 0; j < 2; ++j) {
                     P[i][j] = (P[i][j] - K[i]*Px[j]) / lambda;
@@ -1785,6 +1797,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
                 continue;
+            }
+
+            // keep ctx_dft KV positions consistent across rewinds and multi-batch >32k prompts
+            // where the target's SWA tail jumps past intermediate positions outside the draft window
+            {
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                const llama_pos first_pos = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                const llama_pos cur_max   = llama_memory_seq_pos_max(mem_dft, seq_id);
+                if (cur_max >= 0) {
+                    if (first_pos <= cur_max) {
+                        llama_memory_seq_rm(mem_dft, seq_id, first_pos, -1);
+                    } else if (first_pos > cur_max + 1) {
+                        llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+                    }
+                }
             }
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
@@ -4044,7 +4071,13 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
-        if (spec_mtp && !params.speculative.draft.vocab_path.empty()) {
+        const bool spec_dflash = std::any_of(params.speculative.types.begin(),
+                                             params.speculative.types.end(),
+                                             [](common_speculative_type t) {
+                                                 return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                                                        t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+                                             });
+        if ((spec_mtp || spec_dflash) && !params.speculative.draft.vocab_path.empty()) {
             const std::string & vpath = params.speculative.draft.vocab_path;
             std::ifstream vf(vpath, std::ios::binary);
             std::vector<int32_t> ids;
@@ -4059,12 +4092,13 @@ common_speculative_init_result::common_speculative_init_result(
                 return;
             }
             if (!llama_model_cut_mtp_head(model_dft, model_tgt, ids.data(), ids.size())) {
-                LOG_ERR("%s: cannot cut the MTP draft head to '%s'\n", __func__, vpath.c_str());
+                LOG_ERR("%s: cannot cut the draft head to '%s'\n", __func__, vpath.c_str());
                 return;
             }
-            LOG_INF("%s: MTP draft vocabulary '%s': %zu tokens\n", __func__, vpath.c_str(), ids.size());
+            LOG_INF("%s: %s draft vocabulary '%s': %zu tokens\n", __func__,
+                    spec_mtp ? "MTP" : "DFlash", vpath.c_str(), ids.size());
         } else if (!params.speculative.draft.vocab_path.empty()) {
-            LOG_WRN("%s: --spec-draft-vocab applies to an MTP draft only: ignored\n", __func__);
+            LOG_WRN("%s: --spec-draft-vocab applies to MTP / DFlash drafts only: ignored\n", __func__);
         }
 
         if (spec_mtp && !llama_model_share_mtp_io(model_dft, model_tgt)) {

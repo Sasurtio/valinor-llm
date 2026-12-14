@@ -69,6 +69,7 @@ void    ggml_backend_cuda_dflash2_reset(ggml_cuda_dflash2 * d);
 void    ggml_backend_cuda_dflash2_truncate(ggml_cuda_dflash2 * d, int64_t pos_from);
 void    ggml_backend_cuda_dflash2_set_max_drafts(ggml_cuda_dflash2 * d, int n);
 bool    ggml_backend_cuda_dflash2_context_host(ggml_cuda_dflash2 * d, const float * taps_host, int64_t n, int64_t pos0);
+bool    ggml_backend_cuda_dflash2_ptrs_local(const ggml_cuda_dflash2 * d, const float * const * layers, int n_layers);
 bool    ggml_backend_cuda_dflash2_context_dev(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, int64_t n, int64_t pos0);
 bool    ggml_backend_cuda_dflash2_draft(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, const float * taps_host,
                                         int n_new, int64_t pos0, int32_t anchor, const float * anchor_embd, int32_t * drafts, float * probs);

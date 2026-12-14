@@ -800,10 +800,32 @@ struct ggml_cuda_dflash2 {
     }
 };
 
+struct df2_device_guard {
+    int prev = -1;
+    explicit df2_device_guard(int dev) {
+        if (cudaGetDevice(&prev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            prev = -1;
+        }
+        if (prev != dev) {
+            cudaSetDevice(dev);
+        }
+    }
+    ~df2_device_guard() {
+        if (prev >= 0) {
+            int cur = -1;
+            if (cudaGetDevice(&cur) == cudaSuccess && cur != prev) {
+                cudaSetDevice(prev);
+            }
+        }
+    }
+};
+
 // ---- C API (ggml_backend_reg_get_proc_address: "ggml_backend_cuda_dflash2_*")
 
 ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init(int device, const char * pack, const void * head_w, int64_t head_row_bytes,
                                                    const int32_t * vocab, int64_t n_vocab, const float * mask_embd, int causal, char * err, size_t err_len) {
+    df2_device_guard dg(device);
     auto * d = new ggml_cuda_dflash2();
     d->causal = causal != 0;
     std::string e;
@@ -833,6 +855,7 @@ ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init_tensors(const ggml_cuda_dflas
         if (err && err_len) { std::snprintf(err, err_len, "dflash2: null argument to init_tensors"); }
         return nullptr;
     }
+    df2_device_guard dg(cfg->device);
     auto * d = new ggml_cuda_dflash2();
     std::string e;
     if (!d->load_tensors(*cfg, tensors, n_tensors, e) || !d->bind_host(head_host_rows, head_fmt, vocab, n_vocab, mask_embd, e)) {
@@ -871,6 +894,10 @@ void ggml_backend_cuda_dflash2_bind_tok_embd(ggml_cuda_dflash2 * d, const void *
 }
 
 void ggml_backend_cuda_dflash2_free(ggml_cuda_dflash2 * d) {
+    if (!d) {
+        return;
+    }
+    df2_device_guard dg(d->device);
     delete d;
 }
 
@@ -898,7 +925,7 @@ void ggml_backend_cuda_dflash2_truncate(ggml_cuda_dflash2 * d, int64_t pos_from)
         ++d->epoch;
         return;
     }
-    cudaSetDevice(d->device);
+    df2_device_guard dg(d->device);
     df2_truncate_tags_kernel<<<(ggml_cuda_dflash2::kRing + 255) / 256, 256, 0, d->cs>>>(
         d->tag, ggml_cuda_dflash2::kRing, d->epoch, pos_from);
     cudaStreamSynchronize(d->cs);
@@ -917,7 +944,7 @@ bool ggml_backend_cuda_dflash2_context_host(ggml_cuda_dflash2 * d, const float *
     if (n <= 0) {
         return true;
     }
-    cudaSetDevice(d->device);
+    df2_device_guard dg(d->device);
     const size_t tap_n = d->taps.size() * (size_t) d->N;
     std::string err;
     static const bool tm = getenv("LLAMA_DFLASH_NAT_TIMING") && atoi(getenv("LLAMA_DFLASH_NAT_TIMING")) != 0;
@@ -947,14 +974,47 @@ bool ggml_backend_cuda_dflash2_context_host(ggml_cuda_dflash2 * d, const float *
     return true;
 }
 
+static bool df2_ptr_on_device(const void * ptr, int device) {
+    if (!ptr) {
+        return false;
+    }
+#if defined(GGML_USE_HIP)
+    hipPointerAttribute_t attr = {};
+    if (hipPointerGetAttributes(&attr, ptr) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return attr.type == hipMemoryTypeDevice && attr.device == device;
+#else
+    cudaPointerAttributes attr = {};
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeDevice && attr.device == device;
+#endif
+}
+
+bool ggml_backend_cuda_dflash2_ptrs_local(const ggml_cuda_dflash2 * d, const float * const * layers, int n_layers) {
+    if (!d || !layers || n_layers <= 0) {
+        return false;
+    }
+    for (int t = 0; t < n_layers; ++t) {
+        if (!df2_ptr_on_device(layers[t], d->device)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ggml_backend_cuda_dflash2_context_dev(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, int64_t n, int64_t pos0) {
     if (n <= 0) {
         return true;
     }
-    if (!layers || n_layers != (int) d->taps.size()) {
+    if (!layers || n_layers != (int) d->taps.size() || !ggml_backend_cuda_dflash2_ptrs_local(d, layers, n_layers)) {
         return false;
     }
-    cudaSetDevice(d->device);
+    df2_device_guard dg(d->device);
     std::string err;
     static const bool tm = getenv("LLAMA_DFLASH_NAT_TIMING") && atoi(getenv("LLAMA_DFLASH_NAT_TIMING")) != 0;
     const auto t0 = std::chrono::steady_clock::now();
@@ -988,10 +1048,11 @@ bool ggml_backend_cuda_dflash2_context_dev(ggml_cuda_dflash2 * d, const float * 
 }
 
 bool ggml_backend_cuda_dflash2_read_dev_taps(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, int n_rows, float * out_host) {
-    if (!d || !layers || !out_host || n_layers != (int) d->taps.size() || n_rows <= 0 || n_rows > 64) {
+    if (!d || !layers || !out_host || n_layers != (int) d->taps.size() || n_rows <= 0 || n_rows > 64 ||
+            !ggml_backend_cuda_dflash2_ptrs_local(d, layers, n_layers)) {
         return false;
     }
-    cudaSetDevice(d->device);
+    df2_device_guard dg(d->device);
     for (int t = 0; t < n_layers; ++t) {
         d->h_tap_ptrs[t] = (uint64_t) (uintptr_t) layers[t];
     }
@@ -1011,12 +1072,12 @@ bool ggml_backend_cuda_dflash2_draft(ggml_cuda_dflash2 * d, const float * const 
     if (!d->bound || n_new < 0 || n_new > ggml_cuda_dflash2::kRows) {
         return false;
     }
-    cudaSetDevice(d->device);
+    df2_device_guard dg(d->device);
     const int N = d->N;
     const size_t tap_n = d->taps.size() * (size_t) N;
     const bool use_dev_taps = (n_new > 0 && layers != nullptr);
     if (use_dev_taps) {
-        if (n_layers != (int) d->taps.size()) {
+        if (n_layers != (int) d->taps.size() || !ggml_backend_cuda_dflash2_ptrs_local(d, layers, n_layers)) {
             return false;
         }
         for (int t = 0; t < n_layers; ++t) {
@@ -1112,7 +1173,7 @@ size_t ggml_backend_cuda_dflash2_get_state(ggml_cuda_dflash2 * d, int64_t ring_h
     if (!d || !dst || dst_cap < need) {
         return 0;
     }
-    cudaSetDevice(d->device);
+    df2_device_guard dg(d->device);
     cudaStreamSynchronize(d->cs);
 
     const int64_t lo = std::max<int64_t>(0, ring_hi - d->window);
@@ -1202,7 +1263,7 @@ bool ggml_backend_cuda_dflash2_set_state(ggml_cuda_dflash2 * d, const void * src
         return false;
     }
 
-    cudaSetDevice(d->device);
+    df2_device_guard dg(d->device);
     cudaStreamSynchronize(d->cs);
     ++d->epoch;
 

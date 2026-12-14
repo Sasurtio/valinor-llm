@@ -2099,16 +2099,18 @@ bool llama_context::set_dflash_feat_from(llama_context & tgt, const int32_t * la
     if (row0 < tgt.layer_inp_dev_row0 || row0 + n_rows > tgt.layer_inp_dev_row0 + tgt.layer_inp_dev_rows) {
         return false;
     }
+    // this context's backend on the device of the target's rows
+    ggml_backend_dev_t dev = ggml_backend_get_device(tgt.layer_inp_dev_backend);
     for (uint32_t k = 0; k < n_layers; ++k) {
         const int32_t lid = layer_ids[k];
-        if (lid < 0 || (size_t) lid >= tgt.layer_inp_dev.size() || !tgt.layer_inp_dev[lid]) {
+        if (lid < 0 || (size_t) lid >= tgt.layer_inp_dev.size() || !tgt.layer_inp_dev[lid] ||
+                !tgt.layer_inp_dev[lid]->buffer ||
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tgt.layer_inp_dev[lid]->buffer)) != dev) {
             dflash_src = {};
             return false;
         }
         dflash_src.src[k] = tgt.layer_inp_dev[lid];
     }
-    // this context's backend on the device of the target's rows
-    ggml_backend_dev_t dev = ggml_backend_get_device(tgt.layer_inp_dev_backend);
     ggml_backend_t dst = nullptr;
     for (auto & b : backends) {
         if (ggml_backend_get_device(b.get()) == dev) {
@@ -6736,10 +6738,24 @@ int32_t llama_output_reserve(llama_context * ctx, int32_t n_outputs) {
 }
 
 void llama_reserve_pending(llama_context * ctx) {
+    if (!ctx) {
+        return;
+    }
+    const auto & cp = ctx->get_cparams();
+    if (!cp.op_offload && !cp.offload_kqv && ctx->get_model().n_gpu_layers() == 0 &&
+            llama_model_dflash_selector_top_k(&ctx->get_model()) > 0) {
+        return;
+    }
     ctx->sched_reserve();
 }
 
 bool llama_context::share_moe_cache(llama_context & owner) {
+    // A CPU-only context (e.g. deferred metadata stub for native GPU DFlash2) has no GPU work or expert tensors to share;
+    // ensure the owner reserves its MoE cache, then return without forcing a graph reserve on this stub context.
+    if (!cparams.op_offload && !cparams.offload_kqv && model.n_gpu_layers() == 0) {
+        owner.sched_reserve();
+        return false;
+    }
     // a context whose reserve was deferred (to borrow its compute buffers) measures its graphs first, allocating
     // nothing: its kernels' needs (the flash attention's queue scratch) are known when the owner primes the queues and
     // sizes the cache, instead of being allocated over the cache's reserve afterwards (46.6 MiB)

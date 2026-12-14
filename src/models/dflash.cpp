@@ -825,9 +825,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         const auto * model_other = llama_get_model(cparams.ctx_other);
         GGML_ASSERT(model_other->output != nullptr && "DFlash decoder requires the target model's output projection");
         if (!model.d2t && model_other->output->ne[1] != (int64_t) model.vocab.n_tokens()) {
-            LLAMA_LOG_ERROR("%s: DFlash draft has no output.weight and target output.weight has %" PRId64 " != %" PRId64
+            LLAMA_LOG_ERROR("%s: DFlash draft has no output.weight and target output.weight has %lld != %lld"
                             " rows (LLAMA_TP_VOCAB_SPLIT=1?); pass --spec-draft-vocab, a pre-cut draft model, or LLAMA_TP_VOCAB_SPLIT=0\n",
-                            __func__, model_other->output->ne[1], (int64_t) model.vocab.n_tokens());
+                            __func__, (long long) model_other->output->ne[1], (long long) model.vocab.n_tokens());
             GGML_ABORT("DFlash decoder cannot share a vocab-split target output projection");
         }
         output   = model_other->output;

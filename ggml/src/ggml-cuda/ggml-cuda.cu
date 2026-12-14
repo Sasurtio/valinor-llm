@@ -12398,6 +12398,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             { "ggml_backend_cuda_dflash2_truncate",       (void *) ggml_backend_cuda_dflash2_truncate },
             { "ggml_backend_cuda_dflash2_set_max_drafts", (void *) ggml_backend_cuda_dflash2_set_max_drafts },
             { "ggml_backend_cuda_dflash2_context_host",   (void *) ggml_backend_cuda_dflash2_context_host },
+            { "ggml_backend_cuda_dflash2_ptrs_local",     (void *) ggml_backend_cuda_dflash2_ptrs_local },
             { "ggml_backend_cuda_dflash2_context_dev",    (void *) ggml_backend_cuda_dflash2_context_dev },
             { "ggml_backend_cuda_dflash2_draft",          (void *) ggml_backend_cuda_dflash2_draft },
             { "ggml_backend_cuda_dflash2_read_dev_taps",  (void *) ggml_backend_cuda_dflash2_read_dev_taps },

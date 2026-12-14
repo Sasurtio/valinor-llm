@@ -1177,23 +1177,74 @@ static void * df2_proc(const char * name) {
     return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
-// Resolve the CUDA/ROCm device ordinal backing model_tgt (avoids hardcoding device 0)
-static int df2_target_device_index(const llama_model * model_tgt) {
+static int df2_dev_ordinal(ggml_backend_reg_t reg, ggml_backend_dev_t d) {
+    if (!reg || !d || ggml_backend_dev_backend_reg(d) != reg) {
+        return -1;
+    }
+    const size_t n_reg = ggml_backend_reg_dev_count(reg);
+    for (size_t j = 0; j < n_reg; ++j) {
+        if (ggml_backend_reg_dev_get(reg, j) == d) {
+            return (int) j;
+        }
+    }
+    return -1;
+}
+
+// Resolve the CUDA/ROCm device ordinal for the native GPU DFlash2 drafter:
+// When all target tap layers reside on a single GPU (e.g. pipeline-stages or layer-split where every tap is on ROCm1),
+// place the drafter on that GPU so in-graph zero-copy tap gathers stay local. Otherwise use the target's first GPU.
+static int df2_target_device_index(const llama_model * model_tgt, const llama_model * model_dft = nullptr) {
     ggml_backend_reg_t reg = df2_reg();
     if (!reg) {
         return -1;
     }
+    if (model_tgt && model_dft) {
+        const int32_t * tap_ids = llama_model_target_layer_ids(model_dft);
+        const uint32_t  n_taps  = llama_model_target_layer_ids_n(model_dft);
+        const int32_t   n_layer = llama_model_n_layer(model_tgt);
+        if (tap_ids && n_taps > 0) {
+            int tap_ord = -1;
+            bool all_same = true;
+            static const char * const k_probes[] = {
+                "attn_norm.weight", "hc_attn_norm.weight", "ffn_norm.weight", "hc_ffn_norm.weight",
+                "post_attention_norm.weight", "attn_q.weight", "attn_qkv.weight", "ssm_in.weight",
+                "ffn_gate_inp.weight"
+            };
+            for (uint32_t i = 0; i < n_taps; ++i) {
+                const int32_t lid = tap_ids[i];
+                const ggml_tensor * t = nullptr;
+                if (lid >= n_layer) {
+                    t = llama_model_get_tensor_by_name(model_tgt, "output_norm.weight");
+                } else if (lid >= 0) {
+                    for (const char * suf : k_probes) {
+                        const std::string name = "blk." + std::to_string(lid) + "." + suf;
+                        t = llama_model_get_tensor_by_name(model_tgt, name.c_str());
+                        if (t && t->buffer) {
+                            break;
+                        }
+                    }
+                }
+                if (!t || !t->buffer) {
+                    all_same = false;
+                    break;
+                }
+                const int ord = df2_dev_ordinal(reg, ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)));
+                if (ord < 0 || (tap_ord >= 0 && ord != tap_ord)) {
+                    all_same = false;
+                    break;
+                }
+                tap_ord = ord;
+            }
+            if (all_same && tap_ord >= 0) {
+                return tap_ord;
+            }
+        }
+    }
     const int32_t n_dev = llama_model_n_devices(model_tgt);
     for (int32_t i = 0; i < n_dev; ++i) {
-        ggml_backend_dev_t d = llama_model_get_device(model_tgt, i);
-        if (!d || ggml_backend_dev_backend_reg(d) != reg) {
-            continue;
-        }
-        const size_t n_reg = ggml_backend_reg_dev_count(reg);
-        for (size_t j = 0; j < n_reg; ++j) {
-            if (ggml_backend_reg_dev_get(reg, j) == d) {
-                return (int) j;
-            }
+        const int ord = df2_dev_ordinal(reg, llama_model_get_device(model_tgt, i));
+        if (ord >= 0) {
+            return ord;
         }
     }
     return ggml_backend_reg_dev_count(reg) > 0 ? 0 : -1;
@@ -1448,7 +1499,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     if (!init || !model_tgt || !model_dft) {
         return nullptr;
     }
-    const int dev_idx = df2_target_device_index(model_tgt);
+    const int dev_idx = df2_target_device_index(model_tgt, model_dft);
     if (dev_idx < 0) {
         return nullptr;
     }
@@ -1768,7 +1819,7 @@ static void * df2_native_create(const char * pack, const llama_model * model_tgt
     const ggml_tensor * head = llama_model_get_tensor_by_name(model_tgt, "output.weight");
     const ggml_tensor * d2t  = llama_model_get_tensor_by_name(model_dft, "d2t");
     const ggml_tensor * te   = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
-    const int dev_idx = df2_target_device_index(model_tgt);
+    const int dev_idx = df2_target_device_index(model_tgt, model_dft);
     if (!init || dev_idx < 0 || !head || head->type != GGML_TYPE_Q8_0 || !d2t || d2t->type != GGML_TYPE_I64 || !te) {
         LOG_ERR("%s: LLAMA_DFLASH_PACK: needs the GPU backend's drafter, the target's Q8_0 head and token table, a draft with a d2t "
                 "(a reduced vocabulary, frspec-sidecar.py)\n", __func__);
@@ -1849,6 +1900,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         void (*truncate)(void *, int64_t) = nullptr;
         void (*set_max)(void *, int) = nullptr;
         bool (*ctx_host)(void *, const float *, int64_t, int64_t) = nullptr;
+        bool (*ptrs_local)(const void *, const float * const *, int) = nullptr;
         bool (*ctx_dev)(void *, const float * const *, int, int64_t, int64_t, int64_t) = nullptr;
         bool (*draft)(void *, const float * const *, int, int64_t, const float *, int, int64_t, int32_t, const float *, int32_t *, float *) = nullptr;
         bool (*read_dev_taps)(void *, const float * const *, int, int64_t, int, float *) = nullptr;
@@ -1911,6 +1963,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         nat.truncate      = (void (*)(void *, int64_t)) df2_proc("ggml_backend_cuda_dflash2_truncate");
         nat.set_max       = (void (*)(void *, int)) df2_proc("ggml_backend_cuda_dflash2_set_max_drafts");
         nat.ctx_host      = (bool (*)(void *, const float *, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_host");
+        nat.ptrs_local    = (bool (*)(const void *, const float * const *, int)) df2_proc("ggml_backend_cuda_dflash2_ptrs_local");
         nat.ctx_dev       = (bool (*)(void *, const float * const *, int, int64_t, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_dev");
         nat.draft         = (decltype(nat.draft)) df2_proc("ggml_backend_cuda_dflash2_draft");
         nat.read_dev_taps = (bool (*)(void *, const float * const *, int, int64_t, int, float *)) df2_proc("ggml_backend_cuda_dflash2_read_dev_taps");
@@ -2006,6 +2059,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     dev_rows = nr;
                 }
             }
+        }
+        if (have_dev && nat.ptrs_local && !nat.ptrs_local(nat.d, dev_layers, (int) target_layer_ids_n)) {
+            have_dev = false;
         }
         if (n <= 8) {
             if (have_dev && dev_row0 == 0 && dev_rows == n) {

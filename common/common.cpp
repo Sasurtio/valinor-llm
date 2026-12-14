@@ -1699,6 +1699,12 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
     }
 
+    // DFlash2 draft models use a pure KV cache (partial seq_rm is always supported); skip the dummy decode probe so
+    // deferred CPU stub contexts owned by the native GPU drafter never force an unused ggml graph reservation.
+    if (llama_model_dflash_selector_top_k(llama_get_model(ctx)) > 0) {
+        return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+    }
+
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
     llama_memory_clear(mem, true);

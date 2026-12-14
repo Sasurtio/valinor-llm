@@ -261,10 +261,16 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
 /// True when the active device runs the CUDA sm_80+ BF16 TC attention path (so a BF16 KV ring is bit-exact and halves KV ring traffic).
 bool df2_bf16_ring_supported();
+/// True when the active device runs the HIP gfx11 FP16 WMMA attention path (so an FP16 KV ring is bit-exact and halves KV ring traffic).
+bool df2_f16_ring_supported();
 /// BF16 KV ring variant of df2_attention (kring/vring hold uint16_t bf16 bits [kv_heads][ring_slots][128]; kblk/vblk stay float).
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
                         const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+/// FP16 KV ring variant of df2_attention for HIP gfx11 WMMA (kring/vring hold uint16_t fp16 bits [kv_heads][ring_slots][128]; kblk/vblk stay float).
+void df2_attention_f16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                       int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                       const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
@@ -314,20 +320,30 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 /// BF16 ring variant of df2_kv_ring (writes round-to-nearest-even bf16 bits matching attn_part_tc_kernel bit-for-bit).
 void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
                       int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+/// FP16 ring variant of df2_kv_ring (writes fp16 bits matching attn_part_wmma_gfx11_kernel bit-for-bit).
+void df2_kv_ring_f16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
+                     int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+
+/// Optional in-place logit scale and tanh softcapping on logits [rows][row_stride] (valid columns 0..n-1).
+void df2_logit_post(float* logits, int n, int row_stride, int rows, float scale, float softcap, void* stream);
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+void df2_topk_strided(const float* logits, int n, int row_stride, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+
+/// Selector codebook storage format for df2_select_fmt.
+enum Df2CbFmt : int { DF2_CB_BF16 = 0, DF2_CB_Q4_0 = 1, DF2_CB_Q8_0 = 2 };
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
-/// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
-/// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
-/// `cb_q4`: the codebooks are ggml Q4_0 rows in block order (rank / 32 blocks of 18 bytes a row: fp16 d, 16 bytes, value i in the low nibble of byte i,
-/// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
+/// pred[prev] * hp[i]) over `rank` values (codebooks are bf16, ggml Q4_0, or ggml Q8_0 rows of `rank`), the pick is the argmax, prev = the pick.
+/// Writes out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch);
+void df2_select_fmt(const float* hp, const float* unary, const int32_t* tok, const void* pred_cb, const void* succ_cb, int rank, int rows,
+                    const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, Df2CbFmt cb_fmt, float* pair_scratch);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows

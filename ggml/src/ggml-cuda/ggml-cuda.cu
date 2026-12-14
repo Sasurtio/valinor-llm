@@ -12389,13 +12389,22 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (!ggml_cuda_runtime_is_hrx()) {
         static const struct { const char * n; void * f; } df2[] = {
             { "ggml_backend_cuda_dflash2_init",           (void *) ggml_backend_cuda_dflash2_init },
+            { "ggml_backend_cuda_dflash2_init_tensors",   (void *) ggml_backend_cuda_dflash2_init_tensors },
+            { "ggml_backend_cuda_dflash2_bind_tok_embd",  (void *) ggml_backend_cuda_dflash2_bind_tok_embd },
             { "ggml_backend_cuda_dflash2_free",           (void *) ggml_backend_cuda_dflash2_free },
             { "ggml_backend_cuda_dflash2_taps",           (void *) ggml_backend_cuda_dflash2_taps },
             { "ggml_backend_cuda_dflash2_mask_token",     (void *) ggml_backend_cuda_dflash2_mask_token },
             { "ggml_backend_cuda_dflash2_reset",          (void *) ggml_backend_cuda_dflash2_reset },
+            { "ggml_backend_cuda_dflash2_truncate",       (void *) ggml_backend_cuda_dflash2_truncate },
             { "ggml_backend_cuda_dflash2_set_max_drafts", (void *) ggml_backend_cuda_dflash2_set_max_drafts },
             { "ggml_backend_cuda_dflash2_context_host",   (void *) ggml_backend_cuda_dflash2_context_host },
+            { "ggml_backend_cuda_dflash2_ptrs_local",     (void *) ggml_backend_cuda_dflash2_ptrs_local },
+            { "ggml_backend_cuda_dflash2_context_dev",    (void *) ggml_backend_cuda_dflash2_context_dev },
             { "ggml_backend_cuda_dflash2_draft",          (void *) ggml_backend_cuda_dflash2_draft },
+            { "ggml_backend_cuda_dflash2_read_dev_taps",  (void *) ggml_backend_cuda_dflash2_read_dev_taps },
+            { "ggml_backend_cuda_dflash2_state_size",     (void *) ggml_backend_cuda_dflash2_state_size },
+            { "ggml_backend_cuda_dflash2_get_state",      (void *) ggml_backend_cuda_dflash2_get_state },
+            { "ggml_backend_cuda_dflash2_set_state",      (void *) ggml_backend_cuda_dflash2_set_state },
             { "ggml_backend_cuda_dflash2_debug_top",      (void *) ggml_backend_cuda_dflash2_debug_top },
             { "ggml_backend_cuda_dflash2_debug_rows",     (void *) ggml_backend_cuda_dflash2_debug_rows },
         };

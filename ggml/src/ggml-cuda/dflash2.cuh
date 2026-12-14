@@ -7,15 +7,75 @@
 
 struct ggml_cuda_dflash2;
 
+// Tensor data format for ggml_backend_cuda_dflash2_init_tensors
+enum ggml_cuda_dflash2_fmt : int32_t {
+    GGML_CUDA_DF2_FMT_F32  = 0,
+    GGML_CUDA_DF2_FMT_BF16 = 1,
+    GGML_CUDA_DF2_FMT_Q8_0 = 2,
+    GGML_CUDA_DF2_FMT_Q4_0 = 3,
+};
+
+// Device token embedding format for ggml_backend_cuda_dflash2_bind_tok_embd
+enum ggml_cuda_dflash2_embd_fmt : int32_t {
+    GGML_CUDA_DF2_EMBD_NONE = -1,
+    GGML_CUDA_DF2_EMBD_F32  = 0,
+    GGML_CUDA_DF2_EMBD_F16  = 1,
+    GGML_CUDA_DF2_EMBD_BF16 = 2,
+    GGML_CUDA_DF2_EMBD_Q8_0 = 3,
+};
+
+struct ggml_cuda_dflash2_cfg {
+    int32_t device;
+    int32_t n_embd;
+    int32_t n_layer;
+    int32_t n_head;
+    int32_t n_head_kv;
+    int32_t head_dim;
+    int32_t n_ff;
+    int32_t window;
+    int32_t conv_group;
+    int32_t rank;
+    int32_t mask_token;
+    int32_t causal;
+    int32_t n_taps;
+    int32_t taps[8];
+    float   rope_theta;
+    float   rms_eps;
+    float   logit_scale;
+    float   logit_softcap;
+};
+
+struct ggml_cuda_dflash2_tensor_desc {
+    const char * name;
+    const void * data;
+    int32_t      fmt;   // ggml_cuda_dflash2_fmt
+    int64_t      rows;
+    int64_t      cols;
+    size_t       bytes;
+};
+
 ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init(int device, const char * pack, const void * head_w, int64_t head_row_bytes,
                                                    const int32_t * vocab, int64_t n_vocab, const float * mask_embd, int causal, char * err, size_t err_len);
+ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init_tensors(const ggml_cuda_dflash2_cfg * cfg,
+                                                           const ggml_cuda_dflash2_tensor_desc * tensors, int n_tensors,
+                                                           const void * head_host_rows, int32_t head_fmt,
+                                                           const int32_t * vocab, int64_t n_vocab,
+                                                           const float * mask_embd, char * err, size_t err_len);
+void    ggml_backend_cuda_dflash2_bind_tok_embd(ggml_cuda_dflash2 * d, const void * dev_ptr, int64_t row_bytes, int32_t embd_fmt, float embd_scale);
 void    ggml_backend_cuda_dflash2_free(ggml_cuda_dflash2 * d);
 int     ggml_backend_cuda_dflash2_taps(const ggml_cuda_dflash2 * d, int32_t * layers, int max);
 int32_t ggml_backend_cuda_dflash2_mask_token(const ggml_cuda_dflash2 * d);
 void    ggml_backend_cuda_dflash2_reset(ggml_cuda_dflash2 * d);
+void    ggml_backend_cuda_dflash2_truncate(ggml_cuda_dflash2 * d, int64_t pos_from);
 void    ggml_backend_cuda_dflash2_set_max_drafts(ggml_cuda_dflash2 * d, int n);
 bool    ggml_backend_cuda_dflash2_context_host(ggml_cuda_dflash2 * d, const float * taps_host, int64_t n, int64_t pos0);
+bool    ggml_backend_cuda_dflash2_ptrs_local(const ggml_cuda_dflash2 * d, const float * const * layers, int n_layers);
+bool    ggml_backend_cuda_dflash2_context_dev(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, int64_t n, int64_t pos0);
 bool    ggml_backend_cuda_dflash2_draft(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, const float * taps_host,
                                         int n_new, int64_t pos0, int32_t anchor, const float * anchor_embd, int32_t * drafts, float * probs);
+bool    ggml_backend_cuda_dflash2_read_dev_taps(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, int n_rows, float * out_host);
+size_t  ggml_backend_cuda_dflash2_state_size(const ggml_cuda_dflash2 * d, int64_t ring_hi);
+size_t  ggml_backend_cuda_dflash2_get_state(ggml_cuda_dflash2 * d, int64_t ring_hi, void * dst, size_t dst_cap);
+bool    ggml_backend_cuda_dflash2_set_state(ggml_cuda_dflash2 * d, const void * src, size_t src_len, int64_t * out_ring_hi);
 int     ggml_backend_cuda_dflash2_debug_top(ggml_cuda_dflash2 * d, int32_t * tok, float * val);
 bool    ggml_backend_cuda_dflash2_debug_rows(ggml_cuda_dflash2 * d, int stage, float * out);

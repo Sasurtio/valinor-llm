@@ -1095,6 +1095,12 @@ struct draft_len_rule {
         a.ch.push_back(q);
         return true;
     }
+    void push_chained(int seq, float q_prior) {
+        auto & a = st[seq];
+        const float q = std::min(0.99f, std::max(0.05f, q_prior));
+        a.c *= std::min(1.0, a.s * q);
+        a.ch.push_back(q);
+    }
     void no_draft(int seq) {
         st[seq].ch.clear();
         st[seq].t_prev = 0;
@@ -1922,6 +1928,78 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // LLAMA_DFLASH_STATS=<file>: a line a verified window: its drafts' count, how many were accepted, their probabilities
         FILE * stat_f = nullptr;
         std::vector<float> stat_p;
+        // Phase C3.1 (Carnelian --lookup-chain + ef42c2fd): O(1) incremental 4-gram suffix lookup
+        struct suffix_lookup {
+            static constexpr uint32_t TAB_BITS = 16;
+            static constexpr uint32_t TAB_SIZE = 1u << TAB_BITS;
+            static constexpr uint32_t TAB_MASK = TAB_SIZE - 1u;
+            std::vector<int32_t> pos;    // index of last token of 4-gram (or -1)
+            size_t               indexed = 0;
+            llama_token          first_tok = -1;
+            uint64_t             n_boost = 0;
+            uint64_t             n_chain_toks = 0;
+            uint64_t             n_chain_calls = 0;
+
+            static uint64_t hash4(llama_token a, llama_token b, llama_token c, llama_token d) {
+                uint64_t h = (uint64_t) (uint32_t) a * 0x9e3779b97f4a7c15ull;
+                h ^= (uint64_t) (uint32_t) b * 0xbf58476d1ce4e5b9ull;
+                h = (h ^ (h >> 30)) * 0x94d049bb133111ebull;
+                h ^= (uint64_t) (uint32_t) c * 0x9e3779b97f4a7c15ull;
+                h = (h ^ (h >> 27)) * 0xbf58476d1ce4e5b9ull;
+                h ^= (uint64_t) (uint32_t) d * 0x94d049bb133111ebull;
+                return h ^ (h >> 31);
+            }
+
+            void sync(const llama_tokens & hist) {
+                const size_t n = hist.size();
+                if (n < 4) {
+                    indexed = 0;
+                    return;
+                }
+                if (pos.empty()) {
+                    pos.assign(TAB_SIZE, -1);
+                    indexed = 0;
+                }
+                if (n < indexed || (indexed > 0 && hist[0] != first_tok)) {
+                    std::fill(pos.begin(), pos.end(), -1);
+                    indexed = 0;
+                }
+                if (indexed == 0) {
+                    first_tok = hist[0];
+                }
+                // Keep a 1-token guard before the very tail so we never self-match the active suffix
+                const size_t target = n > 1 ? n - 1 : 0;
+                // Only index up to the last 65536 tokens on cold jumps so huge prompts stay instant (<1 ms)
+                size_t start = indexed < 3 ? 3 : indexed;
+                if (target > start + 65536) {
+                    start = target - 65536;
+                }
+                for (size_t i = start; i < target; ++i) {
+                    const uint32_t slot = (uint32_t) hash4(hist[i - 3], hist[i - 2], hist[i - 1], hist[i]) & TAB_MASK;
+                    pos[slot] = (int32_t) i;
+                }
+                if (target > indexed) {
+                    indexed = target;
+                }
+            }
+
+            // Find most recent match of 4-gram (t0, t1, t2, t3) in hist[0 .. hist.size() - 2]
+            // Returns index `m` of t3 in hist such that hist[m+1] is the predicted next token, or -1.
+            int32_t find(const llama_tokens & hist, llama_token t0, llama_token t1, llama_token t2, llama_token t3) const {
+                if (pos.empty() || hist.size() < 5) {
+                    return -1;
+                }
+                const uint32_t slot = (uint32_t) hash4(t0, t1, t2, t3) & TAB_MASK;
+                const int32_t m = pos[slot];
+                if (m < 3 || (size_t) (m + 1) >= hist.size()) {
+                    return -1;
+                }
+                if (hist[m - 3] == t0 && hist[m - 2] == t1 && hist[m - 1] == t2 && hist[m] == t3) {
+                    return m;
+                }
+                return -1;
+            }
+        } lookup;
     } nat;
 
     // a token's row of the target's embedding table, as floats
@@ -2185,18 +2263,97 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             adapt.begin(0);
         }
         nat.stat_p.clear();
+
+        // Phase C3.1 (Carnelian --lookup-chain + ef42c2fd): O(1) suffix lookup agreement boost & chaining
+        static const int lookup_chain = []() {
+            const char * v = getenv("LLAMA_DFLASH_LOOKUP_CHAIN");
+            return v ? std::max(0, atoi(v)) : 3;
+        }();
+        static const float lookup_prior = []() {
+            const char * v = getenv("LLAMA_DFLASH_LOOKUP_PRIOR");
+            return v ? std::min(0.99f, std::max(0.50f, (float) atof(v))) : 0.94f;
+        }();
+        int32_t anchor_match = -1;
+        if (lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4) {
+            const auto & hist = *dp.prompt;
+            nat.lookup.sync(hist);
+            const size_t hn = hist.size();
+            anchor_match = nat.lookup.find(hist, hist[hn - 3], hist[hn - 2], hist[hn - 1], dp.id_last);
+            static bool logged_lc = false;
+            if (!logged_lc) {
+                logged_lc = true;
+                fprintf(stderr, "[dflash2] C3.1 suffix-lookup chaining active (chain=%d, prior=%.2f, LLAMA_DFLASH_LOOKUP_CHAIN=0 to disable)\n",
+                        lookup_chain, (double) lookup_prior);
+            }
+        }
+
         double conf_chain = 1.0;
         const double conf_j = std::max(conf, spec_conf_at(apos));
+        bool suffix_agrees = anchor_match >= 0;
         for (int j = 0; j < this->params.n_max && j < 7; ++j) {
-            if (conf_j > 0.0 && (conf_chain *= probs[j]) < conf_j) {
+            float p_use = probs[j];
+            if (suffix_agrees) {
+                const auto & hist = *dp.prompt;
+                const size_t pred_idx = (size_t) anchor_match + 1 + (size_t) j;
+                if (pred_idx < hist.size() && hist[pred_idx] == drafts[j]) {
+                    if (p_use < lookup_prior) {
+                        p_use = lookup_prior;
+                        nat.lookup.n_boost++;
+                    }
+                } else {
+                    suffix_agrees = false;
+                }
+            }
+            if (conf_j > 0.0 && (conf_chain *= p_use) < conf_j) {
                 break;
             }
-            if (adapt_on && !adapt.keep(0, j, probs[j])) {
+            if (adapt_on && !adapt.keep(0, j, p_use)) {
                 break;
             }
             result.push_back(drafts[j]);
-            nat.stat_p.push_back(probs[j]);
+            nat.stat_p.push_back(p_use);
         }
+
+        // Extend DFlash2 draft via suffix-lookup chaining up to this->params.n_max when the tail matches history
+        if (lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4 && (int) result.size() < this->params.n_max) {
+            const auto & hist = *dp.prompt;
+            const size_t hn = hist.size();
+            const size_t rlen = result.size();
+            // Last 4 tokens of [hist..., id_last, result...]
+            auto tok_at = [&](size_t offset_from_end) -> llama_token {
+                // offset_from_end = 0 is the very last token, 1 is second-to-last, etc.
+                if (offset_from_end < rlen) {
+                    return result[rlen - 1 - offset_from_end];
+                }
+                const size_t rem = offset_from_end - rlen;
+                if (rem == 0) {
+                    return dp.id_last;
+                }
+                return hist[hn - rem];
+            };
+            const int32_t m = nat.lookup.find(hist, tok_at(3), tok_at(2), tok_at(1), tok_at(0));
+            if (m >= 0) {
+                const int room = std::min(lookup_chain, this->params.n_max - (int) rlen);
+                int added = 0;
+                for (int c = 0; c < room; ++c) {
+                    const size_t idx = (size_t) m + 1 + (size_t) c;
+                    if (idx >= hn) {
+                        break;
+                    }
+                    result.push_back(hist[idx]);
+                    nat.stat_p.push_back(lookup_prior);
+                    if (adapt_on) {
+                        adapt.push_chained(0, lookup_prior);
+                    }
+                    added++;
+                }
+                if (added > 0) {
+                    nat.lookup.n_chain_calls++;
+                    nat.lookup.n_chain_toks += (uint64_t) added;
+                }
+            }
+        }
+
         if (result.size() < (size_t) this->params.n_min) {
             result.clear();
         }

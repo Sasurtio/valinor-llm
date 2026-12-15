@@ -16416,7 +16416,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         }
 #if defined(GGML_USE_HIP)
         {
-            static const int router_w32_env = getenv("GGML_CUDA_ROUTER_W32") ? atoi(getenv("GGML_CUDA_ROUTER_W32")) : 1;
+            static const int router_w32_env = getenv("GGML_CUDA_ROUTER_W32") ? atoi(getenv("GGML_CUDA_ROUTER_W32")) : 2;
             const int cc = ggml_cuda_info().devices[ctx.device].cc;
             if (router_w32_env > 0 && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
                     ggml_cuda_info().devices[ctx.device].warp_size == 32 &&

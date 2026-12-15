@@ -2828,7 +2828,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
 #if defined(GGML_USE_HIP)
 // Phase C1.3 (Carnelian): Wave32 0-LDS DPP Q8_0 / Q6_K and gfx11 INT8 WMMA T=6..8 LM-head kernels (GGML_CUDA_RDNA_HEAD=1|2).
 static int rdna_head_mode() {
-    static const int v = getenv("GGML_CUDA_RDNA_HEAD") ? atoi(getenv("GGML_CUDA_RDNA_HEAD")) : 0;
+    static const int v = getenv("GGML_CUDA_RDNA_HEAD") ? atoi(getenv("GGML_CUDA_RDNA_HEAD")) : 1;
     return v;
 }
 

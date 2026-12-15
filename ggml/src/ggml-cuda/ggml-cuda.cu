@@ -1250,7 +1250,7 @@ static bool ggml_cuda_side_mixer_enabled(int device) {
         if (cap && atoi(cap) >= 1 && atoi(cap) <= 2) {
             return 0;
         }
-        return 1;
+        return 0;
     }();
     if (env <= 0 || GGML_CUDA_MAX_STREAMS <= 1) {
         return false;

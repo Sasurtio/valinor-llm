@@ -2267,7 +2267,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // Phase C3.1 (Carnelian --lookup-chain + ef42c2fd): O(1) suffix lookup agreement boost & chaining
         static const int lookup_chain = []() {
             const char * v = getenv("LLAMA_DFLASH_LOOKUP_CHAIN");
-            return v ? std::max(0, atoi(v)) : 3;
+            return v ? std::max(0, atoi(v)) : 0;
         }();
         static const float lookup_prior = []() {
             const char * v = getenv("LLAMA_DFLASH_LOOKUP_PRIOR");

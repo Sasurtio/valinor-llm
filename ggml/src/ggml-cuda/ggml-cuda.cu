@@ -9391,11 +9391,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     CUDA_CHECK(cudaEventCreateWithFlags(&it->second.ev_fork, cudaEventDisableTiming));
                     CUDA_CHECK(cudaEventCreateWithFlags(&it->second.ev_join, cudaEventDisableTiming));
                 }
-                // Pre-initialize stream 1 and its pool BEFORE hipStreamBeginCapture!
+                // Pre-initialize stream 1, its pool, and its hipBLAS/cuBLAS handle BEFORE hipStreamBeginCapture!
                 (void) cuda_ctx->stream(cuda_ctx->device, 1);
                 const int saved_sno = cuda_ctx->curr_stream_no;
                 cuda_ctx->curr_stream_no = 1;
                 (void) cuda_ctx->pool(cuda_ctx->device);
+                (void) cuda_ctx->cublas_handle();
                 cuda_ctx->curr_stream_no = saved_sno;
                 sm_spans   = it->second.spans;
                 sm_ev_fork = it->second.ev_fork;
@@ -11374,8 +11375,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 int s0_first = -1;
                 for (int k = fork_idx + 1; k < ji; ++k) {
                     const ggml_tensor * n = cgraph->nodes[k];
-                    if (n->op == GGML_OP_MUL_MAT && n->src[1] && base_of(n->src[1]) == fork_base &&
-                            strstr(n->name, "Qcur_full") != nullptr) {
+                    if (n->op == GGML_OP_MUL_MAT && n->src[0] && n->src[1] && base_of(n->src[1]) == fork_base &&
+                            (strstr(n->src[0]->name, ".attn_q.weight") != nullptr || strstr(n->name, "Qcur_full") != nullptr)) {
                         s0_first = k;
                         break;
                     }
@@ -11460,7 +11461,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             if (!st.spans.empty()) {
                 static std::atomic<bool> logged_sm{false};
                 if (!logged_sm.exchange(true)) {
-                    fprintf(stderr, "[ggml-cuda] C3.2 SIDE_MIXER active: %zu QSA layers overlapping indexer (stream 1) || Q/K/V (stream 0) (GGML_CUDA_SIDE_MIXER=0 to disable)\\n",
+                    fprintf(stderr, "[ggml-cuda] C3.2 SIDE_MIXER active: %zu QSA layers overlapping indexer (stream 1) || Q/K/V (stream 0) (GGML_CUDA_SIDE_MIXER=0 to disable)\n",
                             st.spans.size());
                 }
             }

@@ -1579,6 +1579,7 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         res_d.tok_pos   = inp_kpool->tok_pos_rank;
         res_d.meta      = inp_kpool->layout_meta;
         res_d.n_top     = (int32_t) n_top_pool;
+        ggml_build_forward_expand(gf, q);
         return res_d;
     }
 

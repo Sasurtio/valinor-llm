@@ -746,6 +746,9 @@ const void * ggml_cuda_q8_1_reuse(ggml_backend_cuda_context & ctx, const float *
     if (match) {
         return r.buf;
     }
+    if (r.shared) {
+        return nullptr;   // stream 1 may still be reading r.buf (SIDE_MIXER / SHEXP_STREAM)
+    }
     quantize_row_q8_1_cuda(x, nullptr, r.buf, GGML_TYPE_Q8_0, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
     r.shared = false;
     r.valid = true;
@@ -777,7 +780,7 @@ void * ggml_cuda_q8_1_claim(ggml_backend_cuda_context & ctx, const float * x,
 void * ggml_cuda_q8_1_produce(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int out_idx) {
     auto & r = ctx.q8_1_reuse;
     const ggml_tensor * out = cgraph->nodes[out_idx];
-    if (!r.buf || ctx.curr_stream_no != 0 || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out)) {
+    if (!r.buf || r.shared || ctx.curr_stream_no != 0 || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out)) {
         return nullptr;
     }
     const auto root = [](const ggml_tensor * t) {

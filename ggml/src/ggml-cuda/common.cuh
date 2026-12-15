@@ -514,10 +514,42 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
+#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA4)) && !defined(GGML_CUDA_NO_DPP_REDUCE)
+#define GGML_CUDA_HIP_DPP_REDUCE 1
+template <int offset>
+static __device__ __forceinline__ int ggml_cuda_hip_dpp_xor_i32(int v) {
+    if constexpr (offset == 16) {
+        return __builtin_amdgcn_permlanex16(0, v, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        static_assert(offset == 1 || offset == 2 || offset == 4 || offset == 8, "DPP row_xmask offset");
+        return __builtin_amdgcn_update_dpp(0, v, 0x160 + offset, 0xf, 0xf, false);
+    }
+}
+template <int offset>
+static __device__ __forceinline__ float ggml_cuda_hip_dpp_xor_f32(float v) {
+    return __int_as_float(ggml_cuda_hip_dpp_xor_i32<offset>(__float_as_int(v)));
+}
+#endif
+
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     return __reduce_add_sync(0xffffffff, x);
+#elif defined(GGML_CUDA_HIP_DPP_REDUCE)
+    if constexpr (width <= 32 && (width & (width - 1)) == 0) {
+        if constexpr (width >= 32) { x += ggml_cuda_hip_dpp_xor_i32<16>(x); }
+        if constexpr (width >= 16) { x += ggml_cuda_hip_dpp_xor_i32<8>(x); }
+        if constexpr (width >= 8)  { x += ggml_cuda_hip_dpp_xor_i32<4>(x); }
+        if constexpr (width >= 4)  { x += ggml_cuda_hip_dpp_xor_i32<2>(x); }
+        if constexpr (width >= 2)  { x += ggml_cuda_hip_dpp_xor_i32<1>(x); }
+        return x;
+    } else {
+#pragma unroll
+        for (int offset = width/2; offset > 0; offset >>= 1) {
+            x += __shfl_xor_sync(0xffffffff, x, offset, width);
+        }
+        return x;
+    }
 #else
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
@@ -529,6 +561,16 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
+#if defined(GGML_CUDA_HIP_DPP_REDUCE)
+    if constexpr (width <= 32 && (width & (width - 1)) == 0) {
+        if constexpr (width >= 32) { x += ggml_cuda_hip_dpp_xor_f32<16>(x); }
+        if constexpr (width >= 16) { x += ggml_cuda_hip_dpp_xor_f32<8>(x); }
+        if constexpr (width >= 8)  { x += ggml_cuda_hip_dpp_xor_f32<4>(x); }
+        if constexpr (width >= 4)  { x += ggml_cuda_hip_dpp_xor_f32<2>(x); }
+        if constexpr (width >= 2)  { x += ggml_cuda_hip_dpp_xor_f32<1>(x); }
+        return x;
+    }
+#endif
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
         x += __shfl_xor_sync(0xffffffff, x, offset, width);
@@ -538,6 +580,13 @@ static __device__ __forceinline__ float warp_reduce_sum(float x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
+#if defined(GGML_CUDA_HIP_DPP_REDUCE)
+    if constexpr (width <= 32 && (width & (width - 1)) == 0) {
+        a.x = warp_reduce_sum<width>(a.x);
+        a.y = warp_reduce_sum<width>(a.y);
+        return a;
+    }
+#endif
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
         a.x += __shfl_xor_sync(0xffffffff, a.x, offset, width);
@@ -549,6 +598,16 @@ static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ half2 warp_reduce_sum(half2 a) {
 #ifdef FP16_AVAILABLE
+#if defined(GGML_CUDA_HIP_DPP_REDUCE)
+    if constexpr (width <= 32 && (width & (width - 1)) == 0) {
+        if constexpr (width >= 32) { a = __hadd2(a, __builtin_bit_cast(half2, ggml_cuda_hip_dpp_xor_i32<16>(__builtin_bit_cast(int, a)))); }
+        if constexpr (width >= 16) { a = __hadd2(a, __builtin_bit_cast(half2, ggml_cuda_hip_dpp_xor_i32<8>(__builtin_bit_cast(int, a)))); }
+        if constexpr (width >= 8)  { a = __hadd2(a, __builtin_bit_cast(half2, ggml_cuda_hip_dpp_xor_i32<4>(__builtin_bit_cast(int, a)))); }
+        if constexpr (width >= 4)  { a = __hadd2(a, __builtin_bit_cast(half2, ggml_cuda_hip_dpp_xor_i32<2>(__builtin_bit_cast(int, a)))); }
+        if constexpr (width >= 2)  { a = __hadd2(a, __builtin_bit_cast(half2, ggml_cuda_hip_dpp_xor_i32<1>(__builtin_bit_cast(int, a)))); }
+        return a;
+    }
+#endif
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
         a = __hadd2(a, __shfl_xor_sync(0xffffffff, a, offset, width));
@@ -589,6 +648,16 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
+#if defined(GGML_CUDA_HIP_DPP_REDUCE)
+    if constexpr (width <= 32 && (width & (width - 1)) == 0) {
+        if constexpr (width >= 32) { x = fmaxf(x, ggml_cuda_hip_dpp_xor_f32<16>(x)); }
+        if constexpr (width >= 16) { x = fmaxf(x, ggml_cuda_hip_dpp_xor_f32<8>(x)); }
+        if constexpr (width >= 8)  { x = fmaxf(x, ggml_cuda_hip_dpp_xor_f32<4>(x)); }
+        if constexpr (width >= 4)  { x = fmaxf(x, ggml_cuda_hip_dpp_xor_f32<2>(x)); }
+        if constexpr (width >= 2)  { x = fmaxf(x, ggml_cuda_hip_dpp_xor_f32<1>(x)); }
+        return x;
+    }
+#endif
 #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, width));

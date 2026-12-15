@@ -32,7 +32,7 @@
 #define CU_CHECK(fn) {hipError_t err = fn; if(err != hipSuccess) { GGML_ABORT("HipVMM Failure: %s\n", hipGetErrorString(err)); }}
 #define __shfl_sync(mask, var, laneMask, width) __shfl(var, laneMask, width)
 #define __shfl_up_sync(mask, var, laneMask, width) __shfl_up(var, laneMask, width)
-#define __shfl_xor_sync(mask, var, laneMask, width) __shfl_xor(var, laneMask, width)
+#define __shfl_xor_sync(mask, var, laneMask, width) ggml_hip_shfl_xor((var), (laneMask), (width))
 #define __all_sync(mask, var) __all(var)
 #define __any_sync(mask, var) __any(var)
 #define cublasStrsmBatched hipblasStrsmBatched
@@ -256,6 +256,51 @@
 #if defined(__gfx1010__) || defined(__gfx1012__)
 #define RDNA1
 #endif // defined(__gfx1010__) || defined(__gfx1012__)
+
+
+// Phase C1.1 (Carnelian): Wave32 register-only DPP butterfly for __shfl_xor_sync on RDNA3/RDNA4
+// Replaces LDS ds_bpermute with v_mov_dpp row_xmask (1,2,4,8) and v_permlanex16 (16), bit-exact.
+template <typename T>
+static __device__ __forceinline__ T ggml_hip_shfl_xor(T var, int laneMask, int width = 32) {
+#if (defined(RDNA3) || defined(RDNA4)) && !defined(GGML_CUDA_NO_DPP_REDUCE)
+    if constexpr (sizeof(T) == 4 && !__is_class(T)) {
+        if (__builtin_constant_p(laneMask)) {
+            int bits = __builtin_bit_cast(int, var);
+            int out;
+            if (laneMask == 1)      { out = __builtin_amdgcn_update_dpp(0, bits, 0x161, 0xf, 0xf, false); }
+            else if (laneMask == 2) { out = __builtin_amdgcn_update_dpp(0, bits, 0x162, 0xf, 0xf, false); }
+            else if (laneMask == 4) { out = __builtin_amdgcn_update_dpp(0, bits, 0x164, 0xf, 0xf, false); }
+            else if (laneMask == 8) { out = __builtin_amdgcn_update_dpp(0, bits, 0x168, 0xf, 0xf, false); }
+            else if (laneMask == 16 && width == 32) {
+                out = __builtin_amdgcn_permlanex16(0, bits, 0x76543210u, 0xfedcba98u, false, false);
+            } else {
+                return __shfl_xor(var, laneMask, width);
+            }
+            return __builtin_bit_cast(T, out);
+        }
+    }
+#endif
+    return __shfl_xor(var, laneMask, width);
+}
+static __device__ __forceinline__ half2 ggml_hip_shfl_xor(half2 var, int laneMask, int width = 32) {
+#if (defined(RDNA3) || defined(RDNA4)) && !defined(GGML_CUDA_NO_DPP_REDUCE)
+    if (__builtin_constant_p(laneMask)) {
+        int bits = __builtin_bit_cast(int, var);
+        int out;
+        if (laneMask == 1)      { out = __builtin_amdgcn_update_dpp(0, bits, 0x161, 0xf, 0xf, false); }
+        else if (laneMask == 2) { out = __builtin_amdgcn_update_dpp(0, bits, 0x162, 0xf, 0xf, false); }
+        else if (laneMask == 4) { out = __builtin_amdgcn_update_dpp(0, bits, 0x164, 0xf, 0xf, false); }
+        else if (laneMask == 8) { out = __builtin_amdgcn_update_dpp(0, bits, 0x168, 0xf, 0xf, false); }
+        else if (laneMask == 16 && width == 32) {
+            out = __builtin_amdgcn_permlanex16(0, bits, 0x76543210u, 0xfedcba98u, false, false);
+        } else {
+            return __shfl_xor(var, laneMask, width);
+        }
+        return __builtin_bit_cast(half2, out);
+    }
+#endif
+    return __shfl_xor(var, laneMask, width);
+}
 
 #if defined(RDNA4) || defined(RDNA3) || defined(RDNA2) || defined(RDNA1)
 #define RDNA // For the entire family

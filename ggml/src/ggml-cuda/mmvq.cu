@@ -2763,6 +2763,280 @@ static void mul_mat_vec_q_switch_ncols_dst(
             GGML_ABORT("fatal error");
     }
 }
+
+#if defined(GGML_USE_HIP)
+// Phase C1.3 (Carnelian): Wave32 0-LDS DPP Q8_0 / Q6_K and gfx11 INT8 WMMA T=6..8 LM-head kernels (GGML_CUDA_RDNA_HEAD=1|2).
+static int rdna_head_mode() {
+    static const int v = getenv("GGML_CUDA_RDNA_HEAD") ? atoi(getenv("GGML_CUDA_RDNA_HEAD")) : 0;
+    return v;
+}
+
+template <int NC, bool nt_w>
+static __global__ void __launch_bounds__(256) rdna_q80_dpp_head_kernel(
+        const block_q8_0 * __restrict__ w, const block_q8_1 * __restrict__ x, float * __restrict__ y,
+        const int ncols_x, const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst) {
+#if defined(RDNA3) || defined(RDNA4)
+    const int lane   = threadIdx.x & 31;
+    const int row    = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= nrows_x) {
+        return;
+    }
+    const int nb     = ncols_x / QK8_0;
+    const int b_lane = lane >> 2;
+    const int q_off  = (lane & 3) * 8;
+    const block_q8_0 * wr = w + (size_t) row * stride_row_x;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        acc[c] = 0.0f;
+    }
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int blk = b0 + b_lane;
+        if (blk < nb) {
+            const block_q8_0 * wb = wr + blk;
+            const float wd = nt_w ? __half2float(load_half_nt(&wb->d)) : __half2float(wb->d);
+            const int w0   = nt_w ? get_int_b2_nt(wb->qs, q_off >> 2)     : get_int_b2(wb->qs, q_off >> 2);
+            const int w1   = nt_w ? get_int_b2_nt(wb->qs, (q_off >> 2)+1) : get_int_b2(wb->qs, (q_off >> 2)+1);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const block_q8_1 * xb = x + (size_t) c * stride_col_y + blk;
+                const int * qp = reinterpret_cast<const int *>(xb->qs + q_off);
+                int s = ggml_cuda_dp4a(w0, qp[0], 0);
+                s     = ggml_cuda_dp4a(w1, qp[1], s);
+                acc[c] = fmaf(wd * __low2float(xb->ds), (float) s, acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = warp_reduce_sum<32>(acc[c]);
+        if (lane == 0) {
+            y[(size_t) c * stride_col_dst + row] = v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x, y, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
+#endif
+}
+
+template <bool nt_w>
+static __global__ void __launch_bounds__(128) rdna_q80_wmma_head_kernel(
+        const block_q8_0 * __restrict__ w, const block_q8_1 * __restrict__ x, float * __restrict__ y,
+        const int ncols_x, const int nrows_x, const int ncols_dst,
+        const int stride_row_x, const int stride_col_y, const int stride_col_dst) {
+#if defined(RDNA3)
+    using v4i = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+    using v8i = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+    const int tid  = threadIdx.x;
+    const int wv   = tid >> 5;
+    const int lane = tid & 31;
+    const int r16  = lane & 15;
+    const int half_l = lane >> 4;
+    const int row0 = (blockIdx.x * 4 + wv) * 16;
+    const int nb   = ncols_x / QK8_0;
+
+    __shared__ int   s_x[16][8];
+    __shared__ float s_xd[16];
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int blk = 0; blk < nb; ++blk) {
+        const int sc = tid >> 3;
+        const int si = tid & 7;
+        if (sc < ncols_dst) {
+            const block_q8_1 * xb = x + (size_t) sc * stride_col_y + blk;
+            s_x[sc][si] = reinterpret_cast<const int *>(xb->qs)[si];
+            if (si == 0) {
+                s_xd[sc] = __low2float(xb->ds);
+            }
+        } else {
+            s_x[sc][si] = 0;
+            if (si == 0) {
+                s_xd[sc] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const int row = row0 + r16;
+        v4i a0 = { 0, 0, 0, 0 }, a1 = { 0, 0, 0, 0 };
+        float wd = 0.0f;
+        if (row < nrows_x) {
+            const block_q8_0 * wb = w + (size_t) row * stride_row_x + blk;
+            wd = nt_w ? __half2float(load_half_nt(&wb->d)) : __half2float(wb->d);
+            a0[0] = nt_w ? get_int_b2_nt(wb->qs, 0) : get_int_b2(wb->qs, 0);
+            a0[1] = nt_w ? get_int_b2_nt(wb->qs, 1) : get_int_b2(wb->qs, 1);
+            a0[2] = nt_w ? get_int_b2_nt(wb->qs, 2) : get_int_b2(wb->qs, 2);
+            a0[3] = nt_w ? get_int_b2_nt(wb->qs, 3) : get_int_b2(wb->qs, 3);
+            a1[0] = nt_w ? get_int_b2_nt(wb->qs, 4) : get_int_b2(wb->qs, 4);
+            a1[1] = nt_w ? get_int_b2_nt(wb->qs, 5) : get_int_b2(wb->qs, 5);
+            a1[2] = nt_w ? get_int_b2_nt(wb->qs, 6) : get_int_b2(wb->qs, 6);
+            a1[3] = nt_w ? get_int_b2_nt(wb->qs, 7) : get_int_b2(wb->qs, 7);
+        }
+        const v4i b0 = { s_x[r16][0], s_x[r16][1], s_x[r16][2], s_x[r16][3] };
+        const v4i b1 = { s_x[r16][4], s_x[r16][5], s_x[r16][6], s_x[r16][7] };
+        v8i ci = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, ci, false);
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, ci, false);
+        const float xd = s_xd[r16];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float wdk = __shfl_sync(0xffffffffu, wd, 2 * k + half_l, 32);
+            acc[k] = fmaf(wdk * xd, (float) ci[k], acc[k]);
+        }
+        __syncthreads();
+    }
+    if (r16 < ncols_dst) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int out_row = row0 + 2 * k + half_l;
+            if (out_row < nrows_x) {
+                y[(size_t) r16 * stride_col_dst + out_row] = acc[k];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x, y, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst);
+#endif
+}
+
+template <int NC>
+static __global__ void __launch_bounds__(256) rdna_q6k_dpp_head_kernel(
+        const uint8_t * __restrict__ w, const block_q8_1 * __restrict__ x, float * __restrict__ y,
+        const int ncols_x, const int nrows_x, const int stride_row_bytes, const int stride_col_y, const int stride_col_dst) {
+#if defined(RDNA3) || defined(RDNA4)
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= nrows_x) {
+        return;
+    }
+    const int nsb    = ncols_x / QK_K;
+    const int n      = lane >> 4;
+    const int qd     = (lane >> 2) & 3;
+    const int l      = (lane & 3) * 8;
+    const int ql_off = n * 64 + (qd & 1) * 32 + l;
+    const int qh_off = 128 + n * 32 + l;
+    const int sc_off = 192 + n * 8 + (l >> 4) + 2 * qd;
+    const int xb     = n * 4 + qd;
+    const int xi     = l >> 2;
+    const int hs     = 2 * qd;
+    const int ns     = (qd >= 2) ? 4 : 0;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        acc[c] = 0.0f;
+    }
+    const uint8_t * wr = w + (size_t) row * stride_row_bytes;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t * b = wr + (size_t) sb * sizeof(block_q6_K);
+        const uint32_t l0 = (uint32_t) get_int_b2(b + ql_off, 0);
+        const uint32_t l1 = (uint32_t) get_int_b2(b + ql_off, 1);
+        const uint32_t h0 = (uint32_t) get_int_b2(b + qh_off, 0);
+        const uint32_t h1 = (uint32_t) get_int_b2(b + qh_off, 1);
+        const int sc = (int) (int8_t) b[sc_off];
+        const float d = __half2float(*reinterpret_cast<const half *>(b + 208));
+        const uint32_t lo0 = (l0 >> ns) & 0x0f0f0f0fu, lo1 = (l1 >> ns) & 0x0f0f0f0fu;
+        const uint32_t hi0 = ((h0 >> hs) & 0x03030303u) << 4, hi1 = ((h1 >> hs) & 0x03030303u) << 4;
+        const int w0 = (int) ((((lo0 | hi0) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const int w1 = (int) ((((lo1 | hi1) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const float ds = d * (float) sc;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const block_q8_1 * xb8 = x + (size_t) c * stride_col_y + sb * 8 + xb;
+            const int * q = reinterpret_cast<const int *>(xb8->qs) + xi;
+            int s = ggml_cuda_dp4a(w0, q[0], 0);
+            s     = ggml_cuda_dp4a(w1, q[1], s);
+            acc[c] = fmaf(ds * __low2float(xb8->ds), (float) s, acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = warp_reduce_sum<32>(acc[c]);
+        if (lane == 0) {
+            y[(size_t) c * stride_col_dst + row] = v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x, y, ncols_x, nrows_x, stride_row_bytes, stride_col_y, stride_col_dst);
+#endif
+}
+
+static bool try_launch_rdna_head(
+        const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids,
+        const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
+        const int ncols_x, const int nrows_x, const int ncols_dst,
+        const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        const int nchannels_x, const int nchannels_dst, const int nsamples_x, const int nsamples_dst,
+        cudaStream_t stream, const bool nt_weights) {
+    const int mode = rdna_head_mode();
+    if (mode <= 0 || ids != nullptr || nchannels_x != 1 || nchannels_dst != 1 || nsamples_x != 1 || nsamples_dst != 1) {
+        return false;
+    }
+    if (fusion.x_bias || fusion.gate || fusion.gate_bias || fusion.x_scale || fusion.gate_scale ||
+            fusion.shared_up || fusion.multi_n != 0 || fusion.q8_dst || fusion.side) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
+        return false;
+    }
+    if (type_x == GGML_TYPE_Q8_0 && nrows_x >= 65536 && ncols_x % QK8_0 == 0 && ncols_dst >= 1 && ncols_dst <= 8) {
+        if (mode >= 2 && ncols_dst >= 6 && GGML_CUDA_CC_IS_RDNA3(cc)) {
+            const unsigned blocks = (unsigned) ((nrows_x + 63) / 64);
+            if (nt_weights) {
+                rdna_q80_wmma_head_kernel<true><<<blocks, 128, 0, stream>>>(
+                    (const block_q8_0 *) vx, (const block_q8_1 *) vy, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst);
+            } else {
+                rdna_q80_wmma_head_kernel<false><<<blocks, 128, 0, stream>>>(
+                    (const block_q8_0 *) vx, (const block_q8_1 *) vy, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst);
+            }
+            return true;
+        }
+        const unsigned blocks = (unsigned) ((nrows_x + 7) / 8);
+        auto launch = [&](auto nc_tag) {
+            constexpr int NC = decltype(nc_tag)::value;
+            if (nt_weights) {
+                rdna_q80_dpp_head_kernel<NC, true><<<blocks, 256, 0, stream>>>(
+                    (const block_q8_0 *) vx, (const block_q8_1 *) vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
+            } else {
+                rdna_q80_dpp_head_kernel<NC, false><<<blocks, 256, 0, stream>>>(
+                    (const block_q8_0 *) vx, (const block_q8_1 *) vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
+            }
+        };
+        switch (ncols_dst) {
+            case 1: launch(std::integral_constant<int, 1>{}); return true;
+            case 2: launch(std::integral_constant<int, 2>{}); return true;
+            case 3: launch(std::integral_constant<int, 3>{}); return true;
+            case 4: launch(std::integral_constant<int, 4>{}); return true;
+            case 5: launch(std::integral_constant<int, 5>{}); return true;
+            case 6: launch(std::integral_constant<int, 6>{}); return true;
+            case 7: launch(std::integral_constant<int, 7>{}); return true;
+            case 8: launch(std::integral_constant<int, 8>{}); return true;
+            default: return false;
+        }
+    }
+    if (type_x == GGML_TYPE_Q6_K && nrows_x >= 1024 && ncols_x % QK_K == 0 && ncols_dst >= 1 && ncols_dst <= 8) {
+        const unsigned blocks = (unsigned) ((nrows_x + 7) / 8);
+        const int stride_row_bytes = stride_row_x * (int) sizeof(block_q6_K);
+        auto launch6 = [&](auto nc_tag) {
+            constexpr int NC = decltype(nc_tag)::value;
+            rdna_q6k_dpp_head_kernel<NC><<<blocks, 256, 0, stream>>>(
+                (const uint8_t *) vx, (const block_q8_1 *) vy, dst, ncols_x, nrows_x, stride_row_bytes, stride_col_y, stride_col_dst);
+        };
+        switch (ncols_dst) {
+            case 1: launch6(std::integral_constant<int, 1>{}); return true;
+            case 2: launch6(std::integral_constant<int, 2>{}); return true;
+            case 3: launch6(std::integral_constant<int, 3>{}); return true;
+            case 4: launch6(std::integral_constant<int, 4>{}); return true;
+            case 5: launch6(std::integral_constant<int, 5>{}); return true;
+            case 6: launch6(std::integral_constant<int, 6>{}); return true;
+            case 7: launch6(std::integral_constant<int, 7>{}); return true;
+            case 8: launch6(std::integral_constant<int, 8>{}); return true;
+            default: return false;
+        }
+    }
+    return false;
+}
+#endif
+
 static void mul_mat_vec_q_switch_type(
         const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const int ncols_x, const int nrows_x, const int ncols_dst,
@@ -2771,6 +3045,13 @@ static void mul_mat_vec_q_switch_type(
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const int ids_stride, cudaStream_t stream, const bool nt_weights = false) {
+#if defined(GGML_USE_HIP)
+    if (try_launch_rdna_head(vx, type_x, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst,
+                             stride_row_x, stride_col_y, stride_col_dst,
+                             nchannels_x, nchannels_dst, nsamples_x, nsamples_dst, stream, nt_weights)) {
+        return;
+    }
+#endif
     switch (type_x) {
         case GGML_TYPE_Q1_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q1_0>

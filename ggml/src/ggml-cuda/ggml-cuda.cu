@@ -1166,6 +1166,32 @@ void ggml_cuda_prime_queues(int device) {
         cudaStream_t stream = ctx->stream();
         if (!ctx->primed) {
             k_queue_prime<<<1, 1, 0, stream>>>();
+#if defined(GGML_USE_HIP)
+            // Phase C1.2 (Carnelian): deterministically prime stream 0 then stream 1 ("nn" order) on Linux RDNA3/4
+            // before MoE cache sizing so MES assigns them to separate compute pipes (eliminating ~25% bimodal slow starts)
+            // and stream 1's queue context save area is accounted for before the cache reserve.
+            static const bool prime_s1 = []() {
+                const char * no = getenv("GGML_CUDA_NO_PRIME_S1");
+                if (no && atoi(no) != 0) {
+                    return false;
+                }
+                const char * cap = getenv("GPU_MAX_HW_QUEUES");
+                if (cap && atoi(cap) >= 1 && atoi(cap) <= 2) {
+                    return false;
+                }
+                return true;
+            }();
+            if (prime_s1 && GGML_CUDA_MAX_STREAMS > 1) {
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                cudaStream_t s1 = ctx->stream(device, 1);
+                k_queue_prime<<<1, 1, 0, s1>>>();
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaStreamSynchronize(s1));
+                GGML_LOG_INFO("%s: %s: primed stream 0 and stream 1 in fixed order (GGML_CUDA_NO_PRIME_S1=1 to disable)\n",
+                        __func__, ctx->name.c_str());
+            }
+#endif
             ctx->primed = true;
         }
         if (ctx->fattn_private > ctx->primed_private) {

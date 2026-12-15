@@ -9210,6 +9210,7 @@ struct moe_router_args {
     int nrows = 0;
     unsigned * done = nullptr;
     uint64_t * tagged = nullptr;   // the rows' logits as {layer tag, value} words (no fence, no counter), else done
+    int w32_mode = 0;              // Phase C2.1: 0=legacy 1-row/CTA, 1=Wave32 8-rows/CTA uint4 cached, 2=Wave32 uint4 NT
 };
 
 // a 64-bit word written or read in one access by another block (device scope, relaxed)
@@ -9280,6 +9281,150 @@ static __device__ void moe_router_row(const moe_router_args & a, const int row, 
     }
 }
 
+// Phase C2.1 (Carnelian): Wave32 warp-per-row BF16 router (8 rows/CTA, 0 LDS, 0 __syncthreads(), uint4 128-bit loads,
+// transposed Wave32 DPP reduction). Shrinks Flash-Next router grid 512 -> 64 CTAs (72 total blocks = 1 wave on 84 CUs).
+#if defined(GGML_USE_HIP)
+typedef uint32_t moe_u32x4 __attribute__((ext_vector_type(4)));
+#endif
+
+static __device__ __forceinline__ constexpr int moe_pow2_ceil(int t) {
+    return t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+}
+static __device__ __forceinline__ constexpr int moe_log2c(int p) {
+    return p <= 1 ? 0 : p == 2 ? 1 : p == 4 ? 2 : 3;
+}
+template <int O>
+static __device__ __forceinline__ float moe_xmov(float v) {
+#if defined(GGML_CUDA_HIP_DPP_REDUCE)
+    return ggml_cuda_hip_dpp_xor_f32<O>(v);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O, 32);
+#endif
+}
+template <int O>
+static __device__ __forceinline__ float moe_tplain(float x) {
+    if constexpr (O >= 1) {
+        x += moe_xmov<O>(x);
+        return moe_tplain<O / 2>(x);
+    } else {
+        return x;
+    }
+}
+template <int CNT, int O = 16>
+static __device__ __forceinline__ float moe_tsum(float * v, int lane) {
+    if constexpr (CNT > 1) {
+        constexpr int H = CNT / 2;
+        const bool hi = (lane & O) != 0;
+#pragma unroll
+        for (int j = 0; j < H; ++j) {
+            const float send = hi ? v[j] : v[j + H];
+            const float keep = hi ? v[j + H] : v[j];
+            v[j] = keep + moe_xmov<O>(send);
+        }
+        return moe_tsum<H, O / 2>(v, lane);
+    } else {
+        return moe_tplain<O>(v[0]);
+    }
+}
+template <int P>
+static __device__ __forceinline__ int moe_tsum_token(int lane) {
+    constexpr int L = moe_log2c(P);
+    int k = 0;
+#pragma unroll
+    for (int b = 0; b < L; ++b) {
+        k = (k << 1) | ((lane >> (4 - b)) & 1);
+    }
+    return k;
+}
+template <int P>
+static __device__ __forceinline__ int moe_tsum_lane(int k) {
+    constexpr int L = moe_log2c(P);
+    int lane = 0;
+#pragma unroll
+    for (int b = 0; b < L; ++b) {
+        lane |= ((k >> (L - 1 - b)) & 1) << (4 - b);
+    }
+    return lane;
+}
+
+template <int NT, bool NT_W>
+static __device__ __forceinline__ void moe_router_row_w32_t(const moe_router_args & a, const int row, const uint32_t tag) {
+    const int lane = threadIdx.x & 31;
+    const int n8   = a.ncols2 >> 2;
+    const int sy4  = a.stride_col_y2 >> 1;
+    const uint4  * x8 = (const uint4 *)  (a.x + (int64_t) row * a.stride_row);
+    const float4 * y4 = (const float4 *) a.y;
+    constexpr int P = moe_pow2_ceil(NT);
+    float acc[P];
+#pragma unroll
+    for (int k = 0; k < P; ++k) {
+        acc[k] = 0.0f;
+    }
+    for (int idx = lane; idx < n8; idx += 32) {
+        uint4 wv;
+#if defined(GGML_USE_HIP)
+        if constexpr (NT_W) {
+            const moe_u32x4 v4 = __builtin_nontemporal_load((const moe_u32x4 *) (x8 + idx));
+            wv = make_uint4(v4[0], v4[1], v4[2], v4[3]);
+        } else {
+            wv = x8[idx];
+        }
+#else
+        wv = x8[idx];
+#endif
+        const float w0 = __uint_as_float(wv.x << 16);
+        const float w1 = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2 = __uint_as_float(wv.y << 16);
+        const float w3 = __uint_as_float(wv.y & 0xffff0000u);
+        const float w4 = __uint_as_float(wv.z << 16);
+        const float w5 = __uint_as_float(wv.z & 0xffff0000u);
+        const float w6 = __uint_as_float(wv.w << 16);
+        const float w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float4 * xp = y4 + (size_t) k * sy4 + 2 * idx;
+            const float4 a4 = xp[0];
+            const float4 b4 = xp[1];
+            acc[k] = fmaf(w0, a4.x, acc[k]);
+            acc[k] = fmaf(w1, a4.y, acc[k]);
+            acc[k] = fmaf(w2, a4.z, acc[k]);
+            acc[k] = fmaf(w3, a4.w, acc[k]);
+            acc[k] = fmaf(w4, b4.x, acc[k]);
+            acc[k] = fmaf(w5, b4.y, acc[k]);
+            acc[k] = fmaf(w6, b4.z, acc[k]);
+            acc[k] = fmaf(w7, b4.w, acc[k]);
+        }
+    }
+    const float v = moe_tsum<P>(acc, lane);
+    const int tk  = moe_tsum_token<P>(lane);
+    if (lane == moe_tsum_lane<P>(tk) && tk < NT) {
+        if (a.tagged) {
+            moe_store_relaxed_device(a.tagged + (int64_t) tk * a.nrows + row, (uint64_t) tag << 32 | __float_as_uint(v));
+        } else {
+            a.dst[(int64_t) tk * a.stride_col_dst + row] = v;
+        }
+    }
+}
+
+static __device__ void moe_router_rows_w32(const moe_router_args & a, const int row_base, const uint32_t tag) {
+    const int row = row_base + (threadIdx.x >> 5);
+    if (row >= a.nrows) {
+        return;
+    }
+    const bool nt = a.w32_mode >= 2;
+    switch (a.ncols) {
+        case 1: nt ? moe_router_row_w32_t<1, true>(a, row, tag) : moe_router_row_w32_t<1, false>(a, row, tag); break;
+        case 2: nt ? moe_router_row_w32_t<2, true>(a, row, tag) : moe_router_row_w32_t<2, false>(a, row, tag); break;
+        case 3: nt ? moe_router_row_w32_t<3, true>(a, row, tag) : moe_router_row_w32_t<3, false>(a, row, tag); break;
+        case 4: nt ? moe_router_row_w32_t<4, true>(a, row, tag) : moe_router_row_w32_t<4, false>(a, row, tag); break;
+        case 5: nt ? moe_router_row_w32_t<5, true>(a, row, tag) : moe_router_row_w32_t<5, false>(a, row, tag); break;
+        case 6: nt ? moe_router_row_w32_t<6, true>(a, row, tag) : moe_router_row_w32_t<6, false>(a, row, tag); break;
+        case 7: nt ? moe_router_row_w32_t<7, true>(a, row, tag) : moe_router_row_w32_t<7, false>(a, row, tag); break;
+        default: nt ? moe_router_row_w32_t<8, true>(a, row, tag) : moe_router_row_w32_t<8, false>(a, row, tag); break;
+    }
+}
+
+
 // The chunk list of a plan (MOE_GROUP_* in mmvq.cuh) from its up entries, already on the device and visible to the block
 // (written by it before a __syncthreads): one thread per routed row (rows <= MOE_GROUP_MAX_ROWS <= blockDim.x). A row
 // heads a chunk when the rows of its entry before it are a multiple of MOE_GROUP_COLS; chunks numbered in row order.
@@ -9303,10 +9448,38 @@ static __device__ void moe_group_list(const uint64_t * up, int rows, int32_t * g
         s_head[t] = head;
     }
     __syncthreads();
+    __shared__ uint32_t s_head_mask[4];
+    if (t < 4) {
+        s_head_mask[t] = 0u;
+    }
+    __syncthreads();
+#if defined(GGML_USE_HIP)
+    if (t < 128) {
+        const uint32_t bm = (uint32_t) __ballot(head);
+        if ((t & 31) == 0) {
+            s_head_mask[t >> 5] = bm;
+        }
+    }
+    __syncthreads();
+#else
+    if (head && t < 128) {
+        atomicOr(&s_head_mask[t >> 5], 1u << (t & 31));
+    }
+    __syncthreads();
+#endif
     if (head) {
         int c = 0;
-        for (int j = 0; j < t; j++) {
-            c += s_head[j];
+        if (rows <= 128) {
+            const int w = t >> 5;
+            const int l = t & 31;
+            for (int k = 0; k < w; ++k) {
+                c += __popc(s_head_mask[k]);
+            }
+            c += __popc(s_head_mask[w] & ((1u << l) - 1u));
+        } else {
+            for (int j = 0; j < t; j++) {
+                c += s_head[j];
+            }
         }
         int n = 0;
         for (int j = t; j < rows && n < MOE_GROUP_COLS; j++) {
@@ -9315,7 +9488,6 @@ static __device__ void moe_group_list(const uint64_t * up, int rows, int32_t * g
             }
         }
         grp[1 + c] = n;
-        // the chunk's entries (its first row's: up, gate, down), read by the kernels with the chunk
         uint64_t * ent = (uint64_t *) (grp + MOE_GROUP_ENTRIES_OFF) + 3 * c;
         ent[0] = up[t];
         ent[1] = up[rows + t];
@@ -9323,11 +9495,15 @@ static __device__ void moe_group_list(const uint64_t * up, int rows, int32_t * g
     }
     if (t == 0) {
         int n = 0;
-        for (int j = 0; j < rows; j++) {
-            n += s_head[j];
+        if (rows <= 128) {
+            n = __popc(s_head_mask[0]) + __popc(s_head_mask[1]) + __popc(s_head_mask[2]) + __popc(s_head_mask[3]);
+        } else {
+            for (int j = 0; j < rows; j++) {
+                n += s_head[j];
+            }
         }
         grp[0] = n;
-        grp[MOE_GROUP_WORDS] = MOE_GROUP_ENT_MAGIC;   // the entries follow (mmvq.cuh)
+        grp[MOE_GROUP_WORDS] = MOE_GROUP_ENT_MAGIC;
     }
 }
 
@@ -9384,7 +9560,22 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
     }
     // the router's workgroups after the entry's MOE_HOSTED_ENTER_BLOCKS
     if ((int) blockIdx.x >= MOE_HOSTED_ENTER_BLOCKS) {
-        moe_router_row(rt, (int) blockIdx.x - MOE_HOSTED_ENTER_BLOCKS, pub_tag);
+        const int rblk = (int) blockIdx.x - MOE_HOSTED_ENTER_BLOCKS;
+        if (rt.w32_mode > 0) {
+            const int row_base = rblk * 8;
+            moe_router_rows_w32(rt, row_base, pub_tag);
+            if (rt.tagged) {
+                return;
+            }
+            ggml_cuda_fence_release_device();
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                const int n_done = row_base < rt.nrows ? min(8, rt.nrows - row_base) : 0;
+                atomicAdd(rt.done, (unsigned) n_done);
+            }
+            return;
+        }
+        moe_router_row(rt, rblk, pub_tag);
         if (rt.tagged) {
             // no fence: a device-scope fence here waits for the entry blocks' writes to the host still in flight
             // (twice the router's time on an RTX 4090)
@@ -16223,6 +16414,23 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
             }
             rta.tagged = st->d_router_tagged;
         }
+#if defined(GGML_USE_HIP)
+        {
+            static const int router_w32_env = getenv("GGML_CUDA_ROUTER_W32") ? atoi(getenv("GGML_CUDA_ROUTER_W32")) : 1;
+            const int cc = ggml_cuda_info().devices[ctx.device].cc;
+            if (router_w32_env > 0 && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
+                    ggml_cuda_info().devices[ctx.device].warp_size == 32 &&
+                    rta.ncols >= 1 && rta.ncols <= MOE_ROUTER_MAX_COLS &&
+                    rta.ncols2 % 128 == 0 && rta.stride_row % 8 == 0 && rta.stride_col_y2 % 2 == 0 &&
+                    ((uintptr_t) rta.x & 15u) == 0 && ((uintptr_t) rta.y & 15u) == 0) {
+                rta.w32_mode = router_w32_env;
+                static std::atomic<bool> logged_w32{false};
+                if (!logged_w32.exchange(true)) {
+                    fprintf(stderr, "[moe-cache] C2.1 Wave32 uint4 router active (mode=%d, 8 rows/CTA, 0 LDS, GGML_CUDA_ROUTER_W32=0 to disable)\n", rta.w32_mode);
+                }
+            }
+        }
+#endif
         ctx.router_pending = nullptr;
         ctx.router_next = -1;
     } else {
@@ -16320,7 +16528,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
             }
         }
     }
-    k_moe_hosted_enter<<<MOE_HOSTED_ENTER_BLOCKS + (rta.x ? rta.nrows : 0), 256, 0, stream>>>((const float *) act->data,
+    k_moe_hosted_enter<<<MOE_HOSTED_ENTER_BLOCKS + (rta.x ? (rta.w32_mode > 0 ? (rta.nrows + 7) / 8 : rta.nrows) : 0), 256, 0, stream>>>((const float *) act->data,
                                               moe_hosted_act_f32() || !st->split_cards.empty() ? layer->m_act : nullptr, layer->m_act8, (int64_t) n_tokens * n_embd,
                                               tk ? tp.logits : nullptr, tk ? tp.weights : nullptr, tp.clamp, tp.scale,
                                               (int32_t *) ids->data, ids->nb[1], layer->m_ids, n_used, n_tokens,

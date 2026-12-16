@@ -701,6 +701,7 @@ struct moe_cache_device {
     bool inflight_rewarm = false;   // the job in flight restores an entry (moe_cache_rewarm_feed_locked)
     bool inflight_is_guest = false; // F3.2a: job in flight is for a guest layer
     bool guest_fast_locked = false; // F3.2a: guest HIP graph executing; do not evict guest slots
+    std::atomic<bool> all_resident{false}; // P2: 100% of owned experts permanently in VRAM
     const void * inflight_source[MOE_ROLES] = {};
     size_t inflight_bytes[MOE_ROLES] = {};
     std::thread worker;
@@ -6786,15 +6787,32 @@ static bool moe_cache_preload_zones() {
 }
 
 static void moe_cache_preload(const moe_cache_session & session, moe_cache_device & device) {
+    const bool preload_all = getenv("GGML_CUDA_MOE_PRELOAD_ALL") && atoi(getenv("GGML_CUDA_MOE_PRELOAD_ALL")) != 0;
     const char * path = moe_cache_preload_path();
-    if (!path || !*path) {
-        return;
-    }
     std::vector<moe_cache_ranked_expert> ranking;
     uint32_t n_layers = 0, n_experts = 0;
-    if (!moe_cache_ranking_read(path, ranking, n_layers, n_experts)) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d preload: %s is not an expert ranking (or is truncated)\n", device.physical, path);
-        return;
+    if (preload_all) {
+        path = "<all-owned>";
+        for (const auto & kv : device.layers) {
+            const int lnum = kv.first;
+            const moe_cache_layer & cl = kv.second;
+            if (cl.shape < 0 || cl.guest) {
+                continue;
+            }
+            for (int e = 0; e < cl.n_expert; ++e) {
+                if (!moe_tp_expert_split() || moe_tp_owns_expert(lnum, e, device.logical, device.main_last)) {
+                    ranking.push_back({lnum, e, 1u});
+                }
+            }
+        }
+    } else {
+        if (!path || !*path) {
+            return;
+        }
+        if (!moe_cache_ranking_read(path, ranking, n_layers, n_experts)) {
+            MOE_CACHE_LOG("[moe-cache] CUDA%d preload: %s is not an expert ranking (or is truncated)\n", device.physical, path);
+            return;
+        }
     }
     double heat_total = 0;
     for (const auto & r : ranking) {
@@ -6888,7 +6906,8 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     // the ring's). RX 7900 XT, MTP, 13 answers of 512 tokens to 6 short prompts a server, 4 servers a value, 14 Nov.:
     // misses 13.08 % (0), 13.24 (100), 13.09 (150), 13.02 (200), 12.94 (250), 13.05 (300); the step the same within the
     // series' spread (23.02 - 23.10 ms), as with 70, 140, 280 and the whole zone (454) in two other series
-    static const int preload_free = getenv("GGML_CUDA_MOE_CACHE_PRELOAD_FREE") ? atoi(getenv("GGML_CUDA_MOE_CACHE_PRELOAD_FREE")) : 240;
+    static const int preload_free_env = getenv("GGML_CUDA_MOE_CACHE_PRELOAD_FREE") ? atoi(getenv("GGML_CUDA_MOE_CACHE_PRELOAD_FREE")) : 240;
+    const int preload_free = preload_all ? 0 : preload_free_env;
     std::vector<int> pool_left(device.pools.size(), INT_MAX);
     if (preload_free > 0) {
         int64_t total = 0;
@@ -7031,6 +7050,11 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
             device.physical, loaded, bytes / 1073741824.0, path, (ggml_time_us() - t0) / 1e6, skipped, n_ranked);
     MOE_CACHE_LOG("[moe-cache] CUDA%d preload skips: tensor-not-found=%d pool-not-found=%d already-mapped=%d reserved-free=%d no-slot=%d\n",
             device.physical, psk_tensor, psk_pool, psk_mapped, psk_reserved, psk_noslot);
+    if (preload_all && psk_noslot == 0 && psk_reserved == 0 && loaded > 0) {
+        device.all_resident.store(true, std::memory_order_release);
+        MOE_CACHE_LOG("[moe-cache] CUDA%d ALL-RESIDENT active: %zu owned experts permanently in VRAM (skipping host LRU & shadow sync)\n",
+                device.physical, loaded);
+    }
 }
 
 // the model's host expert bytes and cards (moe-ram-budget.h): kept until the first card of the process decides, ignored after
@@ -12591,6 +12615,10 @@ static void moe_fin_wait(const moe_hosted_state * st) {
 }
 
 static void moe_hosted_finish_fast_pass(moe_hosted_state & st) {
+    if (!st.guest_fast_active.load(std::memory_order_relaxed) && st.device && st.device->all_resident.load(std::memory_order_acquire)) {
+        st.gpu_fast_active.store(false, std::memory_order_release);
+        return;
+    }
     if (st.guest_fast_active.exchange(false, std::memory_order_acq_rel)) {
         // F3.2a: lightweight synchronous finish for 1-layer MTP guest fast pass (no interference with main-model deferred queue)
         moe_cache_session & session = *st.session;
@@ -16330,7 +16358,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                               d_act8, n_embd, padded_embd, moe_host_list(),
                                               gpu_fast ? layer->d_exp_addr : nullptr, (int) layer->n_expert,
                                               layer->role_off[0], layer->role_off[1], layer->role_off[2],
-                                              gpu_fast ? layer->m_hit_ids : nullptr, tail_rank,
+                                              (gpu_fast && !(device->all_resident.load(std::memory_order_relaxed) && !is_guest)) ? layer->m_hit_ids : nullptr, tail_rank,
                                               gpu_fast ? moe_partial_hit_max() : 0);
     // DIAGNOSTIC (GGML_CUDA_MOE_ROUTE_TRACE): the routing of this layer, after the entry kernel (its logits and top-k)
     if (moe_route_trace_path() && tk && n_tokens <= MOE_RT_TOK && layer->n_expert == TOPK_MOE_HOSTED_N_EXPERT) {

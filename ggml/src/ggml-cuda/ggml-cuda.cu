@@ -5670,7 +5670,9 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const int64_t       n_seqs    = src_v->ne[3];
     const int64_t       D         = S_v * S_v * H;
     const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
-    const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
+    // a token of several recurrence steps snapshots every snap_stride steps (ggml_gated_delta_net_set_snap_stride)
+    const int64_t       snap_stride = std::max<int32_t>(1, ggml_get_op_params_i32(gdn, 1));
+    const int64_t       n_written = std::min<int64_t>(n_tokens / snap_stride, K); // newest n_written slots are written
 
     // snapshot tail starts right after the attention scores
     const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);

@@ -656,7 +656,8 @@ struct nchot_profile {
     uint32_t              n_layer  = 0;
     uint32_t              n_expert = 0;
     std::string           path;
-    uint64_t              calls = 0;
+    uint64_t              calls    = 0;
+    int                   first_il = -1;
 };
 
 nchot_profile & nchot_prof() {
@@ -712,7 +713,8 @@ void nchot_prof_fn(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, v
             }
         }
     }
-    if (il == 0 && (++p.calls % 128) == 0) {
+    // the first MoE layer's calls count the graph evaluations (layer 0 is a dense block); a small file, so often
+    if (il == p.first_il && (++p.calls % 16) == 0) {
         nchot_write_profile(p);
     }
 }
@@ -757,6 +759,9 @@ bool llama_nemochonk_hot_build(const llama_model & model_) {
             if (model.layers[il].ffn_up_exps) {
                 hs.layers[il].prof_fn = nchot_prof_fn;
                 hs.layers[il].prof_ud = (void *) (intptr_t) il;
+                if (p.first_il < 0) {
+                    p.first_il = (int) il;
+                }
             }
         }
         fprintf(stderr, "nemochonk hot experts: collecting the routing profile into %s\n", prof_out);
@@ -795,13 +800,16 @@ bool llama_nemochonk_hot_build(const llama_model & model_) {
     }
     const int64_t force_h = getenv("LLAMA_NEMOCHONK_HOT_EXPERTS") ? atoll(getenv("LLAMA_NEMOCHONK_HOT_EXPERTS")) : 0;
     const char * margin_env = getenv("LLAMA_NEMOCHONK_HOT_MARGIN_MB");
+    const char * rsv_env    = getenv("LLAMA_NEMOCHONK_HOT_RESERVE_MB");
 
     double covered = 0.0, total_w = 0.0;
     size_t total_bytes = 0;
     for (auto & [dev, layers] : by_dev) {
         size_t free_b = 0, total_b = 0;
         ggml_backend_dev_memory(dev, &free_b, &total_b);
-        const size_t margin = margin_env ? (size_t) atoll(margin_env) << 20 : std::max<size_t>((size_t) 1280 << 20, total_b/16);
+        // + what a draft model loaded after this will take (common/arg.cpp), shared by the devices that hot experts are on
+        const size_t reserve = rsv_env ? ((size_t) atoll(rsv_env) << 20)/by_dev.size() : 0;
+        const size_t margin  = (margin_env ? (size_t) atoll(margin_env) << 20 : std::max<size_t>((size_t) 1280 << 20, total_b/16)) + reserve;
         const size_t budget = free_b > margin ? free_b - margin : 0;
         size_t per_expert = 0;   // the dearest layer's: one count for all of the device's layers
         for (uint32_t il : layers) {

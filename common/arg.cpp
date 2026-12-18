@@ -949,6 +949,21 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.speculative.draft.tensor_buft_overrides.push_back({nullptr, nullptr});
     }
 
+    // NemoChonk's hot experts (LLAMA_NEMOCHONK_HOT) size themselves from the free device memory when the target warms up,
+    // before the draft model is loaded: tell them what the draft model will take (its file plus room for its context)
+    if (params.speculative.has_dft() && !params.speculative.draft.mparams.path.empty() && !getenv("LLAMA_NEMOCHONK_HOT_RESERVE_MB")) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(params.speculative.draft.mparams.path, ec);
+        if (!ec) {
+            const std::string mb = std::to_string((unsigned long long) (sz >> 20) + 1536);
+#ifdef _WIN32
+            _putenv_s("LLAMA_NEMOCHONK_HOT_RESERVE_MB", mb.c_str());
+#else
+            setenv("LLAMA_NEMOCHONK_HOT_RESERVE_MB", mb.c_str(), 0);
+#endif
+        }
+    }
+
     if (!params.chat_template.empty() && !common_chat_verify_template(params.chat_template, params.use_jinja)) {
         throw std::runtime_error(string_format(
             "error: the supplied chat template is not supported: %s%s\n",

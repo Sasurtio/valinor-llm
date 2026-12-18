@@ -658,6 +658,10 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    // false when the model's experts cannot be served by the MoE expert cache (an expert block without a gate tensor:
+    // the cache's pools hold up/gate/down), so that --fit places whole layers' experts in device memory instead of
+    // leaving the experts in system memory for a cache that has none of them (GGML_NEMOCHONK_MOE_CACHE=1: as before)
+    LLAMA_API bool    llama_model_moe_cache_supported(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);

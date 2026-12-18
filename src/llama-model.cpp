@@ -3529,6 +3529,16 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+bool llama_model_moe_cache_supported(const llama_model * model) {
+    // NemoChonk's routed experts are up + down only (relu^2): the cache's pools need all three tensors, so with it on its
+    // pool stays 0/0 and the experts are read over PCIe from system memory while the device memory sits idle
+    if (model->arch == LLM_ARCH_NEMOCHONK) {
+        const char * keep = getenv("GGML_NEMOCHONK_MOE_CACHE");
+        return keep && atoi(keep) != 0;
+    }
+    return true;
+}
+
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }

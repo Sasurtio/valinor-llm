@@ -1027,7 +1027,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 static bool llama_model_has_cacheable_moe_weights(
         const llama_model & model, llama_moe_cache_mode mode, size_t budget_mib,
         const std::vector<ggml_backend_t> & backends) {
-    if (mode == LLAMA_MOE_CACHE_MODE_OFF ||
+    if (mode == LLAMA_MOE_CACHE_MODE_OFF || !llama_model_moe_cache_supported(&model) ||
         !ggml_moe_cache.query_config || !ggml_moe_cache.query_device ||
         !ggml_moe_cache.query_shape) {
         return false;

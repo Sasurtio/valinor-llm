@@ -9,6 +9,7 @@
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
 #include "chat-auto-parser.h"
+#include "chat-builtin-templates.h"
 #include "chat.h"
 #include "common.h"
 #include "ggml.h"
@@ -2702,6 +2703,61 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I'm thinking")
             .expect_content("Hello, world!\nWhat's up?")
             .run();
+    }
+
+    {
+        // NemoChonk: Mistral's [THINK]..[/THINK] reasoning and [TOOL_CALLS]name[ARGS]{json} calls, routed to the Ministral parser
+        // (the full template is built into the binary: see chat-builtin-templates.h)
+        auto tst = peg_tester("models/templates/mistralai-NemoChonk.jinja", detailed_debug);
+
+        tst.test("Hello, world!\nWhat's up?").expect(message_assist).expect_reconstruction().run();
+
+        tst.test("[THINK]I'm\nthinking[/THINK]Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(R"([TOOL_CALLS]special_function[ARGS]{"arg1":1})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_rules({ "tool-0" })
+            .run();
+
+        tst.test(
+               "[THINK]I'm\nthinking[/THINK]"
+               R"([TOOL_CALLS]special_function[ARGS]{"arg1":1})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        tst.test(" thinking[/THINK]Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .messages({ message_user, message_assist_prefill_reasoning })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_REASONING)
+            .expect_reasoning("I'm thinking")
+            .expect_content("Hello, world!\nWhat's up?")
+            .run();
+    }
+
+    {
+        // the built-in copy of the NemoChonk template is the file's, and it replaces only NemoChonk's reduced embedded one
+        const std::string file = read_file("models/templates/mistralai-NemoChonk.jinja");
+        GGML_ASSERT(file == COMMON_CHAT_NEMOCHONK_TEMPLATE_SRC && "chat-builtin-templates.h is out of date with mistralai-NemoChonk.jinja");
+
+        const std::string reduced =
+            "{{- bos_token -}}{%- set effort = 'low' -%}{{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + effort + '\"}[/MODEL_SETTINGS]' -}}";
+        GGML_ASSERT(common_chat_builtin_template_upgrade("nemochonk", reduced) == file);
+        GGML_ASSERT(common_chat_builtin_template_upgrade("nemochonk", file) == file);                  // already full
+        GGML_ASSERT(common_chat_builtin_template_upgrade("llama", reduced) == reduced);                // another arch: untouched
+        GGML_ASSERT(common_chat_builtin_template_upgrade("nemochonk", "{{ messages }}") == "{{ messages }}");  // not the reduced one
     }
 
     {

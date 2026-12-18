@@ -1,7 +1,15 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <numeric>
 
 // Mistral NemoChonk (hybrid gated-delta-net / MQA, wide-residual hyper-connection streams, latent MoE)
 // ref: https://github.com/ggml-org/llama.cpp/pull/35028
@@ -535,6 +543,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     // the router and the latent projection read the shortcut stream; the shared expert reads the FFN input
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    moe_hot = static_cast<const llama_model_nemochonk &>(model).hot_layer(il);
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
@@ -546,6 +555,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il, logits);
+    moe_hot = nullptr;
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
     auto * shared = build_ffn(x,
             l.ffn_up_shexp,   nullptr, nullptr,
@@ -608,4 +618,266 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     return build_lora_mm(l.wo, out);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Hot experts (LLAMA_NEMOCHONK_HOT=1, with the experts in host memory: --cpu-moe). The expert cache of this build hosts
+// gated experts only, so for NemoChonk's ungated ones this keeps, per layer, the most used experts resident on the GPU.
+// Decode (a few tokens) then computes the resident experts on the GPU and only the others on the CPU (see
+// llm_moe_hot in llama-graph.h): with ~85-90% of the routed experts resident, the CPU's share of a token falls to
+// a tenth, and a draft's verification (up to 8 tokens) stops reading ten times the experts of one.
+//   LLAMA_NEMOCHONK_HOT=1                  on
+//   LLAMA_NEMOCHONK_HOT_PROFILE=FILE       the routing profile that picks the experts (see below); none: the first n
+//   LLAMA_NEMOCHONK_HOT_PROFILE_OUT=FILE   collect: count the selected experts of every layer into FILE (no hot experts)
+//   LLAMA_NEMOCHONK_HOT_EXPERTS=N          experts per layer instead of what the free memory of each device allows
+//   LLAMA_NEMOCHONK_HOT_MARGIN_MB=N        memory left free on each device (default: 1.25 GiB, or 1/16 of the device)
+// The memory is measured once the first context has reserved its compute buffers (llama_context::sched_reserve)
+// ---------------------------------------------------------------------------------------------------------------------
+
+struct llama_model_nemochonk::hot_state {
+    std::vector<ggml_context_ptr>        ctxs;
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    std::vector<llm_moe_hot>             layers;   // [n_layer_all]
+};
+
+const llm_moe_hot * llama_model_nemochonk::hot_layer(int il) const {
+    if (!hot || il < 0 || (size_t) il >= hot->layers.size()) {
+        return nullptr;
+    }
+    const llm_moe_hot * l = &hot->layers[il];
+    return l->up || l->prof_fn ? l : nullptr;
+}
+
+namespace {
+
+struct nchot_profile {
+    std::mutex            mu;
+    std::vector<uint32_t> counts;   // [n_layer][n_expert]
+    uint32_t              n_layer  = 0;
+    uint32_t              n_expert = 0;
+    std::string           path;
+    uint64_t              calls = 0;
+};
+
+nchot_profile & nchot_prof() {
+    static nchot_profile p;
+    return p;
+}
+
+const uint32_t NCHOT_MAGIC = 0x5048434eu;   // "NCHP"
+
+bool nchot_read_profile(const std::string & path, uint32_t n_layer, uint32_t n_expert, std::vector<uint32_t> & counts) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        return false;
+    }
+    uint32_t hdr[3] = {0, 0, 0};
+    f.read((char *) hdr, sizeof(hdr));
+    if (!f || hdr[0] != NCHOT_MAGIC || hdr[1] != n_layer || hdr[2] != n_expert) {
+        return false;
+    }
+    counts.assign((size_t) n_layer*n_expert, 0);
+    f.read((char *) counts.data(), counts.size()*sizeof(uint32_t));
+    return (bool) f;
+}
+
+void nchot_write_profile(nchot_profile & p) {
+    const std::string tmp = p.path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        const uint32_t hdr[3] = {NCHOT_MAGIC, p.n_layer, p.n_expert};
+        f.write((const char *) hdr, sizeof(hdr));
+        f.write((const char *) p.counts.data(), p.counts.size()*sizeof(uint32_t));
+    }
+    std::rename(tmp.c_str(), p.path.c_str());
+}
+
+// ggml_map_custom1 on a layer's selected experts [n_used, n_tokens] (I32): counts them
+void nchot_prof_fn(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * ud) {
+    (void) dst; (void) nth;
+    if (ith != 0) {
+        return;
+    }
+    auto & p = nchot_prof();
+    const int il = (int) (intptr_t) ud;
+    std::lock_guard<std::mutex> lock(p.mu);
+    if ((size_t) il >= p.n_layer) {
+        return;
+    }
+    for (int64_t t = 0; t < a->ne[1]; ++t) {
+        for (int64_t k = 0; k < a->ne[0]; ++k) {
+            const int32_t e = *(const int32_t *) ((const char *) a->data + t*a->nb[1] + k*a->nb[0]);
+            if (e >= 0 && (uint32_t) e < p.n_expert) {
+                p.counts[(size_t) il*p.n_expert + e]++;
+            }
+        }
+    }
+    if (il == 0 && (++p.calls % 128) == 0) {
+        nchot_write_profile(p);
+    }
+}
+
+} // namespace
+
+// called by llama_context::sched_reserve once its buffers exist; builds the hot experts once for the model
+bool llama_nemochonk_hot_build(const llama_model & model_);
+bool llama_nemochonk_hot_build(const llama_model & model_) {
+    if (model_.arch != LLM_ARCH_NEMOCHONK) {
+        return false;
+    }
+    auto & model = const_cast<llama_model_nemochonk &>(static_cast<const llama_model_nemochonk &>(model_));
+    const auto & hp = model.hparams;
+    if (model.hot || hp.no_alloc || hp.n_layer_nextn > 0) {
+        return false;
+    }
+    const char * prof_out = getenv("LLAMA_NEMOCHONK_HOT_PROFILE_OUT");
+    const bool on = getenv("LLAMA_NEMOCHONK_HOT") && atoi(getenv("LLAMA_NEMOCHONK_HOT")) != 0;
+    if (!on && !(prof_out && *prof_out)) {
+        return false;
+    }
+    model.hot = std::make_shared<llama_model_nemochonk::hot_state>();
+    auto & hs = *model.hot;
+    const uint32_t n_layer  = hp.n_layer();
+    const uint32_t n_expert = hp.n_expert;
+    hs.layers.assign(hp.n_layer_all, llm_moe_hot());
+
+    if (prof_out && *prof_out) {
+        // collect mode: the host-resident layers' routing is counted, nothing is made resident
+        auto & p = nchot_prof();
+        std::lock_guard<std::mutex> lock(p.mu);
+        p.n_layer = n_layer;
+        p.n_expert = n_expert;
+        p.path = prof_out;
+        p.counts.assign((size_t) n_layer*n_expert, 0);
+        std::vector<uint32_t> old;
+        if (nchot_read_profile(p.path, n_layer, n_expert, old)) {
+            p.counts = old;   // keep adding to an earlier run's counts
+        }
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (model.layers[il].ffn_up_exps) {
+                hs.layers[il].prof_fn = nchot_prof_fn;
+                hs.layers[il].prof_ud = (void *) (intptr_t) il;
+            }
+        }
+        fprintf(stderr, "nemochonk hot experts: collecting the routing profile into %s\n", prof_out);
+        return true;
+    }
+
+    // the layers whose experts are in host memory, by the device that runs the layer
+    std::map<ggml_backend_dev_t, std::vector<uint32_t>> by_dev;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const auto & l = model.layers[il];
+        if (!l.ffn_up_exps || !l.ffn_down_exps || !l.ffn_up_exps->buffer || !ggml_backend_buffer_is_host(l.ffn_up_exps->buffer) ||
+                l.ffn_up_exps->nb[2] != l.ffn_up_exps->nb[1]*l.ffn_up_exps->ne[1] ||
+                l.ffn_down_exps->nb[2] != l.ffn_down_exps->nb[1]*l.ffn_down_exps->ne[1]) {
+            continue;
+        }
+        ggml_backend_dev_t dev = model.dev_layer((int) il);
+        // LLAMA_NEMOCHONK_HOT_ALLOW_CPU=1 (a test of the graph on a CPU-only machine): the "resident" copies in host memory
+        static const bool allow_cpu = getenv("LLAMA_NEMOCHONK_HOT_ALLOW_CPU") && atoi(getenv("LLAMA_NEMOCHONK_HOT_ALLOW_CPU")) != 0;
+        if (!dev || (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !allow_cpu)) {
+            continue;
+        }
+        by_dev[dev].push_back(il);
+    }
+    if (by_dev.empty()) {
+        fprintf(stderr, "nemochonk hot experts: no layer has its experts in host memory on a GPU layer (use --cpu-moe)\n");
+        return false;
+    }
+
+    std::vector<uint32_t> counts;
+    const char * prof_in = getenv("LLAMA_NEMOCHONK_HOT_PROFILE");
+    const bool have_prof = prof_in && *prof_in && nchot_read_profile(prof_in, n_layer, n_expert, counts);
+    if (prof_in && *prof_in && !have_prof) {
+        fprintf(stderr, "nemochonk hot experts: profile %s unreadable or for another model, using the first experts of each layer\n", prof_in);
+    } else if (!have_prof) {
+        fprintf(stderr, "nemochonk hot experts: no routing profile (LLAMA_NEMOCHONK_HOT_PROFILE), using the first experts of each layer\n");
+    }
+    const int64_t force_h = getenv("LLAMA_NEMOCHONK_HOT_EXPERTS") ? atoll(getenv("LLAMA_NEMOCHONK_HOT_EXPERTS")) : 0;
+    const char * margin_env = getenv("LLAMA_NEMOCHONK_HOT_MARGIN_MB");
+
+    double covered = 0.0, total_w = 0.0;
+    size_t total_bytes = 0;
+    for (auto & [dev, layers] : by_dev) {
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(dev, &free_b, &total_b);
+        const size_t margin = margin_env ? (size_t) atoll(margin_env) << 20 : std::max<size_t>((size_t) 1280 << 20, total_b/16);
+        const size_t budget = free_b > margin ? free_b - margin : 0;
+        size_t per_expert = 0;   // the dearest layer's: one count for all of the device's layers
+        for (uint32_t il : layers) {
+            const auto & l = model.layers[il];
+            per_expert = std::max(per_expert, (size_t) (l.ffn_up_exps->nb[2] + l.ffn_down_exps->nb[2]));
+        }
+        int64_t h = (int64_t) std::min<size_t>(n_expert, budget/(layers.size()*per_expert));
+        if (force_h > 0) {
+            h = std::min<int64_t>(force_h, n_expert);
+        }
+        fprintf(stderr, "nemochonk hot experts: %s: %zu layers, %.0f MiB free of %.0f, margin %.0f MiB -> %d of %u experts per layer\n",
+                ggml_backend_dev_name(dev), layers.size(), free_b/1048576.0, total_b/1048576.0, margin/1048576.0, (int) h, n_expert);
+        if (h < 1) {
+            continue;
+        }
+
+        ggml_init_params ip = { ggml_tensor_overhead()*(3*layers.size() + 8), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        if (!ctx) {
+            continue;
+        }
+        hs.ctxs.emplace_back(ctx);
+        for (uint32_t il : layers) {
+            const auto & l = model.layers[il];
+            llm_moe_hot & hl = hs.layers[il];
+            hl.up   = ggml_new_tensor_3d(ctx, l.ffn_up_exps->type,   l.ffn_up_exps->ne[0],   l.ffn_up_exps->ne[1],   h);
+            hl.down = ggml_new_tensor_3d(ctx, l.ffn_down_exps->type, l.ffn_down_exps->ne[0], l.ffn_down_exps->ne[1], h);
+            hl.map  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert);
+            ggml_format_name(hl.up,   "hot_up.%u",   il);
+            ggml_format_name(hl.down, "hot_down.%u", il);
+            ggml_format_name(hl.map,  "hot_map.%u",  il);
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
+        if (!buf) {
+            fprintf(stderr, "nemochonk hot experts: %s: the allocation failed, no hot experts there\n", ggml_backend_dev_name(dev));
+            for (uint32_t il : layers) {
+                hs.layers[il] = llm_moe_hot();
+            }
+            continue;
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        hs.bufs.emplace_back(buf);
+        total_bytes += ggml_backend_buffer_get_size(buf);
+
+        std::vector<uint8_t> tmp;
+        for (uint32_t il : layers) {
+            const auto & l = model.layers[il];
+            llm_moe_hot & hl = hs.layers[il];
+            std::vector<uint32_t> order(n_expert);
+            std::iota(order.begin(), order.end(), 0u);
+            if (have_prof) {
+                const uint32_t * c = counts.data() + (size_t) il*n_expert;
+                std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return c[a] > c[b]; });
+                for (uint32_t e = 0; e < n_expert; ++e) {
+                    total_w += c[e];
+                }
+                for (int64_t k = 0; k < h; ++k) {
+                    covered += c[order[k]];
+                }
+            }
+            order.resize(h);
+            std::sort(order.begin(), order.end());
+            std::vector<float> map(n_expert, -1.0f);
+            for (int64_t k = 0; k < h; ++k) {
+                map[order[k]] = (float) k;
+                const size_t su = (size_t) l.ffn_up_exps->nb[2], sd = (size_t) l.ffn_down_exps->nb[2];
+                ggml_backend_tensor_set(hl.up,   (const char *) l.ffn_up_exps->data   + (size_t) order[k]*su, (size_t) k*su, su);
+                ggml_backend_tensor_set(hl.down, (const char *) l.ffn_down_exps->data + (size_t) order[k]*sd, (size_t) k*sd, sd);
+            }
+            ggml_backend_tensor_set(hl.map, map.data(), 0, map.size()*sizeof(float));
+        }
+    }
+    if (have_prof && total_w > 0) {
+        fprintf(stderr, "nemochonk hot experts: %.0f MiB resident, %.1f%% of the profiled routing hits them\n", total_bytes/1048576.0, 100.0*covered/total_w);
+    } else {
+        fprintf(stderr, "nemochonk hot experts: %.0f MiB resident\n", total_bytes/1048576.0);
+    }
+    return true;
 }

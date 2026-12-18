@@ -1481,6 +1481,12 @@ struct llama_model_nemochonk : public llama_model_base {
     // the cell indices of the indexer key cache (DSA), see build_indexer_mask
     class llm_graph_input_idx;
 
+    // hot experts (LLAMA_NEMOCHONK_HOT=1): a part of each host-resident layer's routed experts copied to the GPU, made once
+    // by llama_nemochonk_hot_build once the first context has reserved its buffers; null until then
+    struct hot_state;
+    mutable std::shared_ptr<hot_state> hot;
+    const llm_moe_hot * hot_layer(int il) const;
+
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
         const llama_model & model;

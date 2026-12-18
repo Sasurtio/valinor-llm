@@ -1034,6 +1034,19 @@ struct llm_graph_qkv {
 // dequantized where they are read
 bool llama_embd_raw_rows(const ggml_tensor * table);
 
+// NemoChonk hot experts: a subset of one layer's routed experts copied to the GPU (up/down: [.., .., n_hot]), `map` the
+// F32 [n_expert] table from an expert id to its index in them (-1: not resident). build_moe_ffn computes the resident
+// experts on the GPU and the others, in host memory, on the CPU (a decode ubatch only). prof_fn: a routing profile
+// collector (ggml_map_custom1) run on the selected experts, up == nullptr when the layer has no resident experts
+struct llm_moe_hot {
+    ggml_tensor *     up   = nullptr;
+    ggml_tensor *     down = nullptr;
+    ggml_tensor *     map  = nullptr;
+    int64_t           max_tokens = 8;
+    ggml_custom1_op_t prof_fn = nullptr;
+    void *            prof_ud = nullptr;
+};
+
 struct llm_graph_context {
     const llm_arch arch;
 
@@ -1095,6 +1108,9 @@ struct llm_graph_context {
     // before their weighting. A MoE block hosted by the GPU (resident experts on the GPU, the others
     // on the CPU) computes it while the CPU works. Order only.
     ggml_tensor * moe_interleave = nullptr;
+
+    // Set by a model before build_moe_ffn (nemochonk): the layer's resident experts, see llm_moe_hot
+    const llm_moe_hot * moe_hot = nullptr;
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;

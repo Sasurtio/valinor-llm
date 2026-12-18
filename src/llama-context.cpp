@@ -16,6 +16,8 @@
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "ggml-cuda.h"
 
+bool llama_nemochonk_hot_build(const llama_model & model);   // models/nemochonk.cpp
+
 #include <algorithm>
 #include <array>
 #include <cinttypes>
@@ -1441,6 +1443,12 @@ void llama_context::sched_reserve() {
     }
 
     kv_lent_from_update();
+
+    // NemoChonk hot experts (LLAMA_NEMOCHONK_HOT): once, now that this context's buffers are allocated and the free memory
+    // of each device is what is left for them
+    if (model.arch == LLM_ARCH_NEMOCHONK && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        llama_nemochonk_hot_build(model);
+    }
 
     const int64_t t_end_us = ggml_time_us();
 

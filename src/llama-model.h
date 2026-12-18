@@ -592,6 +592,18 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_up      = nullptr;
     struct ggml_tensor * hc_ffn_inject  = nullptr;
 
+    // nemochonk wide-residual streams (read/write/mix per sublayer) and the MoE shortcut
+    struct ggml_tensor * hc_attn_read   = nullptr;
+    struct ggml_tensor * hc_attn_write  = nullptr;
+    struct ggml_tensor * hc_attn_mix    = nullptr;
+    struct ggml_tensor * hc_ffn_read    = nullptr;
+    struct ggml_tensor * hc_ffn_write   = nullptr;
+    struct ggml_tensor * hc_ffn_mix     = nullptr;
+    struct ggml_tensor * hc_moe_read    = nullptr;
+    struct ggml_tensor * ffn_pre_exp_norm = nullptr;
+    struct ggml_tensor * indexer_q_norm   = nullptr;
+    struct ggml_tensor * indexer_q_norm_b = nullptr;
+
     struct ggml_tensor * ple_key        = nullptr;
     struct ggml_tensor * ple_value      = nullptr;
     struct ggml_tensor * ple_norm_key   = nullptr;
@@ -681,6 +693,7 @@ struct llama_model {
 
     // DeepSeek-V4
     struct ggml_tensor * hc_head_fn    = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
 

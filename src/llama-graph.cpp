@@ -2469,10 +2469,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         hot = ggml_mul(ctx0, hot, mask);
         cb(hot, "ffn_moe_down_hot", il);
 
-        ggml_tensor * cold = build_lora_mm_id(up_exps, cur, ids_cold);
+        // read in place from host memory by the GPU (up_zc/down_zc) for a few tokens, else computed by the CPU from the weights
+        const bool zc = moe_hot->up_zc && moe_hot->down_zc && n_tokens <= moe_hot->zc_max_tokens;
+        ggml_tensor * cold = build_lora_mm_id(zc ? moe_hot->up_zc : up_exps, cur, ids_cold);
         cold = build_relu_clamp(ctx0, cold, hparams.relu_clamp);
         cold = ggml_sqr(ctx0, cold);
-        cold = build_lora_mm_id(down_exps, cold, ids_cold);
+        cold = build_lora_mm_id(zc ? moe_hot->down_zc : down_exps, cold, ids_cold);
         cb(cold, "ffn_moe_down_cold", il);
 
         experts = ggml_add(ctx0, hot, cold);

@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <tuple>
 
 // Mistral NemoChonk (hybrid gated-delta-net / MQA, wide-residual hyper-connection streams, latent MoE)
 // ref: https://github.com/ggml-org/llama.cpp/pull/35028
@@ -638,6 +640,17 @@ struct llama_model_nemochonk::hot_state {
     std::vector<ggml_context_ptr>        ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
     std::vector<llm_moe_hot>             layers;   // [n_layer_all]
+    // zero-copy cold experts: the host ranges registered with the GPU runtime, unregistered with the model
+    std::vector<void *>                  zc_ranges;
+    void                              (* zc_unregister)(void *) = nullptr;
+
+    ~hot_state() {
+        if (zc_unregister) {
+            for (void * p : zc_ranges) {
+                zc_unregister(p);
+            }
+        }
+    }
 };
 
 const llm_moe_hot * llama_model_nemochonk::hot_layer(int il) const {
@@ -886,6 +899,136 @@ bool llama_nemochonk_hot_build(const llama_model & model_) {
         fprintf(stderr, "nemochonk hot experts: %.0f MiB resident, %.1f%% of the profiled routing hits them\n", total_bytes/1048576.0, 100.0*covered/total_w);
     } else {
         fprintf(stderr, "nemochonk hot experts: %.0f MiB resident\n", total_bytes/1048576.0);
+    }
+
+    // Zero-copy cold experts (LLAMA_NEMOCHONK_ZC=1): the host-resident experts of the layers that have hot copies are registered
+    // with the GPU runtime and read in place by the GPU (a buffer of the device's type over the mapped weights), so the product
+    // of the experts that are not resident runs on the GPU too, in the same graph: no CPU hop for the ids, the CPU's products and
+    // the copies of their results back. The reads cross the PCIe link (about 0.25 ms for an expert at 14 GB/s)
+    if (getenv("LLAMA_NEMOCHONK_ZC") && atoi(getenv("LLAMA_NEMOCHONK_ZC")) != 0) {
+        typedef bool                  (* reg_fn_t)(void *, size_t);
+        typedef void                  (* unreg_fn_t)(void *);
+        typedef ggml_backend_buffer_t (* from_fn_t)(ggml_backend_buffer_type_t, void *, size_t);
+        const int64_t t0 = ggml_time_ms();
+        const uintptr_t page = 4096;
+        struct zc_item { uint32_t il; ggml_backend_dev_t dev; uintptr_t beg, end; int range; };
+        std::vector<zc_item> items;
+        std::map<ggml_backend_dev_t, std::tuple<reg_fn_t, unreg_fn_t, from_fn_t>> fns;
+        for (auto & [dev, layers] : by_dev) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            reg_fn_t   rf = (reg_fn_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_range");
+            unreg_fn_t uf = (unreg_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_range");
+            from_fn_t  ff = (from_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_buffer_from_host_range");
+            if (!rf || !uf || !ff) {
+                fprintf(stderr, "nemochonk hot experts: %s cannot read host memory in place (backend without the zero-copy calls)\n", ggml_backend_dev_name(dev));
+                continue;
+            }
+            fns[dev] = { rf, uf, ff };
+            for (uint32_t il : layers) {
+                if (!hs.layers[il].up) {
+                    continue;
+                }
+                const auto & l = model.layers[il];
+                for (const ggml_tensor * t : { l.ffn_up_exps, l.ffn_down_exps }) {
+                    const uintptr_t b = (uintptr_t) t->data, e = b + ggml_nbytes(t);
+                    items.push_back({ il, dev, b & ~(page - 1), (e + page - 1) & ~(page - 1), -1 });
+                }
+            }
+        }
+        // the page-aligned ranges merged where they touch, registered in pieces of at most 4 GiB
+        std::vector<size_t> order(items.size());
+        std::iota(order.begin(), order.end(), (size_t) 0);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return items[a].beg < items[b].beg; });
+        struct zc_range { uintptr_t beg, end; bool ok; };
+        std::vector<zc_range> ranges;
+        for (size_t k : order) {
+            if (!ranges.empty() && items[k].beg <= ranges.back().end) {
+                ranges.back().end = std::max(ranges.back().end, items[k].end);
+            } else {
+                ranges.push_back({ items[k].beg, items[k].end, true });
+            }
+            items[k].range = (int) ranges.size() - 1;
+        }
+        const size_t piece_max = (size_t) 4 << 30;
+        double reg_gib = 0.0;
+        for (auto & r : ranges) {
+            std::vector<void *> done;
+            reg_fn_t rf = std::get<0>(fns.begin()->second);
+            for (uintptr_t p = r.beg; p < r.end && r.ok; p += piece_max) {
+                const size_t n = std::min<size_t>(piece_max, r.end - p);
+                if (rf((void *) p, n)) {
+                    done.push_back((void *) p);
+                } else {
+                    r.ok = false;
+                }
+            }
+            if (r.ok) {
+                reg_gib += (r.end - r.beg)/1073741824.0;
+                hs.zc_ranges.insert(hs.zc_ranges.end(), done.begin(), done.end());
+                hs.zc_unregister = std::get<1>(fns.begin()->second);
+            } else {
+                for (void * p : done) {
+                    std::get<1>(fns.begin()->second)(p);
+                }
+            }
+        }
+        // per device: one buffer over the span of its tensors, the layers' full expert tensors placed in it by hand
+        const int64_t zc_tokens = getenv("LLAMA_NEMOCHONK_ZC_MAX_TOKENS") ? atoll(getenv("LLAMA_NEMOCHONK_ZC_MAX_TOKENS")) : 4;
+        size_t n_zc = 0;
+        for (auto & [dev, fn] : fns) {
+            uintptr_t lo = UINTPTR_MAX, hi = 0;
+            std::vector<uint32_t> ok_layers;
+            for (uint32_t il : by_dev.at(dev)) {
+                bool ok = hs.layers[il].up != nullptr;
+                uintptr_t blo = UINTPTR_MAX, bhi = 0;
+                for (const zc_item & it : items) {
+                    if (it.il == il && it.dev == dev) {
+                        ok = ok && it.range >= 0 && ranges[it.range].ok;
+                        blo = std::min(blo, it.beg);
+                        bhi = std::max(bhi, it.end);
+                    }
+                }
+                const auto & l = model.layers[il];
+                ok = ok && l.ffn_up_exps->nb[1] == ggml_row_size(l.ffn_up_exps->type, l.ffn_up_exps->ne[0]) &&
+                           l.ffn_down_exps->nb[1] == ggml_row_size(l.ffn_down_exps->type, l.ffn_down_exps->ne[0]);
+                if (ok) {
+                    ok_layers.push_back(il);
+                    lo = std::min(lo, blo);
+                    hi = std::max(hi, bhi);
+                }
+            }
+            if (ok_layers.empty()) {
+                continue;
+            }
+            ggml_backend_buffer_t buf = std::get<2>(fn)(ggml_backend_dev_buffer_type(dev), (void *) lo, hi - lo);
+            if (!buf) {
+                continue;
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            hs.bufs.emplace_back(buf);
+            ggml_init_params ip = { ggml_tensor_overhead()*(2*ok_layers.size() + 4), nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            if (!ctx) {
+                continue;
+            }
+            hs.ctxs.emplace_back(ctx);
+            for (uint32_t il : ok_layers) {
+                const auto & l = model.layers[il];
+                llm_moe_hot & hl = hs.layers[il];
+                hl.up_zc   = ggml_new_tensor_3d(ctx, l.ffn_up_exps->type,   l.ffn_up_exps->ne[0],   l.ffn_up_exps->ne[1],   l.ffn_up_exps->ne[2]);
+                hl.down_zc = ggml_new_tensor_3d(ctx, l.ffn_down_exps->type, l.ffn_down_exps->ne[0], l.ffn_down_exps->ne[1], l.ffn_down_exps->ne[2]);
+                ggml_format_name(hl.up_zc,   "zc_up.%u",   il);
+                ggml_format_name(hl.down_zc, "zc_down.%u", il);
+                hl.up_zc->buffer   = buf;
+                hl.up_zc->data     = l.ffn_up_exps->data;
+                hl.down_zc->buffer = buf;
+                hl.down_zc->data   = l.ffn_down_exps->data;
+                hl.zc_max_tokens   = zc_tokens;
+                n_zc++;
+            }
+        }
+        fprintf(stderr, "nemochonk hot experts: zero-copy cold experts: %zu layers, %.1f GiB of host memory registered in %.1f s%s\n",
+                n_zc, reg_gib, (ggml_time_ms() - t0)/1000.0, n_zc ? "" : " (none: the cold experts stay on the CPU)");
     }
     return true;
 }

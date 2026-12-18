@@ -1314,6 +1314,9 @@ struct ggml_backend_cuda_buffer_context {
     // false when the memory is not ours to free (borrowed from the MoE cache)
     bool owned = true;
 
+    // host memory registered for reading in place (ggml_backend_cuda_buffer_from_host_range)
+    bool host_range = false;
+
     // set when the memory was borrowed from the MoE cache instead of allocated
     void *      moe_cache_session = nullptr;
     ggml_backend_t moe_cache_backend = nullptr;
@@ -11808,6 +11811,56 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
     }
 }
 
+// Read-in-place host memory (NemoChonk's cold experts, src/models/nemochonk.cpp): a range of a model's mapped weights
+// registered with the runtime, for reading by the kernels of every device, and a buffer of one device's type over it so that
+// the scheduler keeps the nodes that read it on that device. Nothing is allocated, copied or freed by the buffer. Tensors
+// are placed in it by hand (tensor->buffer, tensor->data): init_tensor would pad a quantized tensor, which writes. The range
+// is page aligned by the caller; the kernels reach it by the address it has on the host (unified addressing).
+bool ggml_backend_cuda_register_host_range(void * ptr, size_t size) {
+#if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
+#if defined(GGML_USE_MUSA)
+    const unsigned mapped = 0;
+#else
+    const unsigned mapped = cudaHostRegisterMapped;
+#endif
+    cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable | mapped | cudaHostRegisterReadOnly);
+    if (err == cudaErrorNotSupported) {
+        (void)cudaGetLastError();
+        err = cudaHostRegister(ptr, size, cudaHostRegisterPortable | mapped);
+    }
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        GGML_LOG_WARN("%s: failed to register %.2f MiB of host memory: %s\n", __func__, size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(size);
+    return false;
+#endif
+}
+
+void ggml_backend_cuda_unregister_host_range(void * ptr) {
+    if (cudaHostUnregister(ptr) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+}
+
+ggml_backend_buffer_t ggml_backend_cuda_buffer_from_host_range(ggml_backend_buffer_type_t buft, void * base, size_t size) {
+    if (!buft || !ggml_backend_buft_is_cuda(buft)) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, base, /*owned =*/ false);
+    ctx->host_range = true;
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+bool ggml_cuda_buffer_is_host_range(ggml_backend_buffer_t buffer) {
+    return buffer && ggml_backend_buffer_is_cuda(buffer) && ((ggml_backend_cuda_buffer_context *) buffer->context)->host_range;
+}
+
 
 // backend device
 
@@ -12691,6 +12744,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_register_host_range") == 0) {
+        return (void *)ggml_backend_cuda_register_host_range;
+    }
+    if (strcmp(name, "ggml_backend_unregister_host_range") == 0) {
+        return (void *)ggml_backend_cuda_unregister_host_range;
+    }
+    if (strcmp(name, "ggml_backend_buffer_from_host_range") == 0) {
+        return (void *)ggml_backend_cuda_buffer_from_host_range;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;

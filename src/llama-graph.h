@@ -1045,6 +1045,12 @@ struct llm_moe_hot {
     int64_t           max_tokens = 8;
     ggml_custom1_op_t prof_fn = nullptr;
     void *            prof_ud = nullptr;
+    // the layer's complete expert tensors, in host memory registered for the GPU and read in place by it (a buffer of the
+    // device's type over the mapped weights, src/models/nemochonk.cpp): the non-resident experts are then computed on the GPU
+    // too (an expert id < 0 gives a zero row), no round trip through the CPU. Used for at most zc_max_tokens tokens
+    ggml_tensor *     up_zc   = nullptr;
+    ggml_tensor *     down_zc = nullptr;
+    int64_t           zc_max_tokens = 4;
 };
 
 struct llm_graph_context {

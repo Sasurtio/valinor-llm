@@ -15,6 +15,34 @@
 #include <type_traits>
 #include <vector>
 
+// ggml-cuda.cu: a buffer over host memory registered for reading in place (ggml_backend_cuda_buffer_from_host_range)
+bool ggml_cuda_buffer_is_host_range(ggml_backend_buffer_t buffer);
+
+// NemoChonk's cold experts read in place (the weights of a MUL_MAT_ID in registered host memory): the experts that ids selects
+// (ids < 0: none) are copied into consecutive slots of device memory with 16-byte loads, ids_out holding the slot numbers (or
+// -1). The matrix-vector kernels read an MXFP4 row in pieces of a byte to a few bytes, which the link carries at a fraction
+// of the speed of wide loads; this kernel reads each expert once, straight, and the product then reads device memory.
+// slot = the index into ids (contiguous, [ids_ne0, n_tokens])
+static __global__ void mmvq_gather_host_experts(
+        const char * __restrict__ src, const int32_t * __restrict__ ids, int32_t * __restrict__ ids_out,
+        char * __restrict__ dst, const size_t expert_bytes) {
+    const int slot = blockIdx.y;
+    const int32_t id = ids[slot];
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        ids_out[slot] = id < 0 ? -1 : slot;
+    }
+    if (id < 0) {
+        return;
+    }
+    const uint4 * s = (const uint4 *) (src + (size_t) id * expert_bytes);
+    uint4 *       d = (uint4 *)       (dst + (size_t) slot * expert_bytes);
+    const size_t n16 = expert_bytes / 16;
+    const size_t step = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += step) {
+        d[i] = s[i];
+    }
+}
+
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
 // For perf data, see https://github.com/ggml-org/llama.cpp/pull/26705#issuecomment-5569335031
@@ -693,6 +721,14 @@ static __global__ void mul_mat_vec_q(
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
+    // an expert id below 0 (a slot computed elsewhere: NemoChonk's cold experts read in place from host memory leave the
+    // slots of the resident ones to the other product): the row of the result is zero, no weight is read
+    bool skip_neg = false;
+    if (ncols_dst == 1 && ids && !shared_expert && (int32_t) channel_x < 0) {
+        skip_neg  = true;
+        channel_x = 0;
+    }
+
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
 
@@ -770,7 +806,8 @@ static __global__ void mul_mat_vec_q(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
-    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+    const int kbx_end = skip_neg ? 0 : blocks_per_row_x;
+    for (int kbx = tid / (qi/vdr); kbx < kbx_end; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
 
         // x block quant index when casting the quants to int
@@ -1101,7 +1138,14 @@ static __global__ void mul_mat_vec_q_moe(
     } else {
         channel_x = shared_expert ? 0 : ids[route_idx];
         if ((int32_t) channel_x < 0) {
-            return; // expert on another device (expert-parallel window): the row is zeroed by the caller
+            // expert on another device (expert-parallel window), or a slot computed elsewhere (NemoChonk's cold experts read
+            // in place from host memory): the row is zero. Written here too: the caller of the latter does not zero it
+            if constexpr (!flat_hits) {
+                if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+                    dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
+                }
+            }
+            return;
         }
         channel_gate = shared_expert ? 0 : (gate_ids ? gate_ids[route_idx] : channel_x);
     }
@@ -3637,6 +3681,26 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+    // NemoChonk's cold experts read in place from registered host memory: the selected ones are gathered into device memory
+    // first (mmvq_gather_host_experts), the product then reads them there and the ids as slot numbers (-1: none, a zero row)
+    const void * src0_d = src0->data;
+    ggml_cuda_pool_alloc<char>    zc_experts(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t> zc_ids(ctx.pool());
+    // opt-in (LLAMA_NEMOCHONK_ZC_GATHER): on 2 GPUs it measured the same as reading in place (38.0 vs 38.6 tok/s), 1 GPU unmeasured
+    static const bool zc_gather = getenv("LLAMA_NEMOCHONK_ZC_GATHER") != nullptr;
+    if (zc_gather && ids && !fusion && ggml_cuda_buffer_is_host_range(src0->buffer) && ne03 == 1 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            ids->nb[1] == ids->ne[0]*(int64_t) sizeof(int32_t) && src0->nb[2] % 16 == 0 && (uintptr_t) src0->data % 16 == 0 &&
+            src0->nb[2] == src0->nb[1]*src0->ne[1]) {
+        const int64_t n_slots      = ids->ne[0]*ids->ne[1];
+        const size_t  expert_bytes = src0->nb[2];
+        char *        experts      = zc_experts.alloc(n_slots*expert_bytes);
+        int32_t *     ids_new      = zc_ids.alloc(n_slots);
+        mmvq_gather_host_experts<<<dim3(256, n_slots), 256, 0, stream>>>((const char *) src0->data, ids_d, ids_new, experts, expert_bytes);
+        CUDA_CHECK(cudaGetLastError());
+        src0_d = experts;
+        ids_d  = ids_new;
+    }
+
     // GGML_CUDA_DRAFT_HEAD_SCREEN: an MTP draft's cut head through its 2-bit copy, on the same q8_1 activation
     ggml_cuda_head_screen_state head_screen{};
     const int head_screen_mode = !ids && !fusion ? ggml_cuda_head_screen_applies(ctx.device, src0, dst, head_screen) : 0;
@@ -3650,7 +3714,7 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
+        src0_d, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream, ctx.nt_weights);

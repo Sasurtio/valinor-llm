@@ -90,6 +90,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
 
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
+    // steps_per_token > 1: a token takes that many recurrence steps (q, k, v, g, b hold the steps), and the rollback
+    // snapshots (cparams.n_rs_seq) are of the states after whole tokens: every steps_per_token-th step
     ggml_tensor * build_recurrent_attn(
             llm_graph_input_rs * inp,
             ggml_tensor *        ssm_states_all,
@@ -99,7 +101,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        g,
             ggml_tensor *        b,
             ggml_tensor *        s,
-            int                  il);
+            int                  il,
+            int64_t              steps_per_token = 1);
 };
 
 struct llm_build_lfm_base : public llm_graph_context {
@@ -1475,10 +1478,24 @@ struct llama_model_nemochonk : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 
+    // the cell indices of the indexer key cache (DSA), see build_indexer_mask
+    class llm_graph_input_idx;
+
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
         const llama_model & model;
+        // null when the model has no indexer cache (no indexer tensors in the GGUF)
+        llm_graph_input_idx * inp_idx = nullptr;
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
+        // the MTP draft head (LLM_GRAPH_TYPE_DECODER_MTP): one attention + MoE block over [embedding; previous hidden state]
+        ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp, ggml_tensor * inp_out_ids);
+        // the key of the token into the indexer cache, then (past indexer_top_k cells) the attention mask that keeps the
+        // top-k cells of each query; nullptr: dense attention
+        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_top_k_mask(ggml_tensor * kq_mask, ggml_tensor * top_k, int il);
+        // build_attn with the attention mask replaced
+        ggml_tensor * build_attn_masked(llm_graph_input_attn_kv * inp, ggml_tensor * wo, ggml_tensor * q, ggml_tensor * k,
+                ggml_tensor * v, ggml_tensor * mask, float kq_scale, int il);
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);

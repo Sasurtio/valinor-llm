@@ -22,6 +22,7 @@ struct gated_delta_net_args {
     int64_t H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3;
     uint3 neqk1_magic, rq3_magic;
     float scale; int64_t state_slot_stride; int K; const int32_t * state_ids; int64_t state_row_stride;
+    int snap_stride;   // a token of several steps (ggml_gated_delta_net_set_snap_stride): a snapshot every snap_stride steps
     gdn_replay_args rp;
     int gz, nwarps;   // the grid's z (column blocks) and the warps of a block
 };
@@ -279,8 +280,10 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
         if constexpr (keep_rs_t) {
             // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
             // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
-            const int target_slot = (int) n_tokens - 1 - t;
-            if (target_slot >= 0 && target_slot < K) {
+            // (snap_stride > 1: the steps of a multi-step token, slot s = the state after the step s*snap_stride from the end)
+            const int steps_back  = (int) n_tokens - 1 - t;
+            const int target_slot = steps_back / a.snap_stride;
+            if (steps_back % a.snap_stride == 0 && target_slot < K) {
                 float * curr_state = state + target_slot * state_slot_stride;
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {

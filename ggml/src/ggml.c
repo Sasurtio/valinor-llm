@@ -6702,6 +6702,15 @@ void ggml_gated_delta_net_set_replay(
     gdn->src[7] = ctl;
 }
 
+void ggml_gated_delta_net_set_snap_stride(
+        struct ggml_tensor * gdn,
+        int32_t              stride) {
+    GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET && stride >= 1);
+    GGML_ASSERT(stride == 1 || (ggml_get_op_params_i32(gdn, 0) > 1 && gdn->src[6] == NULL));
+    GGML_ASSERT(gdn->src[2]->ne[2] % stride == 0);
+    ggml_set_op_params_i32(gdn, 1, stride);
+}
+
 // ggml_lightning_indexer
 
 struct ggml_tensor * ggml_qsa_decode(

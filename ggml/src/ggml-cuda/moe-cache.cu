@@ -8555,6 +8555,8 @@ struct moe_hosted_state {
     size_t sx_glu_bytes = 0;
     unsigned * d_sx_count = nullptr;
     size_t sx_mid_bytes = 0;
+    char * d_nc_sx_q8_x = nullptr;
+    size_t nc_sx_q8_x_bytes = 0;
     uint64_t * d_router_tagged = nullptr; // the router's rows, {layer tag, logit} (k_moe_hosted_enter)
     size_t q8_act_bytes = 0;
     size_t q8_mid_bytes = 0;
@@ -11643,7 +11645,7 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                 }
                 n_cpu = left;
                 st->split_moved += (int64_t) moved_experts.size();
-                st->split_tensors = (packed ? 1 : MOE_ROLES) * (int) moved_experts.size();
+                st->split_tensors = (packed ? 1 : (layer->ungated ? 2 : MOE_ROLES)) * (int) moved_experts.size();
                 session.cv.notify_all();
             }
             // EXPERT SPLIT: the other cards as destinations, one expert at a time while one still ends the window sooner.
@@ -14054,6 +14056,7 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
         if (st->d_chunk_cnt) cudaFree(st->d_chunk_cnt);
         if (st->d_router_done) cudaFree(st->d_router_done);
         if (st->d_router_tagged) cudaFree(st->d_router_tagged);
+        if (st->d_nc_sx_q8_x) cudaFree(st->d_nc_sx_q8_x);
         // the pins of the last plan go with the pools the session is about to free
     }
 }
@@ -16629,6 +16632,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     const bool is_guest = cache_layer && cache_layer->guest;
     const bool shexp_stream = !ungated && shexp_stream_mode() == 4 && !is_guest;
     const bool want_side5 = !ungated && shexp_stream_mode() == 5 && !is_guest && ctx.curr_stream_no == 0 && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS;
+    const bool want_nc_side5 = ungated && shexp_stream_mode() == 5 && !is_guest && ctx.curr_stream_no == 0 && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS;
     bool side = false;
     if (shexp_stream && ctx.curr_stream_no == 0 && i + 4 < cgraph->n_nodes && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
         const ggml_tensor * nx = cgraph->nodes[i + 4];
@@ -16748,8 +16752,27 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     // F3.3 (GGML_CUDA_MOE_SHEXP_STREAM=5): fork shared expert onto stream 1 via pure HIP graph events
     // right after k_moe_hosted_enter wrote d_act8, overlapping moe_shexp_launch with gu_down on stream 0!
     const moe_shexp_match sx_early = (want_side5 && is_capturing && d_act8) ? moe_shexp_find(cgraph, i, act, (int) n_tokens) : moe_shexp_match{};
+    ggml_cuda_nemochonk_shexp_match nc_sx{};
+    bool nc_sx_ready = false;
+    if (want_nc_side5 && ggml_cuda_nemochonk_match_ungated_shexp(cgraph, i + 7, (int) n_tokens, down, &nc_sx)) {
+        const size_t x_q8_bytes = (size_t) MOE_SHEXP_ROWS * (GGML_PAD(nc_sx.up->src[0]->ne[0], MATRIX_ROW_PADDING) / QK8_1) * sizeof(block_q8_1);
+        const size_t mid_q8_bytes = (size_t) MOE_SHEXP_ROWS * (GGML_PAD(nc_sx.up->src[0]->ne[1], MATRIX_ROW_PADDING) / QK8_1) * sizeof(block_q8_1);
+        if ((!st->d_nc_sx_q8_x || x_q8_bytes > st->nc_sx_q8_x_bytes || !st->d_sx_mid || mid_q8_bytes > st->sx_mid_bytes) && !is_capturing) {
+            if (!st->d_nc_sx_q8_x && x_q8_bytes > 0) {
+                CUDA_CHECK(cudaMalloc((void **) &st->d_nc_sx_q8_x, x_q8_bytes));
+                st->nc_sx_q8_x_bytes = x_q8_bytes;
+            }
+            if (!st->d_sx_mid && mid_q8_bytes > 0) {
+                CUDA_CHECK(cudaMalloc((void **) &st->d_sx_mid, mid_q8_bytes));
+                st->sx_mid_bytes = mid_q8_bytes;
+            }
+        }
+        nc_sx_ready = is_capturing && st->d_nc_sx_q8_x && x_q8_bytes <= st->nc_sx_q8_x_bytes &&
+                      st->d_sx_mid && mid_q8_bytes <= st->sx_mid_bytes;
+    }
     bool side5_active = false;
     cudaEvent_t side5_ev_join = nullptr;
+    ggml_tensor * side5_sx_down = nullptr;
     if (sx_early.gate && moe_shexp_prepare(st, layer, sx_early, stream)) {
         cudaEvent_t * ev = g_side_ev[ctx.device];
         if (!ev[0]) {
@@ -16763,6 +16786,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
             CUDA_CHECK(cudaEventRecord(ev[1], stream1));
             side5_active = true;
             side5_ev_join = ev[1];
+            side5_sx_down = sx_early.down;
             static std::atomic<bool> logged_s5{false};
             if (!logged_s5.exchange(true)) {
                 fprintf(stderr, "[moe-cache] F3.3 SHEXP_STREAM=5 active: event-based lock-free stream1 overlap with GPU_FAST + sgate\n");
@@ -16771,6 +16795,27 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
             // Ensure stream1 is joined back onto stream even on launch failure so graph capture stays closed.
             CUDA_CHECK(cudaEventRecord(ev[1], stream1));
             CUDA_CHECK(cudaStreamWaitEvent(stream, ev[1], 0));
+        }
+    } else if (nc_sx_ready) {
+        cudaEvent_t * ev = g_side_ev[ctx.device];
+        if (!ev[0]) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming));
+        }
+        cudaStream_t stream1 = ctx.stream(ctx.device, 1);
+        CUDA_CHECK(cudaEventRecord(ev[0], stream));
+        CUDA_CHECK(cudaStreamWaitEvent(stream1, ev[0], 0));
+        ggml_cuda_nemochonk_shexp_launch(ctx, nc_sx, st->d_nc_sx_q8_x, st->d_sx_mid, (int) n_tokens, stream1);
+        CUDA_CHECK(cudaEventRecord(ev[1], stream1));
+        side5_active = true;
+        side5_ev_join = ev[1];
+        side5_sx_down = nc_sx.down;
+        for (int k = 0; k < 7; ++k) {
+            ctx.absorbed.insert(cgraph->nodes[i + 7 + k]);
+        }
+        static std::atomic<bool> logged_nc_s5{false};
+        if (!logged_nc_s5.exchange(true)) {
+            fprintf(stderr, "[moe-cache] NemoChonk SHEXP_STREAM=5 active: event-based lock-free stream1 overlap with u_down\n");
         }
     }
 
@@ -16812,9 +16857,15 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         quantize_row_q8_1_cuda((const float *) glu->data, nullptr, q8_mid, wtype, n_ff, n_ff, (int64_t) rows * n_ff,
                                (int64_t) rows * n_ff, padded_ff, rows, 1, 1, stream);
     };
-    // up / gate and down in one launch when it applies (ggml_cuda_moe_cache_mmv_gu_down; GGML_CUDA_MOE_GU_DOWN=0: two)
+    // up / gate and down in one launch when it applies (ggml_cuda_moe_cache_mmv_gu_down / mmv_u_down; GGML_CUDA_MOE_GU_DOWN=0 / GGML_CUDA_NEMOCHONK_UDOWN=0: separate)
     const auto gu_down = [&](const uint64_t * plan) -> bool {
-        return !ungated && q8_fused && n_ff % QK8_1 == 0 &&
+        if (ungated) {
+            return q8_fused && n_ff % QK8_1 == 0 &&
+                   ggml_cuda_moe_cache_mmv_u_down(wtype, down->src[0]->type, q8_act, plan, layer->d_act_ids, (float *) glu->data,
+                                                  n_embd, n_ff, rows, n_tokens, relu_clamp, q8_mid, padded_ff / QK8_1, st->d_q8_count,
+                                                  (float *) down->data, groups_of(plan), (int) n_tokens, st->d_chunk_cnt, stream);
+        }
+        return q8_fused && n_ff % QK8_1 == 0 &&
                ggml_cuda_moe_cache_mmv_gu_down(wtype, down->src[0]->type, q8_act, plan, layer->d_act_ids, (float *) glu->data,
                                                n_embd, n_ff, rows, n_tokens, q8_mid, padded_ff / QK8_1, st->d_q8_count,
                                                (float *) down->data, groups_of(plan), (int) n_tokens, st->d_chunk_cnt, stream);
@@ -16980,7 +17031,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
             sx_on = moe_shexp_launch(st, layer, sx, (const char *) d_act8, (int) n_tokens, stream1);
         }
     }
-    if (sx_on) {
+    if (sx_on && !ungated) {
         ctx.absorbed.insert(sx.gate);
         ctx.absorbed.insert(sx.up);
         ctx.absorbed.insert(sx.glu);
@@ -16990,7 +17041,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         side = false;   // no node on stream 1
     }
     g_hosted_pending = {layer, down, rows, split_on, sg, cards, st->m_split_diag, n_used, cards && w_src != nullptr, side,
-                        side4 ? d_side : nullptr, side_kernels, side5_active, side5_ev_join, side5_active ? sx_early.down : nullptr};
+                        side4 ? d_side : nullptr, side_kernels, side5_active, side5_ev_join, side5_sx_down};
     if (!ungated && !side4 && moe_mall_prefetch_bytes() > 0) {
         g_hosted_pending.warm = moe_warm_collect(ctx, cgraph, i, down, rows, layer->d_expect + 1);
     }

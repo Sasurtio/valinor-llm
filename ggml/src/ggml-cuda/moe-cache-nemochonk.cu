@@ -1,6 +1,8 @@
 #include "moe-cache-nemochonk.cuh"
 #include "moe-cache.cuh"
 #include "moe-f16.cuh"
+#include "mmvq.cuh"
+#include "quantize.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -428,11 +430,20 @@ int ggml_cuda_nemochonk_prefill_exec(
     }
 
     // Configure double-buffered miss staging if any active owned expert missed the cache.
-    const size_t up_bytes  = (size_t) wu->nb[2];
-    const size_t dn_bytes  = (size_t) wd->nb[2];
+    const size_t up_raw = (size_t) wu->nb[1] * (size_t) wu->ne[1];
+    const size_t dn_raw = (size_t) wd->nb[1] * (size_t) wd->ne[1];
+    const size_t up_host_stride = (size_t) wu->nb[2];
+    const size_t dn_host_stride = (size_t) wd->nb[2];
+    const size_t dn_off_packed = ((uintptr_t) wd->data > (uintptr_t) wu->data)
+            ? (size_t) ((const char *) wd->data - (const char *) wu->data) : 0;
+    const bool is_packed = (up_host_stride == dn_host_stride && dn_off_packed > 0 &&
+                            dn_off_packed + dn_raw <= up_host_stride);
+    const size_t up_bytes  = up_raw;
+    const size_t dn_bytes  = dn_raw;
     const size_t up_stride = GGML_PAD(up_bytes, 256);
     const size_t dn_stride = GGML_PAD(dn_bytes, 256);
-    const size_t exp_stage_bytes = up_stride + dn_stride;
+    const size_t packed_stage_stride = GGML_PAD(up_host_stride, 256);
+    const size_t exp_stage_bytes = is_packed ? packed_stage_stride : (up_stride + dn_stride);
 
     int  C = 0;
     int  n_chunks = 0;
@@ -486,8 +497,14 @@ int ggml_cuda_nemochonk_prefill_exec(
         for (int k = k0; k < k1; ++k) {
             const int32_t e = miss_experts[k];
             const int slot  = k - k0;
-            xe_host[e]            = (uint64_t) (uintptr_t) (buf_ptr[b] + (size_t) slot * up_stride);
-            xe_host[n_expert + e] = (uint64_t) (uintptr_t) (buf_ptr[b] + (size_t) C * up_stride + (size_t) slot * dn_stride);
+            if (is_packed) {
+                char * entry_dst = buf_ptr[b] + (size_t) slot * packed_stage_stride;
+                xe_host[e]            = (uint64_t) (uintptr_t) entry_dst;
+                xe_host[n_expert + e] = (uint64_t) (uintptr_t) (entry_dst + dn_off_packed);
+            } else {
+                xe_host[e]            = (uint64_t) (uintptr_t) (buf_ptr[b] + (size_t) slot * up_stride);
+                xe_host[n_expert + e] = (uint64_t) (uintptr_t) (buf_ptr[b] + (size_t) C * up_stride + (size_t) slot * dn_stride);
+            }
         }
     }
 
@@ -534,33 +551,51 @@ int ggml_cuda_nemochonk_prefill_exec(
         char * dn_dst_base = buf_ptr[b] + (size_t) C * up_stride;
 
         // Coalesce consecutive missed expert runs into single H2D DMA transfers.
-        for (int k = k0; k < k1; ) {
-            int r = 1;
-            if (up_stride == up_bytes) {
-                while (k + r < k1 && miss_experts[k + r] == miss_experts[k + r - 1] + 1) {
-                    r++;
+        if (is_packed) {
+            for (int k = k0; k < k1; ) {
+                int r = 1;
+                if (packed_stage_stride == up_host_stride) {
+                    while (k + r < k1 && miss_experts[k + r] == miss_experts[k + r - 1] + 1) {
+                        r++;
+                    }
                 }
+                const int32_t e0 = miss_experts[k];
+                const size_t  nb = (size_t) r * up_host_stride;
+                nc_h2d_copy(up_dst_base + (size_t) (k - k0) * packed_stage_stride,
+                            up_host + (size_t) e0 * up_host_stride, nb, up_pinned, active_copy);
+                layer_dma_calls++;
+                layer_dma_bytes += nb;
+                k += r;
             }
-            const int32_t e0  = miss_experts[k];
-            const size_t  nb  = (size_t) r * up_bytes;
-            nc_h2d_copy(up_dst_base + (size_t) (k - k0) * up_stride, up_host + (size_t) e0 * up_bytes, nb, up_pinned, active_copy);
-            layer_dma_calls++;
-            layer_dma_bytes += nb;
-            k += r;
-        }
-        for (int k = k0; k < k1; ) {
-            int r = 1;
-            if (dn_stride == dn_bytes) {
-                while (k + r < k1 && miss_experts[k + r] == miss_experts[k + r - 1] + 1) {
-                    r++;
+        } else {
+            for (int k = k0; k < k1; ) {
+                int r = 1;
+                if (up_stride == up_bytes && up_host_stride == up_bytes) {
+                    while (k + r < k1 && miss_experts[k + r] == miss_experts[k + r - 1] + 1) {
+                        r++;
+                    }
                 }
+                const int32_t e0  = miss_experts[k];
+                const size_t  nb  = (size_t) r * up_bytes;
+                nc_h2d_copy(up_dst_base + (size_t) (k - k0) * up_stride, up_host + (size_t) e0 * up_host_stride, nb, up_pinned, active_copy);
+                layer_dma_calls++;
+                layer_dma_bytes += nb;
+                k += r;
             }
-            const int32_t e0  = miss_experts[k];
-            const size_t  nb  = (size_t) r * dn_bytes;
-            nc_h2d_copy(dn_dst_base + (size_t) (k - k0) * dn_stride, dn_host + (size_t) e0 * dn_bytes, nb, dn_pinned, active_copy);
-            layer_dma_calls++;
-            layer_dma_bytes += nb;
-            k += r;
+            for (int k = k0; k < k1; ) {
+                int r = 1;
+                if (dn_stride == dn_bytes && dn_host_stride == dn_bytes) {
+                    while (k + r < k1 && miss_experts[k + r] == miss_experts[k + r - 1] + 1) {
+                        r++;
+                    }
+                }
+                const int32_t e0  = miss_experts[k];
+                const size_t  nb  = (size_t) r * dn_bytes;
+                nc_h2d_copy(dn_dst_base + (size_t) (k - k0) * dn_stride, dn_host + (size_t) e0 * dn_host_stride, nb, dn_pinned, active_copy);
+                layer_dma_calls++;
+                layer_dma_bytes += nb;
+                k += r;
+            }
         }
         CUDA_CHECK(cudaEventRecord(ev_ready[b], active_copy));
         if (!use_fallback_stage) {
@@ -633,4 +668,117 @@ int ggml_cuda_nemochonk_prefill_exec(
     if (out_copied)   *out_copied   = miss_count;
     CUDA_CHECK(cudaGetLastError());
     return 6;
+}
+
+bool ggml_cuda_nemochonk_match_ungated_shexp(
+        const ggml_cgraph * cgraph, int start, int n_tokens,
+        const ggml_tensor * routed_down,
+        ggml_cuda_nemochonk_shexp_match * out) {
+    if (!cgraph || start < 0 || start + 6 >= cgraph->n_nodes ||
+            n_tokens < 1 || n_tokens > MMVQ_MAX_BATCH_SIZE) {
+        return false;
+    }
+    ggml_tensor * up   = cgraph->nodes[start + 0];
+    ggml_tensor * s1_n = cgraph->nodes[start + 1];
+    ggml_tensor * th_n = cgraph->nodes[start + 2];
+    ggml_tensor * s2_n = cgraph->nodes[start + 3];
+    ggml_tensor * rl_n = cgraph->nodes[start + 4];
+    ggml_tensor * sq_n = cgraph->nodes[start + 5];
+    ggml_tensor * down = cgraph->nodes[start + 6];
+
+    if (up->op != GGML_OP_MUL_MAT || s1_n->op != GGML_OP_SCALE || th_n->op != GGML_OP_UNARY ||
+            s2_n->op != GGML_OP_SCALE || rl_n->op != GGML_OP_UNARY || sq_n->op != GGML_OP_SQR ||
+            down->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    if (ggml_get_unary_op(th_n) != GGML_UNARY_OP_TANH || ggml_get_unary_op(rl_n) != GGML_UNARY_OP_RELU) {
+        return false;
+    }
+    if (s1_n->src[0] != up || th_n->src[0] != s1_n || s2_n->src[0] != th_n ||
+            rl_n->src[0] != s2_n || sq_n->src[0] != rl_n || down->src[1] != sq_n) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(s1_n, 1) != 0.0f || ggml_get_op_params_f32(s2_n, 1) != 0.0f) {
+        return false;
+    }
+    const float s1 = ggml_get_op_params_f32(s1_n, 0);
+    const float s2 = ggml_get_op_params_f32(s2_n, 0);
+    if (s1 <= 0.0f || s2 <= 0.0f || fabsf(s1 * s2 - 1.0f) > 1e-3f) {
+        return false;
+    }
+    const ggml_tensor * wu = up->src[0];
+    const ggml_tensor * x  = up->src[1];
+    const ggml_tensor * wd = down->src[0];
+    if (!wu || !x || !wd || x == routed_down || x->view_src == routed_down) {
+        return false;
+    }
+    const auto on_device_q = [](const ggml_tensor * w) {
+        return w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
+               ggml_is_contiguous(w) && ggml_is_quantized(w->type) &&
+               w->ne[2] == 1 && w->ne[3] == 1 && (w->ne[0] % QK8_1) == 0;
+    };
+    if (!on_device_q(wu) || !on_device_q(wd)) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+            x->ne[0] != wu->ne[0] || x->ne[1] != n_tokens || x->ne[2] != 1 || x->ne[3] != 1) {
+        return false;
+    }
+    if (up->type != GGML_TYPE_F32 || !ggml_is_contiguous(up) ||
+            down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
+            wd->ne[0] != wu->ne[1] || (wu->ne[1] % QK8_1) != 0) {
+        return false;
+    }
+    // Ensure none of the 6 intermediate tensors are consumed outside this 7-node chain.
+    for (int k = start + 7; k < std::min(start + 64, cgraph->n_nodes); ++k) {
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * s = cgraph->nodes[k]->src[j];
+            const ggml_tensor * r = (s && s->view_src) ? s->view_src : s;
+            if (r && (r == up || r == s1_n || r == th_n || r == s2_n || r == rl_n || r == sq_n)) {
+                return false;
+            }
+        }
+    }
+    if (out) {
+        out->up          = up;
+        out->sq          = sq_n;
+        out->down        = down;
+        out->clamp_limit = s2;
+    }
+    return true;
+}
+
+void ggml_cuda_nemochonk_shexp_launch(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cuda_nemochonk_shexp_match & m,
+        char * q8_x_buf,
+        char * q8_mid_buf,
+        int n_tokens,
+        cudaStream_t stream1) {
+    const ggml_tensor * wu = m.up->src[0];
+    const ggml_tensor * x  = m.up->src[1];
+    const ggml_tensor * wd = m.down->src[0];
+    const int64_t n_embd   = wu->ne[0];
+    const int64_t n_ff     = wu->ne[1];
+    const int64_t pad_embd = GGML_PAD(n_embd, MATRIX_ROW_PADDING);
+    const int64_t pad_ff   = GGML_PAD(n_ff,   MATRIX_ROW_PADDING);
+
+    quantize_row_q8_1_cuda(
+            (const float *) x->data, nullptr, q8_x_buf, wu->type,
+            n_embd, n_embd, (int64_t) n_tokens * n_embd, (int64_t) n_tokens * n_embd,
+            pad_embd, n_tokens, 1, 1, stream1);
+
+    ggml_cuda_op_mul_mat_vec_q(
+            ctx, wu, x, m.up,
+            (const char *) wu->data, nullptr, q8_x_buf, (float *) m.up->data,
+            0, n_ff, n_tokens, pad_embd, stream1);
+
+    ggml_cuda_nemochonk_relu2_q8_1(
+            (const float *) m.up->data, nullptr, q8_mid_buf,
+            n_ff, pad_ff, n_tokens, m.clamp_limit, stream1);
+
+    ggml_cuda_op_mul_mat_vec_q(
+            ctx, wd, m.sq, m.down,
+            (const char *) wd->data, nullptr, q8_mid_buf, (float *) m.down->data,
+            0, wd->ne[1], n_tokens, pad_ff, stream1);
 }

@@ -718,6 +718,158 @@ void ggml_cuda_op_wres_read_rms_norm(ggml_backend_cuda_context & ctx,
 #undef WRES_READ_CASE
 }
 
+// Fused dual 3-stream read + RMSNorm on the same streams buffer: reads streams once and produces both cur & shortcut.
+template <int BLOCK_SIZE>
+static __global__ void wres_read2_rms_norm_s3_vec4_f32(
+        const float * __restrict__ weights0,
+        const float * __restrict__ weights1,
+        const float * __restrict__ streams,
+        const float * __restrict__ norm_w0,
+        const float * __restrict__ norm_w1,
+        float * __restrict__ dst0,
+        float * __restrict__ dst1,
+        const int D4,
+        const int64_t T,
+        const float eps0,
+        const float eps1) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const float w00 = weights0[0], w01 = weights0[1], w02 = weights0[2];
+    const float w10 = weights1[0], w11 = weights1[1], w12 = weights1[2];
+    const int tid = threadIdx.x;
+    const int D = D4 * 4;
+    const float4 * nw0_4 = (const float4 *) norm_w0;
+    const float4 * nw1_4 = (const float4 *) norm_w1;
+
+    extern __shared__ float s_sum[];
+    float * s_sum0 = s_sum;
+    float * s_sum1 = s_sum + 32;
+
+    for (int64_t t = blockIdx.x; t < T; t += gridDim.x) {
+        const float4 * st4 = (const float4 *) (streams + t * (int64_t) D * 3);
+        float4 * out0_4 = (float4 *) (dst0 + t * (int64_t) D);
+        float4 * out1_4 = (float4 *) (dst1 + t * (int64_t) D);
+
+        float sum_sq0 = 0.0f;
+        float sum_sq1 = 0.0f;
+        if (D4 <= 2 * BLOCK_SIZE) {
+            float4 v0[2];
+            float4 v1[2];
+            int j = 0;
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE, ++j) {
+                const float4 a0 = st4[3 * c4 + 0];
+                const float4 a1 = st4[3 * c4 + 1];
+                const float4 a2 = st4[3 * c4 + 2];
+                float4 r0, r1;
+                r0.x = fmaf(w00, a0.x, fmaf(w01, a0.y, w02 * a0.z));
+                r0.y = fmaf(w00, a0.w, fmaf(w01, a1.x, w02 * a1.y));
+                r0.z = fmaf(w00, a1.z, fmaf(w01, a1.w, w02 * a2.x));
+                r0.w = fmaf(w00, a2.y, fmaf(w01, a2.z, w02 * a2.w));
+                v0[j] = r0;
+                sum_sq0 = fmaf(r0.x, r0.x, fmaf(r0.y, r0.y, fmaf(r0.z, r0.z, fmaf(r0.w, r0.w, sum_sq0))));
+
+                r1.x = fmaf(w10, a0.x, fmaf(w11, a0.y, w12 * a0.z));
+                r1.y = fmaf(w10, a0.w, fmaf(w11, a1.x, w12 * a1.y));
+                r1.z = fmaf(w10, a1.z, fmaf(w11, a1.w, w12 * a2.x));
+                r1.w = fmaf(w10, a2.y, fmaf(w11, a2.z, w12 * a2.w));
+                v1[j] = r1;
+                sum_sq1 = fmaf(r1.x, r1.x, fmaf(r1.y, r1.y, fmaf(r1.z, r1.z, fmaf(r1.w, r1.w, sum_sq1))));
+            }
+            sum_sq0 = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum_sq0, s_sum0);
+            sum_sq1 = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum_sq1, s_sum1);
+            const float inv0 = rsqrtf(sum_sq0 / (float) D + eps0);
+            const float inv1 = rsqrtf(sum_sq1 / (float) D + eps1);
+            j = 0;
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE, ++j) {
+                const float4 n0 = nw0_4[c4];
+                const float4 n1 = nw1_4[c4];
+                float4 o0, o1;
+                o0.x = v0[j].x * inv0 * n0.x; o0.y = v0[j].y * inv0 * n0.y;
+                o0.z = v0[j].z * inv0 * n0.z; o0.w = v0[j].w * inv0 * n0.w;
+                o1.x = v1[j].x * inv1 * n1.x; o1.y = v1[j].y * inv1 * n1.y;
+                o1.z = v1[j].z * inv1 * n1.z; o1.w = v1[j].w * inv1 * n1.w;
+                out0_4[c4] = o0;
+                out1_4[c4] = o1;
+            }
+        } else {
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE) {
+                const float4 a0 = st4[3 * c4 + 0];
+                const float4 a1 = st4[3 * c4 + 1];
+                const float4 a2 = st4[3 * c4 + 2];
+                const float x0 = fmaf(w00, a0.x, fmaf(w01, a0.y, w02 * a0.z));
+                const float y0 = fmaf(w00, a0.w, fmaf(w01, a1.x, w02 * a1.y));
+                const float z0 = fmaf(w00, a1.z, fmaf(w01, a1.w, w02 * a2.x));
+                const float w0 = fmaf(w00, a2.y, fmaf(w01, a2.z, w02 * a2.w));
+                sum_sq0 = fmaf(x0, x0, fmaf(y0, y0, fmaf(z0, z0, fmaf(w0, w0, sum_sq0))));
+
+                const float x1 = fmaf(w10, a0.x, fmaf(w11, a0.y, w12 * a0.z));
+                const float y1 = fmaf(w10, a0.w, fmaf(w11, a1.x, w12 * a1.y));
+                const float z1 = fmaf(w10, a1.z, fmaf(w11, a1.w, w12 * a2.x));
+                const float w1 = fmaf(w10, a2.y, fmaf(w11, a2.z, w12 * a2.w));
+                sum_sq1 = fmaf(x1, x1, fmaf(y1, y1, fmaf(z1, z1, fmaf(w1, w1, sum_sq1))));
+            }
+            sum_sq0 = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum_sq0, s_sum0);
+            sum_sq1 = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum_sq1, s_sum1);
+            const float inv0 = rsqrtf(sum_sq0 / (float) D + eps0);
+            const float inv1 = rsqrtf(sum_sq1 / (float) D + eps1);
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE) {
+                const float4 a0 = st4[3 * c4 + 0];
+                const float4 a1 = st4[3 * c4 + 1];
+                const float4 a2 = st4[3 * c4 + 2];
+                const float4 n0 = nw0_4[c4];
+                const float4 n1 = nw1_4[c4];
+                float4 o0, o1;
+                o0.x = fmaf(w00, a0.x, fmaf(w01, a0.y, w02 * a0.z)) * inv0 * n0.x;
+                o0.y = fmaf(w00, a0.w, fmaf(w01, a1.x, w02 * a1.y)) * inv0 * n0.y;
+                o0.z = fmaf(w00, a1.z, fmaf(w01, a1.w, w02 * a2.x)) * inv0 * n0.z;
+                o0.w = fmaf(w00, a2.y, fmaf(w01, a2.z, w02 * a2.w)) * inv0 * n0.w;
+                o1.x = fmaf(w10, a0.x, fmaf(w11, a0.y, w12 * a0.z)) * inv1 * n1.x;
+                o1.y = fmaf(w10, a0.w, fmaf(w11, a1.x, w12 * a1.y)) * inv1 * n1.y;
+                o1.z = fmaf(w10, a1.z, fmaf(w11, a1.w, w12 * a2.x)) * inv1 * n1.z;
+                o1.w = fmaf(w10, a2.y, fmaf(w11, a2.z, w12 * a2.w)) * inv1 * n1.w;
+                out0_4[c4] = o0;
+                out1_4[c4] = o1;
+            }
+        }
+        if constexpr (BLOCK_SIZE > WARP_SIZE) {
+            __syncthreads();
+        }
+    }
+}
+
+void ggml_cuda_op_wres_read2_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm0, const ggml_tensor * rms0, ggml_tensor * mul0,
+        const ggml_tensor * mm1, const ggml_tensor * rms1, ggml_tensor * mul1) {
+    const ggml_tensor * w0      = mm0->src[0];
+    const ggml_tensor * w1      = mm1->src[0];
+    const ggml_tensor * streams = mm0->src[1];
+    const ggml_tensor * nw0     = mul0->src[0] == rms0 ? mul0->src[1] : mul0->src[0];
+    const ggml_tensor * nw1     = mul1->src[0] == rms1 ? mul1->src[1] : mul1->src[0];
+
+    const int D = (int) mul0->ne[0];
+    const int64_t T = mul0->ne[1];
+    float eps0 = 0.0f, eps1 = 0.0f;
+    memcpy(&eps0, rms0->op_params, sizeof(float));
+    memcpy(&eps1, rms1->op_params, sizeof(float));
+
+    const int D4 = D >> 2;
+    const dim3 grid_dims((unsigned) std::min<int64_t>(T, 65535), 1, 1);
+    if (D4 <= 512) {
+        const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(256, 1, 1), 64 * sizeof(float), ctx.stream());
+        ggml_cuda_kernel_launch(wres_read2_rms_norm_s3_vec4_f32<256>, lp,
+                (const float *) w0->data, (const float *) w1->data, (const float *) streams->data,
+                (const float *) nw0->data, (const float *) nw1->data,
+                (float *) mul0->data, (float *) mul1->data, D4, T, eps0, eps1);
+    } else {
+        const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(512, 1, 1), 64 * sizeof(float), ctx.stream());
+        ggml_cuda_kernel_launch(wres_read2_rms_norm_s3_vec4_f32<512>, lp,
+                (const float *) w0->data, (const float *) w1->data, (const float *) streams->data,
+                (const float *) nw0->data, (const float *) nw1->data,
+                (float *) mul0->data, (float *) mul1->data, D4, T, eps0, eps1);
+    }
+}
+
 static __global__ void wres_write_s3_vec4_f32(
         const float * __restrict__ mix,
         const float * __restrict__ weights,

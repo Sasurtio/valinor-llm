@@ -760,6 +760,9 @@ llama_model_loader::llama_model_loader(
                 for (int r = 0; r < 3; r++) {
                     const ggml_type type = (ggml_type) v[2 + 4*r];
                     const int64_t ne[4] = { (int64_t) v[3 + 4*r], (int64_t) v[4 + 4*r], (int64_t) n_expert, 1 };
+                    if (ne[0] == 0 && ne[1] == 0) {
+                        continue; // ungated packed layer (e.g. NemoChonk): absent gate role
+                    }
                     ggml_tensor * t = ggml_new_tensor(ctx, type, 3, ne);
                     t->nb[2] = stride;
                     t->nb[3] = stride * n_expert;

@@ -55,6 +55,13 @@ bool ggml_cuda_moe_cache_mmv_gu_down(
     int64_t n_embd, int64_t n_ff, int64_t n_hits, int64_t act_rows, void * q8_mid, int64_t q8_stride, unsigned * q8_count,
     float * dst_dev, const int32_t * groups, int max_group, unsigned * chunk_cnt, cudaStream_t stream);
 
+// GGML_CUDA_NEMOCHONK_UDOWN (default on with HIP; 0: off): ungated up + clamped-ReLU^2 + q8_1 + down of a hosted plan
+// (entries {up, 0, down} x n_hits, then its chunk list at plan + 3 n_hits) in one launch.
+bool ggml_cuda_moe_cache_mmv_u_down(
+    ggml_type utype, ggml_type dtype, const char * act_q8, const uint64_t * plan, const int32_t * act_ids_dev, float * glu_dev,
+    int64_t n_embd, int64_t n_ff, int64_t n_hits, int64_t act_rows, float clamp_limit, void * q8_mid, int64_t q8_stride,
+    unsigned * q8_count, float * dst_dev, const int32_t * groups, int max_group, unsigned * chunk_cnt, cudaStream_t stream);
+
 // The chunk list of a hosted MoE plan (written by the kernel that copies the plan to the device, read by the grouped
 // kernels): [0] the chunk count, [1 + c] chunk c's row count (1 to MOE_GROUP_COLS), [1 + MOE_GROUP_MAX_ROWS +
 // MOE_GROUP_COLS * c + k] its rows, increasing. A chunk is up to MOE_GROUP_COLS rows of one entry (the tokens routed to

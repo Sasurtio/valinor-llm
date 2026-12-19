@@ -438,12 +438,32 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, build_lora_mm(w, u), build_lora_mm(mix, streams));
     };
 
+    static const bool shortcut_hoist_env = getenv("LLAMA_NEMOCHONK_SHORTCUT_HOIST") &&
+            atoi(getenv("LLAMA_NEMOCHONK_SHORTCUT_HOIST")) != 0;
+    const auto & nc = static_cast<const llama_model_nemochonk &>(model);
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
+        if (shortcut) {
+            // Queue shortcut right after cur so ggml-cuda fuses both 3-stream reads into wres_read2_rms_norm.
+            ggml_build_forward_expand(gf, shortcut);
+        }
+        // Opt-in Shortcut-MoE Hoist (LLAMA_NEMOCHONK_SHORTCUT_HOIST=1):
+        // Because shortcut reads the block input (independent of GDP/MQA), dispatch the hosted MoE
+        // up/down block BEFORE the mixer so CPU missed-expert execution overlaps with the entire
+        // GDP/MQA mixer + wide-residual write + shared expert before k_moe_hosted_merge runs!
+        ggml_tensor * hoisted_down    = nullptr;
+        ggml_tensor * hoisted_weights = nullptr;
+        const bool do_hoist = shortcut_hoist_env && shortcut != nullptr && l.ffn_norm != nullptr &&
+                n_tokens <= 64 && !nc.tp_exp_map() && !nc.hot_layer(il) &&
+                cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF;
+        if (do_hoist) {
+            build_moe_routed_begin(shortcut, il, &hoisted_down, &hoisted_weights);
+        }
         if (hparams.is_recr(il)) {
             cur = llama_tp_wrap(ctx0, build_gdp(inp->get_recr(), cur, il), n_tokens);
         } else {
@@ -452,7 +472,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         write(l.hc_attn_mix, l.hc_attn_write, cur);
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
-            if (shortcut) {
+            if (do_hoist) {
+                cur = build_moe_routed_finish(cur, hoisted_down, hoisted_weights, il);
+            } else if (shortcut) {
                 cur = build_moe(cur, shortcut, il);
             } else {
                 cur = llama_tp_wrap(ctx0, build_ffn(cur,
@@ -735,11 +757,25 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF &&
             llama_tp_expert_split_on() &&
             nc.tp_prefill_map(il) != nullptr;
+    // Build shared expert before build_moe_ffn and interleave it between routed down_exps and its
+    // weighted sum (only for hosted decode/MTP): overlaps shared expert with CPU misses on stream 0
+    // AND enables GGML_CUDA_MOE_SHEXP_STREAM=5 lock-free stream-1 overlap with GPU u_down.
+    auto * shared = build_ffn(x,
+            l.ffn_up_shexp,   nullptr, nullptr,
+            nullptr,          nullptr, nullptr,
+            l.ffn_down_shexp, nullptr, nullptr,
+            nullptr,
+            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    static const bool interleave_on = !getenv("LLAMA_NEMOCHONK_SHEXP_INTERLEAVE") ||
+            atoi(getenv("LLAMA_NEMOCHONK_SHEXP_INTERLEAVE")) != 0;
+    const bool use_interleave = interleave_on && !tp_map && n_tokens <= 64 &&
+            cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF && !nc.hot_layer(il);
     // Direct-VRAM TP/EP uses tp_map for all batches.
     // moe-cache TP mode uses the clean 7-node hosted block for n_tokens <= 64 (decode / MTP / DFlash2),
     // and per-layer tp_prefill_map(il) for larger unpacked prefills so MMQ + prefill_residents split 50/50.
     moe_tp_map = tp_map ? tp_map : (tp_moe_cache && n_tokens > 64 ? nc.tp_prefill_map(il) : nullptr);
     moe_hot = (tp_map || tp_moe_cache) ? nullptr : nc.hot_layer(il);
+    moe_interleave = use_interleave ? shared : nullptr;
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
@@ -751,6 +787,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il, logits);
+    moe_interleave = nullptr;
     moe_hot = nullptr;
     moe_tp_map = nullptr;
     // TP/EP (direct-VRAM or moe-cache): each rank summed its owned experts in 768-wide latent space;
@@ -759,6 +796,71 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
         latent = llama_tp_wrap(ctx0, latent, n_tokens);
     }
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+    if (hparams.n_layer_nextn == 0 && llama_tp_nemochonk_shexp_split_on()) {
+        shared = llama_tp_wrap(ctx0, shared, n_tokens);
+    }
+    return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+}
+
+void llama_model_nemochonk::graph::build_moe_routed_begin(
+        ggml_tensor * routed, int il, ggml_tensor ** out_down, ggml_tensor ** out_weights) {
+    const auto & l = model.layers[il];
+    const int64_t n_expert      = hparams.n_expert;
+    const int64_t n_expert_used = hparams.n_expert_used(il);
+    const int64_t d_latent      = hparams.moe_latent_size;
+
+    auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
+    auto * probs  = ggml_sigmoid(ctx0, logits);
+    cb(probs, "ffn_moe_probs", il);
+
+    auto * selection_probs = probs;
+    if (l.ffn_exp_probs_b != nullptr) {
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, l.ffn_exp_probs_b);
+        cb(selection_probs, "ffn_moe_probs_biased", il);
+    }
+
+    auto * selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used);
+    cb(selected_experts->src[0], "ffn_moe_argsort", il);
+    cb(selected_experts, "ffn_moe_topk", il);
+
+    auto * weights = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens), selected_experts);
+    cb(weights, "ffn_moe_weights", il);
+    if (hparams.expert_weights_norm) {
+        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+        auto * weights_sum = ggml_clamp(ctx0, ggml_sum_rows(ctx0, weights), 6.103515625e-5, INFINITY);
+        weights = ggml_reshape_3d(ctx0, ggml_div(ctx0, weights, weights_sum), 1, n_expert_used, n_tokens);
+    }
+    if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
+        weights = ggml_scale(ctx0, weights, hparams.expert_weights_scale);
+    }
+    ggml_build_forward_expand(gf, weights);
+
+    auto * cur = ggml_reshape_3d(ctx0, latent, d_latent, 1, n_tokens);
+    auto * up  = build_lora_mm_id(l.ffn_up_exps, cur, selected_experts);
+    cb(up, "ffn_moe_up", il);
+    auto * act = up;
+    if (hparams.relu_clamp > 0.0f) {
+        act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, act, 1.0f / hparams.relu_clamp)), hparams.relu_clamp);
+    }
+    act = ggml_sqr(ctx0, ggml_relu(ctx0, act));
+    cb(act, "ffn_moe_act", il);
+    auto * down = build_lora_mm_id(l.ffn_down_exps, act, selected_experts);
+    cb(down, "ffn_moe_down", il);
+    ggml_build_forward_expand(gf, down);
+
+    *out_down    = down;
+    *out_weights = weights;
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_moe_routed_finish(
+        ggml_tensor * x, ggml_tensor * down, ggml_tensor * weights, int il) {
+    const auto & l = model.layers[il];
+    const auto & nc = static_cast<const llama_model_nemochonk &>(model);
+    const int64_t n_expert_used = hparams.n_expert_used(il);
+    const int64_t d_latent      = hparams.moe_latent_size;
+
+    // Run shared expert BEFORE reading `down` so shared expert also overlaps with CPU misses.
     auto * shared = build_ffn(x,
             l.ffn_up_shexp,   nullptr, nullptr,
             nullptr,          nullptr, nullptr,
@@ -768,6 +870,33 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     if (hparams.n_layer_nextn == 0 && llama_tp_nemochonk_shexp_split_on()) {
         shared = llama_tp_wrap(ctx0, shared, n_tokens);
     }
+    ggml_build_forward_expand(gf, shared);
+
+    // First reader of `down`: triggers ggml_cuda_moe_hosted_flush (k_moe_hosted_merge).
+    auto * experts = ggml_mul(ctx0, down, weights);
+    cb(experts, "ffn_moe_weighted", il);
+    ggml_build_forward_expand(gf, experts);
+
+    ggml_tensor * exp_views[LLAMA_MAX_EXPERTS] = { nullptr };
+    for (int64_t i = 0; i < n_expert_used; ++i) {
+        exp_views[i] = ggml_view_2d(ctx0, experts, d_latent, n_tokens, experts->nb[2], i * experts->nb[1]);
+        ggml_build_forward_expand(gf, exp_views[i]);
+    }
+    ggml_tensor * latent = exp_views[0];
+    for (int64_t i = 1; i < n_expert_used; ++i) {
+        latent = ggml_add(ctx0, latent, exp_views[i]);
+        ggml_build_forward_expand(gf, latent);
+    }
+    cb(latent, "ffn_moe_out", il);
+
+    const bool tp_moe_cache = hparams.n_layer_nextn == 0 &&
+            cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF &&
+            llama_tp_expert_split_on() &&
+            nc.tp_prefill_map(il) != nullptr;
+    if (tp_moe_cache) {
+        latent = llama_tp_wrap(ctx0, latent, n_tokens);
+    }
+    latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 

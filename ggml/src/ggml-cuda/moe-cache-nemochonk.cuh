@@ -61,3 +61,30 @@ int ggml_cuda_nemochonk_prefill_exec(
 // Synchronizes any in-flight Stage 4 compute/copy work on `device` before unpinning resident cache slots
 // or returning the lent staging zone to moe-cache.
 void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats);
+
+// Stream-1 ungated shared-expert overlap (GGML_CUDA_MOE_SHEXP_STREAM=5) for NemoChonk:
+// Matches the 7-node ungated shared expert right after the hosted MoE block at cgraph->nodes[start]:
+//   start+0: up_shexp = MUL_MAT(ffn_up_shexp, x)
+//   start+1..5: scale(1/clamp) -> tanh -> scale(clamp) -> relu -> sqr
+//   start+6: down_shexp = MUL_MAT(ffn_down_shexp, sq)
+struct ggml_cuda_nemochonk_shexp_match {
+    struct ggml_tensor * up   = nullptr;
+    struct ggml_tensor * sq   = nullptr;
+    struct ggml_tensor * down = nullptr;
+    float clamp_limit = 0.0f;
+};
+
+bool ggml_cuda_nemochonk_match_ungated_shexp(
+        const struct ggml_cgraph * cgraph, int start, int n_tokens,
+        const struct ggml_tensor * routed_down,
+        ggml_cuda_nemochonk_shexp_match * out);
+
+// Launches NemoChonk's ungated shared expert on `stream1` using caller-owned persistent Q8_1 scratch
+// buffers (zero ctx.pool() allocations, safe for concurrent HIP graph stream-1 overlap with u_down).
+void ggml_cuda_nemochonk_shexp_launch(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cuda_nemochonk_shexp_match & m,
+        char * q8_x_buf,
+        char * q8_mid_buf,
+        int n_tokens,
+        cudaStream_t stream1);

@@ -2074,6 +2074,32 @@ static __device__ __forceinline__ void mmvq_half_dots(
                     acc_g[j] += vec_dot_iq3_s_decoded(d1, &y[j][kby], kqs);
                 }
             }
+        } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            const iq3_xxs_decoded d0 = iq3_xxs_decode<nt_w>(w0, row_off + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < nc; ++j) {
+                acc[j] += vec_dot_iq3_xxs_decoded(d0, &y[j][kby], kqs);
+            }
+            if constexpr (two) {
+                const iq3_xxs_decoded d1 = iq3_xxs_decode<nt_w>(w1, row_off + kbx, kqs);
+#pragma unroll
+                for (int j = 0; j < nc; ++j) {
+                    acc_g[j] += vec_dot_iq3_xxs_decoded(d1, &y[j][kby], kqs);
+                }
+            }
+        } else if constexpr (type == GGML_TYPE_MXFP4) {
+            const mxfp4_decoded d0 = mxfp4_decode<nt_w>(w0, row_off + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < nc; ++j) {
+                acc[j] += vec_dot_mxfp4_decoded(d0, &y[j][kby], kqs);
+            }
+            if constexpr (two) {
+                const mxfp4_decoded d1 = mxfp4_decode<nt_w>(w1, row_off + kbx, kqs);
+#pragma unroll
+                for (int j = 0; j < nc; ++j) {
+                    acc_g[j] += vec_dot_mxfp4_decoded(d1, &y[j][kby], kqs);
+                }
+            }
         } else {
 #pragma unroll
             for (int j = 0; j < nc; ++j) {
@@ -2376,6 +2402,139 @@ static __global__ void mul_mat_vec_q_moe_gu_down(const mmvq_gu_down_args a, cons
     mmvq_grouped_sub_body<dtype, 4, true, nt_dn>(a.down_entries, a.mid, nullptr, a.groups, a.dst, a.ncols_dn, a.nchannels_dn, a.nrows_dn,
         a.stride_row_dn, a.stride_channel_y_dn, a.nrows_dn, a.chunk_ent_down, i % a.dx, i / a.dx, a.gy, a.chunk_cnt, a.target_gu,
         a.target_dn);
+}
+
+// Ungated NemoChonk up + clamped-ReLU^2 + Q8_1 body (lanes=8 => 4 rows/warp, ideal for E=768)
+template <ggml_type type, int lanes, bool fused, bool nt_w = false>
+static __device__ __forceinline__ void mmvq_ungated_half_body(
+        const uint64_t * __restrict__ up_entries, const void * __restrict__ vy,
+        const int32_t * __restrict__ act_ids, const int32_t * __restrict__ groups,
+        const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x, const uint32_t stride_row_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const float clamp_limit, const float inv_clamp,
+        const int bx, const int by, const int gy, unsigned * chunk_cnt) {
+    constexpr int c_ncols = MOE_GROUP_COLS;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == 32 && 32 % lanes == 0, "lanes divide 32");
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int rows_per_warp = warp_size / lanes;
+
+    const int warp_row0 = rows_per_warp * (bx * blockDim.y + threadIdx.y);
+    if (warp_row0 >= (int) nrows_x) {
+        return;
+    }
+    const int half = threadIdx.x / lanes;
+    const int t    = threadIdx.x % lanes;
+    const int row  = warp_row0 + half;
+    const bool row_ok = row < (int) nrows_x;
+    const int per_row = row_ok ? (int) (ncols_x / qk) * (qi / vdr) : 0;
+    ggml_cuda_pdl_sync();
+    const mmvq_chunk_ent_reader cer = mmvq_chunk_ent_reader::make<false>(fusion.chunk_ent, groups);
+    const int n_chunks = groups[0];
+    for (int chunk = by; chunk < n_chunks; chunk += gy) {
+        const int nc = groups[1 + chunk];
+        uint32_t routes[c_ncols];
+        mmvq_chunk_routes<c_ncols>(groups, chunk, nc, routes);
+        uint64_t up_entry, unused;
+        cer.get<false>(chunk, up_entries, nullptr, routes[0], up_entry, unused);
+        if (up_entry == 0) {
+            if constexpr (fused) {
+                mmvq_gu_chunk_done(chunk_cnt, chunk);
+            }
+            continue;
+        }
+        const void * vx = mmvq_global_ptr(up_entry);
+        const block_q8_1 * y[c_ncols];
+#pragma unroll
+        for (int j = 0; j < c_ncols; ++j) {
+            const uint32_t channel_y = act_ids ? act_ids[routes[j]] : fastmodulo(routes[j], nchannels_y);
+            y[j] = (const block_q8_1 *) vy + channel_y * stride_channel_y;
+        }
+        float acc[c_ncols]   = {0.0f};
+        float acc_g[c_ncols] = {0.0f};
+        const int row_off = row * stride_row_x;
+        switch (nc) {
+            case 1:  mmvq_half_dots<type, c_ncols, 1, false, false, lanes, nt_w>(vx, nullptr, y, row_off, per_row, t, nullptr, acc, acc_g); break;
+            case 2:  mmvq_half_dots<type, c_ncols, 2, false, false, lanes, nt_w>(vx, nullptr, y, row_off, per_row, t, nullptr, acc, acc_g); break;
+            case 3:  mmvq_half_dots<type, c_ncols, 3, false, false, lanes, nt_w>(vx, nullptr, y, row_off, per_row, t, nullptr, acc, acc_g); break;
+            default: mmvq_half_dots<type, c_ncols, c_ncols, false, false, lanes, nt_w>(vx, nullptr, y, row_off, per_row, t, nullptr, acc, acc_g); break;
+        }
+        if (t == 0 && row_ok) {
+#pragma unroll
+            for (int j = 0; j < c_ncols; ++j) {
+                if (j < nc) {
+                    const float tv = clamp_limit * tanhf(acc[j] * inv_clamp);
+                    dst[routes[j] * stride_channel_dst + row] = tv > 0.0f ? tv * tv : 0.0f;
+                }
+            }
+        }
+        constexpr int warps_per_q8 = QK8_1 / rows_per_warp;
+        const uint32_t ib = (uint32_t) warp_row0 / QK8_1;
+        ggml_cuda_fence_release_device();
+#pragma unroll
+        for (int j = 0; j < c_ncols; ++j) {
+            if (j < nc) {
+                unsigned * count = fusion.q8_count + (size_t) routes[j] * fusion.q8_stride + ib;
+                unsigned prev = 0;
+                if (threadIdx.x == 0) {
+                    prev = atomicAdd(count, 1u);
+                }
+                prev = __shfl_sync(0xffffffff, prev, 0, warp_size);
+                if (prev == warps_per_q8 - 1) {
+                    ggml_cuda_fence_acquire_device();
+                    const float xi = dst[routes[j] * stride_channel_dst + ib * QK8_1 + threadIdx.x];
+                    float amax = fabsf(xi);
+                    float sum  = xi;
+                    amax = warp_reduce_max<QK8_1>(amax);
+                    sum  = warp_reduce_sum<QK8_1>(sum);
+                    const float  d = amax / 127.0f;
+                    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+                    block_q8_1 * yq = (block_q8_1 *) fusion.q8_dst + (size_t) routes[j] * fusion.q8_stride + ib;
+                    yq->qs[threadIdx.x] = q;
+                    if (threadIdx.x == 0) {
+                        yq->ds = make_half2(d, sum);
+                        *count = 0;
+                    }
+                }
+            }
+        }
+        if constexpr (fused) {
+            mmvq_gu_chunk_done(chunk_cnt, chunk);
+        }
+    }
+    ggml_cuda_pdl_lc();
+}
+
+struct mmvq_u_down_args {
+    const uint64_t * up_entries; const void * act; const int32_t * act_ids;
+    const int32_t * groups; float * glu;
+    uint32_t ncols_u; uint3 nchannels_u; uint32_t nrows_u; uint32_t stride_row_u; uint32_t stride_channel_y_u;
+    float clamp_limit; float inv_clamp;
+    const uint64_t * down_entries; const void * mid; float * dst; const uint64_t * chunk_ent_down;
+    uint32_t ncols_dn; uint3 nchannels_dn; uint32_t nrows_dn; uint32_t stride_row_dn; uint32_t stride_channel_y_dn;
+    unsigned * chunk_cnt; uint32_t gx, dx, gy, target_u, target_dn;
+};
+
+template <ggml_type utype, ggml_type dtype, bool nt_u = false, bool nt_dn = false>
+__launch_bounds__(MMVQ_ENTRY_MAX_WARPS*ggml_cuda_get_physical_warp_size(), 1) MMVQ_GU_DOWN_VGPR
+static __global__ void mul_mat_vec_q_moe_u_down(const mmvq_u_down_args a, const ggml_cuda_mm_fusion_args_device fa) {
+    const uint32_t nu = a.gx * a.gy;
+    if (blockIdx.x < nu) {
+        mmvq_ungated_half_body<utype, 8, true, nt_u>(
+            a.up_entries, a.act, a.act_ids, a.groups, fa, a.glu,
+            a.ncols_u, a.nchannels_u, a.nrows_u, a.stride_row_u, a.stride_channel_y_u, a.nrows_u,
+            a.clamp_limit, a.inv_clamp,
+            blockIdx.x % a.gx, blockIdx.x / a.gx, a.gy, a.chunk_cnt);
+        return;
+    }
+    const uint32_t i = blockIdx.x - nu;
+    mmvq_grouped_sub_body<dtype, 4, true, nt_dn>(
+        a.down_entries, a.mid, nullptr, a.groups, a.dst,
+        a.ncols_dn, a.nchannels_dn, a.nrows_dn, a.stride_row_dn, a.stride_channel_y_dn, a.nrows_dn,
+        a.chunk_ent_down, i % a.dx, i / a.dx, a.gy, a.chunk_cnt, a.target_u, a.target_dn);
 }
 
 template<ggml_type type>
@@ -4021,5 +4180,77 @@ bool ggml_cuda_moe_cache_mmv_gu_down(
 #endif
 #undef MOE_GU_DOWN_CASES
 #undef MOE_GU_DOWN_CASE
+    return false;
+}
+
+template <ggml_type utype, ggml_type dtype>
+static void ggml_cuda_moe_cache_mmv_u_down_t(const mmvq_u_down_args & a, const ggml_cuda_mm_fusion_args_device & fa, int w, cudaStream_t stream) {
+    static const int nt_mode = getenv("GGML_CUDA_MOE_NT") ? atoi(getenv("GGML_CUDA_MOE_NT")) : 0;
+    const ggml_cuda_kernel_launch_params lp(dim3((a.gx + a.dx) * a.gy), dim3(32, w), 0, stream);
+    if (nt_mode >= 2) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe_u_down<utype, dtype, true, true>, lp, a, fa);
+    } else if (nt_mode == 1) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe_u_down<utype, dtype, false, true>, lp, a, fa);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe_u_down<utype, dtype, false, false>, lp, a, fa);
+    }
+}
+
+bool ggml_cuda_moe_cache_mmv_u_down(
+        ggml_type utype, ggml_type dtype, const char * act_q8, const uint64_t * plan, const int32_t * act_ids_dev, float * glu_dev,
+        int64_t n_embd, int64_t n_ff, int64_t n_hits, int64_t act_rows, float clamp_limit, void * q8_mid, int64_t q8_stride,
+        unsigned * q8_count, float * dst_dev, const int32_t * groups, int max_group, unsigned * chunk_cnt, cudaStream_t stream) {
+    static const bool on = !getenv("GGML_CUDA_NEMOCHONK_UDOWN") || atoi(getenv("GGML_CUDA_NEMOCHONK_UDOWN")) != 0;
+    if (!on || !chunk_cnt || !q8_mid || !groups || max_group < 2 || n_hits > MOE_GROUP_MAX_ROWS ||
+        (const uint64_t *) groups != plan + 3 * n_hits || n_ff % QK8_1 != 0 || clamp_limit <= 0.0f ||
+        ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;
+    }
+    if (getenv("GGML_CUDA_MOE_GROUPED") && atoi(getenv("GGML_CUDA_MOE_GROUPED")) == 0) {
+        return false;
+    }
+    static const int group_grid = getenv("GGML_CUDA_MOE_GROUP_GRID") ? atoi(getenv("GGML_CUDA_MOE_GROUP_GRID")) : 0;
+    const uint32_t rows = (uint32_t) n_hits;
+    const int w = mmvq_entry_warps();
+    constexpr int urpw = 4; // lanes = 8 => 4 rows per warp
+    constexpr int drpw = 8; // lanes = 4 => 8 rows per warp
+    mmvq_u_down_args a{};
+    a.up_entries = plan; a.act = act_q8; a.act_ids = act_ids_dev; a.groups = groups; a.glu = glu_dev;
+    a.ncols_u = (uint32_t) n_embd; a.nchannels_u = init_fastdiv_values(act_rows); a.nrows_u = (uint32_t) n_ff;
+    a.stride_row_u = (uint32_t) (ggml_row_size(utype, n_embd) / ggml_type_size(utype));
+    a.stride_channel_y_u = (uint32_t) (GGML_PAD(n_embd, MATRIX_ROW_PADDING) / QK8_1);
+    a.clamp_limit = clamp_limit; a.inv_clamp = 1.0f / clamp_limit;
+    a.down_entries = plan + 2 * n_hits; a.mid = q8_mid; a.dst = dst_dev;
+    a.chunk_ent_down = (const uint64_t *) (groups + MOE_GROUP_ENTRIES_OFF) + 2;
+    a.ncols_dn = (uint32_t) n_ff; a.nchannels_dn = init_fastdiv_values(n_hits); a.nrows_dn = (uint32_t) n_embd;
+    a.stride_row_dn = (uint32_t) (ggml_row_size(dtype, n_ff) / ggml_type_size(dtype));
+    a.stride_channel_y_dn = (uint32_t) (GGML_PAD(n_ff, MATRIX_ROW_PADDING) / QK8_1);
+    GGML_ASSERT((int64_t) a.stride_channel_y_dn == q8_stride);
+    a.chunk_cnt = chunk_cnt;
+    a.gy = std::max(1u, std::min(rows, group_grid > 0 ? (uint32_t) group_grid : 2 * rows / (uint32_t) max_group));
+    a.target_u  = (uint32_t) ((n_ff + urpw - 1) / urpw);
+    a.target_dn = (uint32_t) ((n_embd + drpw - 1) / drpw);
+    a.gx = (a.target_u + (uint32_t) w - 1) / (uint32_t) w;
+    a.dx = (a.target_dn + (uint32_t) w - 1) / (uint32_t) w;
+    ggml_cuda_mm_fusion_args_device fa{};
+    fa.q8_dst = q8_mid; fa.q8_stride = (uint32_t) q8_stride; fa.q8_count = q8_count;
+    fa.chunk_ent = (const uint64_t *) (groups + MOE_GROUP_ENTRIES_OFF);
+#define MOE_U_DOWN_CASE(U, D) \
+    if (utype == U && dtype == D) { \
+        ggml_cuda_moe_cache_mmv_u_down_t<U, D>(a, fa, w, stream); return true; }
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS)
+    MOE_U_DOWN_CASE(GGML_TYPE_MXFP4,   GGML_TYPE_MXFP4)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ3_KS,  GGML_TYPE_IQ3_KS)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ3_KS,  GGML_TYPE_IQ4_NL)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ3_KS,  GGML_TYPE_IQ4_XS)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ3_K,   GGML_TYPE_IQ3_K)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ3_K,   GGML_TYPE_IQ4_NL)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_S)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ4_XS,  GGML_TYPE_IQ4_XS)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ4_NL,  GGML_TYPE_IQ4_NL)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ4_K,   GGML_TYPE_IQ4_K)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ4_KS,  GGML_TYPE_IQ4_KS)
+    MOE_U_DOWN_CASE(GGML_TYPE_IQ4_KS,  GGML_TYPE_IQ4_NL)
+#undef MOE_U_DOWN_CASE
     return false;
 }

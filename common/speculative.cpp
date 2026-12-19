@@ -3236,9 +3236,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         if (adapt_on) {
             adapt.assign(n_seq, adapt_state{});
+            char arch_buf[64] = {};
+            const bool is_nemochonk = llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", arch_buf, sizeof(arch_buf)) > 0
+                && strcmp(arch_buf, "nemochonk") == 0;
+            const char * nc_env = getenv("LLAMA_MTP_ADAPT_NEMOCHONK");
+            const bool nc_priors = is_nemochonk && (!nc_env || atoi(nc_env) != 0);
             // the GPU's part fitted on 21 Nov. (RX 7900 XT, the QSA decode op, n_max 1 - 4, four texts; 0 drafts: 1 - (2 - 1)),
             // then +2.5 ms a draft; RLS adapts adapt_scale across models/GPUs (override with LLAMA_MTP_ADAPT_G0)
             double G0[5] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
+            double tail_slope = 2.5;
+            if (nc_priors) {
+                // NemoChonk-Nano-95B-A7B (ungated 2-matrix MoE, 40 layers): faster base step, ~38 us/CPU expert, ~1.4 ms draft pass
+                const double nc_G0[5] = { 9.50, 11.40, 13.40, 15.60, 18.00 };
+                for (int k = 0; k < 5; ++k) { G0[k] = nc_G0[k]; }
+                adapt_c    = 0.038;
+                adapt_td   = 1.4;
+                tail_slope = 2.2;
+            }
             if (const char * g_env = getenv("LLAMA_MTP_ADAPT_G0")) {
                 double p[5] = {};
                 if (sscanf(g_env, "%lf,%lf,%lf,%lf,%lf", &p[0], &p[1], &p[2], &p[3], &p[4]) == 5) {
@@ -3246,9 +3260,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
             for (int k = 0; k <= ADAPT_KMAX; ++k) {
-                adapt_T[k] = k <= 4 ? G0[k] : G0[4] + 2.5*(k - 4);
+                adapt_T[k] = k <= 4 ? G0[k] : G0[4] + tail_slope * (k - 4);
             }
-            LOG_INF("%s: variable draft length, up to %d drafts\n", __func__, this->params.n_max);
+            LOG_INF("%s: variable draft length, up to %d drafts%s\n", __func__, this->params.n_max,
+                    nc_priors ? " (nemochonk priors)" : "");
         }
 
         batch = common_batch(ctx_dft);

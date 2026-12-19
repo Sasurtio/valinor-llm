@@ -2185,3 +2185,90 @@ static __device__ __forceinline__ float vec_dot_iq3_s_decoded(
     }
     return (dec.d_sc * __low2float(bq8_1[iqs/2].ds)) * (float) sumi;
 }
+
+// Hoisted multi-token decoders for IQ3_XXS and MXFP4 (decode once across nc tokens in mmvq_half_dots).
+struct iq3_xxs_decoded {
+    int   w[8];
+    int   ls;
+    float d;
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ iq3_xxs_decoded iq3_xxs_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vbq + kbx;
+#if defined(GGML_USE_HIP)
+    const int2 q3_packed = nt_w
+            ? make_int2(get_int_b2_nt(bq3->qs, iqs), get_int_b2_nt(bq3->qs, iqs + 1))
+            : make_int2(get_int_b2(bq3->qs, iqs),    get_int_b2(bq3->qs, iqs + 1));
+    const uint32_t aux32 = (uint32_t) (nt_w ? get_int_b2_nt(bq3->qs, QK_K/16 + iqs/2) : get_int_b2(bq3->qs, QK_K/16 + iqs/2));
+#else
+    const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
+    const uint32_t aux32 = (uint32_t) get_int_b2(bq3->qs, QK_K/16 + iqs/2);
+#endif
+    const uint8_t * q3 = (const uint8_t *) &q3_packed;
+    iq3_xxs_decoded dec;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+        const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        dec.w[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        dec.w[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+    }
+    dec.ls = (int) (aux32 >> 28);
+    dec.d  = __half2float(nt_w ? load_half_nt(&bq3->d) : bq3->d);
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_iq3_xxs_decoded(
+        const iq3_xxs_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const int * q8 = (const int *) bq8_1[iqs/2].qs;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        sumi = ggml_cuda_dp4a(dec.w[l], q8[l], sumi);
+    }
+    sumi = (dec.ls * sumi + sumi / 2) / 2;
+    return (dec.d * __low2float(bq8_1[iqs/2].ds)) * (float) sumi;
+}
+
+struct mxfp4_decoded {
+    int   w_lo[VDR_MXFP4_Q8_1_MMVQ];
+    int   w_hi[VDR_MXFP4_Q8_1_MMVQ];
+    float d;
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ mxfp4_decoded mxfp4_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
+    mxfp4_decoded dec;
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+        dec.w_lo[l] = v.x;
+        dec.w_hi[l] = v.y;
+    }
+#if defined(GGML_USE_HIP)
+    const uint8_t eb = nt_w ? __builtin_nontemporal_load(&bq4->e) : bq4->e;
+#else
+    const uint8_t eb = bq4->e;
+#endif
+    dec.d = ggml_cuda_e8m0_to_fp32(eb) * 0.5f;
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_mxfp4_decoded(
+        const mxfp4_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+        sumi = ggml_cuda_dp4a(dec.w_lo[l], q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(dec.w_hi[l], q8[l + 4], sumi);
+    }
+    return (dec.d * __low2float(bq8_1->ds)) * (float) sumi;
+}

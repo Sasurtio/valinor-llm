@@ -37,10 +37,14 @@ def main(src, dst):
                 exps.setdefault(int(m.group(1)), {})[m.group(2)] = (i, t)
     layouts = {}
     for layer, roles in exps.items():
-        assert set(roles) == set(ROLES), f'layer {layer}: {sorted(roles)}'
+        rset = set(roles)
+        assert rset == set(ROLES) or rset == {'up', 'down'}, f'layer {layer}: {sorted(roles)}'
         meta, off = [], 0
         n_expert = None
         for role in ROLES:
+            if role not in roles:
+                meta.append((0, 0, 0, off, 0, 0))
+                continue
             t = roles[role][1]
             ne0, ne1, ne2 = (int(x) for x in t.shape[:3])
             assert n_expert in (None, ne2)
@@ -50,7 +54,7 @@ def main(src, dst):
             meta.append((int(t.tensor_type), ne0, ne1, off, nbytes, pad))
             off += (nbytes + ALIGN - 1) // ALIGN * ALIGN + pad
         layouts[layer] = (off, n_expert, meta, min(i for i, _ in roles.values()))
-    n_tensors = sum(len(r.tensors) for r in readers) - 2 * len(layouts)
+    n_tensors = sum(len(r.tensors) for r in readers) - sum(len(exps[layer]) - 1 for layer in layouts)
     os.makedirs(dst, exist_ok=True)
     for i, r in enumerate(readers):
         out = os.path.join(dst, os.path.basename(files[i]))
@@ -82,10 +86,13 @@ def main(src, dst):
                 continue
             layer = int(m.group(1))
             stride, n_expert, meta, home = layouts[layer]
-            if home != i or m.group(2) != next(ro for ro in ROLES if exps[layer][ro][0] == i):
+            first_role = next(ro for ro in ROLES if ro in exps[layer] and exps[layer][ro][0] == i)
+            if home != i or m.group(2) != first_role:
                 continue   # the packed tensor is written once, with the first expert tensor of its split
             packed = np.zeros((n_expert, stride), dtype=np.uint8)
             for role, (qtype, ne0, ne1, off, nbytes, pad) in zip(ROLES, meta):
+                if role not in exps[layer]:
+                    continue
                 src_t = exps[layer][role][1]
                 data = np.asarray(src_t.data).reshape(-1).view(np.uint8).reshape(n_expert, nbytes)
                 packed[:, off:off + nbytes] = data

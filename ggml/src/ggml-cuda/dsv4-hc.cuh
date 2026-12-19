@@ -21,6 +21,12 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
 void ggml_cuda_op_wres_read_rms_norm(ggml_backend_cuda_context & ctx,
         const ggml_tensor * mm, const ggml_tensor * rms, ggml_tensor * mul);
 
+// fused dual static wide-residual read + rms_norm + mul on the same 3-stream buffer (NemoChonk MoE layers):
+// computes both (hc_attn_read + attn_norm) and (hc_moe_read + ffn_pre_exp_norm) in a single pass over streams.
+void ggml_cuda_op_wres_read2_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm0, const ggml_tensor * rms0, ggml_tensor * mul0,
+        const ggml_tensor * mm1, const ggml_tensor * rms1, ggml_tensor * mul1);
+
 // static wide-residual hyper-connection write (NemoChonk):
 // add(mul_mat(w [1,S], u [1,N]), mul_mat(mix [S,S], streams [S,N]))
 void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,

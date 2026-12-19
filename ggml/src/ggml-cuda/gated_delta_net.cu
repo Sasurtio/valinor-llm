@@ -5,6 +5,7 @@
 #include "gdn-body.cuh"
 #include "mk.cuh"
 #include "gdn-wmma.cuh"
+#include "gdp-wmma-nemochonk.cuh"
 #include "ggml-backend-impl.h"
 
 template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp = gdn_cols_per_warp, bool replay = false>
@@ -252,6 +253,27 @@ static void ggml_cuda_op_gated_delta_net_impl(
         if (cache != nullptr) {
             state_d           = cache->data;
             state_slot_stride = cache->slot_stride;
+        }
+
+        if (ggml_cuda_gdp_wmma_usable(dst)) {
+            ggml_cuda_gdp_wmma_args wa;
+            wa.q = q_d; wa.k = k_d; wa.v = v_d; wa.g = g_d; wa.beta = b_d; wa.curr_state = s_d;
+            wa.dst = dst_d; wa.state = state_d;
+            wa.H = H; wa.n_tokens = n_tokens;
+            wa.sq1 = nbq1 / sizeof(float); wa.sq2 = nbq2 / sizeof(float);
+            wa.sk1 = nbk1 / sizeof(float); wa.sk2 = nbk2 / sizeof(float);
+            wa.sv1 = nbv1 / sizeof(float); wa.sv2 = nbv2 / sizeof(float);
+            wa.sg1 = src_g->nb[1] / sizeof(float); wa.sg2 = src_g->nb[2] / sizeof(float);
+            wa.sb1 = nbb1 / sizeof(float); wa.sb2 = nbb2 / sizeof(float);
+            wa.scale = 1.0f / sqrtf((float) S_k);
+            wa.state_ids = state_ids;
+            wa.state_row_stride = state_row_stride;
+            const size_t need = ggml_cuda_gdp_wmma_scratch_size(n_tokens, H);
+            ggml_cuda_pool_alloc<char> pool_scratch(ctx.pool(), need);
+            wa.scratch = pool_scratch.get();
+            ggml_cuda_mk_direct(ctx.mk, ctx.stream());
+            ggml_cuda_gdp_wmma_launch(wa, ctx.stream());
+            return;
         }
 
         gdp_hh_args a;

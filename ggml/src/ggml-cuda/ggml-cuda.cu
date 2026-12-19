@@ -5,6 +5,7 @@
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/moe-cache.cuh"
+#include "ggml-cuda/moe-cache-nemochonk.cuh"
 #include "ggml-cuda/moe-f16.cuh"
 #include "ggml-cuda/dflash2.cuh"
 #include "../ggml-backend-moe-cache.h"
@@ -8896,6 +8897,34 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_match_wres_read_rms_norm(cgraph, i, /*check_data=*/ true)) {
+        static const bool read2_on = !getenv("GGML_CUDA_WRES_READ2") || atoi(getenv("GGML_CUDA_WRES_READ2")) != 0;
+        if (read2_on && ggml_cuda_match_wres_read_rms_norm(cgraph, i + 4, /*check_data=*/ true)) {
+            const ggml_tensor * mm0  = node;
+            const ggml_tensor * mm1  = cgraph->nodes[i + 4];
+            ggml_tensor * mul0       = cgraph->nodes[i + 3];
+            ggml_tensor * mul1       = cgraph->nodes[i + 7];
+            const ggml_tensor * st0  = mm0->src[1];
+            const ggml_tensor * st1  = mm1->src[1];
+            const ggml_tensor * nw0  = mul0->src[0] == cgraph->nodes[i + 2] ? mul0->src[1] : mul0->src[0];
+            const ggml_tensor * nw1  = mul1->src[0] == cgraph->nodes[i + 6] ? mul1->src[1] : mul1->src[0];
+            const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+                const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
+                const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
+                return a0 < b1 && b0 < a1;
+            };
+            if (st0->data == st1->data && mm0->src[0]->ne[0] == 3 && (mul0->ne[0] & 3) == 0 &&
+                    mul0->ne[0] == mul1->ne[0] && mul0->ne[1] == mul1->ne[1] &&
+                    ((uintptr_t) st0->data  & 15) == 0 && ((uintptr_t) nw0->data  & 15) == 0 &&
+                    ((uintptr_t) nw1->data  & 15) == 0 && ((uintptr_t) mul0->data & 15) == 0 &&
+                    ((uintptr_t) mul1->data & 15) == 0 && !overlaps(mul0, mul1) &&
+                    !overlaps(mul0, mm1->src[0]) && !overlaps(mul0, nw1) &&
+                    !overlaps(mul1, mm0->src[0]) && !overlaps(mul1, nw0)) {
+                ggml_cuda_op_wres_read2_rms_norm(*cuda_ctx,
+                        mm0, cgraph->nodes[i + 2], mul0,
+                        mm1, cgraph->nodes[i + 6], mul1);
+                return 7;
+            }
+        }
         ggml_cuda_op_wres_read_rms_norm(*cuda_ctx, node, cgraph->nodes[i + 2], cgraph->nodes[i + 3]);
         return 3;
     }
@@ -10938,12 +10967,22 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         static const bool shexp_stream = getenv("GGML_CUDA_MOE_SHEXP_STREAM") && atoi(getenv("GGML_CUDA_MOE_SHEXP_STREAM")) != 0;
         for (int i = 0; shexp_stream && i + 4 < cgraph->n_nodes; ++i) {
             ggml_tensor * n0 = cgraph->nodes[i], * n1 = cgraph->nodes[i + 1], * glu = cgraph->nodes[i + 2], * down = cgraph->nodes[i + 3];
-            if (n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU ||
-                    down->op != GGML_OP_MUL_MAT_ID || down->src[1] != glu || !n0->src[2] ||
-                    n0->src[2]->ne[1] > GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
+            int after = i + 4;
+            bool matched = false;
+            if (n0->op == GGML_OP_MUL_MAT_ID && n1->op == GGML_OP_MUL_MAT_ID && glu->op == GGML_OP_GLU &&
+                    down->op == GGML_OP_MUL_MAT_ID && down->src[1] == glu && n0->src[2] &&
+                    n0->src[2]->ne[1] <= GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
+                matched = true;
+            } else if (ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &n0, &down, nullptr) &&
+                    n0->src[2] && n0->src[2]->ne[1] <= GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
+                glu = n0;
+                after = i + 7;
+                matched = true;
+            }
+            if (!matched) {
                 continue;
             }
-            for (int k = i + 4; k < std::min(i + 4 + 48, cgraph->n_nodes); k++) {
+            for (int k = after; k < std::min(after + 48, cgraph->n_nodes); k++) {
                 ggml_tensor * node = cgraph->nodes[k];
                 bool reads = false;
                 for (int j = 0; j < GGML_MAX_SRC && !reads; j++) {
@@ -10951,9 +10990,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     reads = src && (src == down || src->view_src == down);
                 }
                 if (reads) {
-                    if (k > i + 4) {
+                    if (k > after) {
                         keep(glu, node);
                         keep(n0->src[1], node);
+                        if (after == i + 7 && after + 6 < k && cgraph->nodes[after]->op == GGML_OP_MUL_MAT) {
+                            keep(cgraph->nodes[after]->src[1], node);
+                            keep(cgraph->nodes[after], node);
+                        }
                         // the ids and their ancestors (top-k, softmax, the router's logits), read by the publication
                         std::vector<ggml_tensor *> todo = { n0->src[2] };
                         for (int d = 0; d < 5 && !todo.empty(); d++) {
@@ -11149,6 +11192,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             if (ggml_cuda_match_wres_read_rms_norm(cgraph, i, /*check_data=*/ false)) {
                 ggml_tensor * streams = cgraph->nodes[i]->src[1];
                 params->add_alloc_dep(params->user_data, streams->view_src ? streams->view_src : streams, cgraph->nodes[i + 3]);
+                if (ggml_cuda_match_wres_read_rms_norm(cgraph, i + 4, /*check_data=*/ false) &&
+                        cgraph->nodes[i + 4]->src[1] == streams) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i + 3], cgraph->nodes[i + 7]);
+                }
             }
             if (ggml_cuda_match_wres_write(cgraph, i, /*check_data=*/ false)) {
                 ggml_tensor * u       = cgraph->nodes[i]->src[1];

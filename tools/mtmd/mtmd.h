@@ -136,6 +136,11 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
 
+// Share an active MoE cache session (from llama_get_moe_cache_session) so vision/audio encoders
+// borrow their transient compute buffers from the cache pool instead of allocating beside it.
+// Caller must call mtmd_free(ctx) before freeing the owning llama_context.
+MTMD_API void mtmd_share_moe_cache(mtmd_context * ctx, void * moe_cache_session);
+
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk
 MTMD_API bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk);

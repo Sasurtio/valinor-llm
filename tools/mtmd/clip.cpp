@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "../../ggml/src/ggml-backend-moe-cache.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -220,6 +221,9 @@ struct clip_ctx {
         sched.reset(
             ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 8192, false, true)
         );
+        // Vision/audio encoders have no MoE layers: drop the default moe-cache session so
+        // clip_ctx does not register as a second VRAM-budget participant on GPU0.
+        ggml_backend_sched_set_moe_cache(sched.get(), GGML_MOE_CACHE_MODE_OFF, 0, 0, 0, 0, nullptr);
 
         if (ctx_params.cb_eval != nullptr) {
             ggml_backend_sched_set_eval_callback(sched.get(), ctx_params.cb_eval, ctx_params.cb_eval_user_data);
@@ -229,6 +233,7 @@ struct clip_ctx {
     }
 
     ~clip_ctx() {
+        sched.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
             ggml_backend_free(backend_cpu);
@@ -4269,6 +4274,12 @@ void clip_free(clip_ctx * ctx) {
     delete ctx;
 }
 
+void clip_share_moe_cache(clip_ctx * ctx, void * moe_cache_session) {
+    if (ctx && ctx->sched && moe_cache_session) {
+        ggml_backend_sched_share_moe_cache(ctx->sched.get(), moe_cache_session);
+    }
+}
+
 const char * clip_patch_merge_type(const struct clip_ctx * ctx) {
     return ctx->model.hparams.mm_patch_merge_type == PATCH_MERGE_SPATIAL_UNPAD ? "spatial_unpad" : "flat";
 }
@@ -4697,6 +4708,16 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         ctx->rng_seed = params->seed;
         ctx->rng.seed(params->seed == UINT32_MAX ? std::random_device{}() : params->seed);
     }
+
+    // if borrowing compute buffers from the text model's MoE cache, return them right after encode
+    struct borrowed_compute_guard {
+        ggml_backend_sched_t sched;
+        ~borrowed_compute_guard() {
+            if (sched && ggml_backend_sched_compute_borrowed(sched)) {
+                ggml_backend_sched_release_borrowed(sched);
+            }
+        }
+    } borrowed_guard { ctx->sched.get() };
 
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());

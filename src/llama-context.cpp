@@ -6822,6 +6822,14 @@ bool llama_share_moe_cache(llama_context * ctx, llama_context * owner) {
     return ctx && owner && ctx->share_moe_cache(*owner);
 }
 
+void * llama_context::get_moe_cache_session() const {
+    return sched ? ggml_backend_sched_get_moe_cache(sched.get()) : nullptr;
+}
+
+void * llama_get_moe_cache_session(llama_context * ctx) {
+    return ctx ? ctx->get_moe_cache_session() : nullptr;
+}
+
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
 }

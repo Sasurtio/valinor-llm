@@ -140,3 +140,7 @@ struct clip_cap {
     bool has_audio;
 };
 struct clip_cap clip_get_cap(const char * fname);
+
+// Attach an existing MoE cache session (owned by the text llama_context) as a guest so
+// clip_encode borrows its transient compute buffer from the cache pool and releases it after encode.
+void clip_share_moe_cache(struct clip_ctx * ctx, void * moe_cache_session);

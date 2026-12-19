@@ -144,6 +144,11 @@ LLAMA_API void llama_reserve_pending(struct llama_context * ctx);
 // outlive ctx. Returns false if owner has no cache.
 LLAMA_API bool llama_share_moe_cache(struct llama_context * ctx, struct llama_context * owner);
 
+// Return the opaque MoE cache session handle owned by ctx, or NULL if none is active.
+// Callers sharing this handle (e.g. mtmd vision encoder borrowing compute buffers) must
+// destroy their scheduler before ctx is freed.
+LLAMA_API void * llama_get_moe_cache_session(struct llama_context * ctx);
+
 // Select which appended NextN block the DECODER_MTP graph runs (offset past
 // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
 // chain multiple trained NextN heads. Default 0 (first head).

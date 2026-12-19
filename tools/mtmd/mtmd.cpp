@@ -1184,6 +1184,18 @@ void mtmd_free(mtmd_context * ctx) {
     delete ctx;
 }
 
+void mtmd_share_moe_cache(mtmd_context * ctx, void * moe_cache_session) {
+    if (!ctx || !moe_cache_session) {
+        return;
+    }
+    if (ctx->ctx_v) {
+        clip_share_moe_cache(ctx->ctx_v, moe_cache_session);
+    }
+    if (ctx->ctx_a) {
+        clip_share_moe_cache(ctx->ctx_a, moe_cache_session);
+    }
+}
+
 std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_internal_part> & parts, int n_merge) {
     std::vector<std::vector<const mtmd_bitmap *>> output;
     for (size_t i = 0; i < parts.size(); i++) {

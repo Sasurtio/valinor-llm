@@ -1157,13 +1157,13 @@ private:
         ctx_dft   = nullptr;
         model_dft = nullptr;
 
+        mtmd_free(mctx);
+        mctx = nullptr;
+
         llama_init.reset();
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
-
-        mtmd_free(mctx);
-        mctx = nullptr;
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1453,6 +1453,14 @@ private:
         // deferred target reserve (if not done by sharing above): the warmup's reserve sizes the MoE cache
         if ((has_spec || has_mmproj) && params_base.warmup) {
             llama_init->warmup(params_base);
+        }
+
+        // borrow transient vision/audio compute buffers from the target's MoE cache pool when active
+        if (has_mmproj && mctx) {
+            if (void * moe_session = llama_get_moe_cache_session(ctx_tgt)) {
+                mtmd_share_moe_cache(mctx, moe_session);
+                SRV_INF("%s", "MoE expert cache shared with multimodal encoder (borrowed compute)\n");
+            }
         }
 
         if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {

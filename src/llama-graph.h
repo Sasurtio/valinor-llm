@@ -178,6 +178,7 @@ public:
 
     const llama_mtp_h_src * h_src = nullptr; // h copied on the device when its source is set (the MTP draft)
     bool h_dev = false;                      // built for that copy: h on the GPU (graph_get_cb), not reused otherwise
+    int8_t use_embd = -1;                    // -1 unset, 0 built for tokens, 1 built for raw embd (!ubatch.token)
 
     const int64_t n_embd = 0;
 };

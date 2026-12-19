@@ -104,7 +104,11 @@ struct mtmd_cli_context {
 
     common_debug_cb_user_data cb_data;
 
-    mtmd_cli_context(common_params & params) : llama_init(common_init_from_params(params)) {
+    mtmd_cli_context(common_params & params) {
+        const bool defer_mmproj = !params.mmproj.path.empty();
+        params.defer_reserve = defer_mmproj;
+        llama_init = common_init_from_params(params);
+        params.defer_reserve = false;
         model = llama_init->model();
         lctx = llama_init->context();
         if (!model || !lctx) {
@@ -117,6 +121,10 @@ struct mtmd_cli_context {
         n_batch = params.n_batch;
 
         init_vision_context(params);
+
+        if (defer_mmproj && params.warmup) {
+            llama_init->warmup(params);
+        }
 
         if (!mtmd_helper_model_can_chat(lctx, ctx_vision.get())) {
             LOG_ERR("Model does not support chat mode\n");

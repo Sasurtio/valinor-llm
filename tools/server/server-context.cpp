@@ -1320,9 +1320,9 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
-        // the draft context is created after the target context: defer the target's graph
-        // reserve, which sizes the MoE cache on the free device memory, until it exists
-        params_base.defer_reserve = has_spec;
+        // the draft context and/or mmproj are created after the target context: defer the target's graph
+        // reserve, which sizes the MoE cache on the free device memory, until they exist
+        params_base.defer_reserve = has_spec || has_mmproj;
         llama_init = common_init_from_params(params_base);
         params_base.defer_reserve = false;
 
@@ -1352,6 +1352,7 @@ private:
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
+        bool share_moe_cache_with_draft = false;
         if (has_spec) {
             // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
             load_progress_callback(0.0f, &load_progress_spec);
@@ -1361,6 +1362,7 @@ private:
             // the CPU)
             const char * share_env = getenv("GGML_MOE_SHARE_DRAFT");
             const bool share = !share_env || atoi(share_env) != 0;
+            share_moe_cache_with_draft = share;
 
             {
                 common_params params_dft = common_base_params_to_speculative(params_base);
@@ -1391,17 +1393,6 @@ private:
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
-
-            // before the warmup: sharing makes the target reserve (which sizes the MoE cache on what is left), then the
-            // draft reserve with buffers borrowed from the cache
-            if (share && llama_share_moe_cache(ctx_dft, ctx_tgt)) {
-                SRV_INF("%s", "MoE expert cache shared with the draft context\n");
-            }
-
-            // deferred target reserve, if not done by the sharing: the warmup's reserve sizes the MoE cache
-            if (params_base.warmup) {
-                llama_init->warmup(params_base);
-            }
         }
 
         if (has_mmproj) {
@@ -1451,6 +1442,17 @@ private:
                 params_base.n_cache_reuse = 0;
                 SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
             }
+        }
+
+        // before the warmup: sharing makes the target reserve (which sizes the MoE cache on what is left
+        // after both draft and mmproj are loaded), then the draft reserves with buffers borrowed from the cache
+        if (has_spec && share_moe_cache_with_draft && llama_share_moe_cache(ctx_dft, ctx_tgt)) {
+            SRV_INF("%s", "MoE expert cache shared with the draft context\n");
+        }
+
+        // deferred target reserve (if not done by sharing above): the warmup's reserve sizes the MoE cache
+        if ((has_spec || has_mmproj) && params_base.warmup) {
+            llama_init->warmup(params_base);
         }
 
         if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {

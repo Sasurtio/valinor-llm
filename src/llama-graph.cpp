@@ -107,7 +107,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
     }
 
-    if (ubatch->is_mixed() && embd) {
+    if (ubatch->is_mixed() && (embd || mixed_embd)) {
         GGML_ASSERT(mixed_tokens && mixed_slots && mixed_embd && "mixed token/embd ubatch is not supported here");
 
         std::vector<int32_t> ids;
@@ -161,7 +161,7 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     }
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
-    res &= (!params.ubatch.embd)  || (embd ? embd->ne[1] == params.ubatch.n_tokens : !dflash_feats.empty());
+    res &= (!params.ubatch.embd)  || (embd ? embd->ne[1] == params.ubatch.n_tokens : (!dflash_feats.empty() || path_mixed));
     res &= (!mixed_tokens) || mixed_tokens->ne[0] == llm_graph_n_tok_rows(params.ubatch);
     res &= (!mixed_embd)   || mixed_embd->ne[1]   == params.ubatch.n_tokens;
     res &= (!scale_rows) || scale_rows->ne[1] == params.ubatch.n_tokens;
@@ -178,6 +178,10 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_tokens = ubatch->n_tokens;
 
+    if (use_embd < 0) {
+        use_embd = ubatch->token ? 0 : 1;
+    }
+
     if (ubatch->token) {
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
     } else {
@@ -185,10 +189,10 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(ubatch->embd);
         GGML_ASSERT(n_embd == embd->ne[0]);
 
-        ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
+        ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
     }
 
-    if (h_dev && h_src && h_src->host && !ubatch->embd) {
+    if (h_dev && h_src && h_src->host && !ubatch->embd_state) {
         // the target's rows from its host output buffer, copied on the draft's stream behind its previous pass
         const size_t  row  = h->nb[1];
         const int64_t r0   = h_src->row0 + h_src->row_base;
@@ -201,7 +205,7 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
         if (n_tokens > d0) {
             ggml_backend_tensor_set_async(h_src->backend_dst, h, h_src->host + (r0 + d0 - 1)*h->ne[0], d0*row, (n_tokens - d0)*row);
         }
-    } else if (h_dev && h_src && h_src->src && !ubatch->embd) {
+    } else if (h_dev && h_src && h_src->src && !ubatch->embd_state) {
         // rows [row0, row0 + n) of the batch: the target's rows one before, batch row 0 from the host
         const size_t  row  = h->nb[1];
         const int64_t r0   = h_src->row0 + h_src->row_base;
@@ -231,12 +235,12 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
                 ggml_backend_tensor_copy_async(h_src->backend_dst, h_src->backend_dst, &s, &d);
             }
         }
-    }
+    } else if (ubatch->embd_state) {
+        GGML_ASSERT(n_embd == h->ne[0]);
 
-    // TODO: extend llama_ubatch to differentiate between token embeddings and hidden states
-    //       for now, we assume that the hidden state is always provided as an embedding
-    //       ref: https://github.com/ggml-org/llama.cpp/pull/23643
-    if (ubatch->embd) {
+        ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_tokens*n_embd*ggml_element_size(h));
+    } else if (ubatch->token && ubatch->embd) {
+        // legacy callers pass the hidden state in ubatch->embd alongside token ids
         GGML_ASSERT(n_embd == h->ne[0]);
 
         ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
@@ -246,9 +250,10 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
-    res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
-    res &= (!params.ubatch.embd)  || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
-    res &= (!params.ubatch.embd)  || (h      && h->ne[1]      == params.ubatch.n_tokens);
+    res &= use_embd < 0 ? (params.ubatch.token != nullptr) : ((use_embd != 0) == (!params.ubatch.token));
+    res &= (!params.ubatch.token)      || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
+    res &= (!params.ubatch.embd)       || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
+    res &= (!params.ubatch.embd && !params.ubatch.embd_state) || (h && h->ne[1] == params.ubatch.n_tokens);
     // h on the GPU only for a device copy: a graph of one kind is not reused for the other
     res &= h_dev == (h_src && (h_src->src || h_src->host));
 

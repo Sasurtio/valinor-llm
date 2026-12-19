@@ -862,3 +862,18 @@ extern "C" const llama_model_tensor_buft_override * llama_tp_draft_buft_override
 extern "C" void llama_tp_slots_reset(void) {
     ggml_backend_cuda_tp_reset();
 }
+
+#if !defined(GGML_USE_CUDA) && !defined(GGML_USE_HIP)
+extern "C" {
+bool ggml_backend_is_cuda(ggml_backend_t) { return false; }
+bool ggml_backend_cuda_tp_init(int64_t, int64_t) { return false; }
+void ggml_backend_cuda_tp_reset(void) {}
+bool ggml_backend_cuda_tp_check(char *, size_t) { return true; }
+uint32_t ggml_backend_cuda_tp_seq(int, int) { return 0; }
+void ggml_backend_cuda_h2d_batch_begin(void) {}
+void ggml_backend_cuda_h2d_batch_end(void) {}
+bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t, int64_t) { return false; }
+const ggml_cuda_vtopk_row * ggml_backend_cuda_vtopk_async(ggml_backend_t, const struct ggml_tensor *, int32_t, int32_t) { return nullptr; }
+bool ggml_backend_cuda_vtopk_fetch(ggml_backend_t, int32_t, int64_t, float *, int64_t) { return false; }
+}
+#endif

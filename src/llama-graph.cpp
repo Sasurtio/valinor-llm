@@ -519,11 +519,14 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     bool res = true;
 
-    res &= s_copy->ne[0] == mctx->get_n_rs();
+    const int64_t n_rs      = mctx->get_n_rs();
+    const int64_t n_seqs_rs = std::min<int64_t>(n_rs, params.ubatch.n_seqs);
+
+    res &= s_copy->ne[0] == n_rs;
     res &= (gdn_ctl != nullptr) == mctx->get_gdn_replay();
 
-    res &= s_copy_main->ne[0]  == params.ubatch.n_seqs;
-    res &= s_copy_extra->ne[0] == mctx->get_n_rs() - params.ubatch.n_seqs;
+    res &= s_copy_main->ne[0]  == n_seqs_rs;
+    res &= s_copy_extra->ne[0] == n_rs - n_seqs_rs;
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
@@ -1321,11 +1324,14 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
         res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
     }
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    const int64_t n_rs      = mctx->get_recr()->get_n_rs();
+    const int64_t n_seqs_rs = std::min<int64_t>(n_rs, params.ubatch.n_seqs);
+
+    res &= inp_rs->s_copy->ne[0] == n_rs;
     res &= (inp_rs->gdn_ctl != nullptr) == mctx->get_recr()->get_gdn_replay();
 
-    res &= inp_rs->s_copy_main->ne[0]  == params.ubatch.n_seqs;
-    res &= inp_rs->s_copy_extra->ne[0] == mctx->get_recr()->get_n_rs() - params.ubatch.n_seqs;
+    res &= inp_rs->s_copy_main->ne[0]  == n_seqs_rs;
+    res &= inp_rs->s_copy_extra->ne[0] == n_rs - n_seqs_rs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1365,10 +1371,13 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    const int64_t n_rs      = mctx->get_recr()->get_n_rs();
+    const int64_t n_seqs_rs = std::min<int64_t>(n_rs, params.ubatch.n_seqs);
 
-    res &= inp_rs->s_copy_main->ne[0]  == params.ubatch.n_seqs;
-    res &= inp_rs->s_copy_extra->ne[0] == mctx->get_recr()->get_n_rs() - params.ubatch.n_seqs;
+    res &= inp_rs->s_copy->ne[0] == n_rs;
+
+    res &= inp_rs->s_copy_main->ne[0]  == n_seqs_rs;
+    res &= inp_rs->s_copy_extra->ne[0] == n_rs - n_seqs_rs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1453,10 +1462,13 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    const int64_t n_rs      = mctx->get_recr()->get_n_rs();
+    const int64_t n_seqs_rs = std::min<int64_t>(n_rs, params.ubatch.n_seqs);
 
-    res &= inp_rs->s_copy_main->ne[0]  == params.ubatch.n_seqs;
-    res &= inp_rs->s_copy_extra->ne[0] == mctx->get_recr()->get_n_rs() - params.ubatch.n_seqs;
+    res &= inp_rs->s_copy->ne[0] == n_rs;
+
+    res &= inp_rs->s_copy_main->ne[0]  == n_seqs_rs;
+    res &= inp_rs->s_copy_extra->ne[0] == n_rs - n_seqs_rs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1520,6 +1532,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_logits_d2t  = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
@@ -4092,7 +4105,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     auto inp = std::make_unique<llm_graph_input_rs>(mctx_cur);
 
     const int64_t n_rs   = mctx_cur->get_n_rs();
-    const int64_t n_seqs = ubatch.n_seqs;
+    const int64_t n_seqs = std::min<int64_t>(n_rs, ubatch.n_seqs);
 
     inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
     ggml_set_input(inp->s_copy);
@@ -4358,6 +4371,35 @@ void llm_graph_context::build_pooling(
     ggml_build_forward_expand(gf, cur);
 }
 
+bool llm_graph_context::can_skip_d2t_scatter() const {
+    static const bool on = !getenv("LLAMA_MTP_D2T_FAST_TOPK") || atoi(getenv("LLAMA_MTP_D2T_FAST_TOPK")) != 0;
+    if (!on || samplers.empty() || samplers.size() < (size_t) cparams.n_seq_max) {
+        return false;
+    }
+    for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+        const auto it = samplers.find((llama_seq_id) s);
+        if (it == samplers.end() || it->second == nullptr || !it->second->iface || !it->second->iface->backend_apply) {
+            return false;
+        }
+        llama_sampler * smpl = it->second;
+        const char * nm = llama_sampler_name(smpl);
+        const auto is_top_k = [](const char * s) {
+            return s && (strcmp(s, "top-k") == 0 || strcmp(s, "+top-k") == 0);
+        };
+        if (is_top_k(nm)) {
+            continue;
+        }
+        if (nm && strcmp(nm, "chain") == 0 && llama_sampler_chain_n(smpl) == 1) {
+            llama_sampler * inner = llama_sampler_chain_get(smpl, 0);
+            if (is_top_k(inner ? llama_sampler_name(inner) : nullptr)) {
+                continue;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
@@ -4385,8 +4427,9 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    // the padding row gives the chains without a row of the ubatch a valid input when t_logits has 0 rows;
+    // when t_logits already has >= 1 row, inactive chains read row 0 directly with zero pad copy.
+    ggml_tensor * logits_t = res->t_logits->ne[1] > 0 ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {

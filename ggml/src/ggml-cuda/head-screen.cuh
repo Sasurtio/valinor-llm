@@ -138,22 +138,79 @@ static __global__ void hs_pack_q8_0(const block_q8_0 * __restrict__ x, const int
     sc[idx * 2 + h] = __half_as_ushort(hs);
 }
 
-// The approximate pass, a tile of 32 rows a block of 4 warps: warp k sums the uint4 k NW .. (k + 1) NW - 1 of the rows
-// (lane = row), against the activation's q8_1 (as mmvq reads it) staged in shared memory. Writes the tile's HS_PER best
-// approximate scores (score, row) and -inf to the tile's rows of the output (the final kernel writes the rescored ones).
+// One thread per 32-weight group inside Q6_K superblocks (8 groups per block_q6_K): dequantizes the group
+// identically to dequantize_q6_K and fits its 2-bit screening levels + scale.
 template <int N_IN>
+static __global__ void hs_pack_q6_K(const block_q6_K * __restrict__ x, const int64_t n_rows, const int64_t stride_row,
+        uint4 * __restrict__ wq, uint16_t * __restrict__ sc) {
+    constexpr int BPR = N_IN / 32;
+    constexpr int NW4 = hs_nw4(N_IN);
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_rows * BPR) {
+        return;
+    }
+    const int64_t row = i / BPR;
+    const int     g   = (int) (i % BPR);
+    const int     sb  = g >> 3;
+    const int     sg  = g & 7;
+    const int     ip  = sg >> 2;
+    const int     qd  = sg & 3;
+    const block_q6_K * b = x + row * stride_row + sb;
+    const float d = __half2float(b->d);
+    const uint8_t * ql = b->ql + 64 * ip + (qd & 1) * 32;
+    const uint8_t * qh = b->qh + 32 * ip;
+    const int8_t  * s  = b->scales + 8 * ip + 2 * qd;
+    const int ns = (qd >= 2) ? 4 : 0;
+    const int hs_shift = 2 * qd;
+    float w[32];
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+        const int lo4 = (ql[l] >> ns) & 0x0F;
+        const int hi2 = (qh[l] >> hs_shift) & 0x03;
+        const int qv  = (lo4 | (hi2 << 4)) - 32;
+        w[l] = d * (float) s[l >> 4] * (float) qv;
+    }
+    float sh;
+    const half hs = hs_fit_group(w, sh);
+    const int64_t tile = row >> 5;
+    const int     lane = (int) (row & 31);
+    const int     w4   = g / 2;
+    const int     h    = g & 1;
+    uint32_t words[2] = { 0u, 0u };
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+#pragma unroll
+        for (int ii = 0; ii < 4; ++ii) {
+#pragma unroll
+            for (int bb = 0; bb < 4; ++bb) {
+                words[c] |= (uint32_t) hs_level(w[c * 16 + 4 * ii + bb], sh) << (8 * bb + 2 * ii);
+            }
+        }
+    }
+    const size_t idx = ((size_t) tile * NW4 + w4) * 32 + lane;
+    uint32_t * wd = reinterpret_cast<uint32_t *>(wq) + idx * 4 + 2 * h;
+    wd[0] = words[0];
+    wd[1] = words[1];
+    sc[idx * 2 + h] = __half_as_ushort(hs);
+}
+
+// The approximate pass, a tile of 32 rows a block of 4 warps: warp k sums the uint4 k NW .. (k + 1) NW - 1 of the rows
+// (lane = row), against NC activations' q8_1 staged in shared memory (reading the 2-bit copy once for all NC columns).
+// Writes each column's HS_PER best approximate scores (score, row) and -inf to the tile's rows of the output.
+template <int N_IN, int NC = 1>
 static __global__ void __launch_bounds__(HS_SCORE_THREADS) hs_score(
         const uint4 * __restrict__ wq, const uint32_t * __restrict__ sc, const block_q8_1 * __restrict__ x,
-        const int n_rows, float2 * __restrict__ cand, float * __restrict__ out) {
+        const int n_rows, const int stride_col_y, const int stride_col_dst, const int nc_per_col,
+        float2 * __restrict__ cand, float * __restrict__ out) {
     constexpr int NW4 = hs_nw4(N_IN);
     constexpr int NW  = NW4 / 4;
     constexpr int NB  = N_IN / 32;
     static_assert(N_IN % 256 == 0 && NB <= HS_SCORE_THREADS, "rows of whole uint4 quarters, one q8_1 block a thread");
 
-    __shared__ __align__(16) int xi[N_IN / 4];
-    __shared__ float xs[NB];
-    __shared__ float xdd[NB];
-    __shared__ float red[4][32];
+    __shared__ __align__(16) int xi[NC][N_IN / 4];
+    __shared__ float xs[NC][NB];
+    __shared__ float xdd[NC][NB];
+    __shared__ float red[4][NC][32];
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -170,24 +227,32 @@ static __global__ void __launch_bounds__(HS_SCORE_THREADS) hs_score(
         s[j] = sc[base + (size_t) j * 32];
     }
 
-    for (int i = tid; i < N_IN / 4; i += HS_SCORE_THREADS) {
-        xi[i] = reinterpret_cast<const int *>(x[i / 8].qs)[i % 8];
-    }
-    if (tid < NB) {
-        const int * q = reinterpret_cast<const int *>(x[tid].qs);
-        int sum = 0;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            sum = ggml_cuda_dp4a(0x01010101, q[i], sum);
+    for (int col = 0; col < NC; ++col) {
+        const block_q8_1 * xc = x + (size_t) col * stride_col_y;
+        for (int i = tid; i < N_IN / 4; i += HS_SCORE_THREADS) {
+            xi[col][i] = reinterpret_cast<const int *>(xc[i / 8].qs)[i % 8];
         }
-        const float d8 = __low2float(x[tid].ds);
-        xdd[tid] = d8;
-        xs[tid]  = d8 * (float) sum;
+        if (tid < NB) {
+            const int * q = reinterpret_cast<const int *>(xc[tid].qs);
+            int sum = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sum = ggml_cuda_dp4a(0x01010101, q[i], sum);
+            }
+            const float d8 = __low2float(xc[tid].ds);
+            xdd[col][tid] = d8;
+            xs[col][tid]  = d8 * (float) sum;
+        }
     }
     __syncthreads();
 
     // sum over the group of (l - 1.5) sh d8 q = sh (d8 sum(l q) - 1.5 d8 sum(q))
-    float acc = 0.0f;
+    float acc[NC];
+#pragma unroll
+    for (int col = 0; col < NC; ++col) {
+        acc[col] = 0.0f;
+    }
 #pragma unroll
     for (int j = 0; j < NW; ++j) {
         const int w4 = warp * NW + j;
@@ -195,33 +260,52 @@ static __global__ void __launch_bounds__(HS_SCORE_THREADS) hs_score(
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int g = 2 * w4 + h;
-            int P = 0;
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                const uint32_t v  = ww[2 * h + c];
-                const int4     x0 = *reinterpret_cast<const int4 *>(&xi[g * 8 + c * 4]);
-                P = ggml_cuda_dp4a((int) ( v       & 0x03030303u), x0.x, P);
-                P = ggml_cuda_dp4a((int) ((v >> 2) & 0x03030303u), x0.y, P);
-                P = ggml_cuda_dp4a((int) ((v >> 4) & 0x03030303u), x0.z, P);
-                P = ggml_cuda_dp4a((int) ((v >> 6) & 0x03030303u), x0.w, P);
-            }
+            const uint32_t v0 = ww[2 * h + 0];
+            const uint32_t v1 = ww[2 * h + 1];
+            const int m00 = (int) ( v0        & 0x03030303u);
+            const int m01 = (int) ((v0 >> 2)  & 0x03030303u);
+            const int m02 = (int) ((v0 >> 4)  & 0x03030303u);
+            const int m03 = (int) ((v0 >> 6)  & 0x03030303u);
+            const int m10 = (int) ( v1        & 0x03030303u);
+            const int m11 = (int) ((v1 >> 2)  & 0x03030303u);
+            const int m12 = (int) ((v1 >> 4)  & 0x03030303u);
+            const int m13 = (int) ((v1 >> 6)  & 0x03030303u);
             const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
-            acc += sg * (xdd[g] * (float) P - 1.5f * xs[g]);
+#pragma unroll
+            for (int col = 0; col < NC; ++col) {
+                const int4 x0 = *reinterpret_cast<const int4 *>(&xi[col][g * 8 + 0]);
+                const int4 x1 = *reinterpret_cast<const int4 *>(&xi[col][g * 8 + 4]);
+                int P = ggml_cuda_dp4a(m00, x0.x, 0);
+                P = ggml_cuda_dp4a(m01, x0.y, P);
+                P = ggml_cuda_dp4a(m02, x0.z, P);
+                P = ggml_cuda_dp4a(m03, x0.w, P);
+                P = ggml_cuda_dp4a(m10, x1.x, P);
+                P = ggml_cuda_dp4a(m11, x1.y, P);
+                P = ggml_cuda_dp4a(m12, x1.z, P);
+                P = ggml_cuda_dp4a(m13, x1.w, P);
+                acc[col] += sg * (xdd[col][g] * (float) P - 1.5f * xs[col][g]);
+            }
         }
     }
-    red[warp][lane] = acc;
+#pragma unroll
+    for (int col = 0; col < NC; ++col) {
+        red[warp][col][lane] = acc[col];
+    }
     __syncthreads();
-    if (warp != 0) {
+    if (warp >= NC) {
         return;
     }
 
+    const int col = warp;
     const float ninf = -INFINITY;
     const int row = tile * 32 + lane;
-    float v = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+    float v = red[0][col][lane] + red[1][col][lane] + red[2][col][lane] + red[3][col][lane];
+    float * out_c = out + (size_t) col * stride_col_dst;
+    float2 * cand_c = cand + (size_t) col * nc_per_col;
     if (row >= n_rows) {
         v = ninf;
     } else {
-        out[row] = ninf;
+        out_c[row] = ninf;
     }
 #pragma unroll
     for (int k = 0; k < HS_PER; ++k) {
@@ -237,7 +321,7 @@ static __global__ void __launch_bounds__(HS_SCORE_THREADS) hs_score(
             }
         }
         if (lane == 0) {
-            cand[tile * HS_PER + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+            cand_c[tile * HS_PER + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
         }
         if (lane == bi) {
             v = ninf;
@@ -370,13 +454,58 @@ static __device__ __forceinline__ float hs_exact_row(const void * __restrict__ v
     return warp_reduce_sum<32>(sum);
 }
 
-// One block: the best approximate score, the rows within HS_DELTA of it (the HS_MAX_CAND best when more qualify, the
-// lower row on a tie: the set depends on the scores alone), then their exact values, a warp a row, into the output.
-template <int N_IN, int NW>
+// Q6_K exact row by one warp: matches rdna_q6k_dpp_head_kernel's exact products, accumulations, and reduction order.
+template <int N_IN>
+static __device__ __forceinline__ float hs_exact_row_q6_K(const void * __restrict__ vx, const int row, const int stride_row_x,
+        const block_q8_1 * __restrict__ y, const int lane) {
+    constexpr int nsb = N_IN / QK_K;
+    const int n      = lane >> 4;
+    const int qd     = (lane >> 2) & 3;
+    const int l      = (lane & 3) * 8;
+    const int ql_off = n * 64 + (qd & 1) * 32 + l;
+    const int qh_off = 128 + n * 32 + l;
+    const int sc_off = 192 + n * 8 + (l >> 4) + 2 * qd;
+    const int xb     = n * 4 + qd;
+    const int xi     = l >> 2;
+    const int hs     = 2 * qd;
+    const int ns     = (qd >= 2) ? 4 : 0;
+    const uint8_t * wr = (const uint8_t *) vx + (size_t) row * (size_t) stride_row_x * sizeof(block_q6_K);
+    float acc = 0.0f;
+#pragma unroll
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t * b = wr + (size_t) sb * sizeof(block_q6_K);
+        const uint32_t l0 = (uint32_t) get_int_b2(b + ql_off, 0);
+        const uint32_t l1 = (uint32_t) get_int_b2(b + ql_off, 1);
+        const uint32_t h0 = (uint32_t) get_int_b2(b + qh_off, 0);
+        const uint32_t h1 = (uint32_t) get_int_b2(b + qh_off, 1);
+        const int sc = (int) (int8_t) b[sc_off];
+        const float d = __half2float(*reinterpret_cast<const half *>(b + 208));
+        const uint32_t lo0 = (l0 >> ns) & 0x0f0f0f0fu, lo1 = (l1 >> ns) & 0x0f0f0f0fu;
+        const uint32_t hi0 = ((h0 >> hs) & 0x03030303u) << 4, hi1 = ((h1 >> hs) & 0x03030303u) << 4;
+        const int w0 = (int) ((((lo0 | hi0) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const int w1 = (int) ((((lo1 | hi1) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const float ds = d * (float) sc;
+        const block_q8_1 * xb8 = y + sb * 8 + xb;
+        const int * q = reinterpret_cast<const int *>(xb8->qs) + xi;
+        int s = ggml_cuda_dp4a(w0, q[0], 0);
+        s     = ggml_cuda_dp4a(w1, q[1], s);
+        acc = fmaf(ds * __low2float(xb8->ds), (float) s, acc);
+    }
+    return warp_reduce_sum<32>(acc);
+}
+
+// One block per column (blockIdx.x = column): the best approximate score, the rows within HS_DELTA of it (the HS_MAX_CAND
+// best when more qualify, the lower row on a tie), then their exact values, a warp a row, into the column's output.
+template <ggml_type type, int N_IN, int NW>
 static __global__ void __launch_bounds__(HS_FINAL_THREADS) hs_final(
-        const void * __restrict__ vx, const int stride_row_x, const block_q8_1 * __restrict__ y,
-        const float2 * __restrict__ cand, const int nc, float * __restrict__ out) {
+        const void * __restrict__ vx, const int stride_row_x, const block_q8_1 * __restrict__ y_all,
+        const int stride_col_y, const float2 * __restrict__ cand_all, const int nc,
+        const int stride_col_dst, float * __restrict__ out_all) {
     __shared__ hs_final_shared f;
+    const int col  = (int) blockIdx.x;
+    const block_q8_1 * y    = y_all    + (size_t) col * stride_col_y;
+    const float2     * cand = cand_all + (size_t) col * nc;
+    float            * out  = out_all  + (size_t) col * stride_col_dst;
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -433,8 +562,13 @@ static __global__ void __launch_bounds__(HS_FINAL_THREADS) hs_final(
     const int n = total < HS_MAX_CAND ? total : HS_MAX_CAND;
 
     for (int c = warp; c < n; c += HS_FINAL_WARPS) {
-        const int   row = f.list[c];
-        const float v   = hs_exact_row<N_IN, NW>(vx, row, stride_row_x, y, lane);
+        const int row = f.list[c];
+        float v;
+        if constexpr (type == GGML_TYPE_Q6_K) {
+            v = hs_exact_row_q6_K<N_IN>(vx, row, stride_row_x, y, lane);
+        } else {
+            v = hs_exact_row<N_IN, NW>(vx, row, stride_row_x, y, lane);
+        }
         if (lane == 0) {
             out[row] = v;
         }

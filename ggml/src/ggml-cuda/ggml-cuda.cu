@@ -5216,7 +5216,7 @@ static bool ggml_cuda_gdn_absorbs_gather(const ggml_cgraph * cgraph, int idx, bo
     const ggml_tensor * gr = cgraph->nodes[idx];
     const ggml_tensor * src = gr->src[0];
     const ggml_tensor * ids = gr->src[1];
-    if (gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+    if (gr->op != GGML_OP_GET_ROWS || gr->ne[1] != 1 || gr->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
             !ggml_is_contiguous(gr) || src->nb[0] != sizeof(float) || !ggml_is_contiguous(ids) ||
             gr->ne[2] != 1 || gr->ne[3] != 1 || src->ne[2] != 1 || src->ne[3] != 1 || ids->ne[0] != gr->ne[1] ||
             (gr->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -5239,9 +5239,11 @@ static bool ggml_cuda_gdn_absorbs_gather(const ggml_cgraph * cgraph, int idx, bo
     for (int k = idx + 1; k < cgraph->n_nodes; k++) {
         const ggml_tensor * n = cgraph->nodes[k];
         if (n->op == GGML_OP_GATED_DELTA_NET && root(n->src[5]) == gr) {
-            const ggml_tensor * v = n->src[2];
-            if (gdn_idx >= 0 || gr->ne[0] != v->ne[0] * v->ne[0] * v->ne[1] || gr->ne[1] != v->ne[3] ||
-                    !ggml_is_contiguous(n->src[5])) {
+            const ggml_tensor * q  = n->src[0];
+            const ggml_tensor * v  = n->src[2];
+            const ggml_tensor * st = n->src[5];
+            if (gdn_idx >= 0 || gr->ne[0] != q->ne[0] * v->ne[0] * st->ne[2] || gr->ne[1] != v->ne[3] ||
+                    !ggml_is_contiguous(st)) {
                 return false;
             }
             // ggml-alloc frees the indices after the GET_ROWS: the GDN's own result may be placed over them, and

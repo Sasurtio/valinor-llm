@@ -55,11 +55,27 @@ bool ggml_cuda_moe_cache_mmv_gu_down(
     int64_t n_embd, int64_t n_ff, int64_t n_hits, int64_t act_rows, void * q8_mid, int64_t q8_stride, unsigned * q8_count,
     float * dst_dev, const int32_t * groups, int max_group, unsigned * chunk_cnt, cudaStream_t stream);
 
+// Ungated MoE (NemoChonk): up projection + clamped-ReLU^2 + Q8_1 quantization directly into q8_mid in one launch
+// (zero F32 glu traffic, zero q8_count atomics, 8 lanes/row, decoded weight reuse across grouped columns).
+// Returns false when unsupported (caller falls back to mmv + k_nemochonk_relu2_q8_1).
+bool ggml_cuda_moe_cache_mmv_ungated_q8(
+    ggml_type type0, const char * act_q8, const uint64_t * entries_dev, const int32_t * act_ids_dev,
+    void * q8_dst, int64_t q8_stride, int64_t n_in, int64_t n_out, int64_t n_hits, int64_t act_rows,
+    float clamp_limit, cudaStream_t stream, const int32_t * groups = nullptr, int max_group = 1);
+
+// Ungated MoE (NemoChonk): single-launch fused up + clamped-ReLU^2 + Q8_1 + down (eliminates inter-kernel drain
+// barriers between up and down). chunk_cnt: 2 * MOE_GROUP_MAX_ROWS words, zero between launches.
+bool ggml_cuda_moe_cache_mmv_ungated_up_down(
+    ggml_type gtype, ggml_type dtype, const char * act_q8, const uint64_t * plan, const int32_t * act_ids_dev,
+    int64_t n_embd, int64_t n_ff, int64_t n_hits, int64_t act_rows, float clamp_limit,
+    void * q8_mid, int64_t q8_stride, float * dst_dev, const int32_t * groups, int max_group,
+    unsigned * chunk_cnt, cudaStream_t stream);
+
 // The chunk list of a hosted MoE plan (written by the kernel that copies the plan to the device, read by the grouped
 // kernels): [0] the chunk count, [1 + c] chunk c's row count (1 to MOE_GROUP_COLS), [1 + MOE_GROUP_MAX_ROWS +
 // MOE_GROUP_COLS * c + k] its rows, increasing. A chunk is up to MOE_GROUP_COLS rows of one entry (the tokens routed to
 // one expert), in order of their first row.
-#define MOE_GROUP_MAX_ROWS 64
+#define MOE_GROUP_MAX_ROWS 128
 #define MOE_GROUP_COLS     4
 #define MOE_GROUP_WORDS    (1 + MOE_GROUP_MAX_ROWS + MOE_GROUP_COLS * MOE_GROUP_MAX_ROWS)
 // after the chunk list of a plan (8-byte aligned, in 32-bit words from its start): each chunk's entries {up, gate, down}

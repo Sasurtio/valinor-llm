@@ -348,19 +348,25 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
             ggml_set_name(res->t_logits, "mtp_head_cut");
         }
         if (model.d2t) {
-            // cut draft head: scatter the n_draft_vocab logits to the full target vocabulary, -inf elsewhere
-            const int64_t n_draft_vocab = res->t_logits->ne[0];
-            const int64_t n_outputs     = res->t_logits->ne[1];
-            const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
+            if (draft && can_skip_d2t_scatter()) {
+                // Backend pure top-k runs directly on the cut draft vocabulary (4x smaller); llama_context::synchronize()
+                // maps the k winning candidate IDs through d2t_map on the host.
+                res->t_logits_d2t = model.d2t;
+            } else {
+                // cut draft head: scatter the n_draft_vocab logits to the full target vocabulary, -inf elsewhere
+                const int64_t n_draft_vocab = res->t_logits->ne[0];
+                const int64_t n_outputs     = res->t_logits->ne[1];
+                const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
 
-            GGML_ASSERT(model.d2t->type == GGML_TYPE_I64);
-            GGML_ASSERT(model.d2t->ne[0] == n_draft_vocab);
+                GGML_ASSERT(model.d2t->type == GGML_TYPE_I64);
+                GGML_ASSERT(model.d2t->ne[0] == n_draft_vocab);
 
-            ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
-            ggml_tensor * scat = ggml_set_rows(ctx0, full,
-                    ggml_reshape_3d(ctx0, res->t_logits, 1, n_draft_vocab, n_outputs),
-                    ggml_reshape_3d(ctx0, model.d2t,     n_draft_vocab, 1, 1));
-            res->t_logits = ggml_reshape_2d(ctx0, scat, n_vocab_full, n_outputs);
+                ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
+                ggml_tensor * scat = ggml_set_rows(ctx0, full,
+                        ggml_reshape_3d(ctx0, res->t_logits, 1, n_draft_vocab, n_outputs),
+                        ggml_reshape_3d(ctx0, model.d2t,     n_draft_vocab, 1, 1));
+                res->t_logits = ggml_reshape_2d(ctx0, scat, n_vocab_full, n_outputs);
+            }
         }
     } else {
         // a draft built alone, for --fit to measure it before the target's LM head exists (llama_model_share_mtp_io)
@@ -495,9 +501,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
 
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
-    auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
-    auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
-    auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+    // Emit wq, wk, wv consecutively on the same input x so ggml-cuda's mmvq_multi fuses all 3 into 1 launch
+    auto * q_mm = build_lora_mm(l.wq, x);
+    auto * k_mm = build_lora_mm(l.wk, x);
+    auto * v_mm = build_lora_mm(l.wv, x);
+    ggml_build_forward_expand(gf, q_mm);
+    ggml_build_forward_expand(gf, k_mm);
+    ggml_build_forward_expand(gf, v_mm);
+    auto * q = ggml_reshape_3d(ctx0, q_mm, n_embd_head_k, n_head, n_tokens);
+    auto * k = ggml_reshape_3d(ctx0, k_mm, n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+    auto * v = ggml_reshape_3d(ctx0, v_mm, n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     cb(q, "Qcur", il);
     cb(k, "Kcur", il);
     cb(v, "Vcur", il);

@@ -227,13 +227,18 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+            const bool unified = (get_mem_attn()->get_n_stream() == 1);
+
+            if (get_mem_recr()->is_empty()) {
+                // No recurrent layers (e.g. MTP draft context): follow pure KV-cache splitting so unequal
+                // per-sequence catch-up batches stay in a single ubatch instead of running twice.
+                ubatch = unified ? balloc.split_simple(n_ubatch)
+                                 : (embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0));
+            } else if (embd_all) {
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (get_mem_attn()->get_n_stream() == 1);
-
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid

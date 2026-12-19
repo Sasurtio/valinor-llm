@@ -2185,3 +2185,117 @@ static __device__ __forceinline__ float vec_dot_iq3_s_decoded(
     }
     return (dec.d_sc * __low2float(bq8_1[iqs/2].ds)) * (float) sumi;
 }
+
+struct iq3_xxs_decoded {
+    int   w[8];
+    int   ls;
+    float d;
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ iq3_xxs_decoded iq3_xxs_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vbq + kbx;
+    const uint64_t q3_64 = get_u64_b2_t<nt_w>((const uint16_t *) bq3->qs + 2 * iqs);
+    const uint8_t * q3   = (const uint8_t *) &q3_64;
+    const uint32_t aux32 = (uint32_t) (nt_w ? get_int_b2_nt(bq3->qs, QK_K/16 + iqs/2) : get_int_b2(bq3->qs, QK_K/16 + iqs/2));
+
+    iq3_xxs_decoded dec;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint32_t g0 = (uint32_t) iq3xxs_grid[q3[l0 + 0]];
+        const uint32_t g1 = (uint32_t) iq3xxs_grid[q3[l0 + 1]];
+        const uint32_t v7 = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+        const uint32_t sb = v7 | ((__popc(v7) & 1u) << 7);
+        dec.w[l0 + 0] = iq3_swar_neg(g0, sb & 0x0Fu);
+        dec.w[l0 + 1] = iq3_swar_neg(g1, (sb >> 4) & 0x0Fu);
+    }
+    dec.ls = (int) (aux32 >> 28);
+    dec.d  = __half2float(nt_w ? load_half_nt(&bq3->d) : bq3->d);
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_iq3_xxs_decoded(
+        const iq3_xxs_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const int * q8 = (const int *) bq8_1[iqs/2].qs;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        sumi = ggml_cuda_dp4a(dec.w[l], q8[l], sumi);
+    }
+    sumi = (dec.ls * sumi + sumi / 2) / 2;
+    return (dec.d * __low2float(bq8_1[iqs/2].ds)) * (float) sumi;
+}
+
+struct mxfp4_decoded {
+    int2  v[VDR_MXFP4_Q8_1_MMVQ];
+    float d;
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ mxfp4_decoded mxfp4_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
+    mxfp4_decoded dec;
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
+        dec.v[l] = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+    }
+    dec.d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f;
+    GGML_UNUSED(nt_w);
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_mxfp4_decoded(
+        const mxfp4_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+        sumi = ggml_cuda_dp4a(dec.v[l].x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(dec.v[l].y, q8[l + 4], sumi);
+    }
+    return (dec.d * __low2float(bq8_1->ds)) * (float) sumi;
+}
+
+struct q6_k_decoded {
+    int   v[QR6_K];
+    int   sc[QR6_K];
+    float d;
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ q6_k_decoded q6_k_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+    const int vl = nt_w ? get_int_b2_nt(bq6_K->ql, iqs) : get_int_b2(bq6_K->ql, iqs);
+    const int qh_idx = (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4);
+    const int vh = (nt_w ? get_int_b2_nt(bq6_K->qh, qh_idx) : get_int_b2(bq6_K->qh, qh_idx)) >> vh_shift;
+    const int8_t * scales = bq6_K->scales + scale_offset;
+    q6_k_decoded dec;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
+        const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
+        dec.v[i]  = __vsub4((vil | vih), 0x20202020);
+        dec.sc[i] = scales[4*i];
+    }
+    dec.d = __half2float(nt_w ? load_half_nt(&bq6_K->d) : bq6_K->d);
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_q6_k_decoded(
+        const q6_k_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const int   u  = get_int_b4(bq8_1[bq8_offset + 2*i].qs, iqs % QI8_1);
+        const float d8 = __low2float(bq8_1[bq8_offset + 2*i].ds);
+        sumf += d8 * (ggml_cuda_dp4a(dec.v[i], u, 0) * dec.sc[i]);
+    }
+    return dec.d * sumf;
+}

@@ -1092,7 +1092,7 @@ struct ggml_backend_sched_plan {
     bool moe_prompt_graph = false;
 };
 
-#define GGML_SCHED_MAX_PLANS 8
+#define GGML_SCHED_MAX_PLANS 24
 
 static void ggml_backend_sched_plan_free(struct ggml_backend_sched_plan * p);
 

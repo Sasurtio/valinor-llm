@@ -106,7 +106,7 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
 };
 
 // the graphs of small ubatches kept, one per shape (LLAMA_GRAPH_SMALL_MAX_TOKENS, llama_context::gf_res_small)
-#define LLAMA_GRAPH_SMALL_MAX_SHAPES 8
+#define LLAMA_GRAPH_SMALL_MAX_SHAPES 24
 
 // the memory of the last stage of a pipeline over several GPUs (the default, LLAMA_STAGES=0 turns it off), paired with its first stage's: a batch
 // goes to the own memory only (each stage splits and applies it itself, in its decode), every sequence and state operation
@@ -737,6 +737,15 @@ llama_context::llama_context(
                     }
                 }
             }
+        }
+    }
+
+    if (model.d2t && model.d2t->buffer && model.d2t->data && model.d2t->type == GGML_TYPE_I64 && model.d2t->ne[0] > 0) {
+        std::vector<int64_t> tmp((size_t) model.d2t->ne[0]);
+        ggml_backend_tensor_get(model.d2t, tmp.data(), 0, tmp.size() * sizeof(int64_t));
+        sampling.d2t_map.resize(tmp.size());
+        for (size_t di = 0; di < tmp.size(); ++di) {
+            sampling.d2t_map[di] = (llama_token) tmp[di];
         }
     }
 
@@ -1466,6 +1475,29 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    if (sampling.d2t_pending && !sampling.d2t_map.empty()) {
+        sampling.d2t_pending = false;
+        const size_t stride = model.vocab.n_tokens();
+        const size_t n_d2t  = sampling.d2t_map.size();
+        for (uint32_t row = 0; row < sampling.d2t_rows; ++row) {
+            if (sampling.candidates.has_data() && row < sampling.candidates_count.size()) {
+                llama_token * c = sampling.candidates.data + (size_t) row * stride;
+                const uint32_t cnt = sampling.candidates_count[row];
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const llama_token id = c[k];
+                    if (id >= 0 && (size_t) id < n_d2t) {
+                        c[k] = sampling.d2t_map[(size_t) id];
+                    }
+                }
+            }
+            if (sampling.sampled.has_data() && (size_t) row < sampling.sampled.size) {
+                const llama_token id = sampling.sampled.data[row];
+                if (id >= 0 && (size_t) id < n_d2t) {
+                    sampling.sampled.data[row] = sampling.d2t_map[(size_t) id];
+                }
+            }
+        }
+    }
     if (tp_rank1) {
         tp_rank1->synchronize();
         llama_tp_check();
@@ -3501,6 +3533,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     };
 
     // start a new sampling transaction for this logical batch
+    sampling.d2t_pending = false;
+    sampling.d2t_rows    = 0;
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
     }
@@ -4201,6 +4235,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            if (res->t_logits_d2t != nullptr && n_outputs > 0) {
+                sampling.d2t_pending = true;
+                sampling.d2t_rows    = n_outputs_prev + n_outputs;
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -4719,8 +4757,13 @@ llm_graph_result * llama_context::get_gf_res_small(const llama_ubatch & ubatch) 
     // place, each rebuilding (and recapturing) the other at every request
     // and the kind of input: a DFlash draft's KV injection (embeddings, from the host or the device) and its block (tokens),
     // of the same size and without outputs, rebuilt each other's graph at every step
-    const uint32_t kind = (ubatch.embd ? 1u : 0u) + (dflash_src.n_src > 0 ? 2u : 0u);
-    const uint32_t key = (ubatch.n_tokens * (LLAMA_GRAPH_SMALL_MAX_TOKENS + 1) + (uint32_t) std::min<int64_t>(n_outputs, LLAMA_GRAPH_SMALL_MAX_TOKENS)) * 4 + kind;
+    const uint32_t kind = (ubatch.embd ? 1u : 0u) + (dflash_src.n_src > 0 ? 2u : 0u) + (ubatch.equal_seqs() ? 4u : 0u);
+    const uint32_t n_tok = std::min<uint32_t>(ubatch.n_tokens, LLAMA_GRAPH_SMALL_MAX_TOKENS);
+    const uint32_t n_out = (uint32_t) std::min<int64_t>(n_outputs, LLAMA_GRAPH_SMALL_MAX_TOKENS);
+    const uint32_t n_sq  = std::min<uint32_t>(ubatch.n_seqs, 15u);
+    const uint32_t n_unq = std::min<uint32_t>(ubatch.n_seqs_unq, 15u);
+    const uint32_t s0    = (ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq) ? ((uint32_t) ubatch.seq_id_unq[0] & 0xFu) : 0u;
+    const uint32_t key = (n_tok) | (n_out << 4) | (n_sq << 8) | (n_unq << 12) | (s0 << 16) | (kind << 20);
     for (size_t i = 0; i < gf_res_small.size(); i++) {
         if (gf_res_small[i].first == key) {
             std::rotate(gf_res_small.begin(), gf_res_small.begin() + i, gf_res_small.begin() + i + 1);

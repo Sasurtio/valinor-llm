@@ -46,14 +46,25 @@ static void launch_gated_delta_net(
     gated_delta_net_args a;
     a.q = q_d; a.k = k_d; a.v = v_d; a.g = g_d; a.beta = b_d; a.curr_state = s_d; a.dst = dst_d; a.state = state_d;
     static const int st_slc = [] { const char * e = getenv("GGML_CUDA_GDN_STORE_SLC"); return e == nullptr ? 1 : atoi(e); }();
+    static const int vec4_env = [] { const char * e = getenv("GGML_CUDA_GDN_VEC4"); return e == nullptr ? 1 : atoi(e); }();
     a.st_slc = st_slc;
+    const bool align_ok = S_v == 128 && cols_per_warp == 1 && !KDA &&
+        ((uintptr_t) q_d & 15u) == 0 && ((uintptr_t) k_d & 15u) == 0 &&
+        ((uintptr_t) s_d & 15u) == 0 && ((uintptr_t) state_d & 15u) == 0 &&
+        (sq1 % 4 == 0) && (sq2 % 4 == 0) && (sq3 % 4 == 0) &&
+        (state_row_stride % 4 == 0) && (state_slot_stride % 4 == 0) &&
+        (!replay || (rp.stash != nullptr && ((uintptr_t) rp.stash & 15u) == 0 && (rp.row % 4 == 0)));
+    a.vec4 = (vec4_env != 0 && align_ok) ? 1 : 0;
     a.H = H; a.n_tokens = n_tokens; a.n_seqs = n_seqs; a.sq1 = sq1; a.sq2 = sq2; a.sq3 = sq3; a.sv1 = sv1; a.sv2 = sv2; a.sv3 = sv3;
     a.sb1 = sb1; a.sb2 = sb2; a.sb3 = sb3;
     a.neqk1_magic = init_fastdiv_values(neqk1); a.rq3_magic = init_fastdiv_values(rq3);
     a.scale = scale; a.state_slot_stride = state_slot_stride; a.K = K; a.state_ids = state_ids; a.state_row_stride = state_row_stride;
     a.rp = rp; a.gz = (int) grid_dims.z; a.nwarps = num_warps; a.snap_stride = snap_stride;
-    // the multi-task kernel takes it (mk.cuh): S_v 128, four columns and four warps, no KDA, replay or kept states
-    if (mk && S_v == 128 && !KDA && !keep_rs_t && !replay && cols_per_warp == gdn_cols_per_warp && num_warps == 4 &&
+    // the multi-task kernel takes it (mk.cuh): S_v 128, four columns and four warps, no KDA or kept states;
+    // replay allowed under GGML_CUDA_MK_GDN_REPLAY (default 1; 0 disables) using dedicated k_mk_chain128<true>
+    static const bool mk_gdn_replay = !getenv("GGML_CUDA_MK_GDN_REPLAY") || atoi(getenv("GGML_CUDA_MK_GDN_REPLAY")) != 0;
+    if (mk && S_v == 128 && !KDA && !keep_rs_t && (!replay || (mk_gdn_replay && rp.mode == 0)) &&
+            cols_per_warp == gdn_cols_per_warp && num_warps == 4 &&
             warp_size == 32 && ggml_cuda_mk_add_gdn(mk, a)) {
         return;
     }
@@ -477,7 +488,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
         } else {
             launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_ids, state_row_stride, rp, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_ids, state_row_stride, rp, stream,
+                mode == 0 ? ctx.mk : nullptr);
         }
         if (!wmma) {
             return;
@@ -620,6 +632,7 @@ bool ggml_cuda_gdn_commit_async(int device, float * const * states, float * cons
     a.scale = 1.0f / sqrtf((float) S_v); a.K = 1;
     static const int st_slc = [] { const char * e = getenv("GGML_CUDA_GDN_STORE_SLC"); return e == nullptr ? 1 : atoi(e); }();
     a.st_slc = st_slc;
+    a.vec4 = 0;
     a.rp.ctl = nullptr; a.rp.row = row; a.rp.w = w; a.rp.n_k_heads = n_k_heads; a.rp.mode = 1;
     a.rp.imm[0] = n_prefix; a.rp.imm[1] = half;
     // GGML_CUDA_GDN_COMMIT_LPB: layers per block (1: a block per layer and column block)

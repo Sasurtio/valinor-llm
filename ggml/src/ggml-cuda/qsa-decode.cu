@@ -272,16 +272,56 @@ static __global__ void k_qsa_dec_compact(const qsa_dec_args a) {
     for (int j = j0; j < j1; ++j) {
         n += qsa_dec_cell(a, t, j, n_real) >= 0;
     }
-    __shared__ int s_n[QSA_DEC_CT_THREADS];
-    s_n[threadIdx.x] = n;
-    __syncthreads();
-    for (int off = 1; off < QSA_DEC_CT_THREADS; off <<= 1) {   // inclusive scan
-        const int add = threadIdx.x >= off ? s_n[threadIdx.x - off] : 0;
+    int o;
+    int total;
+#if defined(GGML_USE_HIP)
+    if (WARP_SIZE == 32 && QSA_DEC_CT_THREADS == 1024) {
+        // 2-barrier Wave32 warp-prefix scan (128 B LDS vs 4 KiB, 2 barriers vs 20), bit-exact
+        __shared__ int s_warp[32];
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        int w_scan = n;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int v = __shfl_up_sync(0xFFFFFFFFu, w_scan, off, 32);
+            if (lane >= off) {
+                w_scan += v;
+            }
+        }
+        if (lane == 31) {
+            s_warp[warp] = w_scan;
+        }
         __syncthreads();
-        s_n[threadIdx.x] += add;
+        if (warp == 0) {
+            int t_scan = s_warp[lane];
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int v = __shfl_up_sync(0xFFFFFFFFu, t_scan, off, 32);
+                if (lane >= off) {
+                    t_scan += v;
+                }
+            }
+            s_warp[lane] = t_scan;
+        }
         __syncthreads();
+        const int w_base = warp > 0 ? s_warp[warp - 1] : 0;
+        o = w_base + w_scan - n;
+        total = s_warp[31];
+    } else
+#endif
+    {
+        __shared__ int s_n[QSA_DEC_CT_THREADS];
+        s_n[threadIdx.x] = n;
+        __syncthreads();
+        for (int off = 1; off < QSA_DEC_CT_THREADS; off <<= 1) {   // inclusive scan
+            const int add = threadIdx.x >= off ? s_n[threadIdx.x - off] : 0;
+            __syncthreads();
+            s_n[threadIdx.x] += add;
+            __syncthreads();
+        }
+        o = s_n[threadIdx.x] - n;
+        total = s_n[QSA_DEC_CT_THREADS - 1];
     }
-    int o = s_n[threadIdx.x] - n;
     int32_t * rows = a.rows + (size_t) t*a.n_sel;
     for (int j = j0; j < j1; ++j) {
         const int32_t c = qsa_dec_cell(a, t, j, n_real);
@@ -289,7 +329,6 @@ static __global__ void k_qsa_dec_compact(const qsa_dec_args a) {
             rows[o++] = c;
         }
     }
-    const int total = s_n[QSA_DEC_CT_THREADS - 1];
     const int kv_max = min(a.n_sel, (total + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE * FATTN_KQ_STRIDE);
     half * mask = a.mask + (size_t) t*a.n_sel;
     for (int i = threadIdx.x; i < a.n_sel; i += QSA_DEC_CT_THREADS) {

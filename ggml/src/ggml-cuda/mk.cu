@@ -101,7 +101,9 @@ static __device__ unsigned g_mk_bar_count = 0;
 static __device__ unsigned g_mk_bar_gen   = 0;
 
 // stages of tasks of class B or C, blocks of 128 threads looping over each task's virtual blocks, a grid barrier
-// between two stages (tasks sorted by stage)
+// between two stages (tasks sorted by stage). gdn_replay=true instantiates a separate kernel so the non-replay
+// kernel keeps its exact register count / occupancy.
+template <bool gdn_replay = false>
 __launch_bounds__(128, 1)
 static __global__ void k_mk_chain128(const ggml_cuda_mk_tasks T, const int n_stages) {
     unsigned gen = ggml_cuda_grid_barrier_start(&g_mk_bar_gen);
@@ -129,8 +131,8 @@ static __global__ void k_mk_chain128(const ggml_cuda_mk_tasks T, const int n_sta
                     const int nb = (int) (a.H * a.n_seqs) * a.gz;
                     for (int vb = blockIdx.x; vb < nb; vb += gridDim.x) {
                         const int h = vb % a.H, rest = vb / a.H;
-                        gated_delta_net_body<128, false, false, gdn_cols_per_warp, false>(a, h, rest % a.n_seqs, rest / a.n_seqs,
-                                                                                         tid / WARP_SIZE, 4, tid % WARP_SIZE);
+                        gated_delta_net_body<128, false, false, gdn_cols_per_warp, gdn_replay>(a, h, rest % a.n_seqs, rest / a.n_seqs,
+                                                                                               tid / WARP_SIZE, 4, tid % WARP_SIZE);
                     }
                 } break;
                 case GGML_CUDA_MK_NORM_GATE: {
@@ -150,20 +152,35 @@ static __global__ void k_mk_chain128(const ggml_cuda_mk_tasks T, const int n_sta
 }
 
 static void mk_launch_chain128(const ggml_cuda_mk_tasks & T, int n_stages, cudaStream_t stream) {
-    static int cap = 0;
-    if (cap == 0) {
-        int per_cu = 0;
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu, k_mk_chain128, 128, 32 * sizeof(float)));
-        const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-        // every block resident at once (else the barrier waits for ever): at most what the device holds, and under
-        // the waves it dispatches whatever other queues hold (grid-barrier.cuh)
-        cap = std::max(1, std::min(std::min(per_cu, 4) * nsm, ggml_cuda_grid_barrier_max_blocks(128)));
-    }
+    bool has_replay = false;
     int need = 1;
     for (int i = 0; i < T.n; i++) {
         need = std::max(need, mk_vblocks128(T.t[i]));
+        if (T.t[i].kind == GGML_CUDA_MK_GDN && T.t[i].p.gdn.rp.stash != nullptr) {
+            has_replay = true;
+        }
     }
-    k_mk_chain128<<<std::min(need, cap), 128, 32 * sizeof(float), stream>>>(T, n_stages);
+    if (has_replay) {
+        static int cap_rp = 0;
+        if (cap_rp == 0) {
+            int per_cu = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu, k_mk_chain128<true>, 128, 32 * sizeof(float)));
+            const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+            cap_rp = std::max(1, std::min(std::min(per_cu, 4) * nsm, ggml_cuda_grid_barrier_max_blocks(128)));
+        }
+        k_mk_chain128<true><<<std::min(need, cap_rp), 128, 32 * sizeof(float), stream>>>(T, n_stages);
+    } else {
+        static int cap = 0;
+        if (cap == 0) {
+            int per_cu = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu, k_mk_chain128<false>, 128, 32 * sizeof(float)));
+            const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+            // every block resident at once (else the barrier waits for ever): at most what the device holds, and under
+            // the waves it dispatches whatever other queues hold (grid-barrier.cuh)
+            cap = std::max(1, std::min(std::min(per_cu, 4) * nsm, ggml_cuda_grid_barrier_max_blocks(128)));
+        }
+        k_mk_chain128<false><<<std::min(need, cap), 128, 32 * sizeof(float), stream>>>(T, n_stages);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

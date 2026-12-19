@@ -256,10 +256,18 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
 
         if (ggml_cuda_gdp_wmma_usable(dst)) {
+            const int64_t wmma_tokens   = keep_rs ? (n_tokens - K) : n_tokens;
+            const size_t  tp_bytes      = ggml_cuda_gdp_wmma_scratch_size(wmma_tokens, H);
+            const size_t  mid_state_off = (tp_bytes + 255u) & ~size_t(255);
+            const size_t  mid_bytes     = keep_rs ? (size_t) H * (size_t) S_k * (size_t) S_v * sizeof(float) : 0;
+            ggml_cuda_pool_alloc<char> pool_scratch(ctx.pool(), mid_state_off + mid_bytes);
+            float * mid_state = keep_rs ? reinterpret_cast<float *>(pool_scratch.get() + mid_state_off) : state_d;
+
             ggml_cuda_gdp_wmma_args wa;
             wa.q = q_d; wa.k = k_d; wa.v = v_d; wa.g = g_d; wa.beta = b_d; wa.curr_state = s_d;
-            wa.dst = dst_d; wa.state = state_d;
-            wa.H = H; wa.n_tokens = n_tokens;
+            wa.dst = dst_d; wa.state = mid_state;
+            wa.scratch = pool_scratch.get();
+            wa.H = H; wa.n_tokens = wmma_tokens;
             wa.sq1 = nbq1 / sizeof(float); wa.sq2 = nbq2 / sizeof(float);
             wa.sk1 = nbk1 / sizeof(float); wa.sk2 = nbk2 / sizeof(float);
             wa.sv1 = nbv1 / sizeof(float); wa.sv2 = nbv2 / sizeof(float);
@@ -268,11 +276,42 @@ static void ggml_cuda_op_gated_delta_net_impl(
             wa.scale = 1.0f / sqrtf((float) S_k);
             wa.state_ids = state_ids;
             wa.state_row_stride = state_row_stride;
-            const size_t need = ggml_cuda_gdp_wmma_scratch_size(n_tokens, H);
-            ggml_cuda_pool_alloc<char> pool_scratch(ctx.pool(), need);
-            wa.scratch = pool_scratch.get();
             ggml_cuda_mk_direct(ctx.mk, ctx.stream());
             ggml_cuda_gdp_wmma_launch(wa, ctx.stream());
+
+            if (!keep_rs) {
+                return;
+            }
+            // Finish the final K tokens on the scalar Householder kernel to populate all K rollback snapshots.
+            gdp_hh_args tail_a;
+            tail_a.q = q_d + wmma_tokens * wa.sq2;
+            tail_a.k = k_d + wmma_tokens * wa.sk2;
+            tail_a.v = v_d + wmma_tokens * wa.sv2;
+            tail_a.g = g_d + wmma_tokens * wa.sg2;
+            tail_a.beta = b_d + wmma_tokens * wa.sb2;
+            tail_a.curr_state = mid_state;
+            tail_a.dst = dst_d + (int64_t) S_v * H * wmma_tokens;
+            tail_a.state = state_d;
+            tail_a.H = H; tail_a.n_tokens = K; tail_a.n_seqs = 1;
+            tail_a.sq1 = wa.sq1; tail_a.sq2 = wa.sq2; tail_a.sq3 = nbq3 / sizeof(float);
+            tail_a.sk1 = wa.sk1; tail_a.sk2 = wa.sk2; tail_a.sk3 = nbk3 / sizeof(float);
+            tail_a.sv1 = wa.sv1; tail_a.sv2 = wa.sv2; tail_a.sv3 = nbv3 / sizeof(float);
+            tail_a.sg1 = wa.sg1; tail_a.sg2 = wa.sg2; tail_a.sg3 = src_g->nb[3] / sizeof(float);
+            tail_a.sb1 = wa.sb1; tail_a.sb2 = wa.sb2; tail_a.sb3 = nbb3 / sizeof(float);
+            tail_a.scale = wa.scale;
+            tail_a.state_slot_stride = state_slot_stride;
+            tail_a.K = K;
+            tail_a.state_ids = nullptr;
+            tail_a.state_row_stride = 0;
+            const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+            int num_warps = 4;
+            while (num_warps > 1 && H * (S_v / (gdn_cols_per_warp * num_warps)) < nsm) {
+                num_warps /= 2;
+            }
+            dim3 grid_dims(H, 1, (S_v + gdn_cols_per_warp * num_warps - 1) / (gdn_cols_per_warp * num_warps));
+            dim3 block_dims(32, num_warps, 1);
+            const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, ctx.stream());
+            ggml_cuda_kernel_launch(gated_delta_net_householder_cuda<128, 64, 3, true, gdn_cols_per_warp>, lp, tail_a);
             return;
         }
 

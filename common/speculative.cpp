@@ -3240,7 +3240,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const bool is_nemochonk = llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", arch_buf, sizeof(arch_buf)) > 0
                 && strcmp(arch_buf, "nemochonk") == 0;
             const char * nc_env = getenv("LLAMA_MTP_ADAPT_NEMOCHONK");
-            const bool nc_priors = is_nemochonk && (!nc_env || atoi(nc_env) != 0);
+            const bool nc_priors = is_nemochonk && nc_env && atoi(nc_env) != 0;
             // the GPU's part fitted on 21 Nov. (RX 7900 XT, the QSA decode op, n_max 1 - 4, four texts; 0 drafts: 1 - (2 - 1)),
             // then +2.5 ms a draft; RLS adapts adapt_scale across models/GPUs (override with LLAMA_MTP_ADAPT_G0)
             double G0[5] = { 12.70, 14.79, 16.88, 19.11, 21.58 };

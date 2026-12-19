@@ -438,7 +438,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, build_lora_mm(w, u), build_lora_mm(mix, streams));
     };
 
-    static const bool shortcut_hoist_env = getenv("LLAMA_NEMOCHONK_SHORTCUT_HOIST") &&
+    static const bool shortcut_hoist_env = !getenv("LLAMA_NEMOCHONK_SHORTCUT_HOIST") ||
             atoi(getenv("LLAMA_NEMOCHONK_SHORTCUT_HOIST")) != 0;
     const auto & nc = static_cast<const llama_model_nemochonk &>(model);
 

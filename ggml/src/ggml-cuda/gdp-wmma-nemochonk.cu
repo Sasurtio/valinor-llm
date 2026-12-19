@@ -560,7 +560,8 @@ bool ggml_cuda_gdp_wmma_usable(const ggml_tensor * dst) {
     (void) dst;
     return false;
 #else
-    static const bool enabled = !getenv("GGML_CUDA_GDP_WMMA") || atoi(getenv("GGML_CUDA_GDP_WMMA")) != 0;
+    // Opt-in via GGML_CUDA_GDP_WMMA=1 (scalar Householder is ~5% faster on TP=2 H=6 prefill)
+    static const bool enabled = getenv("GGML_CUDA_GDP_WMMA") && atoi(getenv("GGML_CUDA_GDP_WMMA")) != 0;
     static const int  min_t   = getenv("GGML_CUDA_GDP_WMMA_MIN_T") ? std::max(1, atoi(getenv("GGML_CUDA_GDP_WMMA_MIN_T"))) : 32;
     if (!enabled) {
         return false;
@@ -578,10 +579,11 @@ bool ggml_cuda_gdp_wmma_usable(const ggml_tensor * dst) {
     const ggml_tensor * st = dst->src[5];
     const int K    = ggml_get_op_params_i32(dst, 0);
     const int r_hh = ggml_get_op_params_i32(dst, 2);
-    if (r_hh != GDP_R || K > 1 || dst->src[6] != nullptr) {
+    const int64_t tail = K > 1 ? (int64_t) K : 0;
+    if (r_hh != GDP_R || dst->src[6] != nullptr) {
         return false;
     }
-    if (q->ne[0] != GDP_SK || v->ne[0] != GDP_SV || v->ne[3] != 1 || v->ne[2] < min_t) {
+    if (q->ne[0] != GDP_SK || v->ne[0] != GDP_SV || v->ne[3] != 1 || v->ne[2] - tail < min_t) {
         return false;
     }
     if (q->ne[1] != st->ne[2] || q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) ||

@@ -2,9 +2,12 @@
 
 # Avalon
 
-> **Fork (`chaples55/Avalon`):** Builds on [freriadoc/Avalon](https://github.com/freriadoc/Avalon) with **2-GPU Full Tensor Parallel (`LLAMA_TP=1`) and RDNA3 engine optimizations**, **Native RDNA3 GPU DFlash2 speculative decoding (`--spec-type draft-dflash`)**, **Strata-style RAM conversation caching + MTP/DFlash2 state restore**, and **`IQ4_KS` quantization support** (CPU AVX2 + HIP/CUDA + RDNA3 `moe-f16`). Standalone upstream-rebased PR branches live on `tp`, `dflash2`, `conv-cache`, and `iq4ks`; this `main` branch combines all features and optimizations in one tested production build. Stock `--spec-type draft-mtp` remains fully functional alongside `--spec-type draft-dflash`.
+> **Fork (`chaples55/Avalon`):** Builds on [freriadoc/Avalon](https://github.com/freriadoc/Avalon) with **2-GPU Full Tensor Parallel (`LLAMA_TP=1`) and RDNA3 engine optimizations**, **[NemoChonk-Nano-95B-A7B-Preview](#nemochonk-nano-95b-a7b-preview) support** (1× &amp; 2× GPU ungated `moe-cache`, MTP, fused wide-residual/GDP/DSA/FP16-WMMA prefill at 262k context), **Native RDNA3 GPU DFlash2 speculative decoding (`--spec-type draft-dflash`)**, **Strata-style RAM conversation caching + MTP/DFlash2 state restore**, and **`IQ4_KS` quantization support** (CPU AVX2 + HIP/CUDA + RDNA3 `moe-f16`). Standalone upstream-rebased PR branches live on `tp`, `dflash2`, `conv-cache`, `iq4ks`, and `chonker`; this `main` branch combines all features and optimizations in one tested production build. Stock `--spec-type draft-mtp` remains fully functional alongside `--spec-type draft-dflash`.
 >
-> **Headline gains on 2× AMD RX 7900 XT (ROCm 10.2, Qwen3.8-Flash-Next 125B MoE &amp; Qwen4-35B-A3B):**
+> **Headline gains on 2× AMD RX 7900 XT (ROCm 10.2, Qwen3.8-Flash-Next 125B MoE, Qwen4-35B-A3B &amp; NemoChonk-Nano-95B):**
+> - **[NemoChonk-Nano-95B-A7B-Preview](#nemochonk-nano-95b-a7b-preview) (262k context `-ctk q8_0 -ctv q4_0`, MTP, BetterBench `--quick`):**
+>   - **`IQ3_XXS` (`36.5 GiB`):** **`150.1 t/s`** weighted decode (`168.3` JSON, `157.5` file edit, `152.2` code, `153 ms` TTFT) &amp; **`2,852–3,184 t/s`** prefill (`3,222 t/s` raw) on **2× RX 7900 XT TP**; **`113.6 t/s`** decode &amp; **`1,499–1,990 t/s`** prefill on **1× RX 7900 XT**.
+>   - **`MXFP4_MOE` (`51.0 GiB`):** **`116.8 t/s`** weighted decode (`133.6` file edit, `131.5` math) &amp; **`1,731–2,422 t/s`** prefill on **2× RX 7900 XT TP**; **`84.3 t/s`** decode &amp; **`962–1,535 t/s`** prefill on **1× RX 7900 XT**.
 > - **Native RDNA3 GPU DFlash2 (`1.66–1.73 ms` draft on Flash-Next, `1.16 ms` on Qwen4 — −42% to −58% vs MTP):**
 >   - **[Agnes IQ4_XS (Recommended)](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF)** (`101.8 GiB`, 23/24 coding &amp; math tasks, **635k completion tokens / −23.7% vs IQ3**): **`144.4 t/s` weighted long-context decode (+10.7% vs MTP)**, **`176.4 t/s` (+34.9%) across multi-turn RAM cache park/restore**, **`142.7` / `139.0` / `135.9 t/s`** at 32k / 131k / 250k (`170.3 mean / 174.4 median` multi-turn).
 >   - **[Stock IQ3_KS](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF)** (`89 GiB`, 22/24 tasks, 832k tokens): **`184.9 t/s` mean / `207.2 t/s` median** multi-turn (**+9.6% vs MTP**), **`185.2 t/s` (+12.8%) across RAM cache park/restore**, **`150.7 t/s`** at 250k, and **4,395–4,452 t/s prefill**.
@@ -595,11 +598,64 @@ tokens):
 
 A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
 
+## NemoChonk-Nano-95B-A7B-Preview
+
+<p align="center"><img src="media/nemochonk-betterbench-card.png" alt="NemoChonk Nano on 7900 XT — BetterBench MTP Results" width="100%"></p>
+
+This fork adds end-to-end RDNA3, single-GPU, and dual-GPU Tensor Parallel support for [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (95B MoE, 7B active, 10/512 ungated `relu2_clamped` experts across 28 MoE + 4 dense layers, 32 Householder GDP layers + 8 MQA/DSA layers, 262k context):
+
+- **Ungated `moe-cache` + AVX2 CPU miss executor (`ggml/src/ggml-cuda/moe-cache-nemochonk.{cuh,cu}`, `ggml/src/ggml-cpu/nemochonk-moe-cpu.h`):** Generalizes Avalon's dynamic VRAM expert cache for 2-matrix (`up + down`) ungated experts with fused `relu2_clamped + Q8_1` quantization, parallel AVX2 multi-row `MXFP4 × Q8_0` CPU miss execution, KV-tail lending, and `GGML_CUDA_MOE_CACHE_PRELOAD` ranking preload — allowing both `IQ3_XXS` (`36.5 GiB`) and `MXFP4_MOE` (`51.0 GiB`) to run at **262k context** (`-ctk q8_0 -ctv q4_0`) on either 1× or 2× 20 GB cards.
+- **Fused RDNA3 FP16 WMMA streaming prefill:** Keeps host-backed `n_tokens > 64` NemoChonk blocks in a single GPU split with 6-node F32 intermediate elision (`−640` to `−1,280 MiB`), runs all VRAM-resident owned experts in-place via RDNA3 FP16 WMMA while double-buffer DMA'ing only missed experts (`74–102 MiB` staging zone, zero GGUF repacking required), and supports strided `ids` slices for 1-GPU (`GGML_CUDA_NEMOCHONK_PREFILL_F16=0` kill switch).
+- **Dual-GPU Tensor Parallel (`LLAMA_TP=1`) + RDNA3 kernel fusions:** Slices all 32 GDP layers, 8 MQA layers, 4 dense FFNs, shared experts, and the 262k LM head across both GPUs; reduces routed MoE partials in **768-wide latent space** before `ffn_routed_norm`; fuses 5-op `relu2_clamped`, 3-stream static wide-residual `read+rms_norm` &amp; `write`, rectangular `128×64` native `r=3` Householder GDP (with `snap_stride=3` on-GPU MTP rollback snapshots), zero-`kq_mask` `pos_mode` DSA + `Q8_0` WMMA indexer, and built-in NemoChonk chat template upgrade (`[THINK]` / `[TOOL_CALLS]`).
+
+### BetterBench `--quick` Results (RX 7900 XT, ROCm 10.2, 262k Context `-ctk q8_0 -ctv q4_0`, MTP)
+
+Measured on **1× and 2× AMD Radeon RX 7900 XT (20 GB)** + Threadripper 2920X (128 GiB DDR4) with BetterBench v26.12.2.2 (`--quick`, corpus v1.0, `T=0.7`, cold prefix cache, MTP `-ubd 256` with 65k Tekken draft vocab):
+
+| Config (262k ctx, MTP) | Weighted Decode | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Prefill (`2k` / `8k` / `16k` / `32k`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **2× GPU TP · `IQ3_XXS`** (`36.5 GiB`) | **150.1 t/s** | **168.3** | **157.5** | **152.3** | **152.2** | **152.2** | **138.2** | **137.4** | **132.3** | **3,184 / 3,011 / 2,989 / 2,852 t/s** *(3,222 raw)* |
+| **2× GPU TP · `MXFP4_MOE`** (`51.0 GiB`) | **116.8 t/s** | 128.1 | 133.6 | 131.5 | 117.6 | 123.0 | 108.1 | 102.3 | 104.9 | **1,731 / 2,399 / 2,422 / 2,321 t/s** |
+| **1× GPU · `IQ3_XXS`** (`36.5 GiB`) | **113.6 t/s** | 122.3 | 121.6 | 120.5 | 111.8 | 116.2 | 108.7 | 108.4 | 98.8 | **1,499 / 1,974 / 1,990 t/s** / — |
+| **1× GPU · `MXFP4_MOE`** (`51.0 GiB`) | **84.3 t/s** | 91.0 | 92.2 | 88.2 | 83.2 | 81.6 | 77.9 | 83.4 | 73.0 | **962 / 1,496 / 1,535 t/s** / — |
+
+*Prefill: BetterBench end-to-end (`-ub 2048`) on 2× `IQ3_XXS` (`99.0%` decode cache hit, `153 ms` weighted TTFT); server `prompt_per_second` (`-ub 4096`) on 1× &amp; `MXFP4_MOE`. Zero regression verified on Qwen3.8-Flash-Next (Agnes) using the same binary.*
+
+Recommended **2× RX 7900 XT Tensor Parallel** launch (262k context, `IQ3_XXS` or `MXFP4_MOE`):
+
+```bash
+HIP_VISIBLE_DEVICES=0,1 \
+LLAMA_TP=1 \
+LLAMA_TP_MODEL=/path/to/NemoChonk-Nano-IQ3_XXS.gguf \
+LLAMA_TP_VOCAB_SPLIT=1 \
+LLAMA_TP_EXPERT_VRAM=0 \
+GGML_TP_FP16=1 \
+GGML_TP_EXPERT_PCT0=47 \
+GGML_CUDA_RDNA_HEAD=1 \
+LLAMA_MTP_WINDOW=4096 \
+GGML_CUDA_MOE_GPU_FAST=1 \
+GGML_MOE_CACHE_EXPERT_SPLIT=0 \
+GGML_CUDA_MOE_ARENA_MARGIN_MB=10240 \
+GGML_CUDA_MOE_SHEXP_STREAM=0 \
+GGML_CUDA_MOE_CACHE_RESERVE_MB=768 \
+GGML_CUDA_MOE_CACHE_PRELOAD=/path/to/moe-cache-ranking.bin \
+./build/bin/llama-server \
+  -m /path/to/NemoChonk-Nano-IQ3_XXS.gguf \
+  --device ROCm0 -ngl 99 -cmoe -c 262144 -b 2048 -ub 2048 -fa on \
+  -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
+  -md /path/to/mtp-NemoChonk-Nano-MXFP4.gguf \
+  --spec-draft-vocab /path/to/nemochonk-en65k.bin \
+  --spec-draft-n-max 2 --spec-draft-n-min 1 --spec-draft-p-min 0.0 -ubd 256 \
+  --cache-ram 16384 --ctx-checkpoints 8 --cache-ram-park-checkpoints 2
+```
+
+For **1× RX 7900 XT**, omit `LLAMA_TP*` / `GGML_TP*`, set `HIP_VISIBLE_DEVICES=0`, and use `-b 2048 -ub 2048` (or `-b 4096 -ub 4096` for higher prefill throughput).
+
 ## Limits
 
-- **One model.** Avalon is tuned for Qwen3.8-Flash-Next; the GGUF files above use types and a layout stock llama.cpp
-  does not have. Qwen4-35B-A3B runs too ([above](#qwen4-35b-a3b)). Other models run as in llama.cpp, without the
-  expert cache work.
+- **Models tuned.** Avalon is tuned for Qwen3.8-Flash-Next, Qwen4-35B-A3B ([above](#qwen4-35b-a3b)), and
+  NemoChonk-Nano-95B-A7B-Preview ([above](#nemochonk-nano-95b-a7b-preview)). Other models run as in llama.cpp, without
+  the expert cache work.
 - **GPUs measured.** One or two AMD RDNA3 GPUs (RX 7900 XT, single-GPU and 2-GPU `LLAMA_TP=1`; RDNA4 and RDNA2 by users)
   and pairs of NVIDIA GPUs with the pipeline stages (see above). More than two GPUs: untested.
 - **Tuned on RDNA3 with ROCm 7.2 and 10.2.** CUDA builds and was measured on rented RTX 4090s (see
@@ -630,7 +686,8 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
 - [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [AtomicChat](https://huggingface.co/AtomicChat),
   [drluoto / Vitronia](https://huggingface.co/drluoto): the quantizations and the FR-Spec token list our GGUF files are
   built from.
-- [Qwen](https://huggingface.co/Qwen): the model.
+- [Qwen](https://huggingface.co/Qwen) and [Mistral AI](https://huggingface.co/mistralai): the Qwen3.8 / Qwen4 and NemoChonk-Nano-95B models.
+- [Radiance PR #1394](https://codeberg.org/StillDeadcode/radiance/pulls/1394): optimization inspiration for NemoChonk fused wide-residual, rectangular `128×64` GDP, and RDNA3 FP16 WMMA ungated MoE prefill.
 - [HRX](https://github.com/ROCm/hrx-system) (AMD, Apache 2.0 with LLVM exceptions, `licenses/LICENSE-hrx`): the optional HIP
   runtime the installer downloads with `AVALON_HRX=1`, built from our branch of it.
 

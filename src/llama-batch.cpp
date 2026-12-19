@@ -121,7 +121,15 @@ bool llama_batch_allocr::init(
         }
     }
 
-    if (mixed) {
+    if (batch_inp.embd_placeholder) {
+        // no values: one, for a non-null pointer (the graph takes the embedding path, its input reads elsewhere)
+        if (mixed) {
+            LLAMA_LOG_ERROR("%s: placeholder embeddings in a mixed token/embd batch\n", __func__);
+            return false;
+        }
+        embd_placeholder = true;
+        embd_vec.assign(1, 0.0f);
+    } else if (mixed) {
         embd_vec.assign((size_t) n_tok*n_embd, 0.0f);
         for (int32_t i = 0; i < n_tok; ++i) {
             if (is_embd_vec[i]) {
@@ -877,11 +885,12 @@ void llama_batch_allocr::clear() {
 
     batch = {};
 
-    token_vec     .clear();
-    embd_vec      .clear();
-    embd_state_vec.clear();
+    token_vec       .clear();
+    embd_vec        .clear();
+    embd_state_vec  .clear();
     n_embd_state = 0;
-    is_embd_vec   .clear();
+    embd_placeholder = false;
+    is_embd_vec     .clear();
     seq_id_data .clear();
     pos         .clear();
     n_seq_id    .clear();
@@ -926,7 +935,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool use_embd       = batch.embd  && !(mixed_batch && n_embd_rows == 0);
     const bool use_embd_state = !embd_state_vec.empty();
 
-    const int64_t n_embd_all       = use_embd       ? (int64_t) n_tokens*n_embd       : 0;
+    const int64_t n_embd_all       = use_embd       ? (embd_placeholder ? 1 : (int64_t) n_tokens*n_embd) : 0;
     const int64_t n_embd_state_all = use_embd_state ? (int64_t) n_tokens*n_embd_state : 0;
     const int64_t n_pos_all        =                  (int64_t) n_tokens*n_pos_per_embd;
 
@@ -952,7 +961,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (use_embd) {
+        if (use_embd && !embd_placeholder) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
@@ -1221,8 +1230,9 @@ void llama_batch_ext::clear() {
     tokens    .clear();
     embd      .clear();
     embd_state.clear();
-    n_embd       = 0;
-    n_embd_state = 0;
+    n_embd           = 0;
+    n_embd_state     = 0;
+    embd_placeholder = false;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1297,8 +1307,19 @@ bool llama_batch_ext::set_token_embd(int32_t idx, llama_embd embd_in) {
         return false;
     }
 
+    // placeholder rows (llama_embd_placeholder) and rows with values are not mixed in a batch
+    const bool placeholder = embd_in.data == llama_embd_placeholder();
+    if (placeholder ? !embd.empty() : embd_placeholder) {
+        LLAMA_LOG_ERROR("%s: placeholder embeddings and embeddings with values in one batch\n", __func__);
+        return false;
+    }
+
     t.has_embd = true;
     t.embd_off = embd.size();
+    if (placeholder) {
+        embd_placeholder = true;
+        return true;
+    }
     embd.insert(embd.end(), embd_in.data, embd_in.data + n_total);
 
     return true;
@@ -1401,6 +1422,11 @@ int32_t llama_batch_ext_add_token(llama_batch_ext * batch, llama_seq_id seq_id, 
         return -2;
     }
     return idx;
+}
+
+const float * llama_embd_placeholder(void) {
+    static const float placeholder = 0.0f;
+    return &placeholder;
 }
 
 int32_t llama_batch_ext_add_embd(llama_batch_ext * batch, llama_seq_id seq_id, llama_embd embd) {

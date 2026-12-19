@@ -139,6 +139,7 @@ struct llama_context {
     void * get_moe_cache_session() const;                                                   // llama_get_moe_cache_session
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_tail(uint32_t n_tail);                                    // llama_set_embeddings_layer_inp_tail
+    void set_embeddings_layer_inp_dev_only(bool value);                                     // llama_set_embeddings_layer_inp_dev_only
     bool set_dflash_feat_from(llama_context & tgt, const int32_t * layer_ids, uint32_t n_layers, int64_t row0,
                               int64_t n_rows);                                              // llama_set_dflash_feat_from
     void set_nextn_layer_offset(int32_t offset);

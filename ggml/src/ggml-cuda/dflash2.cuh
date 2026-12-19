@@ -43,6 +43,13 @@ struct ggml_cuda_dflash2_cfg {
     float   rms_eps;
     float   logit_scale;
     float   logit_softcap;
+    // Extended geometry (0 = legacy defaults: block_size=8, conv_kernel=2, top_k=16, all-RoPE, all-SWA window)
+    int32_t  block_size;
+    int32_t  conv_kernel;
+    int32_t  top_k;
+    uint32_t no_rope_mask;   // bit l = 1 => skip RoPE on layer l
+    uint32_t full_attn_mask; // bit l = 1 => layer l uses window_full instead of window
+    int32_t  window_full;    // context ring window for full-attention layers (0 => window)
 };
 
 struct ggml_cuda_dflash2_tensor_desc {

@@ -67,7 +67,7 @@ GGML_BACKEND_API void     ggml_backend_cuda_h2d_batch_end(void);
 // on the device. ids are token ids (the slice's offset added); ids/logits sorted by logit, then by id; every token of
 // the slice not listed has a logit <= kth. argmax is the first index of the maximum (-1: every logit -inf or NaN).
 #define GGML_CUDA_VTOPK_K        64
-#define GGML_CUDA_VTOPK_MAX_ROWS 8
+#define GGML_CUDA_VTOPK_MAX_ROWS 16
 typedef struct ggml_cuda_vtopk_row {
     float   max_logit;
     int32_t argmax;

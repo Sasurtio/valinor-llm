@@ -831,6 +831,11 @@ class DFlashModel(Qwen3Model):
             self.gguf_writer.add_sliding_window(sliding_window)
             self.gguf_writer.add_sliding_window_pattern(is_swa)
 
+        no_rope_layers = self.hparams.get("no_rope_layers")
+        if no_rope_layers:
+            no_rope_set = set(int(x) for x in no_rope_layers)
+            self.gguf_writer.add_rope_pattern([i not in no_rope_set for i in range(self.block_count)])
+
         causal = self.hparams.get("is_causal")
         if causal is None:
             causal = dflash_config.get("causal")

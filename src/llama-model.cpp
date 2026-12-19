@@ -3640,6 +3640,38 @@ int32_t llama_model_swa_window_all(const llama_model * model) {
     return (int32_t) hp.n_swa;
 }
 
+int32_t llama_model_swa_window(const llama_model * model) {
+    const auto & hp = model->hparams;
+    return hp.swa_type == LLAMA_SWA_TYPE_STANDARD ? (int32_t) hp.n_swa : 0;
+}
+
+uint32_t llama_model_swa_pattern_mask(const llama_model * model) {
+    const auto & hp = model->hparams;
+    if (hp.swa_type != LLAMA_SWA_TYPE_STANDARD || hp.n_swa == 0) {
+        return 0;
+    }
+    uint32_t mask = 0;
+    const uint32_t n = std::min<uint32_t>(hp.n_layer(), 32u);
+    for (uint32_t il = 0; il < n; ++il) {
+        if (hp.is_swa(il)) {
+            mask |= (1u << il);
+        }
+    }
+    return mask;
+}
+
+uint32_t llama_model_rope_pattern_mask(const llama_model * model) {
+    const auto & hp = model->hparams;
+    uint32_t mask = 0;
+    const uint32_t n = std::min<uint32_t>(hp.n_layer(), 32u);
+    for (uint32_t il = 0; il < n; ++il) {
+        if (hp.has_rope(il)) {
+            mask |= (1u << il);
+        }
+    }
+    return mask;
+}
+
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;
 }

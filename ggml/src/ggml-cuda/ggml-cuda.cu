@@ -5509,12 +5509,12 @@ static bool ggml_cuda_match_conv_cached(const ggml_cgraph * cgraph, int ci, ggml
             ggml_nelements(root) != ggml_nelements(state)) {
         return false;
     }
-    int nodes[32] = { ci };
+    int nodes[64] = { ci };
     int n_nodes = 1;
     int outs[GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS + 1];   // a copy per slot, and the conv (or its SiLU)
     int n_outs = 0;
     m = {};
-    for (int k = ci + 1; k < cgraph->n_nodes && n_nodes < 30; k++) {
+    for (int k = ci + 1; k < cgraph->n_nodes && n_nodes < 60; k++) {
         ggml_tensor * n = cgraph->nodes[k];
         if (ggml_cuda_is_view_or_noop(n)) {
             if (n->view_src == cc) {
@@ -5565,7 +5565,7 @@ static bool ggml_cuda_match_conv_cached(const ggml_cgraph * cgraph, int ci, ggml
         return false;
     }
     outs[n_outs++] = m.last;
-    enum ggml_op ops[32];
+    enum ggml_op ops[64];
     for (int j = 0; j < n_nodes; j++) {
         ops[j] = cgraph->nodes[nodes[j]]->op;
     }

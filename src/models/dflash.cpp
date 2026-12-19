@@ -102,6 +102,20 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
     }
 
+    // optional per-layer RoPE pattern (e.g. no_rope_layers: [4] -> rope_pattern[4] = 0)
+    if (ml.get_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, false)) {
+        std::string nr;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (!hparams.has_rope(il)) {
+                if (!nr.empty()) { nr += ", "; }
+                nr += std::to_string(il);
+            }
+        }
+        if (!nr.empty()) {
+            LLAMA_LOG_INFO("%s: DFlash no_rope_layers = [%s]\n", __func__, nr.c_str());
+        }
+    }
+
     type = LLM_TYPE_UNKNOWN;
 }
 
@@ -652,7 +666,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             if (shared_kv) {
                 Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
             }
-            Kcur = build_rope(Kcur, inp_pos);
+            if (hparams.has_rope(il)) {
+                Kcur = build_rope(Kcur, inp_pos);
+            }
             cb(Kcur, "Kcur_injected", il);
             cb(Vcur, "Vcur_injected", il);
 
@@ -746,8 +762,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
 
-        Qcur = build_rope(Qcur, inp_pos);
-        Kcur = build_rope(Kcur, inp_pos);
+        if (hparams.has_rope(il)) {
+            Qcur = build_rope(Qcur, inp_pos);
+            Kcur = build_rope(Kcur, inp_pos);
+        }
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
         cb(Vcur, "Vcur", il);

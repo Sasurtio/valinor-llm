@@ -232,6 +232,8 @@ LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uin
 // the layer inputs of each ubatch's last n_tail rows only, the host buffers holding the batch's last n_tail rows
 // (0: every row). For a DFlash draft whose attention is a sliding window of n_tail positions: it reads only those
 LLAMA_API void    llama_set_embeddings_layer_inp_tail(struct llama_context * ctx, uint32_t n_tail);
+// when true, single-ubatch in-order decodes skip async D2H layer-input copies when the GPU consumer reads layer_inp_dev directly
+LLAMA_API void    llama_set_embeddings_layer_inp_dev_only(struct llama_context * ctx, bool value);
 // the batch row of the host layer-input buffers' row 0 (0 without a tail)
 LLAMA_API int32_t llama_get_embeddings_layer_inp_first(struct llama_context * ctx);
 // the next decode of ctx (a DFlash draft's batch of target features) reads them on the device from tgt's last decode:
@@ -241,6 +243,11 @@ LLAMA_API bool    llama_set_dflash_feat_from(struct llama_context * ctx, struct 
                                              uint32_t n_layers, int32_t row0, int32_t n_rows);
 // the window of a model whose every layer attends over a standard sliding window, 0 otherwise
 LLAMA_API int32_t llama_model_swa_window_all(const struct llama_model * model);
+// the standard sliding window size of a model (even if only a subset of layers use SWA), 0 otherwise
+LLAMA_API int32_t llama_model_swa_window(const struct llama_model * model);
+// bitmask (bit il) of layers with SWA enabled / RoPE enabled (up to 32 layers)
+LLAMA_API uint32_t llama_model_swa_pattern_mask(const struct llama_model * model);
+LLAMA_API uint32_t llama_model_rope_pattern_mask(const struct llama_model * model);
 // a model's tensor by its GGUF name (NULL: none)
 LLAMA_API struct ggml_tensor * llama_model_get_tensor_by_name(const struct llama_model * model, const char * name);
 // the input of layer lid of the last decode, left on the device (one ubatch holding the whole batch): its data (rows of

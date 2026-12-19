@@ -106,7 +106,7 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
 };
 
 // the graphs of small ubatches kept, one per shape (LLAMA_GRAPH_SMALL_MAX_TOKENS, llama_context::gf_res_small)
-#define LLAMA_GRAPH_SMALL_MAX_SHAPES 24
+#define LLAMA_GRAPH_SMALL_MAX_SHAPES 32
 
 // the memory of the last stage of a pipeline over several GPUs (the default, LLAMA_STAGES=0 turns it off), paired with its first stage's: a batch
 // goes to the own memory only (each stage splits and applies it itself, in its decode), every sequence and state operation
@@ -2131,6 +2131,10 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
 void llama_context::set_embeddings_layer_inp_tail(uint32_t n_tail) {
     cparams.embeddings_layer_inp_tail = n_tail;
     sched_need_reserve = true;
+}
+
+void llama_context::set_embeddings_layer_inp_dev_only(bool value) {
+    cparams.embeddings_layer_inp_dev_only = value;
 }
 
 bool llama_context::set_dflash_feat_from(llama_context & tgt, const int32_t * layer_ids, uint32_t n_layers, int64_t row0,
@@ -4564,35 +4568,39 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, const lla
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
         const size_t row_bytes = row_floats * sizeof(float);
-        if (tail == 0) {
-            const size_t dst_offset = token_offset * row_floats;
-            GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
-            // Tensor-split backends require a zero source offset.
-            ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
-        } else if (in_order) {
-            // the rows of the batch's tail, placed at their batch row - first
-            const int64_t g0 = (int64_t) token_offset + j0;
-            const int64_t g1 = (int64_t) (token_offset + n_tokens);
-            const int64_t a  = std::max(g0, first);
-            if (a < g1) {
-                GGML_ASSERT((size_t) (g1 - first) * row_floats <= embd_layer_inp[il].size);
-                ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + (a - first) * row_floats,
-                        (a - g0) * row_bytes, (g1 - a) * row_bytes);
-            }
-        } else {
-            // rows out of order (several sequences): one by one at their batch row
-            for (int64_t j = 0; j < rows_t; ++j) {
-                const int64_t g = ubatch.data && (size_t) (j0 + j) < ubatch.data->batch_idxs.size() ?
-                    ubatch.data->batch_idxs[j0 + j] : (int64_t) token_offset + j0 + j;
-                if (g >= first) {
-                    GGML_ASSERT((size_t) (g - first + 1) * row_floats <= embd_layer_inp[il].size);
-                    ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + (g - first) * row_floats,
-                            j * row_bytes, row_bytes);
+        const bool keep_dev = whole && ggml_is_contiguous(t) && il < layer_inp_dev.size();
+        const bool skip_d2h = cparams.embeddings_layer_inp_dev_only && keep_dev && !cparams.pipeline_parallel;
+        if (!skip_d2h) {
+            if (tail == 0) {
+                const size_t dst_offset = token_offset * row_floats;
+                GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
+                // Tensor-split backends require a zero source offset.
+                ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+            } else if (in_order) {
+                // the rows of the batch's tail, placed at their batch row - first
+                const int64_t g0 = (int64_t) token_offset + j0;
+                const int64_t g1 = (int64_t) (token_offset + n_tokens);
+                const int64_t a  = std::max(g0, first);
+                if (a < g1) {
+                    GGML_ASSERT((size_t) (g1 - first) * row_floats <= embd_layer_inp[il].size);
+                    ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + (a - first) * row_floats,
+                            (a - g0) * row_bytes, (g1 - a) * row_bytes);
+                }
+            } else {
+                // rows out of order (several sequences): one by one at their batch row
+                for (int64_t j = 0; j < rows_t; ++j) {
+                    const int64_t g = ubatch.data && (size_t) (j0 + j) < ubatch.data->batch_idxs.size() ?
+                        ubatch.data->batch_idxs[j0 + j] : (int64_t) token_offset + j0 + j;
+                    if (g >= first) {
+                        GGML_ASSERT((size_t) (g - first + 1) * row_floats <= embd_layer_inp[il].size);
+                        ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + (g - first) * row_floats,
+                                j * row_bytes, row_bytes);
+                    }
                 }
             }
         }
         // the whole batch in one ubatch: its rows stay on the device for a DFlash draft (llama_set_dflash_feat_from)
-        if (whole && ggml_is_contiguous(t) && il < layer_inp_dev.size()) {
+        if (keep_dev) {
             layer_inp_dev[il]     = t;
             layer_inp_dev_backend = backend;
             layer_inp_dev_row0    = j0;
@@ -4765,7 +4773,7 @@ llm_graph_result * llama_context::get_gf_res_small(const llama_ubatch & ubatch) 
     const uint32_t n_sq  = std::min<uint32_t>(ubatch.n_seqs, 15u);
     const uint32_t n_unq = std::min<uint32_t>(ubatch.n_seqs_unq, 15u);
     const uint32_t s0    = (ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq) ? ((uint32_t) ubatch.seq_id_unq[0] & 0xFu) : 0u;
-    const uint32_t key = (n_tok) | (n_out << 4) | (n_sq << 8) | (n_unq << 12) | (s0 << 16) | (kind << 20);
+    const uint32_t key = (n_tok) | (n_out << 5) | (n_sq << 10) | (n_unq << 14) | (s0 << 18) | (kind << 22);
     for (size_t i = 0; i < gf_res_small.size(); i++) {
         if (gf_res_small[i].first == key) {
             std::rotate(gf_res_small.begin(), gf_res_small.begin() + i, gf_res_small.begin() + i + 1);
@@ -6914,6 +6922,10 @@ const float * llama_get_layer_inp_dev(llama_context * ctx, uint32_t lid, int64_t
 
 void llama_set_embeddings_layer_inp_tail(llama_context * ctx, uint32_t n_tail) {
     ctx->set_embeddings_layer_inp_tail(n_tail);
+}
+
+void llama_set_embeddings_layer_inp_dev_only(llama_context * ctx, bool value) {
+    ctx->set_embeddings_layer_inp_dev_only(value);
 }
 
 int32_t llama_get_embeddings_layer_inp_first(llama_context * ctx) {

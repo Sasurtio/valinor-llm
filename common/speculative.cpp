@@ -1030,14 +1030,17 @@ struct draft_len_rule {
         st.assign(n_seq, state{});
         warmed = false;
         double G0[5] = { 12.70, 14.79, 16.88, 19.11, 21.58 };
+        double tail_slope = 2.5;
         if (const char * g_env = getenv("LLAMA_DFLASH_ADAPT_G0")) {
-            double p[5] = {};
-            if (sscanf(g_env, "%lf,%lf,%lf,%lf,%lf", &p[0], &p[1], &p[2], &p[3], &p[4]) == 5) {
+            double p[6] = {};
+            const int n_p = sscanf(g_env, "%lf,%lf,%lf,%lf,%lf,%lf", &p[0], &p[1], &p[2], &p[3], &p[4], &p[5]);
+            if (n_p >= 5) {
                 for (int k = 0; k < 5; ++k) { G0[k] = p[k]; }
+                tail_slope = (n_p >= 6) ? p[5] : std::max(0.05, G0[4] - G0[3]);
             }
         }
         for (int k = 0; k <= KMAX; ++k) {
-            T[k] = k <= 4 ? G0[k] : G0[4] + 2.5*(k - 4);
+            T[k] = k <= 4 ? G0[k] : G0[4] + tail_slope*(k - 4);
         }
     }
     // acceptance by bin of the selector's probability, per draft position (1, 2, 3 and on): DFlash2's own, the drafts of
@@ -1164,7 +1167,9 @@ struct draft_len_rule {
             }
         }
         a.obs = sum[0]; a.exp = sum[1]; a.tok = sum[2]; a.ms = sum[3];
-        if (sum[5] > 0.0) {
+        if (!has_cpu) {
+            a.m = 0.0;
+        } else if (sum[5] > 0.0) {
             a.m = sum[4] / sum[5];
         }
         a.t_prev = t_now;
@@ -1278,6 +1283,12 @@ struct df2_c_cfg {
     float   rms_eps;
     float   logit_scale;
     float   logit_softcap;
+    int32_t  block_size;
+    int32_t  conv_kernel;
+    int32_t  top_k;
+    uint32_t no_rope_mask;
+    uint32_t full_attn_mask;
+    int32_t  window_full;
 };
 
 struct df2_c_tensor_desc {
@@ -1513,7 +1524,8 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     }
 
     // Check DFlash2 selector & geometry compatibility (fallback cleanly to ggml for non-matching architectures)
-    if (llama_model_dflash_selector_top_k(model_dft) != 16) {
+    const int32_t top_k = llama_model_dflash_selector_top_k(model_dft);
+    if (top_k != 16 && top_k != 32) {
         return nullptr;
     }
     char buf[64] = {};
@@ -1521,7 +1533,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
         block_size = atoi(buf);
     }
-    if (block_size != 8) {
+    if (block_size != 8 && block_size != 16) {
         return nullptr;
     }
     // Reject exotic features not modeled by dflash2.cu (fc scales, post norms, attention sinks, shared KV)
@@ -1549,7 +1561,8 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         !t_qnorm0 || !t_gate0 || !t_cbase0 || !t_cproj0 || !t_v0) {
         return nullptr;
     }
-    if (t_cbase0->ne[1] != 2 || t_sel_h->ne[1] != 256 || t_qnorm0->ne[0] != 128) {
+    const int32_t k_conv = (int32_t) t_cbase0->ne[1];
+    if ((k_conv != 2 && k_conv != 4) || t_sel_h->ne[1] != 256 || t_qnorm0->ne[0] != 128) {
         return nullptr;
     }
 
@@ -1560,14 +1573,30 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     const int32_t HD  = (int32_t) t_qnorm0->ne[0];
     const int32_t I   = (int32_t) t_gate0->ne[1];
     const int32_t dyn_rows = (int32_t) t_cproj0->ne[1];
-    if (dyn_rows <= 0 || dyn_rows % 4 != 0 || N % (dyn_rows / 4) != 0) {
+    const int32_t conv_mult = 2 * k_conv;
+    if (dyn_rows <= 0 || dyn_rows % conv_mult != 0 || N % (dyn_rows / conv_mult) != 0) {
         return nullptr;
     }
-    const int32_t conv_group = N / (dyn_rows / 4);
-    const int32_t window     = llama_model_swa_window_all(model_dft);
-    if (N != llama_model_n_embd(model_tgt) || window <= 0 || window > 2048 ||
+    const int32_t conv_group = N / (dyn_rows / conv_mult);
+    const uint32_t all_l_mask   = L < 32 ? ((1u << L) - 1u) : ~0u;
+    const uint32_t swa_mask     = llama_model_swa_pattern_mask(model_dft) & all_l_mask;
+    const uint32_t full_mask    = all_l_mask & ~swa_mask;
+    const uint32_t rope_mask    = llama_model_rope_pattern_mask(model_dft) & all_l_mask;
+    const uint32_t no_rope_mask = all_l_mask & ~rope_mask;
+
+    int32_t window = llama_model_swa_window(model_dft);
+    int32_t window_full = window;
+    if (full_mask != 0) {
+        const char * fw_env = getenv("LLAMA_DFLASH_FULL_WINDOW");
+        const int32_t req_fw = fw_env ? atoi(fw_env) : 4096;
+        window_full = std::max(std::max(window, 1024), std::min(req_fw, 16384));
+        if (window <= 0) {
+            window = window_full;
+        }
+    }
+    if (N != llama_model_n_embd(model_tgt) || window <= 0 || window > 16384 || window_full <= 0 || window_full > 16384 ||
         N < 512 || N > 3072 || N % 512 != 0 || I % 512 != 0 ||
-        L < 1 || L > 8 || NH < 4 || NH % 4 != 0 || NKV < 1 || (NH / 4) % NKV != 0) {
+        L < 1 || L > 8 || NKV < 1 || NH < NKV || NH % NKV != 0) {
         return nullptr;
     }
 
@@ -1578,18 +1607,24 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     }
 
     df2_c_cfg cfg = {};
-    cfg.device     = dev_idx;
-    cfg.n_embd     = N;
-    cfg.n_layer    = L;
-    cfg.n_head     = NH;
-    cfg.n_head_kv  = NKV;
-    cfg.head_dim   = HD;
-    cfg.n_ff       = I;
-    cfg.window     = window;
-    cfg.conv_group = conv_group;
-    cfg.rank       = (int32_t) t_sel_h->ne[1];
-    cfg.mask_token = (int32_t) llama_vocab_mask(llama_model_get_vocab(model_dft));
-    cfg.n_taps     = (int32_t) n_taps;
+    cfg.device         = dev_idx;
+    cfg.n_embd         = N;
+    cfg.n_layer        = L;
+    cfg.n_head         = NH;
+    cfg.n_head_kv      = NKV;
+    cfg.head_dim       = HD;
+    cfg.n_ff           = I;
+    cfg.window         = window;
+    cfg.conv_group     = conv_group;
+    cfg.rank           = (int32_t) t_sel_h->ne[1];
+    cfg.mask_token     = (int32_t) llama_vocab_mask(llama_model_get_vocab(model_dft));
+    cfg.n_taps         = (int32_t) n_taps;
+    cfg.block_size     = block_size;
+    cfg.conv_kernel    = k_conv;
+    cfg.top_k          = top_k;
+    cfg.no_rope_mask   = no_rope_mask;
+    cfg.full_attn_mask = full_mask;
+    cfg.window_full    = window_full;
     for (uint32_t i = 0; i < n_taps; ++i) {
         cfg.taps[i] = tap_ids[i];
     }
@@ -2117,7 +2152,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const int32_t row_first = llama_get_embeddings_layer_inp_first(ctx_tgt);
         int64_t dev_row0 = 0, dev_rows = 0;
         static const bool host_only = getenv("LLAMA_DFLASH_NAT_HOST") && atoi(getenv("LLAMA_DFLASH_NAT_HOST")) != 0;
-        if (host_only && n <= 8) {
+        if (host_only && n <= block_size) {
             nat_gather_host(0, n, row_first, nat.pend_host);
             nat.pend_pos0 = p0;
             nat.pend_n    = n;
@@ -2143,7 +2178,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (have_dev && nat.ptrs_local && !nat.ptrs_local(nat.d, dev_layers, (int) target_layer_ids_n)) {
             have_dev = false;
         }
-        if (n <= 8) {
+        if (have_dev) {
+            static const bool skip_d2h = !(getenv("LLAMA_DFLASH_SKIP_D2H") && atoi(getenv("LLAMA_DFLASH_SKIP_D2H")) == 0) &&
+                                         !(getenv("LLAMA_DFLASH_CMP") && atoi(getenv("LLAMA_DFLASH_CMP")) != 0) &&
+                                         !getenv("LLAMA_DFLASH_CAPTURE");
+            if (skip_d2h) {
+                llama_set_embeddings_layer_inp_dev_only(ctx_tgt, true);
+            }
+        }
+        if (n <= block_size) {
             if (have_dev && dev_row0 == 0 && dev_rows == n) {
                 // a verification: its accepted rows are committed inside the next round's fused graph
                 nat.pend_pos0     = p0;
@@ -2161,7 +2204,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         // DIAGNOSTIC / TRAINING DATA LLAMA_DFLASH_CAPTURE=<file>
         static const char * cap_path = getenv("LLAMA_DFLASH_CAPTURE");
-        if (cap_path && n > 8) {
+        if (cap_path && n > block_size) {
             static FILE * cf = fopen(cap_path, "ab");
             const int32_t a0 = std::max<int32_t>(0, row_first);
             const int32_t m  = n - a0;
@@ -2212,7 +2255,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (nat.pend_n > 0 && nat.pend_pos0 >= 0) {
             n_new = (int) (apos - nat.pend_pos0);
             ctx_pos0 = nat.pend_pos0;
-            if (n_new < 0 || n_new > 8 || n_new > nat.pend_n) {
+            if (n_new < 0 || n_new > block_size || n_new > nat.pend_n) {
                 if (adapt_on) {
                     adapt.no_draft(0);
                 }
@@ -2237,8 +2280,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             anchor_embd_ptr = nat.embd.data();
         }
 
-        int32_t drafts[7] = {};
-        float   probs[7]  = {};
+        int32_t drafts[16] = {};
+        float   probs[16]  = {};
         bool ok = false;
         if (n_new == 0) {
             ok = nat.draft(nat.d, nullptr, 0, 0, nullptr, 0, apos, dp.id_last, anchor_embd_ptr, drafts, probs);
@@ -2292,7 +2335,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         double conf_chain = 1.0;
         const double conf_j = std::max(conf, spec_conf_at(apos));
         bool suffix_agrees = anchor_match >= 0;
-        for (int j = 0; j < this->params.n_max && j < 7; ++j) {
+        const int max_blk_drafts = std::min(15, std::max(1, block_size - 1));
+        for (int j = 0; j < this->params.n_max && j < max_blk_drafts; ++j) {
             float p_use = probs[j];
             if (suffix_agrees) {
                 const auto & hist = *dp.prompt;
@@ -2511,19 +2555,6 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         for (uint32_t k = 0; k < target_layer_ids_n && !df2_no_taps(); ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
-        // a draft whose every layer attends over a sliding window of W positions reads the features of the last W
-        // positions only: the target extracts and sends just those (a prompt's other rows were 51 KB a token device ->
-        // host -> device, and 1.6 GiB of the target's compute buffer at -ub 32768); LLAMA_DFLASH_TAIL=0 sends them all
-        {
-            static const bool tail_on = !(getenv("LLAMA_DFLASH_TAIL") && atoi(getenv("LLAMA_DFLASH_TAIL")) == 0);
-            const int32_t window = llama_model_swa_window_all(model_dft);
-            if (tail_on && window > 0) {
-                llama_set_embeddings_layer_inp_tail(ctx_tgt, (uint32_t) window);
-                LOG_INF("%s: - the target's features of the last %d positions only (the draft's sliding window)\n",
-                        __func__, window);
-            }
-        }
-
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
@@ -2535,6 +2566,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         } else if (df2_pack_env()) {
             LOG_WRN("%s: LLAMA_DFLASH_PACK: a DFlash2 draft and one sequence only\n", __func__);
+        }
+
+        // a draft whose layers attend over a bounded window reads only the tail positions: the target extracts and
+        // sends just those (a prompt's other rows were 51-61 KB a token device -> host -> device); LLAMA_DFLASH_TAIL=0 sends all
+        {
+            static const bool tail_on = !(getenv("LLAMA_DFLASH_TAIL") && atoi(getenv("LLAMA_DFLASH_TAIL")) == 0);
+            int32_t tail_window = llama_model_swa_window_all(model_dft);
+            if (tail_window <= 0 && nat.d != nullptr) {
+                const int32_t swa_w = llama_model_swa_window(model_dft);
+                const char * fw_env = getenv("LLAMA_DFLASH_FULL_WINDOW");
+                const int32_t req_fw = fw_env ? atoi(fw_env) : 4096;
+                tail_window = std::max(std::max(swa_w, 1024), std::min(req_fw, 16384));
+            }
+            if (tail_on && tail_window > 0) {
+                llama_set_embeddings_layer_inp_tail(ctx_tgt, (uint32_t) tail_window);
+                LOG_INF("%s: - the target's features of the last %d positions only (the draft's context window)\n",
+                        __func__, tail_window);
+            }
         }
     }
 
@@ -2718,19 +2767,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             nat_draft(dparams);
             {
                 static auto dbg = (int (*)(void *, int32_t *, float *)) df2_proc("ggml_backend_cuda_dflash2_debug_top");
-                int32_t tk[7 * 16]; float tv[7 * 16];
+                std::vector<int32_t> tk((size_t) std::max(1, block_size - 1) * (size_t) selector_top_k);
+                std::vector<float>   tv((size_t) std::max(1, block_size - 1) * (size_t) selector_top_k);
                 static int64_t n_top = 0, sum_ov = 0, n_best_in = 0;
-                if (dbg && !cand_ref.empty() && dbg(nat.d, tk, tv) > 0) {
+                if (dbg && !cand_ref.empty() && dbg(nat.d, tk.data(), tv.data()) > 0) {
                     int ov = 0, best = 0;
-                    for (int j = 0; j < 16; ++j) {
+                    for (int j = 0; j < selector_top_k; ++j) {
                         ov += std::find(cand_ref.begin(), cand_ref.end(), tk[j]) != cand_ref.end();
                         if (tv[j] > tv[best]) best = j;
                     }
                     n_top++; sum_ov += ov;
                     n_best_in += std::find(cand_ref.begin(), cand_ref.end(), tk[best]) != cand_ref.end();
                     if (n_top % 100 == 0) {
-                        LOG_INF("dflash cmp top-16 at the first position: %.1f in common, the GPU's best logit in the reference's set %.1f %%\n",
-                                (double) sum_ov / n_top, 100.0 * n_best_in / n_top);
+                        LOG_INF("dflash cmp top-%d at the first position: %.1f in common, the GPU's best logit in the reference's set %.1f %%\n",
+                                selector_top_k, (double) sum_ov / n_top, 100.0 * n_best_in / n_top);
                     }
                 }
             }
@@ -2738,7 +2788,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             static int n_dump = 0;
             if (dbg_rows && !g_df2_dump.empty() && n_dump < 6) {
                 n_dump++;
-                std::vector<float> mine_rows(8 * (size_t) n_embd_dec);
+                std::vector<float> mine_rows((size_t) block_size * (size_t) n_embd_dec);
                 std::string line;
                 for (int st = 0; st <= 6; ++st) {
                     const std::string nm = st == 0 ? "inp_noise_embd" : st == 6 ? "result_norm" : "l_out-" + std::to_string(st - 1);
@@ -2746,7 +2796,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (it == g_df2_dump.end() || !dbg_rows(nat.d, st, mine_rows.data())) {
                         continue;
                     }
-                    const int rows = (int) std::min<size_t>(8, it->second.size() / n_embd_dec);
+                    const int rows = (int) std::min<size_t>((size_t) block_size, it->second.size() / n_embd_dec);
                     line += " " + nm + ":";
                     for (int r = 0; r < rows; ++r) {
                         double e = 0, b = 0;
@@ -2957,7 +3007,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int     pend_n    = nat.pend_n;
         int64_t pend_pos0 = nat.pend_pos0;
         std::vector<float> pend_rows;
-        if (pend_n > 0 && pend_n <= 8 && pend_pos0 >= 0) {
+        if (pend_n > 0 && pend_n <= block_size && pend_pos0 >= 0) {
             const size_t need_floats = (size_t) pend_n * (size_t) n_embd_enc;
             if (!nat.pend_dev) {
                 if (nat.pend_host.size() >= need_floats) {
@@ -3029,7 +3079,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         df2_spec_state_hdr hdr;
         std::memcpy(&hdr, data.data(), sizeof(hdr));
         if (hdr.magic != DF2_STATE_MAGIC || hdr.version != DF2_STATE_VERSION ||
-                hdr.n_embd_enc != n_embd_enc || hdr.pend_n < 0 || hdr.pend_n > 8) {
+                hdr.n_embd_enc != n_embd_enc || hdr.pend_n < 0 || hdr.pend_n > block_size) {
             return;
         }
         const size_t pend_bytes = (size_t) hdr.pend_n * (size_t) n_embd_enc * sizeof(float);

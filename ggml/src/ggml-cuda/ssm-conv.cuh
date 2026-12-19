@@ -14,7 +14,7 @@ bool ggml_cuda_ple_mix_supported(const ggml_tensor * dst);
 void ggml_cuda_op_ple_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 #define GGML_CUDA_SSM_CONV_CACHED_MAX_T     16
-#define GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS 8   // n_rs_seq + 1: up to 7 drafts (4: the fused conv refused past 3)
+#define GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS 16  // n_rs_seq + 1: up to 15 drafts (B=16 DFlash2)
 
 // rollback slots of a conv state in a recurrent cache: slot k's rows start at dst[k] (one row per
 // sequence, nb1[k] bytes apart) and take the window's columns from tail_col[k]

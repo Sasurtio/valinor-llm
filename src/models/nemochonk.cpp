@@ -473,6 +473,18 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             atoi(getenv("LLAMA_NEMOCHONK_SHORTCUT_HOIST")) != 0;
     const auto & nc = static_cast<const llama_model_nemochonk &>(model);
 
+    auto emit_tap = [&](ggml_tensor * t, int il_tap) {
+        const int64_t tail = cparams.embeddings_layer_inp_tail;
+        ggml_tensor * src = t;
+        if (tail > 0 && tail < t->ne[1]) {
+            src = ggml_view_2d(ctx0, t, t->ne[0], tail, t->nb[1], (t->ne[1] - tail) * t->nb[1]);
+        }
+        res->t_layer_inp[il_tap] = ggml_cont(ctx0, src);
+        cb(res->t_layer_inp[il_tap], "layer_inp", il_tap);
+        ggml_build_forward_expand(gf, res->t_layer_inp[il_tap]);
+    };
+
+    bool any_recr = false;
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
@@ -482,6 +494,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         if (shortcut) {
             // Queue shortcut right after cur so ggml-cuda fuses both 3-stream reads into wres_read2_rms_norm.
             ggml_build_forward_expand(gf, shortcut);
+        }
+        // DFlash2 "block_readout" target tap: post-attn_norm readout entering block il (which is the
+        // exact post-block readout after block il - 1, matching target_layer_ids + 1 = [1, 11, 20, 30]).
+        // Emitted via ggml_cont after both reads are queued so wres_read2_rms_norm stays 100% fused!
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            emit_tap(cur, il);
         }
         // Opt-in Shortcut-MoE Hoist (LLAMA_NEMOCHONK_SHORTCUT_HOIST=1):
         // Because shortcut reads the block input (independent of GDP/MQA), dispatch the hosted MoE
@@ -496,6 +514,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             build_moe_routed_begin(shortcut, il, &hoisted_down, &hoisted_weights);
         }
         if (hparams.is_recr(il)) {
+            any_recr = true;
             cur = llama_tp_wrap(ctx0, build_gdp(inp->get_recr(), cur, il), n_tokens);
         } else {
             cur = llama_tp_wrap(ctx0, build_mqa(inp, cur, il), n_tokens);
@@ -519,7 +538,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         }
         cb(streams, "l_out", il);
     }
-    return read(model.hc_head_read, model.output_norm, -1);
+    if (!any_recr) {
+        ggml_build_forward_expand(gf, inp->get_recr()->s_copy);
+    }
+    auto * final_h = read(model.hc_head_read, model.output_norm, -1);
+    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        emit_tap(final_h, n_layer);
+    }
+    return final_h;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {

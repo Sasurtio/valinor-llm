@@ -3168,7 +3168,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     double             adapt_P[2][2] = { { 5e-5, 0.0 }, { 0.0, 5e-7 } };
     double             adapt_td    = 0.9;          // a draft pass (ms)
     uint64_t           adapt_ce = 0, adapt_cl = 0; // the CPU counters at the last step
-    int                adapt_passes = 0;           // the last draft()'s passes
+    int                adapt_passes     = 0;       // the last draft()'s passes
+    int                adapt_n_drafting = 0;       // sequences drafted in the last draft() call
     struct adapt_state {
         double c = 1.0, s = 1.0, R = 0.1;   // this window's product of chances, its scale and rate
         std::vector<float> ch;              // the chances of its drafts (unscaled)
@@ -3677,17 +3678,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const bool h_dev = !h_dev_off && !chain_heads && n_mtp_layers == 1 && n_seq_in == 1 && n_deferred() == 0 &&
                     llama_set_mtp_h_from(ctx_dft, ctx_tgt, pending_h[seq_in].data());
 
-                // deferred rows first, they precede this batch
-                if (!h_dev) {
-                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        defer_add(seq_id);
-                    }
-                }
-
                 // TRIAL LLAMA_MTP_WINDOW=N: a prompt batch gives the draft its last N rows only (Strata's --mtp-window: the
                 // draft layer then attends to the end of the context; its drafts are verified, so only the acceptance
                 // can change)
                 static const int mtp_window = getenv("LLAMA_MTP_WINDOW") ? atoi(getenv("LLAMA_MTP_WINDOW")) : 0;
+
+                // per-sequence window start when host-staging a multi-seq or deferred batch
+                std::vector<int32_t> seq_k_first(n_seq, 0);
+                if (!h_dev && !chain_heads && mtp_window > 0) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (i_batch_beg[seq_id] >= 0) {
+                            const int32_t n_seq_tok = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                            seq_k_first[seq_id] = n_seq_tok > mtp_window
+                                ? (i_batch_end[seq_id] + 1 - mtp_window)
+                                : i_batch_beg[seq_id];
+                        }
+                    }
+                }
+
+                // deferred rows first, they precede this batch (skip for sequences truncated by mtp_window)
+                if (!h_dev) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (i_batch_beg[seq_id] >= 0 && seq_k_first[seq_id] > i_batch_beg[seq_id]) {
+                            continue;
+                        }
+                        defer_add(seq_id);
+                    }
+                }
+
                 const int k_first = h_dev && mtp_window > 0 && n_tokens > mtp_window ? n_tokens - mtp_window : 0;
                 if (k_first > 0) {
                     llama_set_mtp_h_window(ctx_dft, k_first);
@@ -3695,6 +3713,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 for (int k = k_first; k < n_tokens; ++k) {
                     const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
+                    if (!h_dev && !chain_heads && mtp_window > 0 && k < seq_k_first[seq_id]) {
+                        continue;
+                    }
 
                     const int32_t idx = batch.add(batch_in.tokens[k].id, batch_in.tokens[k].pos[0], seq_id, false);
                     if (h_dev) {
@@ -3869,6 +3890,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        adapt_n_drafting = n_drafting;
         int i = 0;
 
         while (n_drafting > 0) {
@@ -4086,8 +4108,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const double l = has_cpu ? (double) (cl - adapt_cl) : 0.0;
                 adapt_ce = ce; adapt_cl = cl;
                 double w_tok = 0.0, w_ms = 0.0, w_l = 0.0, w_k = 0.0;   // this window's entry
-                // a step's own duration only (the first of a request, or one after a step without drafts, spans more)
-                if (dt > 0.0) {
+                // a step's own duration only (the first of a request, or one after a step without drafts, spans more);
+                // only update the shared single-stream RLS cost model and CPU-expert attribution when one sequence drafted
+                if (dt > 0.0 && adapt_n_drafting <= 1) {
                     const int    kk   = std::min(k, ADAPT_KMAX);
                     const double x[2] = { adapt_T[kk], e_cpu };
                     const double pred = adapt_scale*x[0] + adapt_c*x[1];
@@ -4111,6 +4134,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     if (has_cpu) {
                         w_l = l; w_k = k;   // the experts the k drafts brought first
                     }
+                } else if (dt > 0.0) {
+                    w_tok = n_accepted + 1; w_ms = dt;
                 }
                 // the request's acceptance, rate and CPU experts per draft over its last ADAPT_WIN windows
                 double * w = a.win[a.win_h];

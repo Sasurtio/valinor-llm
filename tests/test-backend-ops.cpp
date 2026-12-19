@@ -16,6 +16,7 @@
 
 
 #include "ggml.h"
+#include "ggml-pos-seq.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -5944,14 +5945,15 @@ struct test_qsa_select : public test_case {
     const int64_t n_t;
     const int     mode;
     const bool    by_pos;
+    const int     packed_seqs; // > 0: pack (seq_mask << GGML_POS_SEQ_SHIFT) | pos for multi-seq unified pos_mode
 
     std::string vars() override {
-        return VARS_TO_STR6(n_kv, n_top, kpool, n_t, mode, by_pos);
+        return VARS_TO_STR7(n_kv, n_top, kpool, n_t, mode, by_pos, packed_seqs);
     }
 
     test_qsa_select(int64_t n_kv = 256, int64_t n_top = 16, int64_t kpool = 4, int64_t n_t = 1, int mode = GGML_QSA_SELECT_MASK,
-            bool by_pos = false)
-        : n_kv(n_kv), n_top(n_top), kpool(kpool), n_t(n_t), mode(mode), by_pos(by_pos) {}
+            bool by_pos = false, int packed_seqs = 0)
+        : n_kv(n_kv), n_top(n_top), kpool(kpool), n_t(n_t), mode(mode), by_pos(by_pos), packed_seqs(packed_seqs) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_sel = n_top*kpool + kpool - 1;
@@ -6002,9 +6004,22 @@ struct test_qsa_select : public test_case {
                 }
                 ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "cell_pos") == 0 || strcmp(t->name, "tok_pos") == 0) {
+                const bool is_cell = strcmp(t->name, "cell_pos") == 0;
                 std::vector<int32_t> v(ggml_nelements(t));
-                for (auto & x : v) {
-                    x = rng() % 6 == 0 ? -1 : (int32_t) (rng() % (2*n_kv));   // some empty cells
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (rng() % 6 == 0) {
+                        v[i] = -1; // empty cell / masked token
+                    } else {
+                        const int32_t p = (int32_t) (rng() % (2*n_kv));
+                        if (packed_seqs > 0) {
+                            const uint32_t sm = is_cell
+                                ? (rng() % 4 == 0 ? 0x3u : (1u << (rng() % packed_seqs))) // include shared prefix cells
+                                : (1u << (i % (size_t) packed_seqs));
+                            v[i] = (int32_t) ((sm << GGML_POS_SEQ_SHIFT) | (uint32_t) p);
+                        } else {
+                            v[i] = p;
+                        }
+                    }
                 }
                 ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
             } else {
@@ -10869,9 +10884,10 @@ struct test_lightning_indexer : public test_case {
 
     const ggml_type type_K;
     const bool pos; // the mask from positions (ggml_lightning_indexer_pos)
+    const int  packed_seqs; // > 0: pack (seq_mask << GGML_POS_SEQ_SHIFT) | pos for multi-seq unified pos_mode
 
     std::string vars() override {
-        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, pos);
+        return VARS_TO_STR9(hsk, nh, kv, nb, ns, nm, type_K, pos, packed_seqs);
     }
 
     double max_nmse_err() override {
@@ -10884,8 +10900,8 @@ struct test_lightning_indexer : public test_case {
     }
 
     test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16,
-            bool pos = false)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pos(pos) {}
+            bool pos = false, int packed_seqs = 0)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pos(pos), packed_seqs(packed_seqs) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
@@ -10926,8 +10942,20 @@ struct test_lightning_indexer : public test_case {
                 // positions in [0, kv) (some empty cells, -1): blocks past a token masked, about half
                 const bool cells = strcmp(t->name, "cell_pos") == 0;
                 std::vector<int32_t> v(ggml_nelements(t));
-                for (auto & x : v) {
-                    x = cells && rand() % 7 == 0 ? -1 : (int32_t) (rand() % kv);
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (cells && rand() % 7 == 0) {
+                        v[i] = -1;
+                    } else {
+                        const int32_t p = (int32_t) (rand() % kv);
+                        if (packed_seqs > 0) {
+                            const uint32_t sm = cells
+                                ? (rand() % 4 == 0 ? 0x3u : (1u << (rand() % packed_seqs)))
+                                : (1u << (i % (size_t) packed_seqs));
+                            v[i] = (int32_t) ((sm << GGML_POS_SEQ_SHIFT) | (uint32_t) p);
+                        } else {
+                            v[i] = p;
+                        }
+                    }
                 }
                 ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
             } else {
@@ -14440,6 +14468,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
             test_cases.emplace_back(new test_qsa_select(256,  16, 4, 1, m, by_pos));
             test_cases.emplace_back(new test_qsa_select(4096, 512, 4, 3, m, by_pos));
+            if (by_pos && m != GGML_QSA_SELECT_ROWS) {
+                test_cases.emplace_back(new test_qsa_select(256,  16, 1, 4, m, true, 4));
+                test_cases.emplace_back(new test_qsa_select(4096, 512, 4, 6, m, true, 4));
+            }
         }
     }
     for (bool by_pos : { false, true }) {
@@ -14587,6 +14619,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                            std::pair{2051, 512}, std::pair{256, 1}, std::pair{2051, 3}, std::pair{1027, 9} }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K, true));
+        }
+    }
+    // multi-sequence packed pos_mode (2..8 sequences + shared prefix cells) across vector, tile, and matrix-core kernels
+    for (auto [kv, bs] : { std::pair{256, 4}, std::pair{1027, 9}, std::pair{2051, 65} }) {
+        for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K, true, 4));
         }
     }
 

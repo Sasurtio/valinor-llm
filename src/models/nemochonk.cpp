@@ -3,6 +3,7 @@
 #include "llama-tp.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-pos-seq.h"
 #include "../../ggml/src/ggml-backend-moe-cache.h"
 
 #include <algorithm>
@@ -236,9 +237,24 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
+        if (cell_pos && cell_pos->view_src == nullptr) {
+            mctx->set_input_cell_pos(cell_pos);
+        }
         if (tok_pos) {
             static_assert(sizeof(llama_pos) == sizeof(int32_t), "llama_pos is 32 bits");
-            ggml_backend_tensor_set(tok_pos, ubatch->pos, 0, (size_t) ubatch->n_tokens * sizeof(int32_t));
+            if (mctx->cell_pos_has_seq()) {
+                std::vector<int32_t> packed(ubatch->n_tokens);
+                for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+                    const llama_seq_id s = (ubatch->seq_id && ubatch->seq_id[i]) ? ubatch->seq_id[i][0] : 0;
+                    const llama_pos    p = ubatch->pos[i];
+                    packed[i] = (p >= 0 && p <= GGML_POS_SEQ_POS_MASK && s >= 0 && s < GGML_POS_SEQ_MAX)
+                        ? (int32_t) (((1u << s) << GGML_POS_SEQ_SHIFT) | (uint32_t) p)
+                        : -1;
+                }
+                ggml_backend_tensor_set(tok_pos, packed.data(), 0, packed.size() * sizeof(int32_t));
+            } else {
+                ggml_backend_tensor_set(tok_pos, ubatch->pos, 0, (size_t) ubatch->n_tokens * sizeof(int32_t));
+            }
         }
         if (dummy_score) {
             std::vector<float> zeros((size_t) ubatch->n_tokens, 0.0f);
@@ -251,8 +267,9 @@ public:
         if (mctx->get_idx() == nullptr || k_idxs->ne[0] != (int64_t) params.ubatch.n_tokens) {
             return false;
         }
-        const bool want_pos = mctx->get_cell_pos_dev() != nullptr && mctx->kpool_pos_mode(params.ubatch) &&
-                              params.cparams.n_seq_max == 1;
+        static const bool pos_env = !getenv("LLAMA_NEMOCHONK_POS_MODE") || atoi(getenv("LLAMA_NEMOCHONK_POS_MODE")) != 0;
+        const bool want_pos = pos_env && mctx->kpool_pos_mode(params.ubatch) &&
+                              (params.cparams.n_seq_max == 1 || mctx->cell_pos_has_seq());
         if (want_pos != pos_mode) {
             return false;
         }
@@ -286,12 +303,19 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == inp->mctx->get_attn()->get_n_kv() &&
                     "the indexer cache is a side buffer over the attention cells: same n_kv");
         static const bool pos_env = !getenv("LLAMA_NEMOCHONK_POS_MODE") || atoi(getenv("LLAMA_NEMOCHONK_POS_MODE")) != 0;
-        const bool pos_mode = pos_env && mctx_hyb->get_cell_pos_dev() != nullptr &&
-                              mctx_hyb->kpool_pos_mode(ubatch) && cparams.n_seq_max == 1;
+        const bool pos_mode = pos_env && mctx_hyb->kpool_pos_mode(ubatch) &&
+                              (cparams.n_seq_max == 1 || mctx_hyb->cell_pos_has_seq());
         auto idx = std::make_unique<llm_graph_input_idx>(mctx_hyb, pos_mode);
         idx->k_idxs = mctx_hyb->get_idx()->build_input_k_idxs(ctx0, ubatch);
         if (pos_mode) {
-            idx->cell_pos    = ggml_view_1d(ctx0, mctx_hyb->get_cell_pos_dev(), mctx_hyb->get_idx()->get_n_kv(), 0);
+            ggml_tensor * cell_pos_dev = mctx_hyb->get_cell_pos_dev();
+            if (cell_pos_dev) {
+                idx->cell_pos = ggml_view_1d(ctx0, cell_pos_dev, mctx_hyb->get_idx()->get_n_kv(), 0);
+            } else {
+                idx->cell_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, mctx_hyb->get_idx()->get_n_kv());
+                ggml_set_input(idx->cell_pos);
+                ggml_build_forward_expand(gf, idx->cell_pos);
+            }
             idx->tok_pos     = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
             idx->dummy_score = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
             ggml_set_input(idx->tok_pos);
@@ -559,27 +583,49 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     }
 
     ggml_tensor * mask = inp->get_attn()->get_kq_mask();
+    if (streams > 1 && mask->ne[3] == 1 && mask->ne[1] == tokens * streams) {
+        mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], tokens, 1, streams);
+    }
     if (!top_k) {
-        ggml_tensor * score = nullptr;
-        if (cparams.fused_lid) {
-            score = ggml_lightning_indexer(ctx0, q, keys, weights, mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
-            cb(score, "indexer_score", il);
-            res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
+        const int64_t q_chunk = cache->get_n_kv() > 131072 ? 64 : 128;
+        if (cparams.fused_lid && tokens > q_chunk) {
+            // Chunk fallback fused indexer so [n_kv, nc, 1, streams] F32 score stays bounded at long context
+            ggml_tensor * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+            for (int64_t c0 = 0; c0 < tokens; c0 += q_chunk) {
+                const int64_t nc = std::min<int64_t>(q_chunk, tokens - c0);
+                ggml_tensor * q_c = ggml_view_4d(ctx0, q, dim, heads, nc, streams, q->nb[1], q->nb[2], q->nb[3], c0 * q->nb[2]);
+                ggml_tensor * w_c = ggml_view_4d(ctx0, weights, heads, nc, 1, streams, weights->nb[1], weights->nb[2], weights->nb[3], c0 * weights->nb[1]);
+                ggml_tensor * m_c = ggml_view_4d(ctx0, mask_f16, mask_f16->ne[0], nc, mask_f16->ne[2], mask_f16->ne[3],
+                        mask_f16->nb[1], mask_f16->nb[2], mask_f16->nb[3], c0 * mask_f16->nb[1]);
+                ggml_tensor * score_c = ggml_lightning_indexer(ctx0, q_c, keys, w_c, m_c);
+                res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score_c, il});
+                ggml_tensor * top_k_c = ggml_cont(ctx0, ggml_top_k(ctx0, score_c, hparams.indexer_top_k));
+                top_k = top_k ? ggml_concat(ctx0, top_k, top_k_c, 1) : top_k_c;
+                ggml_build_forward_expand(gf, top_k);
+            }
+            cb(top_k, "indexer_top_k", il);
         } else {
-            // the backend has no fused indexer: relu(q.k) * weight summed over the heads, then the mask
-            auto * qp = ggml_permute(ctx0, q,    0, 2, 1, 3); // [dim, tokens, heads, streams]
-            auto * kp = ggml_permute(ctx0, keys, 0, 2, 1, 3); // [dim, n_kv, 1, streams]
-            auto * kq = ggml_mul_mat(ctx0, kp, qp);           // [n_kv, tokens, heads, streams]
-            kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3)); // [heads, tokens, n_kv, streams]
-            score = ggml_mul(ctx0, ggml_relu(ctx0, kq), weights);
-            score = ggml_sum_rows(ctx0, score);
-            score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)); // [n_kv, tokens, 1, streams]
-            score = ggml_add(ctx0, score, mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
-            cb(score, "indexer_score", il);
-        }
+            ggml_tensor * score = nullptr;
+            if (cparams.fused_lid) {
+                score = ggml_lightning_indexer(ctx0, q, keys, weights, mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
+                cb(score, "indexer_score", il);
+                res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
+            } else {
+                // the backend has no fused indexer: relu(q.k) * weight summed over the heads, then the mask
+                auto * qp = ggml_permute(ctx0, q,    0, 2, 1, 3); // [dim, tokens, heads, streams]
+                auto * kp = ggml_permute(ctx0, keys, 0, 2, 1, 3); // [dim, n_kv, 1, streams]
+                auto * kq = ggml_mul_mat(ctx0, kp, qp);           // [n_kv, tokens, heads, streams]
+                kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3)); // [heads, tokens, n_kv, streams]
+                score = ggml_mul(ctx0, ggml_relu(ctx0, kq), weights);
+                score = ggml_sum_rows(ctx0, score);
+                score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)); // [n_kv, tokens, 1, streams]
+                score = ggml_add(ctx0, score, mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
+                cb(score, "indexer_score", il);
+            }
 
-        top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, hparams.indexer_top_k)); // [top_k, tokens, 1, streams]
-        cb(top_k, "indexer_top_k", il);
+            top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, hparams.indexer_top_k)); // [top_k, tokens, 1, streams]
+            cb(top_k, "indexer_top_k", il);
+        }
     }
     static const bool sparse_gather = !getenv("LLAMA_NEMOCHONK_SPARSE_GATHER") || atoi(getenv("LLAMA_NEMOCHONK_SPARSE_GATHER")) != 0;
     if (sparse_gather && top_k_out && cparams.flash_attn && streams == 1 && mask->ne[2] * mask->ne[3] == 1 &&

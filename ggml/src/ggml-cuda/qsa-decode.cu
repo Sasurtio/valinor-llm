@@ -8,6 +8,7 @@
 //   4. those cells' K and V rows to F16 (zeros up to the KV length, nothing past it);
 //   5. the flash attention over them, stopped at that KV length.
 #include "qsa-decode.cuh"
+#include "ggml-pos-seq.h"
 #include "fattn.cuh"
 #include "fattn-common.cuh"
 #include "mk.cuh"
@@ -193,7 +194,7 @@ static __device__ __forceinline__ int32_t qsa_dec_cell(const qsa_dec_args & a, c
         return -1;
     }
     const int32_t pc = a.cell_pos[c];
-    return pc >= 0 && pc <= a.tok_pos[t] ? c : -1;
+    return ggml_pos_seq_visible(pc, a.tok_pos[t]) ? c : -1;
 }
 
 static __global__ void k_qsa_dec_compact(const qsa_dec_args a) {

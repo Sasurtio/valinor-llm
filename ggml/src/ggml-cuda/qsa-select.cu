@@ -71,7 +71,8 @@ static __global__ void k_qsa_pool_layout(const int32_t * __restrict__ cell_pos, 
         out[i] = members ? meta[3] : meta[2];
     }
     if (i < n_kv) {
-        const int32_t p = cell_pos[i];
+        const int32_t raw = cell_pos[i];
+        const int32_t p = raw >= 0 ? ggml_pos_seq_pos(raw) : -1;
         const int64_t d = (int64_t) p - pos_min;
         if (p >= 0 && d >= 0 && d < (int64_t) n_real*kpool) {
             if (members) {

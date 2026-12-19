@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-pos-seq.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -1402,7 +1403,10 @@ void llama_context::sched_reserve() {
         // one sequence (qwen4exp QSA: its per-cell score and mask tensors grow with n_kv).
         // Reserve that case too, so the compute buffer never has to grow during a long
         // prompt; the allocator keeps the largest of the reservations.
-        if (n_seqs > 1 && model.arch != LLM_ARCH_MINIMAX_01) {
+        // Only valid with unified KV (n_stream == 1): when !kv_unified, mctx_full holds
+        // n_stream == n_seqs streams while ubatch_reserve(..., 1) builds a 1-stream kq_mask,
+        // causing mask/key stream mismatches in lightning-indexer models (nemochonk, deepseek32, etc.).
+        if (n_seqs > 1 && cparams.kv_unified && model.arch != LLM_ARCH_MINIMAX_01) {
             gf = graph_reserve(n_tokens, 1, n_outputs_pp, mctx.get(), split_only);
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers (single sequence)");
@@ -3017,7 +3021,7 @@ bool llama_context::ub_line_measure(const llama_memory_context_i * mctx, uint32_
     static const bool li_half_env = !getenv("LLAMA_LI_SLICE_HALF") || atoi(getenv("LLAMA_LI_SLICE_HALF")) != 0;
     const bool li_fused = (!getenv("LLAMA_LI_TOPK") || atoi(getenv("LLAMA_LI_TOPK")) != 0) &&   // as qwen4exp
                           ggml_moe_cache.indexer_topk && ggml_moe_cache.indexer_topk() &&
-                          (cparams.kv_unified || cparams.n_seq_max == 1);
+                          (cparams.n_seq_max == 1 || (cparams.kv_unified && cparams.n_seq_max <= GGML_POS_SEQ_MAX));
     if (ub_cb_per_token > 0.0 && li_half_env && !li_fused) {
         std::fill(sz_full.begin(), sz_full.end(), 0);
         std::fill(sz.begin(), sz.end(), 0);
@@ -3449,11 +3453,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr tp_mctx1;
     if (tp_rank1) {
-        tp_rank1->memory_update(false);
+        tp_rank1->memory_update(did_optimize);
         tp_mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
         if (!tp_mctx1 || llama_memory_status_is_fail(tp_mctx1->get_status())) {
-            LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
-            return -4;
+            if (!did_optimize && tp_rank1->memory_update(true)) {
+                tp_mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
+            }
+            if (!tp_mctx1 || llama_memory_status_is_fail(tp_mctx1->get_status())) {
+                LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
+                return -4;
+            }
         }
     }
 
@@ -3636,6 +3645,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         dflash_src.row0 = n_tokens_prev;
         kv_rows_ahead  = (int64_t) n_tokens_all - n_tokens_prev - ubatch.n_tokens;
+        if (tp_rank1) {
+            tp_rank1->kv_rows_ahead = kv_rows_ahead;
+        }
 
         llm_graph_result * res = nullptr;
         if (stage_first) {
@@ -3810,6 +3822,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 tp_cv.wait(lk, [this]() { return tp_finished; });
                 if (!tp_ok) {
                     LLAMA_LOG_ERROR("%s: tensor-parallel rank 1 failed\n", __func__);
+                    llama_pos pos_min[LLAMA_MAX_SEQ];
+                    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                        pos_min[s] = std::numeric_limits<llama_pos>::max();
+                    }
+                    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                        const auto & seq_id = ubatch.seq_id[i][0];
+                        pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                    }
+                    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                        if (pos_min[s] != std::numeric_limits<llama_pos>::max()) {
+                            memory->seq_rm(s, pos_min[s], -1);
+                        }
+                    }
+                    kv_rows_ahead = 0;
+                    tp_rank1->kv_rows_ahead = 0;
                     return -4;
                 }
             }
@@ -4187,6 +4214,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     } while (mctx->next());
     kv_rows_ahead = 0;
+    if (tp_rank1) {
+        tp_rank1->kv_rows_ahead = 0;
+    }
     if (final_q_set) {
         // the rows are in the staging buffer (the copy is queued on the target's stream): the loan back, the restoration
         // started, then the draft's pass

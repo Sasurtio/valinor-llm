@@ -1,5 +1,6 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "ggml-pos-seq.h"
 #include "ggml-backend-impl.h"
 #if !defined(GGML_USE_MUSA)
 #    include "grid-barrier.cuh"
@@ -504,7 +505,7 @@ static __global__ void top_k_radix_fused(
                 const bool cell = c_r[u] >= 0 && c_r[u] < qt.n_kv;
                 if (qt.mask) {   // k_qsa_select_body<GGML_QSA_SELECT_MASK, true>
                     const int32_t pc = cell ? qt.cell_pos[c_r[u]] : -1;
-                    v_r[u] = cell && s_r[u] != -INFINITY && pc >= 0 && pc <= qt.tok_pos[t];
+                    v_r[u] = cell && s_r[u] != -INFINITY && ggml_pos_seq_visible(pc, qt.tok_pos[t]);
                 }
             }
         }

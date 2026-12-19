@@ -438,6 +438,54 @@ static void test_content_types(testing & t) {
         const auto r = bb.row(idx, 6);
         t.assert_true(!bb.b.set_token_embd(idx, { r.data(), 1, 6 }));
     });
+
+    t.test("embd_with_embd_state", [&](testing & t) {
+        // vision embeddings + MTP hidden states carried together on the same entries
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
+
+        const llama_pos p0 = 0;
+        const llama_pos p1 = 1;
+        const int32_t i0 = bb.add_embd(&p0, {0}, false);
+        const int32_t i1 = bb.add_embd(&p1, {0}, true);
+
+        const float s0[2] = { 10.0f, 11.0f };
+        const float s1[2] = { 20.0f, 21.0f };
+        t.assert_true(bb.b.set_token_embd_state(i0, { s0, 1, 2 }));
+        t.assert_true(bb.b.set_token_embd_state(i1, { s1, 1, 2 }));
+        t.assert_true("rejects double state", !bb.b.set_token_embd_state(i0, { s0, 1, 2 }));
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        llama_ubatch ub0 = ba.split_simple(1);
+        t.assert_true(ub0.token == nullptr && ub0.embd != nullptr && ub0.embd_state != nullptr);
+        t.assert_equal(0.0f,  ub0.embd[0]);
+        t.assert_equal(1.0f,  ub0.embd[1]);
+        t.assert_equal(10.0f, ub0.embd_state[0]);
+        t.assert_equal(11.0f, ub0.embd_state[1]);
+
+        llama_ubatch ub1 = ba.split_simple(1);
+        t.assert_true(ub1.token == nullptr && ub1.embd != nullptr && ub1.embd_state != nullptr);
+        t.assert_equal(100.0f, ub1.embd[0]);
+        t.assert_equal(101.0f, ub1.embd[1]);
+        t.assert_equal(20.0f,  ub1.embd_state[0]);
+        t.assert_equal(21.0f,  ub1.embd_state[1]);
+    });
+
+    t.test("rejects_partial_embd_state", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
+
+        const llama_pos p0 = 0;
+        const llama_pos p1 = 1;
+        const int32_t i0 = bb.add_embd(&p0, {0}, false);
+        bb.add_embd(&p1, {0}, true);
+
+        const float s0[2] = { 10.0f, 11.0f };
+        t.assert_true(bb.b.set_token_embd_state(i0, { s0, 1, 2 }));
+
+        llama_batch_allocr ba(1);
+        t.assert_true(!ba.init(bb.b, vocab, false));
+    });
 }
 
 static void test_mixed(testing & t) {

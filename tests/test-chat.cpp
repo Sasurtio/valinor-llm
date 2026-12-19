@@ -2758,6 +2758,21 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         GGML_ASSERT(common_chat_builtin_template_upgrade("nemochonk", file) == file);                  // already full
         GGML_ASSERT(common_chat_builtin_template_upgrade("llama", reduced) == reduced);                // another arch: untouched
         GGML_ASSERT(common_chat_builtin_template_upgrade("nemochonk", "{{ messages }}") == "{{ messages }}");  // not the reduced one
+
+        // multimodal user messages with media_marker flatten cleanly without spurious newlines
+        auto tmpls = read_templates("models/templates/mistralai-NemoChonk.jinja");
+        common_chat_msg msg_img;
+        msg_img.role = "user";
+        msg_img.content_parts = {
+            { /* .type = */ "media_marker", /* .text = */ "<__media__>" },
+            { /* .type = */ "text",         /* .text = */ "Describe this image." },
+        };
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { msg_img };
+        inputs.add_generation_prompt = true;
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        const std::string prompt = params.prompt.str();
+        GGML_ASSERT(prompt.find("[INST]<__media__>Describe this image.[/INST]") != std::string::npos);
     }
 
     {

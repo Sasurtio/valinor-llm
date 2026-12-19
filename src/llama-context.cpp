@@ -3265,8 +3265,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     layer_inp_dev_backend = nullptr;
     layer_inp_dev_row0    = 0;
     layer_inp_dev_rows    = 0;
-    if ((mtp_h_src.src || mtp_h_src.host) && (batch_inp.n_embd > 0 || (int64_t) batch_inp.tokens.size() > mtp_h_src.n_rows + 1)) {
-        LLAMA_LOG_ERROR("%s: a device hidden-state source needs a batch of tokens only, of at most %lld rows\n",
+    const bool has_host_h = batch_inp.n_embd_state > 0 ||
+        (batch_inp.n_embd > 0 && !batch_inp.tokens.empty() && batch_inp.tokens[0].id != LLAMA_TOKEN_NULL);
+    if ((mtp_h_src.src || mtp_h_src.host) && (has_host_h || (int64_t) batch_inp.tokens.size() > mtp_h_src.n_rows + 1)) {
+        LLAMA_LOG_ERROR("%s: a device hidden-state source needs a batch without host hidden states, of at most %lld rows\n",
                 __func__, (long long) mtp_h_src.n_rows + 1);
         return -1;
     }
@@ -6818,6 +6820,14 @@ bool llama_context::share_moe_cache(llama_context & owner) {
 
 bool llama_share_moe_cache(llama_context * ctx, llama_context * owner) {
     return ctx && owner && ctx->share_moe_cache(*owner);
+}
+
+void * llama_context::get_moe_cache_session() const {
+    return sched ? ggml_backend_sched_get_moe_cache(sched.get()) : nullptr;
+}
+
+void * llama_get_moe_cache_session(llama_context * ctx) {
+    return ctx ? ctx->get_moe_cache_session() : nullptr;
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

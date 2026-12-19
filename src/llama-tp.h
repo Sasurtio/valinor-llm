@@ -3,6 +3,7 @@
 // tensor-parallel decode (plan T2): post-load slicing of the rank-local weight families
 // for qwen4exp (TP-DESIGN.md). The pack loads unmodified; this runs after load_all_data.
 
+#include <cstdint>
 #include <string>
 
 struct llama_model_base;

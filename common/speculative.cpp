@@ -3573,8 +3573,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
-        // TODO: how to make it work with vision tokens?
-        if (!batch_in.has_token() || batch_in.has_embd()) {
+        if (!batch_in.has_token() && !batch_in.has_embd()) {
             return true;
         }
 
@@ -3645,7 +3644,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
 
             // a small batch (a verification) is decoded with the next draft's first pass
-            if (!chain_heads && n_deferred() + n_tokens <= n_defer_max) {
+            if (!chain_heads && !batch_in.has_embd() && n_deferred() + n_tokens <= n_defer_max) {
                 for (int k = 0; k < n_tokens; ++k) {
                     const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
 
@@ -3658,9 +3657,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     defer_h[seq_id].insert(defer_h[seq_id].end(), h_row, h_row + n_embd);
                 }
             } else {
-                // the deferred rows and a full ubatch do not fit in one batch of the draft (n_batch): the deferred rows
-                // are decoded first on their own (#7: a 9536-token ubatch after a verification aborted the process)
-                if (!chain_heads && n_deferred() > 0 && n_deferred() + n_tokens > (int32_t) llama_n_batch(ctx_dft)) {
+                // flush deferred token rows first when they cannot share a batch with this pass
+                // (overflowing n_batch, or this batch carries vision embeddings which cannot mix with tokens)
+                if (!chain_heads && n_deferred() > 0 && (batch_in.has_embd() || n_deferred() + n_tokens > (int32_t) llama_n_batch(ctx_dft))) {
                     batch.clear();
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                         defer_add(seq_id);
@@ -3689,15 +3688,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
                 static const bool h_dev_off = getenv("LLAMA_MTP_H_DEVICE") && atoi(getenv("LLAMA_MTP_H_DEVICE")) == 0;
-                const bool h_dev = !h_dev_off && !chain_heads && n_mtp_layers == 1 && n_seq_in == 1 && n_deferred() == 0 &&
+                const bool is_mixed = batch_in.has_token() && batch_in.has_embd();
+                const bool h_dev = !h_dev_off && !is_mixed && !chain_heads && n_mtp_layers == 1 && n_seq_in == 1 && n_deferred() == 0 &&
                     llama_set_mtp_h_from(ctx_dft, ctx_tgt, pending_h[seq_in].data());
-
-                // deferred rows first, they precede this batch
-                if (!h_dev) {
-                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        defer_add(seq_id);
-                    }
-                }
 
                 // TRIAL LLAMA_MTP_WINDOW=N: a prompt batch gives the draft its last N rows only (Strata's --mtp-window: the
                 // draft layer then attends to the end of the context; its drafts are verified, so only the acceptance
@@ -3708,19 +3701,41 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_mtp_h_window(ctx_dft, k_first);
                 }
 
-                for (int k = k_first; k < n_tokens; ++k) {
-                    const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
-
-                    const int32_t idx = batch.add(batch_in.tokens[k].id, batch_in.tokens[k].pos[0], seq_id, false);
-                    if (h_dev) {
-                        continue;
+                // MTP contexts do not support mixed token/embd batches: split mixed batches (e.g. llama-server prompts
+                // packing text tokens and image embeddings together) into contiguous homogeneous runs
+                auto fill_run = [&](int k_beg, int k_end, bool add_deferred) {
+                    batch.clear();
+                    if (add_deferred && !h_dev) {
+                        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                            defer_add(seq_id);
+                        }
                     }
+                    for (int k = k_beg; k < k_end; ++k) {
+                        const auto & t = batch_in.tokens[k];
+                        const llama_seq_id seq_id = t.seq_id;
 
-                    const float * h_row = k == i_batch_beg[seq_id]
-                        ? pending_h[seq_id].data()
-                        : h_tgt + (size_t) (k - 1) * n_embd;
+                        // vision tokens carry an embedding instead of a token id
+                        const int32_t idx = t.id != LLAMA_TOKEN_NULL
+                            ? batch.add(t.id, t.pos[0], seq_id, false)
+                            : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
+                        if (h_dev) {
+                            continue;
+                        }
 
-                    batch.set_embd(idx, { h_row, 1, (size_t) n_embd });
+                        const float * h_row = k == i_batch_beg[seq_id]
+                            ? pending_h[seq_id].data()
+                            : h_tgt + (size_t) (k - 1) * n_embd;
+
+                        if (t.id != LLAMA_TOKEN_NULL) {
+                            batch.set_embd(idx, { h_row, 1, (size_t) n_embd });
+                        } else {
+                            batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                        }
+                    }
+                };
+
+                if (!is_mixed) {
+                    fill_run(k_first, n_tokens, true);
                 }
 
                 auto * mem_dft = llama_get_memory(ctx_dft);
@@ -3738,12 +3753,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         llama_set_nextn_layer_offset(ctx_dft, head);
                     }
 
-                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                    if (rc != 0) {
-                        SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
-                                head, (int) rc, (int) batch_in.tokens[0].pos[0]);
-                        ok = false;
-                        break;
+                    if (!is_mixed) {
+                        const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                        if (rc != 0) {
+                            SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
+                                    head, (int) rc, (int) batch_in.tokens[0].pos[0]);
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        for (int k_beg = k_first; k_beg < n_tokens; ) {
+                            const bool run_tok = batch_in.tokens[k_beg].id != LLAMA_TOKEN_NULL;
+                            int k_end = k_beg + 1;
+                            while (k_end < n_tokens && (batch_in.tokens[k_end].id != LLAMA_TOKEN_NULL) == run_tok) {
+                                ++k_end;
+                            }
+                            fill_run(k_beg, k_end, false);
+                            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                            if (rc != 0) {
+                                SPC_ERR("llama_process(ctx_dft) head=%d run=[%d,%d) failed rc=%d (pos=%d)\n",
+                                        head, k_beg, k_end, (int) rc, (int) batch_in.tokens[k_beg].pos[0]);
+                                ok = false;
+                                break;
+                            }
+                            k_beg = k_end;
+                        }
+                        if (!ok) {
+                            break;
+                        }
                     }
                 }
 

@@ -4,6 +4,7 @@
 #include "common.h"
 #include "sampling.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // llama_get_moe_cache_session
 #include "ggml.h"
 #include "console.h"
 #include "chat.h"
@@ -104,7 +105,11 @@ struct mtmd_cli_context {
 
     common_debug_cb_user_data cb_data;
 
-    mtmd_cli_context(common_params & params) : llama_init(common_init_from_params(params)) {
+    mtmd_cli_context(common_params & params) {
+        const bool defer_mmproj = !params.mmproj.path.empty();
+        params.defer_reserve = defer_mmproj;
+        llama_init = common_init_from_params(params);
+        params.defer_reserve = false;
         model = llama_init->model();
         lctx = llama_init->context();
         if (!model || !lctx) {
@@ -117,6 +122,16 @@ struct mtmd_cli_context {
         n_batch = params.n_batch;
 
         init_vision_context(params);
+
+        if (defer_mmproj && params.warmup) {
+            llama_init->warmup(params);
+        }
+
+        if (defer_mmproj && ctx_vision) {
+            if (void * moe_session = llama_get_moe_cache_session(lctx)) {
+                mtmd_share_moe_cache(ctx_vision.get(), moe_session);
+            }
+        }
 
         if (!mtmd_helper_model_can_chat(lctx, ctx_vision.get())) {
             LOG_ERR("Model does not support chat mode\n");
@@ -146,6 +161,7 @@ struct mtmd_cli_context {
     }
 
     ~mtmd_cli_context() {
+        ctx_vision.reset();
         common_sampler_free(smpl);
     }
 

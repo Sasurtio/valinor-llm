@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "../../ggml/src/ggml-backend-moe-cache.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -220,6 +221,9 @@ struct clip_ctx {
         sched.reset(
             ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 8192, false, true)
         );
+        // Vision/audio encoders have no MoE layers: drop the default moe-cache session so
+        // clip_ctx does not register as a second VRAM-budget participant on GPU0.
+        ggml_backend_sched_set_moe_cache(sched.get(), GGML_MOE_CACHE_MODE_OFF, 0, 0, 0, 0, nullptr);
 
         if (ctx_params.cb_eval != nullptr) {
             ggml_backend_sched_set_eval_callback(sched.get(), ctx_params.cb_eval, ctx_params.cb_eval_user_data);
@@ -229,6 +233,7 @@ struct clip_ctx {
     }
 
     ~clip_ctx() {
+        sched.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
             ggml_backend_free(backend_cpu);
@@ -1640,7 +1645,30 @@ struct clip_model_loader {
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
-                        hparams.set_limit_image_tokens(8, 1024);
+                        get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_longest_edge, false);
+                        if (hparams.image_longest_edge > 0) {
+                            const int64_t patch_size = int64_t(hparams.patch_size) * hparams.n_merge;
+                            if (patch_size <= 0) {
+                                throw std::runtime_error("Pixtral merged patch size must be positive");
+                            }
+                            const int64_t n_tokens_per_side =
+                                (hparams.image_longest_edge + patch_size - 1) / patch_size;
+                            if (n_tokens_per_side * patch_size > std::sqrt(std::numeric_limits<int>::max())) {
+                                throw std::runtime_error("Pixtral preprocessing image size is too large");
+                            }
+                            hparams.image_resize_pad = PAD_NONE;
+                            std::string algo;
+                            get_string(KEY_IMAGE_RESIZE_ALGO, algo, false);
+                            if (algo == "bicubic_opencv") {
+                                hparams.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+                                hparams.image_round_half_even = true;
+                            } else {
+                                hparams.image_floor_before_align = true;
+                            }
+                            hparams.set_limit_image_tokens(0, n_tokens_per_side * n_tokens_per_side);
+                        } else {
+                            hparams.set_limit_image_tokens(8, 1024);
+                        }
                         hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
                     } break;
                 case PROJECTOR_TYPE_LIGHTONOCR:
@@ -4246,6 +4274,12 @@ void clip_free(clip_ctx * ctx) {
     delete ctx;
 }
 
+void clip_share_moe_cache(clip_ctx * ctx, void * moe_cache_session) {
+    if (ctx && ctx->sched && moe_cache_session) {
+        ggml_backend_sched_share_moe_cache(ctx->sched.get(), moe_cache_session);
+    }
+}
+
 const char * clip_patch_merge_type(const struct clip_ctx * ctx) {
     return ctx->model.hparams.mm_patch_merge_type == PATCH_MERGE_SPATIAL_UNPAD ? "spatial_unpad" : "flat";
 }
@@ -4674,6 +4708,16 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         ctx->rng_seed = params->seed;
         ctx->rng.seed(params->seed == UINT32_MAX ? std::random_device{}() : params->seed);
     }
+
+    // if borrowing compute buffers from the text model's MoE cache, return them right after encode
+    struct borrowed_compute_guard {
+        ggml_backend_sched_t sched;
+        ~borrowed_compute_guard() {
+            if (sched && ggml_backend_sched_compute_borrowed(sched)) {
+                ggml_backend_sched_release_borrowed(sched);
+            }
+        }
+    } borrowed_guard { ctx->sched.get() };
 
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());

@@ -1115,7 +1115,8 @@ struct common_batch {
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
         llama_seq_id seq_id; // the first sequence id, see add_seq()
         bool         output;
-        llama_embd   embd; // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
+        llama_embd   embd;       // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
+        llama_embd   embd_state = { nullptr, 0, 0 }; // non-owning view of the hidden state passed to set_embd_state()
         std::vector<llama_seq_id> seq_ids_extra; // see add_seq()
         int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
     };
@@ -1152,6 +1153,9 @@ struct common_batch {
 
     // attach a token embedding to the entry at idx, can only be set once per entry
     bool set_embd(int32_t idx, llama_embd embd);
+
+    // attach a state embedding (e.g. MTP hidden state) to the entry at idx, can only be set once per entry
+    bool set_embd_state(int32_t idx, llama_embd embd);
 
     // add an embedding-only entry (no token id)
     // pos points to n_pos positions

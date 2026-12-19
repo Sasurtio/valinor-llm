@@ -379,6 +379,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     }
 
     ggml_tensor * e;
+    input->use_embd = ubatch.token ? 0 : 1;
     if (!ubatch.token) {
         e = input->embd;
     } else if (model.tok_embd) {

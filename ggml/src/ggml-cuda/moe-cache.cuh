@@ -31,6 +31,8 @@ void ggml_cuda_oom_spare_hold(int device);
 int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, struct ggml_cgraph * cgraph, int i);
 // GGML_CUDA_MOE_RING_PREFILL: a prompt's MoE block by groups, its absent experts through the prefill's ring; 0: not taken
 int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, struct ggml_cgraph * cgraph, int i);
+// Stage 4 (NemoChonk): fused RDNA3 FP16 WMMA streaming prefill for host-backed ungated MoE blocks; 0: not taken
+int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, struct ggml_cgraph * cgraph, int i);
 // GGML_CUDA_MOE_RING_PREFILL: whether the MUL_MAT_ID `node` (host weights) is computed by groups, through the ring of the
 // context that borrowed it (or, without a ring, its layer copied whole: more rows than a hosted block takes); else it is
 // a hosted block (a context sharing the session, the MTP draft, has no ring: its prompt blocks stay hosted)

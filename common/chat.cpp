@@ -2,6 +2,7 @@
 
 #include "chat-auto-parser-helpers.h"
 #include "chat-auto-parser.h"
+#include "chat-builtin-templates.h"
 #include "chat-peg-parser.h"
 #include "common.h"
 #include "ggml.h"
@@ -745,6 +746,17 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
         if (str) {
             template_tool_use_src = str;
             has_explicit_template = true;
+        }
+        // a model whose GGUF carries a reduced template (NemoChonk: no [THINK], no tools) gets the full one built in
+        if (!default_template_src.empty()) {
+            char arch[64] = {};
+            if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0) {
+                std::string upgraded = common_chat_builtin_template_upgrade(arch, default_template_src);
+                if (upgraded != default_template_src) {
+                    LOG_INF("%s: the model's chat template is reduced (no reasoning or tools): using the built-in %s one\n", __func__, arch);
+                    default_template_src = std::move(upgraded);
+                }
+            }
         }
     } else {
         default_template_src = chat_template_override;

@@ -602,10 +602,18 @@ void ggml_cuda_mul_mat_q(
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
+    // opt-in negative expert id support (NemoChonk direct-VRAM TP/EP): unowned slots carry id -1
+    constexpr int32_t GGML_MUL_MAT_ID_ALLOW_NEG_PARAM = 11;
+    constexpr int32_t GGML_MUL_MAT_ID_ALLOW_NEG_MAGIC = 0x4e454731;
+    const bool allow_neg = ggml_get_op_params_i32(dst, GGML_MUL_MAT_ID_ALLOW_NEG_PARAM) == GGML_MUL_MAT_ID_ALLOW_NEG_MAGIC;
+
     if (!scratch_reuse) {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
+        if (allow_neg) {
+            CUDA_CHECK(cudaMemsetAsync(ids_src1, 0xFF, ne_get_rows * sizeof(int32_t), stream));
+        }
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1, ids_dst, expert_bounds,
             ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
@@ -697,6 +705,10 @@ void ggml_cuda_mul_mat_q(
         tile_prefix.alloc(ne02 + 1);
         ggml_cuda_mmq_tile_prefix(expert_bounds, (int) ne02, J_best, tile_prefix.get(), stream);
         args_c.tile_prefix = tile_prefix.get();
+    }
+
+    if (allow_neg) {
+        CUDA_CHECK(cudaMemsetAsync(dst_d, 0, ggml_nbytes(dst), stream));
     }
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args_c, stream, prec_src1);

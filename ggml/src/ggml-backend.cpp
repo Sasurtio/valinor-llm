@@ -1555,7 +1555,7 @@ static int ggml_backend_sched_ring_backend(ggml_backend_sched_t sched, int split
     const ggml_backend_sched_split * split = &sched->splits[split_id];
     for (int j = 0; j < split->graph.n_nodes; j++) {
         const ggml_tensor * n = split->graph.nodes[j];
-        if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] && n->src[2]->ne[1] >= 128 &&
+        if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] && n->src[2]->ne[1] > 64 &&
                 n->src[2]->ne[0] * n->src[2]->ne[1] > sched->moe_hosted_ring_rows && ggml_backend_sched_is_hosted_moe(sched, n)) {
             return split->backend_id;
         }
@@ -1607,6 +1607,52 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         const struct ggml_tensor * glu  = graph->nodes[i + 2];
         const struct ggml_tensor * down = graph->nodes[i + 3];
         if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || down->src[1] != glu) {
+            // 2-matrix ungated clamped-ReLU^2 MoE block (NemoChonk):
+            //   up(MUL_MAT_ID) -> scale(1/c) -> tanh -> scale(c) -> relu -> sqr -> down(MUL_MAT_ID)
+            if (ggml_moe_cache.cpu_experts_ungated && i + 6 < graph->n_nodes) {
+                const struct ggml_tensor * up_u   = graph->nodes[i + 0];
+                const struct ggml_tensor * s1_n   = graph->nodes[i + 1];
+                const struct ggml_tensor * th_n   = graph->nodes[i + 2];
+                const struct ggml_tensor * s2_n   = graph->nodes[i + 3];
+                const struct ggml_tensor * rl_n   = graph->nodes[i + 4];
+                const struct ggml_tensor * sq_n   = graph->nodes[i + 5];
+                const struct ggml_tensor * down_u = graph->nodes[i + 6];
+                if (host_weights(up_u) && host_weights(down_u) &&
+                        s1_n->op == GGML_OP_SCALE && th_n->op == GGML_OP_UNARY && ggml_get_unary_op(th_n) == GGML_UNARY_OP_TANH &&
+                        s2_n->op == GGML_OP_SCALE && rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                        sq_n->op == GGML_OP_SQR &&
+                        s1_n->src[0] == up_u && th_n->src[0] == s1_n && s2_n->src[0] == th_n &&
+                        rl_n->src[0] == s2_n && sq_n->src[0] == rl_n && down_u->src[1] == sq_n &&
+                        up_u->src[2] == down_u->src[2]) {
+                    const struct ggml_tensor * ids_u = down_u->src[2];
+                    if (ids_u && ids_u->ne[1] > 64 && ggml_moe_cache.ungated_prefill_ok &&
+                            ggml_moe_cache.ungated_prefill_ok(sched->moe_cache_session, sched->backends[0], up_u->src[0], down_u->src[0], ids_u->ne[1])) {
+                        sched->moe_hosted->insert(up_u);
+                        sched->moe_hosted->insert(down_u);
+                        sched->moe_hosted_ring_rows = std::min<int64_t>(sched->moe_hosted_ring_rows, ids_u->ne[0] * ids_u->ne[1] - 1);
+                        sched->moe_prompt_graph = true;
+                        i += 6;
+                        continue;
+                    }
+                    const bool in_limits_u = ggml_get_op_params_i32(up_u, 11) != 0x4e454731 &&
+                        ids_u && ids_u->ne[0] * ids_u->ne[1] <= max_rows && ids_u->ne[1] <= 64;
+                    if (in_limits_u &&
+                            (!ggml_moe_cache.hosts || ggml_moe_cache.hosts(sched->moe_cache_session, nullptr, up_u->src[0]->data, down_u->src[0]->data))) {
+                        candidates.push_back({ nullptr, up_u, down_u, ids_u->ne[0] * ids_u->ne[1], ids_u->ne[1], false });
+                        double rate = 0.0, fixed_us = 0.0, row_us = 0.0;
+                        if (!fixed_rows && ggml_moe_cache.hosted_cost &&
+                                ggml_moe_cache.hosted_cost(sched->moe_cache_session, &rate, &fixed_us, &row_us) && rate > 0.0 && row_us > 0.0) {
+                            const double copy_us = (double) (copy_bytes(up_u->src[0]) + copy_bytes(down_u->src[0])) / rate;
+                            const int64_t cross = std::max<int64_t>(0, (int64_t) ((copy_us - fixed_us) / row_us));
+                            row_us_seen = row_us;
+                            fixed_us_seen = fixed_us;
+                            cross_min = std::min(cross_min, cross);
+                            cross_max = std::max(cross_max, cross);
+                        }
+                        i += 6;
+                    }
+                }
+            }
             continue;
         }
         const struct ggml_tensor * gate = glu->src[0];
@@ -1666,7 +1712,9 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
     // (12 Nov.; seen on an RX 6800 XT too, #46)
     for (const auto & c : candidates) {
         if (c.rows <= limit || c.ring) {
-            sched->moe_hosted->insert(c.gate);
+            if (c.gate) {
+                sched->moe_hosted->insert(c.gate);
+            }
             sched->moe_hosted->insert(c.up);
             sched->moe_hosted->insert(c.down);
             if (c.rows > limit) {
@@ -2479,7 +2527,7 @@ static bool ggml_backend_sched_graph_prefetches(ggml_backend_sched_t sched) {
     if (!sched->prefetch_experts || sched->callback_eval) {
         return false;
     }
-    if (ggml_backend_sched_ring_prefill()) {
+    if (ggml_backend_sched_ring_prefill() || sched->moe_hosted_ring_rows < INT64_MAX) {
         for (int i = 0; i < sched->n_splits; i++) {
             if (ggml_backend_sched_ring_backend(sched, i) >= 0) {
                 return true;
@@ -2760,8 +2808,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     if (!ggml_backend_sched_graph_prefetches(sched)) {
         ggml_backend_sched_prefetch_restore(sched);
     }
-    // GGML_CUDA_MOE_RING_PREFILL: the zones of each GPU whose hosted prompt blocks stream their experts, as one ring
-    if (ggml_backend_sched_ring_prefill() && sched->moe_cache_session && ggml_moe_cache.lend && ggml_moe_cache.ring_zone &&
+    // GGML_CUDA_MOE_RING_PREFILL (and NemoChonk Stage 4 ungated F16 prefill): the zones of each GPU whose hosted prompt blocks stream their experts, as one ring
+    if ((ggml_backend_sched_ring_prefill() || sched->moe_hosted_ring_rows < INT64_MAX) && sched->moe_cache_session && ggml_moe_cache.lend && ggml_moe_cache.ring_zone &&
             sched->prefetch_slot_bytes && !sched->callback_eval) {
         for (int s = 0; s < sched->n_splits; s++) {
             const int b = ggml_backend_sched_ring_backend(sched, s);
@@ -3269,11 +3317,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         ggml_backend_synchronize(ids_backend);
 
                         // find the used experts
+                        const bool allow_neg = node->op == GGML_OP_MUL_MAT_ID &&
+                            ggml_get_op_params_i32(node, 11) == 0x4e454731;
                         used_ids.clear();
                         used_ids.resize(ggml_bitset_size(n_expert));
                         for (int64_t i1 = 0; i1 < ids_tensor->ne[1]; i1++) {
                             for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; i0++) {
                                 int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
+                                if (allow_neg && id < 0) {
+                                    continue;
+                                }
                                 GGML_ASSERT(id >= 0 && id < n_expert);
                                 ggml_bitset_set(used_ids.data(), id);
                             }
@@ -4402,6 +4455,37 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
     }
 
     if (sched->prefetch_experts && slot_bytes && ggml_moe_cache.set_lend_size) {
+        // Stage 4 (NemoChonk): when every host-backed MUL_MAT_ID in the graph belongs to an ungated F16
+        // prefill block, reserve only 2 small contiguous staging zones (~38-52 MiB each) instead of 4 full-layer slots.
+        size_t ungated_zone_half = 0;
+        int n_ungated_mmid = 0;
+        if (ggml_moe_cache.ungated_prefill_zone_bytes) {
+            for (int gi = 0; gi + 6 < graph->n_nodes; gi++) {
+                const ggml_tensor * up_u   = graph->nodes[gi + 0];
+                const ggml_tensor * s1_n   = graph->nodes[gi + 1];
+                const ggml_tensor * th_n   = graph->nodes[gi + 2];
+                const ggml_tensor * s2_n   = graph->nodes[gi + 3];
+                const ggml_tensor * rl_n   = graph->nodes[gi + 4];
+                const ggml_tensor * sq_n   = graph->nodes[gi + 5];
+                const ggml_tensor * down_u = graph->nodes[gi + 6];
+                if (up_u->op == GGML_OP_MUL_MAT_ID && down_u->op == GGML_OP_MUL_MAT_ID &&
+                        up_u->src[0] && up_u->src[0]->buffer && ggml_backend_buffer_is_host(up_u->src[0]->buffer) &&
+                        down_u->src[0] && down_u->src[0]->buffer && ggml_backend_buffer_is_host(down_u->src[0]->buffer) &&
+                        s1_n->op == GGML_OP_SCALE && th_n->op == GGML_OP_UNARY && ggml_get_unary_op(th_n) == GGML_UNARY_OP_TANH &&
+                        s2_n->op == GGML_OP_SCALE && rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                        sq_n->op == GGML_OP_SQR &&
+                        s1_n->src[0] == up_u && th_n->src[0] == s1_n && s2_n->src[0] == th_n &&
+                        rl_n->src[0] == s2_n && sq_n->src[0] == rl_n && down_u->src[1] == sq_n &&
+                        up_u->src[2] == down_u->src[2]) {
+                    const size_t z = ggml_moe_cache.ungated_prefill_zone_bytes(sched->backends[0], up_u->src[0], down_u->src[0]);
+                    if (z > 0) {
+                        ungated_zone_half = std::max(ungated_zone_half, z);
+                        n_ungated_mmid += 2;
+                        gi += 6;
+                    }
+                }
+            }
+        }
         // GGML_CUDA_MOE_RING_PREFILL=MiB (more than 1): the prompt's expert ring in two zones of half that each, instead
         // of the prefetch's slots (the cache keeps the rest)
         static const long ring_mib = getenv("GGML_CUDA_MOE_RING_PREFILL") ? atol(getenv("GGML_CUDA_MOE_RING_PREFILL")) : 0;
@@ -4410,7 +4494,13 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
         for (const ggml_tensor * node : experts) {
             packed = packed || ggml_sched_packed_expert_step(node->src[0]) != 0;
         }
-        if (ring_mib > 1 && packed && (!ggml_moe_cache.ring_usable || ggml_moe_cache.ring_usable())) {
+        if (ungated_zone_half > 0 && n_ungated_mmid == (int) experts.size()) {
+            sched->prefetch_slot_bytes = ungated_zone_half;
+            sched->prefetch_ring_zones = 2;
+            ggml_moe_cache.set_lend_size(sched->moe_cache_session, ungated_zone_half, 2);
+            GGML_LOG_INFO("%s: ungated F16 prefill staging: 2 zones of %zu MiB (%zu MiB total) instead of %d slots of %zu MiB\n",
+                    __func__, ungated_zone_half >> 20, (2 * ungated_zone_half) >> 20, sched->prefetch_slots_wanted, slot_bytes >> 20);
+        } else if (ring_mib > 1 && packed && (!ggml_moe_cache.ring_usable || ggml_moe_cache.ring_usable())) {
             sched->prefetch_slot_bytes = GGML_PAD((size_t) ring_mib << 19, 4096);   // half, 4 KiB aligned
             sched->prefetch_ring_zones = 2;
             ggml_moe_cache.set_lend_size(sched->moe_cache_session, sched->prefetch_slot_bytes, 2);

@@ -21,21 +21,25 @@
 
 #include "common.cuh"
 #include "moe-f16.cuh"
+#include "moe-cache.cuh"
+#include "ggml-backend-impl.h"
+#include "ggml-impl.h"
 
 #include <cstdlib>
 #include <mutex>
 #include <vector>
 
-struct moe_f16_tile { int e, row0, n; };   // up to 128 routed rows of expert e, from row0
+using moe_f16_tile = ggml_cuda_moe_f16_tile;   // up to 128 routed rows of expert e, from row0
 
 static constexpr int T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_Q2_0 = GGML_TYPE_Q2_0, T_IQ3_K = GGML_TYPE_IQ3_K, T_IQ3_KS = GGML_TYPE_IQ3_KS, T_IQ4_XS = GGML_TYPE_IQ4_XS;
 static constexpr int T_IQ4_K = GGML_TYPE_IQ4_K, T_IQ5_K = GGML_TYPE_IQ5_K, T_IQ6_K = GGML_TYPE_IQ6_K, T_IQ4_KS = GGML_TYPE_IQ4_KS;
+static constexpr int T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_MXFP4 = GGML_TYPE_MXFP4;
 static __host__ __device__ constexpr int block_bytes(int t) {
-    return t == T_IQ2_S ? 82 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : t == T_IQ4_KS ? 140 : t == T_IQ4_K ? 144 : t == T_IQ5_K ? 176 : t == T_IQ6_K ? 212 : 18;
+    return t == T_MXFP4 ? 17 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : t == T_IQ4_KS ? 140 : t == T_IQ4_K ? 144 : t == T_IQ5_K ? 176 : t == T_IQ6_K ? 212 : 18;
 }
-static __host__ __device__ constexpr int block_vals(int t)  { return t == T_IQ4_NL ? 32 : t == T_Q2_0 ? 64 : 256; }
+static __host__ __device__ constexpr int block_vals(int t)  { return (t == T_IQ4_NL || t == T_MXFP4) ? 32 : t == T_Q2_0 ? 64 : 256; }
 static __host__ __device__ constexpr int raw_words(int t)   {
-    return t == T_IQ4_KS ? 6 : t == T_IQ4_NL || t == T_IQ4_XS || t == T_IQ4_K ? 5 : t == T_IQ5_K ? 9 : t == T_IQ3_K || t == T_IQ3_KS || t == T_IQ6_K ? 10 : 3;
+    return t == T_IQ4_KS ? 6 : t == T_IQ4_NL || t == T_IQ4_XS || t == T_IQ4_K || t == T_MXFP4 ? 5 : t == T_IQ3_XXS ? 4 : t == T_IQ5_K ? 9 : t == T_IQ3_K || t == T_IQ3_KS || t == T_IQ6_K ? 10 : 3;
 }
 
 // MOE_F16_KSCALE_F32 (1): IQ4_K, IQ5_K, IQ6_K decoded with their sub-block scale d x ls in FP32, each value rounded once
@@ -156,6 +160,22 @@ template <int WT> static __device__ __forceinline__ void load_unit(const uint8_t
         raw[0] = ld32(bp + 2 + 4*ib);
         raw[1] = ld32(bp + 34 + 4*ib);
         raw[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) | ((uint32_t) bp[74 + ib] << 24);
+    } else if constexpr (WT == T_IQ3_XXS) {
+        const uint8_t * bp = wrow + (s >> 2)*98;
+        const int ib = 2*(s & 3) + uj;
+        raw[0] = ld32(bp + 2 + 8*ib);
+        raw[1] = ld32(bp + 2 + 8*ib + 4);
+        raw[2] = ld32(bp + 66 + 4*ib);
+        raw[3] = ld16(bp);
+    } else if constexpr (WT == T_MXFP4) {
+        const uint8_t * bp = wrow + (2*s + uj)*17;
+        raw[4] = bp[0];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            uint32_t v;
+            memcpy(&v, bp + 1 + 4*k, sizeof(uint32_t));
+            raw[k] = v;
+        }
     } else if constexpr (WT == T_IQ4_K) {   // 16 bytes a block of 32: low nibbles its values 0..15, high ones 16..31
         const uint8_t * bp = wrow + (s >> 2)*144;
         const int ib = 2*(s & 3) + uj;
@@ -276,6 +296,35 @@ template <int WT> static __device__ __forceinline__ void put_unit(const uint32_t
             hw[4*l + 2] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, g.z ^ mb.x)*scl);
             hw[4*l + 3] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, g.w ^ mb.y)*scl);
         }
+    } else if constexpr (WT == T_IQ3_XXS) {
+        const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) raw[3]);
+        const uint32_t aux32 = raw[2];
+        const float scf = 0.5f * d * (0.5f + (float) (aux32 >> 28));
+        const h2 scl = {(_Float16) scf, (_Float16) scf};
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            const uint32_t qw = l < 2 ? raw[0] : raw[1];
+            const int sh = 16 * (l & 1);
+            const uint32_t idx0 = (qw >> sh) & 255u;
+            const uint32_t idx1 = (qw >> (sh + 8)) & 255u;
+            const uint32_t s7 = (aux32 >> (7 * l)) & 127u;
+            const uint32_t sg = s7 ^ ((uint32_t) (__popc(s7) & 1) << 7);
+            const u2 ma = ssign[sg & 15u], mb = ssign[sg >> 4];
+            const u2 g0 = ((const u2 *) sgrid)[idx0];
+            const u2 g1 = ((const u2 *) sgrid)[idx1];
+            hw[4*l + 0] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, g0.x ^ ma.x) * scl);
+            hw[4*l + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, g0.y ^ ma.y) * scl);
+            hw[4*l + 2] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, g1.x ^ mb.x) * scl);
+            hw[4*l + 3] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, g1.y ^ mb.y) * scl);
+        }
+    } else if constexpr (WT == T_MXFP4) {
+        const float d = ggml_cuda_e8m0_to_fp32((uint8_t) raw[4]) * 0.5f;
+        const h2 sc = {(_Float16) d, (_Float16) d};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            conv4(table16_one(raw[k],      0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu), sc, hw[2*k],     hw[2*k + 1]);
+            conv4(table16_one(raw[k] >> 4, 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu), sc, hw[2*k + 8], hw[2*k + 9]);
+        }
     } else if constexpr (WT == T_IQ4_K || WT == T_IQ5_K || WT == T_IQ6_K) {
         // the shifted grid (a bit of 'extra' per block of 16) is the base grid + 4 (IQ4_K), + 2 (IQ5_K), + 1 (IQ6_K)
         // at every entry of the tables: the shift is folded into conv4o's offset, the value is the table's
@@ -383,6 +432,17 @@ static __global__ void k_iq2s_grid16(uint8_t * out) {
     }
 }
 
+// the IQ3_XXS codebook (256 x 4 uint8 magnitudes) as FP16 values (2048 bytes total)
+static __global__ void k_iq3xxs_grid16(uint8_t * out) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < 256) {
+        const uint32_t g = iq3xxs_grid[i];
+        const h2 lo = {(_Float16) (float) (g & 255u), (_Float16) (float) ((g >> 8) & 255u)};
+        const h2 hh = {(_Float16) (float) ((g >> 16) & 255u), (_Float16) (float) (g >> 24)};
+        ((u2 *) out)[i] = u2{__builtin_bit_cast(uint32_t, lo), __builtin_bit_cast(uint32_t, hh)};
+    }
+}
+
 // a barrier after LDS stores that other waves read: their wait made explicit. ROCm 10.2's clang drops the
 // s_waitcnt lgkmcnt(0) of __syncthreads' release fence on the loop's back edge when the weights come by flat loads
 // (IQ3_K / IQ3_KS / IQ5_K / IQ6_K: only vmcnt(0) before s_barrier); in WGP mode another wave then reads the stage's
@@ -408,7 +468,7 @@ template <int WT, bool GU, bool SUM, int E, int F>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k_exp_f16(const exp_args a) {
     static_assert(E % 128 == 0 && F % 64 == 0, "the tiles: 64 features of gate/up, 128 output rows of down, stages of 64");
     constexpr int K = GU ? E : F, NS = K/64, NFB = (GU ? F : E) / (GU ? 64 : 128);
-    constexpr bool HG = WT == T_IQ2_S;
+    constexpr bool HG = WT == T_IQ2_S || WT == T_IQ3_XXS;
     __shared__ __attribute__((aligned(32))) _Float16 smem[(128 + 128)*HLD];
     const uint8_t * sgrid = a.grid16;
     __shared__ u2 ssign[16];
@@ -1071,5 +1131,532 @@ void ggml_cuda_moe_f16_group(char * buf, const int64_t n_tok, const int64_t rows
     }
 #else
     GGML_UNUSED_VARS(buf, n_tok, rows, n_expert, tile_first, e0, e1, type_gu, type_d, xe, row_gu, row_d, ids, n_used, down, down_stride, sum_w, stream, down_pieces, down_piece_rows, down_piece_ids, h_row0, n_embd, n_ff);
+#endif // defined(MOE_F16_HIP)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Ungated ReLU^2-clamped MoE prefill on RDNA3 FP16 WMMA (NemoChonk: E=768, F=4096, IQ3_XXS / MXFP4 / IQ3_KS / IQ4_NL)
+// Matches: MUL_MAT_ID(up_exps) -> SCALE(s1) -> TANH -> SCALE(s2) -> RELU -> SQR -> MUL_MAT_ID(down_exps)
+// Skips negative expert ids (-1) from direct-VRAM TP/EP cleanly; zero impact on gated MoE models.
+// Kill switch: GGML_CUDA_MOE_UNGATED_F16=0
+// ---------------------------------------------------------------------------------------------------------------------
+
+#if defined(MOE_F16_HIP)
+namespace {
+
+const uint8_t * ggml_cuda_moe_f16_iq3xxs_grid(cudaStream_t stream) {
+    static std::mutex mutex;
+    static uint8_t * grids[GGML_CUDA_MAX_DEVICES] = {};
+    std::lock_guard<std::mutex> lock(mutex);
+    const int device = ggml_cuda_get_device();
+    if (grids[device] == nullptr) {
+        CUDA_CHECK(cudaMalloc(&grids[device], 256 * 8));
+        k_iq3xxs_grid16<<<1, 256, 0, stream>>>(grids[device]);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    return grids[device];
+}
+
+template <int WT, int E, int F>
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))
+k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
+    static_assert(E % 64 == 0 && F % 128 == 0, "E multiple of 64, F multiple of 128");
+    constexpr int K = E, NS = K / 64, NFB = F / 128;
+    constexpr bool HG = WT == T_IQ2_S || WT == T_IQ3_XXS;
+    __shared__ __attribute__((aligned(32))) _Float16 smem[(128 + 128) * HLD];
+    const uint8_t * sgrid = a.grid16;
+    __shared__ u2 ssign[16];
+    __shared__ int srow[128];
+    _Float16 (* wt)[HLD] = (_Float16 (*)[HLD]) smem;
+    _Float16 (* bt)[HLD] = (_Float16 (*)[HLD]) (smem + 128 * HLD);
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
+    const int ur = tid >> 1, uj = tid & 1;
+    if constexpr (HG) {
+        if (tid < 16) {
+            ssign[tid] = u2{(tid & 1) * 0x8000u | ((tid >> 1) & 1) * 0x80000000u,
+                            ((tid >> 2) & 1) * 0x8000u | ((tid >> 3) & 1) * 0x80000000u};
+        }
+    }
+    const int nwork = a.n_tiles * NFB;
+    for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
+        const moe_f16_tile t = a.tiles[w / NFB];
+        const int fb = w % NFB, nrows = t.n;
+        const uint8_t * wrow = (const uint8_t *) (uintptr_t) a.xw0[t.e] + (int64_t) (fb * 128 + ur) * a.row_bytes;
+        u4 * bdst = (u4 *) &bt[ur][32 * uj];
+        u4 * wdst = (u4 *) &wt[ur][32 * uj];
+        uint32_t raw[raw_words(WT)];
+        uint32_t pl[16];
+        lds_barrier();
+        if (tid < 128) {
+            const int r = t.row0 + min(tid, nrows - 1);
+            srow[tid] = a.ids[r] / a.n_used;
+        }
+        load_unit<WT>(wrow, 0, uj, raw, pl);
+        lds_barrier();
+        const u4 * bsrc = (const u4 *) (a.X + (int64_t) srow[ur] * K + 32 * uj);
+        u4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
+        put_unit<WT>(raw, wdst, sgrid, ssign);
+        bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+        load_unit<WT>(wrow, 1, uj, raw, pl);
+        b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11];
+        const bool on = 64 * wn < nrows;
+        const int ncol = min(4, (nrows - 64 * wn + 15) >> 4);
+        v8f acc[2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) acc[mt][nt] = (v8f) 0.0f;
+#pragma unroll 1
+        for (int s = 0; s < NS; s++) {
+            lds_barrier();
+            if (on) {
+                if (ncol == 4) {
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const v16h B0 = ldf(&bt[64 * wn + l16][16 * q]),      B1 = ldf(&bt[64 * wn + 16 + l16][16 * q]);
+                        const v16h B2 = ldf(&bt[64 * wn + 32 + l16][16 * q]), B3 = ldf(&bt[64 * wn + 48 + l16][16 * q]);
+                        const v16h A0 = ldf(&wt[32 * wm + l16][16 * q]),      A1 = ldf(&wt[32 * wm + 16 + l16][16 * q]);
+                        acc[0][0] = wmma(A0, B0, acc[0][0]);
+                        acc[0][1] = wmma(A0, B1, acc[0][1]);
+                        acc[0][2] = wmma(A0, B2, acc[0][2]);
+                        acc[0][3] = wmma(A0, B3, acc[0][3]);
+                        acc[1][0] = wmma(A1, B0, acc[1][0]);
+                        acc[1][1] = wmma(A1, B1, acc[1][1]);
+                        acc[1][2] = wmma(A1, B2, acc[1][2]);
+                        acc[1][3] = wmma(A1, B3, acc[1][3]);
+                    }
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const v16h A0 = ldf(&wt[32 * wm + l16][16 * q]), A1 = ldf(&wt[32 * wm + 16 + l16][16 * q]);
+#pragma unroll
+                        for (int nt = 0; nt < 3; nt++) {
+                            if (nt < ncol) {
+                                const v16h Bn = ldf(&bt[64 * wn + 16 * nt + l16][16 * q]);
+                                acc[0][nt] = wmma(A0, Bn, acc[0][nt]);
+                                acc[1][nt] = wmma(A1, Bn, acc[1][nt]);
+                            }
+                        }
+                    }
+                }
+            }
+            if (s + 1 < NS) {
+                lds_barrier();
+                put_unit<WT>(raw, wdst, sgrid, ssign);
+                bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+                if (s + 2 < NS) {
+                    load_unit<WT>(wrow, s + 2, uj, raw, pl);
+                    b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
+                }
+            }
+        }
+        if (!on) {
+            continue;
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                const int r = 64 * wn + 16 * nt + l16;
+                if (r < nrows) {
+                    _Float16 * d = a.out16 + (int64_t) (t.row0 + r) * F + fb * 128 + 32 * wm + 16 * mt + hi;
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        const float v = acc[mt][nt][i];
+                        float y = 0.0f;
+                        if (v > 0.0f) {
+                            const float th = tanhf(s1 * v) * s2;
+                            y = fminf(th * th, 65504.0f);
+                        }
+                        d[2 * i] = (_Float16) y;
+                    }
+                }
+            }
+    }
+}
+
+template <int E, int F>
+void launch_ungated_up(const ggml_type t, const exp_args & a, const int n_tiles, const float s1, const float s2, cudaStream_t stream) {
+    const unsigned grid = (unsigned) (n_tiles * (F / 128));
+    switch (t) {
+        case GGML_TYPE_IQ3_XXS: k_exp_f16_up_relu2<T_IQ3_XXS, E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_MXFP4:   k_exp_f16_up_relu2<T_MXFP4,   E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_IQ3_KS:  k_exp_f16_up_relu2<T_IQ3_KS,  E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_IQ3_K:   k_exp_f16_up_relu2<T_IQ3_K,   E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_IQ4_NL:  k_exp_f16_up_relu2<T_IQ4_NL,  E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_IQ4_XS:  k_exp_f16_up_relu2<T_IQ4_XS,  E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        default: GGML_ABORT("moe_ungated_f16: unsupported up type %d", (int) t);
+    }
+}
+
+template <int E, int F>
+void launch_ungated_down(const ggml_type t, const exp_args & a, const int n_tiles, cudaStream_t stream) {
+    switch (t) {
+        case GGML_TYPE_IQ3_XXS: launch<T_IQ3_XXS, false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_MXFP4:   launch<T_MXFP4,   false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ3_KS:  launch<T_IQ3_KS,  false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ3_K:   launch<T_IQ3_K,   false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ4_NL:  launch<T_IQ4_NL,  false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_IQ4_XS:  launch<T_IQ4_XS,  false, false, E, F>(a, n_tiles, stream); break;
+        default: GGML_ABORT("moe_ungated_f16: unsupported down type %d", (int) t);
+    }
+}
+
+bool ungated_f16_type_ok(const ggml_type t) {
+    return t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_MXFP4 || t == GGML_TYPE_IQ3_KS ||
+           t == GGML_TYPE_IQ3_K   || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS;
+}
+
+} // namespace
+#endif // defined(MOE_F16_HIP)
+
+bool ggml_cuda_moe_ungated_f16_types_ok(int cc, const ggml_tensor * wu, const ggml_tensor * wd) {
+#if defined(MOE_F16_HIP)
+    static const bool on = !getenv("GGML_CUDA_MOE_UNGATED_F16") || atoi(getenv("GGML_CUDA_MOE_UNGATED_F16")) != 0;
+    if (!on || !wu || !wd || !GGML_CUDA_CC_IS_RDNA3(cc)) {
+        return false;
+    }
+    const int64_t E = wu->ne[0], F = wu->ne[1], n_expert = wu->ne[2];
+    if (E != 768 || F != 4096 || wu->ne[3] != 1 || wd->ne[3] != 1 ||
+            wd->ne[0] != F || wd->ne[1] != E || wd->ne[2] != n_expert) {
+        return false;
+    }
+    if (!ungated_f16_type_ok(wu->type) || !ungated_f16_type_ok(wd->type)) {
+        return false;
+    }
+    return wu->nb[1] == (size_t) (E / block_vals(wu->type) * block_bytes(wu->type)) &&
+           wd->nb[1] == (size_t) (F / block_vals(wd->type) * block_bytes(wd->type));
+#else
+    GGML_UNUSED_VARS(cc, wu, wd);
+    return false;
+#endif // defined(MOE_F16_HIP)
+}
+
+static bool ggml_cuda_moe_ungated_f16_match_common(const ggml_cgraph * cgraph, int i, int cc, bool host_weights, int64_t min_tok) {
+#if defined(MOE_F16_HIP)
+    static const bool on = !getenv("GGML_CUDA_MOE_UNGATED_F16") || atoi(getenv("GGML_CUDA_MOE_UNGATED_F16")) != 0;
+    if (!on || i + 6 >= cgraph->n_nodes || !GGML_CUDA_CC_IS_RDNA3(cc)) {
+        return false;
+    }
+    const ggml_tensor * up   = cgraph->nodes[i];
+    const ggml_tensor * s1_n = cgraph->nodes[i + 1];
+    const ggml_tensor * th_n = cgraph->nodes[i + 2];
+    const ggml_tensor * s2_n = cgraph->nodes[i + 3];
+    const ggml_tensor * rl_n = cgraph->nodes[i + 4];
+    const ggml_tensor * sq_n = cgraph->nodes[i + 5];
+    const ggml_tensor * down = cgraph->nodes[i + 6];
+    if (up->op != GGML_OP_MUL_MAT_ID || s1_n->op != GGML_OP_SCALE || th_n->op != GGML_OP_UNARY ||
+            s2_n->op != GGML_OP_SCALE || rl_n->op != GGML_OP_UNARY || sq_n->op != GGML_OP_SQR ||
+            down->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    if (ggml_get_unary_op(th_n) != GGML_UNARY_OP_TANH || ggml_get_unary_op(rl_n) != GGML_UNARY_OP_RELU) {
+        return false;
+    }
+    if (s1_n->src[0] != up || th_n->src[0] != s1_n || s2_n->src[0] != th_n ||
+            rl_n->src[0] != s2_n || sq_n->src[0] != rl_n || down->src[1] != sq_n) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(s1_n, 1) != 0.0f || ggml_get_op_params_f32(s2_n, 1) != 0.0f) {
+        return false;
+    }
+    const float s1 = ggml_get_op_params_f32(s1_n, 0);
+    const float s2 = ggml_get_op_params_f32(s2_n, 0);
+    if (s1 <= 0.0f || s2 <= 0.0f) {
+        return false;
+    }
+    const ggml_tensor * wu  = up->src[0];
+    const ggml_tensor * x   = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+    const ggml_tensor * wd  = down->src[0];
+    if (down->src[2] != ids || x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || down->type != GGML_TYPE_F32 ||
+            x->ne[1] != 1 || x->ne[3] != 1 || wu->ne[3] != 1 || wd->ne[3] != 1 ||
+            ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            !ggml_is_contiguous(x) || ids->nb[0] != sizeof(int32_t) || ids->nb[1] < (size_t) ids->ne[0] * sizeof(int32_t) ||
+            !ggml_is_contiguous(down)) {
+        return false;
+    }
+    if (!wu->buffer || !wd->buffer) {
+        return false;
+    }
+    if (host_weights) {
+        if (!ggml_backend_buffer_is_host(wu->buffer) || !ggml_backend_buffer_is_host(wd->buffer)) {
+            return false;
+        }
+    } else {
+        if (ggml_backend_buffer_is_host(wu->buffer) || ggml_backend_buffer_is_host(wd->buffer) ||
+                ggml_cuda_moe_prefill_table(wu->data) || ggml_cuda_moe_prefill_table(wd->data)) {
+            return false;
+        }
+    }
+    const int64_t E = wu->ne[0];
+    const int64_t n_tok = ids->ne[1];
+    if (n_tok < min_tok || x->ne[0] != E || x->ne[2] != n_tok) {
+        return false;
+    }
+    if (!ggml_cuda_moe_ungated_f16_types_ok(cc, wu, wd)) {
+        return false;
+    }
+    const int nodes[7] = { i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6 };
+    const enum ggml_op ops[7] = { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE,
+                                  GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID };
+    const int out_idx = i + 6;
+    return ggml_can_fuse_subgraph_ext(cgraph, nodes, 7, ops, &out_idx, 1);
+#else
+    GGML_UNUSED_VARS(cgraph, i, cc, host_weights, min_tok);
+    return false;
+#endif // defined(MOE_F16_HIP)
+}
+
+bool ggml_cuda_moe_ungated_f16_match(const ggml_cgraph * cgraph, int i, int cc) {
+    static const int64_t min_tok = getenv("GGML_CUDA_MOE_UNGATED_F16_MIN") ? atoll(getenv("GGML_CUDA_MOE_UNGATED_F16_MIN")) : 32;
+    return ggml_cuda_moe_ungated_f16_match_common(cgraph, i, cc, /*host_weights =*/ false, min_tok);
+}
+
+bool ggml_cuda_moe_ungated_f16_host_match(const ggml_cgraph * cgraph, int i, int cc) {
+    static const bool on = !getenv("GGML_CUDA_NEMOCHONK_PREFILL_F16") || atoi(getenv("GGML_CUDA_NEMOCHONK_PREFILL_F16")) != 0;
+    return on && ggml_cuda_moe_ungated_f16_match_common(cgraph, i, cc, /*host_weights =*/ true, /*min_tok =*/ 65);
+}
+
+void ggml_cuda_moe_ungated_f16_act(
+        const float * x, int64_t x_stride, void * x16_d, int64_t n_tok, int64_t E, cudaStream_t stream) {
+#if defined(MOE_F16_HIP)
+    k_moe_f16_act<<<(unsigned) n_tok, 256, 0, stream>>>(x, x_stride, (_Float16 *) x16_d, E);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(x, x_stride, x16_d, n_tok, E, stream);
+#endif
+}
+
+void ggml_cuda_moe_ungated_f16_run_tiles(
+        ggml_type up_type, ggml_type dn_type,
+        const void * x16_d, void * h_base,
+        const ggml_cuda_moe_f16_tile * tiles_d, int n_tiles,
+        const int32_t * ids_d, int n_used,
+        const uint64_t * xe_d, int64_t n_expert,
+        int up_row_bytes, int dn_row_bytes,
+        float s1, float s2,
+        float * down_d, int64_t down_stride,
+        cudaStream_t stream) {
+#if defined(MOE_F16_HIP)
+    if (n_tiles <= 0) {
+        return;
+    }
+    const uint8_t * grid_up = up_type == GGML_TYPE_IQ3_XXS ? ggml_cuda_moe_f16_iq3xxs_grid(stream) : nullptr;
+    const uint8_t * grid_dn = dn_type == GGML_TYPE_IQ3_XXS ? ggml_cuda_moe_f16_iq3xxs_grid(stream) : nullptr;
+
+    exp_args a = {};
+    a.ids       = ids_d;
+    a.n_used    = n_used;
+    a.tiles     = tiles_d;
+    a.n_tiles   = n_tiles;
+    a.grid16    = grid_up;
+    a.xw0       = xe_d;
+    a.row_bytes = up_row_bytes;
+    a.X         = (const _Float16 *) x16_d;
+    a.out16     = (_Float16 *) h_base;
+    launch_ungated_up<768, 4096>(up_type, a, n_tiles, s1, s2, stream);
+
+    a.grid16      = grid_dn;
+    a.xw0         = xe_d + n_expert;
+    a.row_bytes   = dn_row_bytes;
+    a.X           = (const _Float16 *) h_base;
+    a.out16       = nullptr;
+    a.out         = down_d;
+    a.out_stride  = down_stride;
+    a.rows16      = false;
+    a.outp[0]     = down_d;
+    a.out_row0[0] = 0;
+    for (int p = 1; p < 5; p++) {
+        a.outp[p]     = down_d;
+        a.out_row0[p] = INT32_MAX;
+    }
+    launch_ungated_down<768, 4096>(dn_type, a, n_tiles, stream);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(up_type, dn_type, x16_d, h_base, tiles_d, n_tiles, ids_d, n_used, xe_d, n_expert,
+                     up_row_bytes, dn_row_bytes, s1, s2, down_d, down_stride, stream);
+#endif
+}
+
+int ggml_cuda_moe_ungated_f16(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+#if defined(MOE_F16_HIP)
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ggml_cuda_moe_ungated_f16_match(cgraph, i, cc)) {
+        return 0;
+    }
+    const ggml_tensor * up   = cgraph->nodes[i];
+    const ggml_tensor * s1_n = cgraph->nodes[i + 1];
+    const ggml_tensor * s2_n = cgraph->nodes[i + 3];
+    const ggml_tensor * down = cgraph->nodes[i + 6];
+    const float s1 = ggml_get_op_params_f32(s1_n, 0);
+    const float s2 = ggml_get_op_params_f32(s2_n, 0);
+    const ggml_tensor * wu  = up->src[0];
+    const ggml_tensor * x   = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+    const ggml_tensor * wd  = down->src[0];
+    const int64_t E = wu->ne[0], F = wu->ne[1], n_expert = wu->ne[2];
+    const int64_t n_used = ids->ne[0], n_tok = ids->ne[1];
+
+    // Check down does not overlap x or ids (ids may be a strided view of argsort output on 1-GPU)
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
+        const size_t b_span = b->ne[1] > 1 ? (size_t) b->nb[1] * (size_t) b->ne[1] : ggml_nbytes(b);
+        const char * b0 = (const char *) b->data, * b1 = b0 + std::max(ggml_nbytes(b), b_span);
+        return a0 < b1 && b0 < a1;
+    };
+    if (overlaps(down, x) || overlaps(down, ids)) {
+        return 0;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int64_t total_slots = n_used * n_tok;
+    static thread_local std::vector<int32_t>      h_ids;
+    static thread_local std::vector<int32_t>      bounds;
+    static thread_local std::vector<int32_t>      cur;
+    static thread_local std::vector<int32_t>      sorted_ids;
+    static thread_local std::vector<moe_f16_tile> tiles;
+    static thread_local std::vector<int32_t>      tile_first;
+    static thread_local std::vector<uint64_t>     xe_host;
+
+    h_ids.resize((size_t) total_slots);
+    if (ids->nb[1] == (size_t) n_used * sizeof(int32_t)) {
+        CUDA_CHECK(cudaMemcpyAsync(h_ids.data(), ids->data, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    } else {
+        CUDA_CHECK(cudaMemcpy2DAsync(h_ids.data(), (size_t) n_used * sizeof(int32_t),
+                ids->data, ids->nb[1], (size_t) n_used * sizeof(int32_t), (size_t) n_tok,
+                cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    bounds.assign((size_t) n_expert + 1, 0);
+    for (int64_t k = 0; k < total_slots; ++k) {
+        const int32_t e = h_ids[k];
+        if (e >= 0 && e < n_expert) {
+            bounds[e + 1]++;
+        }
+    }
+    int64_t max_exp_rows = 0;
+    for (int64_t e = 0; e < n_expert; ++e) {
+        if (bounds[e + 1] > max_exp_rows) {
+            max_exp_rows = bounds[e + 1];
+        }
+        bounds[e + 1] += bounds[e];
+    }
+    const int64_t owned_rows = bounds[n_expert];
+
+    if (owned_rows < total_slots) {
+        CUDA_CHECK(cudaMemsetAsync(down->data, 0, ggml_nbytes(down), stream));
+    }
+    if (owned_rows == 0) {
+        return 6;
+    }
+
+    cur = bounds;
+    sorted_ids.resize((size_t) owned_rows);
+    for (int64_t k = 0; k < total_slots; ++k) {
+        const int32_t e = h_ids[k];
+        if (e >= 0 && e < n_expert) {
+            sorted_ids[cur[e]++] = (int32_t) k;
+        }
+    }
+
+    tiles.clear();
+    tile_first.assign((size_t) n_expert + 1, 0);
+    tiles.reserve((size_t) (owned_rows / 128 + n_expert + 1));
+    for (int64_t e = 0; e < n_expert; ++e) {
+        tile_first[e] = (int32_t) tiles.size();
+        for (int32_t r = bounds[e]; r < bounds[e + 1]; r += 128) {
+            tiles.push_back({ (int) e, r, std::min(128, bounds[e + 1] - r) });
+        }
+    }
+    tile_first[n_expert] = (int32_t) tiles.size();
+
+    xe_host.resize((size_t) (2 * n_expert));
+    for (int64_t e = 0; e < n_expert; ++e) {
+        xe_host[e]            = (uint64_t) (uintptr_t) ((const char *) wu->data + (size_t) e * wu->nb[2]);
+        xe_host[n_expert + e] = (uint64_t) (uintptr_t) ((const char *) wd->data + (size_t) e * wd->nb[2]);
+    }
+
+    const int64_t h_cap = std::max<int64_t>(max_exp_rows, std::min<int64_t>(owned_rows, std::max<int64_t>(n_tok, owned_rows / 4 + 1)));
+    const size_t x_bytes    = (size_t) n_tok * E * sizeof(_Float16);
+    const size_t h_bytes    = (size_t) h_cap * F * sizeof(_Float16);
+    const size_t t_bytes    = tiles.size() * sizeof(moe_f16_tile);
+    const size_t ids_bytes  = sorted_ids.size() * sizeof(int32_t);
+    const size_t xe_bytes   = xe_host.size() * sizeof(uint64_t);
+    const auto align64 = [](size_t v) { return (v + 63u) & ~size_t(63); };
+    const size_t off_h   = align64(x_bytes);
+    const size_t off_t   = align64(off_h + h_bytes);
+    const size_t off_ids = align64(off_t + t_bytes);
+    const size_t off_xe  = align64(off_ids + ids_bytes);
+    const size_t total_b = align64(off_xe + xe_bytes);
+
+    ggml_cuda_pool_alloc<char> pool_buf(ctx.pool(), total_b);
+    char * base = pool_buf.get();
+    _Float16 *     x16_d   = (_Float16 *) base;
+    _Float16 *     h16_d   = (_Float16 *) (base + off_h);
+    moe_f16_tile * tiles_d = (moe_f16_tile *) (base + off_t);
+    int32_t *      ids_d   = (int32_t *) (base + off_ids);
+    uint64_t *     xe_d    = (uint64_t *) (base + off_xe);
+
+    CUDA_CHECK(cudaMemcpyAsync(tiles_d, tiles.data(), t_bytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ids_d, sorted_ids.data(), ids_bytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(xe_d, xe_host.data(), xe_bytes, cudaMemcpyHostToDevice, stream));
+
+    k_moe_f16_act<<<(unsigned) n_tok, 256, 0, stream>>>((const float *) x->data, (int64_t) (x->nb[2] / sizeof(float)), x16_d, E);
+
+    const uint8_t * grid_up = wu->type == GGML_TYPE_IQ3_XXS ? ggml_cuda_moe_f16_iq3xxs_grid(stream) : nullptr;
+    const uint8_t * grid_dn = wd->type == GGML_TYPE_IQ3_XXS ? ggml_cuda_moe_f16_iq3xxs_grid(stream) : nullptr;
+
+    for (int64_t e0 = 0; e0 < n_expert; ) {
+        if (bounds[e0] == bounds[e0 + 1]) {
+            e0++;
+            continue;
+        }
+        int64_t e1 = e0 + 1;
+        while (e1 < n_expert && bounds[e1 + 1] - bounds[e0] <= h_cap) {
+            e1++;
+        }
+        const int n_tiles = tile_first[e1] - tile_first[e0];
+        if (n_tiles > 0) {
+            const int64_t h_row0 = bounds[e0];
+            _Float16 * h_base = (_Float16 *) ((uintptr_t) h16_d - (uintptr_t) h_row0 * F * sizeof(_Float16));
+            exp_args a = {};
+            a.ids       = ids_d;
+            a.n_used    = (int) n_used;
+            a.tiles     = tiles_d + tile_first[e0];
+            a.n_tiles   = n_tiles;
+            a.grid16    = grid_up;
+            a.xw0       = xe_d;
+            a.row_bytes = (int) wu->nb[1];
+            a.X         = x16_d;
+            a.out16     = h_base;
+            launch_ungated_up<768, 4096>(wu->type, a, n_tiles, s1, s2, stream);
+
+            a.grid16     = grid_dn;
+            a.xw0        = xe_d + n_expert;
+            a.row_bytes  = (int) wd->nb[1];
+            a.X          = h_base;
+            a.out16      = nullptr;
+            a.out        = (float *) down->data;
+            a.out_stride = (int64_t) (down->nb[1] / sizeof(float));
+            a.rows16     = false;
+            a.outp[0]    = (float *) down->data;
+            a.out_row0[0] = 0;
+            for (int p = 1; p < 5; p++) {
+                a.outp[p]     = (float *) down->data;
+                a.out_row0[p] = INT32_MAX;
+            }
+            launch_ungated_down<768, 4096>(wd->type, a, n_tiles, stream);
+        }
+        e0 = e1;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return 6;
+#else
+    GGML_UNUSED_VARS(ctx, cgraph, i);
+    return 0;
 #endif // defined(MOE_F16_HIP)
 }

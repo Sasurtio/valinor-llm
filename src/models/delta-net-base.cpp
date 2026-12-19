@@ -530,19 +530,22 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        g,
         ggml_tensor *        b,
         ggml_tensor *        s,
-        int                  il) {
+        int                  il,
+        int64_t              steps_per_token) {
     const auto * mctx_cur   = inp->mctx;
     const auto   kv_head    = mctx_cur->get_head();
     const uint32_t mem_size = mctx_cur->get_size();
 
-    const int64_t S_v          = s->ne[0];
+    const int64_t S_k          = s->ne[0];
+    const int64_t S_v          = s->ne[1];
     const int64_t H_v          = s->ne[2];
     const int64_t n_seqs       = s->ne[3];
     const int64_t n_seq_tokens = q->ne[2];
+    const bool    rect_hh      = (S_k != S_v) || (v->ne[1] != H_v);
 
     // the deferred commit (llama_memory_recurrent::gdn_replay) keeps the window's inputs instead of snapshots
     const bool replay = inp->gdn_ctl != nullptr;
-    const bool keep   = cparams.n_rs_seq > 0 && !replay;
+    const bool keep   = (cparams.n_rs_seq > 0 && !replay) || rect_hh;
 
     if (!keep) {
         auto attn_out = build_delta_net(q, k, v, g, b, s, il);
@@ -564,19 +567,26 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         return output;
     }
 
-    const int64_t D = S_v * S_v * H_v;
-    const int64_t K = cparams.n_rs_seq + 1;
+    const int64_t D = S_k * S_v * H_v;
+    const int64_t K = cparams.n_rs_seq > 0 ? cparams.n_rs_seq + 1 : 1;
 
-    // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
+    // state s is 4D [S_k, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
-    if (n_seq_tokens > 1) {
+    GGML_ASSERT(steps_per_token >= 1 && n_seq_tokens % steps_per_token == 0);
+    if (steps_per_token > 1 && K > 1) {
+        // the snapshots of whole tokens, not of every step
+        ggml_gated_delta_net_set_snap_stride(gdn_out, (int32_t) steps_per_token);
+    }
+    // the tokens of a sequence in this batch (a token of several steps is still one token)
+    const int64_t n_toks = n_seq_tokens / steps_per_token;
+    if (n_toks > 1) {
         res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
     } else {
         res->add_fused_node({LLM_FUSED_OP_GDN_AR, gdn_out, il});
     }
 
     const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
-    const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
+    const int64_t state_size_per_snap = D * n_seqs;
 
     ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
         S_v, H_v, n_seq_tokens, n_seqs,
@@ -588,8 +598,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
 
-    // op writes the last min(n_seq_tokens, K) snapshots; trailing slots are left unwritten
-    const int64_t n_written = std::min<int64_t>(n_seq_tokens, K);
+    // op writes the last min(tokens, K) snapshots; trailing slots are left unwritten
+    const int64_t n_written = std::min<int64_t>(n_toks, K);
 
     // write the produced snapshots into the recurrent cache (snapshot slot i -> rollback group i)
     ggml_tensor * src = ggml_view_3d(ctx0, gdn_out,

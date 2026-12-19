@@ -30,8 +30,13 @@ void * llama_tp_share_ple_get(size_t bytes);
 bool llama_tp_expert_split_on(void);
 bool llama_tp_vocab_split_on(void);
 bool llama_tp_draft_on(void);
+bool llama_tp_nemochonk_shexp_split_on(void);
 #ifdef __cplusplus
 }
+// Direct-VRAM expert-parallel upload for NemoChonk under LLAMA_TP=1 (called after VRAM compaction)
+bool llama_nemochonk_tp_upload_experts(llama_model_base & model, int rank, int nranks);
+// Upcast 1D BF16 norm/bias tensors to F32 at load time (for Magnitude GGUFs; zero runtime cast overhead)
+void llama_nemochonk_upcast_1d_bf16(llama_model_base & model);
 #endif
 
 

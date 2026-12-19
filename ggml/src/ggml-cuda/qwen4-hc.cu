@@ -697,6 +697,7 @@ struct qwen4_hc_k2_args {
     float * out_b;
     int n_in, n_a, n_b;
     float s, b;
+    bool nt_w = false;
 };
 
 // the workgroup of an output row (QWEN4_HC_K2_WARPS warps, tid its thread), partial its shared memory
@@ -969,6 +970,36 @@ static __global__ void __launch_bounds__(QWEN4_HC_K2_MR_THREADS) qwen4_hc_down_i
 }
 
 
+
+#if defined(GGML_USE_HIP)
+typedef int hc_i32x4 __attribute__((ext_vector_type(4)));
+#endif
+static __device__ __forceinline__ int4 hc_load_int4(const int4 * p, bool nt) {
+#if defined(GGML_USE_HIP)
+    if (nt) {
+        const hc_i32x4 v = __builtin_nontemporal_load((const hc_i32x4 *) p);
+        return make_int4(v[0], v[1], v[2], v[3]);
+    }
+#else
+    GGML_UNUSED(nt);
+#endif
+    return *p;
+}
+static __device__ __forceinline__ half hc_load_half(const half * p, bool nt) {
+#if defined(GGML_USE_HIP)
+    if (nt) {
+        return __ushort_as_half(__builtin_nontemporal_load((const unsigned short *) p));
+    }
+#else
+    GGML_UNUSED(nt);
+#endif
+    return *p;
+}
+static bool qwen4_hc_nt_enabled() {
+    static const bool on = getenv("GGML_CUDA_HC_NT") && atoi(getenv("GGML_CUDA_HC_NT")) != 0;
+    return on;
+}
+
 // F2.2 repacked K2 body: 4 warps/row, 512B coalesced int4 weight loads, 4x dp4a per FP32 FMA.
 // Requires nb % 16 == 0 (320 = 20*16) and both wa/wb repacked in K2 layout ([nrows, nb, 32B qs] + [nrows, nb, half d]).
 template <int T, int NW>
@@ -996,8 +1027,8 @@ static __device__ __forceinline__ void qwen4_hc_down_inject_dp4a_repack_body(con
     }
     for (int ib0 = warp * 16; active && ib0 < nb; ib0 += NW * 16) {
         const int   ib = ib0 + blk_off;
-        const int4  w4 = wq[ib * 2 + half_id];
-        const float dw = __half2float(wd[ib]);
+        const int4  w4 = hc_load_int4(wq + ib * 2 + half_id, a.nt_w);
+        const float dw = __half2float(hc_load_half(wd + ib, a.nt_w));
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const block_q8_1 & xb = a.xq8[(size_t) t * nb + ib];
@@ -1036,10 +1067,10 @@ static __device__ __forceinline__ void qwen4_hc_down_inject_dp4a_repack_body(con
 template <int T>
 static __global__ void __launch_bounds__(QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE) qwen4_hc_down_inject_dp4a_repack(
         const void * wa, const void * wb, const block_q8_1 * xq8,
-        float * out_a, float * out_b, int n_in, int n_a, int n_b, float s, float b) {
+        float * out_a, float * out_b, int n_in, int n_a, int n_b, float s, float b, bool nt_w) {
     __shared__ float partial[QWEN4_HC_K2_DP4A_WARPS][T];
     qwen4_hc_down_inject_dp4a_repack_body<T, QWEN4_HC_K2_DP4A_WARPS>(
-            { wa, wb, nullptr, xq8, out_a, out_b, n_in, n_a, n_b, s, b }, blockIdx.x, threadIdx.x, partial);
+            { wa, wb, nullptr, xq8, out_a, out_b, n_in, n_a, n_b, s, b, nt_w }, blockIdx.x, threadIdx.x, partial);
 }
 
 template <int T>
@@ -1055,7 +1086,7 @@ static void qwen4_hc_down_inject_dp4a_launch(
     }
     if (repacked) {
         qwen4_hc_down_inject_dp4a_repack<T><<<n_a + n_b, QWEN4_HC_K2_DP4A_WARPS * WARP_SIZE, 0, stream>>>(
-                wa, wb, xq8, out_a, out_b, n_in, n_a, n_b, s, b);
+                wa, wb, xq8, out_a, out_b, n_in, n_a, n_b, s, b, qwen4_hc_nt_enabled());
         return;
     }
     if (qwen4_hc_k2_mr_on()) {
@@ -1708,7 +1739,7 @@ static void qwen4_hc_up_pre_dp4a_launch(int grid, int block, size_t smem, cudaSt
 template <int T, int NB>
 static __global__ void __launch_bounds__((4 * (NB / 2)) * WARP_SIZE, 1) qwen4_hc_up_pre_dp4a_repack(
         const void * __restrict__ w, const float * __restrict__ lo, const float * __restrict__ xn,
-        float * __restrict__ mixed, int n_embd, float scale, block_q8_1 * __restrict__ mixed_q8_1) {
+        float * __restrict__ mixed, int n_embd, float scale, block_q8_1 * __restrict__ mixed_q8_1, bool nt_w) {
     constexpr int HC = 4;
     constexpr int IB_SPLIT = NB / 2;
     constexpr int NWARPS = HC * IB_SPLIT; // 20 (NB=10) or 16 (NB=8)
@@ -1743,12 +1774,12 @@ static __global__ void __launch_bounds__((4 * (NB / 2)) * WARP_SIZE, 1) qwen4_hc
     const int4 * qs_base = (const int4 *) w + (((size_t) e_blk * HC + c) * NB) * 64;
     const half * ds_base = (const half *) ((const char *) w + qs_total_bytes) + (((size_t) e_blk * HC + c) * NB) * 32;
 
-    const int4  w0a = qs_base[(ib0 + 0) * 64 + 0  + lane];
-    const int4  w1a = qs_base[(ib0 + 0) * 64 + 32 + lane];
-    const float dwa = __half2float(ds_base[(ib0 + 0) * 32 + lane]);
-    const int4  w0b = qs_base[(ib0 + 1) * 64 + 0  + lane];
-    const int4  w1b = qs_base[(ib0 + 1) * 64 + 32 + lane];
-    const float dwb = __half2float(ds_base[(ib0 + 1) * 32 + lane]);
+    const int4  w0a = hc_load_int4(qs_base + (ib0 + 0) * 64 + 0  + lane, nt_w);
+    const int4  w1a = hc_load_int4(qs_base + (ib0 + 0) * 64 + 32 + lane, nt_w);
+    const float dwa = __half2float(hc_load_half(ds_base + (ib0 + 0) * 32 + lane, nt_w));
+    const int4  w0b = hc_load_int4(qs_base + (ib0 + 1) * 64 + 0  + lane, nt_w);
+    const int4  w1b = hc_load_int4(qs_base + (ib0 + 1) * 64 + 32 + lane, nt_w);
+    const float dwb = __half2float(hc_load_half(ds_base + (ib0 + 1) * 32 + lane, nt_w));
 
     float acc[T];
 #pragma unroll
@@ -1820,7 +1851,7 @@ static void qwen4_hc_up_pre_dp4a_repack_launch(int n_embd, cudaStream_t stream,
         }
     }
     qwen4_hc_up_pre_dp4a_repack<T, NB><<<n_embd / 32, (4 * (NB / 2)) * WARP_SIZE, 0, stream>>>(
-            w, lo, xn, mixed, n_embd, scale, mixed_q8_1);
+            w, lo, xn, mixed, n_embd, scale, mixed_q8_1, qwen4_hc_nt_enabled());
 }
 
 

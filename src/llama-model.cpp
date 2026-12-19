@@ -213,6 +213,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_glm_dsa(params);
         case LLM_ARCH_MISTRAL4:
             return new llama_model_mistral4(params);
+        case LLM_ARCH_NEMOCHONK:
+            return new llama_model_nemochonk(params);
         case LLM_ARCH_CHATGLM:
             return new llama_model_chatglm(params);
         case LLM_ARCH_GLM4:
@@ -1426,10 +1428,11 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // models may route a different number of experts per layer, so validate the maximum
     uint32_t n_expert_used_max = hparams.n_expert_used_max();
 
-    GGML_ASSERT(hparams.n_expert <= LLAMA_MAX_EXPERTS);
-    GGML_ASSERT(n_expert_used_max <= hparams.n_expert);
+    if (hparams.n_expert > LLAMA_MAX_EXPERTS || n_expert_used_max > hparams.n_expert ||
+            (hparams.n_expert > 0 && n_expert_used_max == 0)) {
+        throw std::runtime_error(format("invalid expert count: %u experts, %u used", hparams.n_expert, n_expert_used_max));
+    }
     if (hparams.n_expert > 0) {
-        GGML_ASSERT(n_expert_used_max > 0);
         GGML_ASSERT(hparams.n_expert_groups < hparams.n_expert);
         if (hparams.n_expert_groups > 1) {
             GGML_ASSERT(hparams.n_expert % hparams.n_expert_groups == 0);
@@ -1437,7 +1440,6 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             GGML_ASSERT(hparams.n_group_used < hparams.n_expert_groups);
         }
     } else {
-        GGML_ASSERT(n_expert_used_max == 0);
         GGML_ASSERT(hparams.n_expert_groups == 0);
     }
 
@@ -2120,7 +2122,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         tp_rank_p   = 0;
         tp_nranks_p = 2;
     }
-    if (tp_rank_p >= 0 && arch == LLM_ARCH_QWEN4EXP) {
+    if (tp_rank_p >= 0 && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK)) {
         std::string tp_err;
         if (!llama_tp_post_load(*this, ml, tp_rank_p, tp_nranks_p, tp_err)) {
             throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));
@@ -2178,6 +2180,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
         }
+        // NemoChonk direct-VRAM expert-parallel upload (after dense VRAM compaction frees ~2 GiB/GPU)
+        if (arch == LLM_ARCH_NEMOCHONK && !ml.no_alloc) {
+            llama_nemochonk_tp_upload_experts(*this, tp_rank_p, tp_nranks_p);
+        }
+    }
+    if (arch == LLM_ARCH_NEMOCHONK && !ml.no_alloc) {
+        llama_nemochonk_upcast_1d_bf16(*this);
     }
 
     // The PLE table in RAM: read once now, in order, with O_DIRECT into anonymous memory at its mapped address
@@ -3003,7 +3012,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // only the sparse-attention architectures use llama_memory_hybrid_idx
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
-                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP);
+                    // NemoChonk: a per-token indexer key cache for the DSA top-k selection (no pools: indexer_kpool is 0)
+                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK);
                     if (arch == LLM_ARCH_FALCON_H1) {
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
@@ -3014,7 +3024,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_recr = [&](uint32_t il) {
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
-                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01) {
+                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 || arch == LLM_ARCH_NEMOCHONK) {
                         filter_attn = [&](uint32_t il) {
                             return il < hparams.n_layer() && !hparams.is_recr(il);
                         };
@@ -3022,15 +3032,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             return il < hparams.n_layer() && hparams.is_recr(il);
                         };
 
-                        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
-                            // QSA runs on the dense-attention layers only
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK) && hparams.indexer_head_size > 0) {
+                            // QSA (qwen4exp) and the DSA top-k (NemoChonk) run on the dense-attention layers only
                             filter_idx = [&](uint32_t il) {
                                 return il < hparams.n_layer() && !hparams.is_recr(il);
                             };
                         }
 
                         // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
-                        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK) && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
@@ -3576,6 +3586,16 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+bool llama_model_moe_cache_supported(const llama_model * model) {
+    // NemoChonk's 2-matrix ungated routed experts (up + down, clamped ReLU^2) are supported
+    // by moe-cache.cu (Stage 1-3); keep GGML_NEMOCHONK_MOE_CACHE=0 as kill switch.
+    if (model->arch == LLM_ARCH_NEMOCHONK) {
+        const char * keep = getenv("GGML_NEMOCHONK_MOE_CACHE");
+        return !keep || atoi(keep) != 0;
+    }
+    return true;
+}
+
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }
@@ -3801,6 +3821,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_AFMOE:
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:
         case LLM_ARCH_SPARK2_5:

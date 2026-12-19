@@ -48,6 +48,50 @@ static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32
     return ((const int *) x)[i32]; // assume at least 4 byte alignment
 }
 
+static __device__ __forceinline__ int get_int_b4_nt(const void * x, const int & i32) {
+#if defined(GGML_USE_HIP)
+    return __builtin_nontemporal_load((const int *) x + i32);
+#else
+    return get_int_b4(x, i32);
+#endif
+}
+
+typedef uint64_t ggml_u64_a2 __attribute__((aligned(2), may_alias));
+typedef uint32_t ggml_u32_a2 __attribute__((aligned(2), may_alias));
+
+template <bool nt_w = false>
+static __device__ __forceinline__ uint64_t get_u64_b2_t(const void * x) {
+#if defined(GGML_USE_HIP)
+    if constexpr (nt_w) {
+        return __builtin_nontemporal_load((const ggml_u64_a2 *) x);
+    } else {
+        return *(const ggml_u64_a2 *) x;
+    }
+#else
+    const uint32_t lo = (uint32_t) get_int_b2(x, 0);
+    const uint32_t hi = (uint32_t) get_int_b2(x, 1);
+    return (uint64_t) lo | ((uint64_t) hi << 32);
+#endif
+}
+
+template <bool nt_w = false>
+static __device__ __forceinline__ uint64_t get_u64_b8_t(const void * x) {
+#if defined(GGML_USE_HIP)
+    if constexpr (nt_w) {
+        return __builtin_nontemporal_load((const uint64_t *) x);
+    }
+#endif
+    return *(const uint64_t *) x;
+}
+
+static __device__ __forceinline__ int iq3_swar_neg(uint32_t g, uint32_t mask4) {
+    const uint32_t sg = ((mask4 & 1u) ? 0x000000FFu : 0u) |
+                        ((mask4 & 2u) ? 0x0000FF00u : 0u) |
+                        ((mask4 & 4u) ? 0x00FF0000u : 0u) |
+                        ((mask4 & 8u) ? 0xFF000000u : 0u);
+    return (int) ((g ^ sg) + (sg & 0x01010101u));
+}
+
 // q4 contains 8 indices with 4 bit each.
 // This function selects those bytes from table that are at those indices and returns them as int2.
 // The first int contains the bytes with even indices in q4, the second int contains the bytes with odd indices in q4.
@@ -1312,11 +1356,9 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
             iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
             iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
 
-        const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-        const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
-
-        const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+        const uint32_t sb = signs_packed_8[l0/2];
+        const int grid_l = iq3_swar_neg((uint32_t) grid_pos.x, sb & 0x0Fu);
+        const int grid_h = iq3_swar_neg((uint32_t) grid_pos.y, (sb >> 4) & 0x0Fu);
 
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
@@ -1840,6 +1882,7 @@ struct iq4_ks_decoded {
     float d;
 };
 
+template <bool nt_w = false>
 static __device__ __forceinline__ iq4_ks_decoded iq4_ks_decode(
     const void * __restrict__ vbq, const int & kbx, const int & iiqs) {
     const block_iq4_ks * const bq4 = (const block_iq4_ks *) vbq + kbx;
@@ -1848,16 +1891,19 @@ static __device__ __forceinline__ iq4_ks_decoded iq4_ks_decode(
     const int il8   = iqs % 4;
 
     iq4_ks_decoded dec;
+#if defined(GGML_USE_HIP)
+    dec.d = nt_w ? __builtin_nontemporal_load(&bq4->d) : bq4->d;
+    const uint32_t sc4 = nt_w ? __builtin_nontemporal_load((const uint32_t *) bq4->scales + ib128) : ((const uint32_t *) bq4->scales)[ib128];
+#else
     dec.d = bq4->d;
-    // block_iq4_ks = 140 bytes (4B aligned), offsetof(scales) = 4, offsetof(qs) = 12
     const uint32_t sc4 = ((const uint32_t *) bq4->scales)[ib128];
+#endif
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int sub = 4*ib128 + j;
         const uint32_t sbj = (sc4 >> (8*j)) & 0xffu;
-        // row 1 of iq4k_values == row 0 + 4 on all 16 entries; max unsigned byte in row 0 is 0xF6 (246), so +4 has zero carry!
         const uint32_t g_add = (sbj & 1u) ? 0x04040404u : 0u;
-        const uint32_t word = (uint32_t) ((const int *) (bq4->qs + 16*sub))[il8];
+        const uint32_t word = (uint32_t) (nt_w ? get_int_b4_nt(bq4->qs + 16*sub, il8) : get_int_b4(bq4->qs + 16*sub, il8));
         dec.w_lo[j] = (int) (ggml_cuda_iq4k_table16(word)      + g_add);
         dec.w_hi[j] = (int) (ggml_cuda_iq4k_table16(word >> 4) + g_add);
         dec.ls[j]   = (int) (sbj & 254u) - 127;
@@ -1888,4 +1934,254 @@ static __device__ __forceinline__ float vec_dot_iq4_ks_decoded(
 static __device__ __forceinline__ float vec_dot_iq4_ks_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iiqs) {
     return vec_dot_iq4_ks_decoded(iq4_ks_decode(vbq, kbx, iiqs), bq8_1, iiqs);
+}
+
+
+// ---- Phase C2.2 (Carnelian): Hoisted multi-column weight decoders with wide loads & optional NT ----
+
+struct iq4_xs_decoded {
+    int   w_lo[4];
+    int   w_hi[4];
+    float d_ls;
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ iq4_xs_decoded iq4_xs_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_iq4_xs * const bq4 = (const block_iq4_xs *) vbq + kbx;
+    iq4_xs_decoded dec;
+    const uint32_t * qp = (const uint32_t *) bq4->qs + iqs;
+    const uint64_t q01  = get_u64_b8_t<nt_w>(qp + 0);
+    const uint64_t q23  = get_u64_b8_t<nt_w>(qp + 2);
+    const uint32_t qs[4] = { (uint32_t) q01, (uint32_t) (q01 >> 32), (uint32_t) q23, (uint32_t) (q23 >> 32) };
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        dec.w_lo[j] = (int) ggml_cuda_iq4k_table16(qs[j]);
+        dec.w_hi[j] = (int) ggml_cuda_iq4k_table16(qs[j] >> 4);
+    }
+#if defined(GGML_USE_HIP)
+    const uint16_t scales_h = nt_w ? __builtin_nontemporal_load(&bq4->scales_h) : bq4->scales_h;
+    const uint8_t  scales_l = nt_w ? __builtin_nontemporal_load(&bq4->scales_l[iqs/8]) : bq4->scales_l[iqs/8];
+#else
+    const uint16_t scales_h = bq4->scales_h;
+    const uint8_t  scales_l = bq4->scales_l[iqs/8];
+#endif
+    const int ls = ((scales_l >> (iqs & 0x04)) & 0x0F) | (((scales_h >> (iqs/2)) & 0x03) << 4);
+    const half dh = nt_w ? load_half_nt(&bq4->d) : bq4->d;
+    dec.d_ls = __half2float(dh) * (float) (ls - 32);
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_iq4_xs_decoded(
+        const iq4_xs_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const int * q8 = (const int *) bq8_1[iqs/4].qs;
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sumi = ggml_cuda_dp4a(dec.w_lo[j], q8[j + 0], sumi);
+        sumi = ggml_cuda_dp4a(dec.w_hi[j], q8[j + 4], sumi);
+    }
+    return (dec.d_ls * __low2float(bq8_1[iqs/4].ds)) * (float) sumi;
+}
+
+struct iq4_nl_decoded {
+    int   w_lo[2];
+    int   w_hi[2];
+    float d;
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ iq4_nl_decoded iq4_nl_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_iq4_nl * const bq4 = (const block_iq4_nl *) vbq + kbx;
+    iq4_nl_decoded dec;
+    const uint64_t q01 = get_u64_b2_t<nt_w>((const uint16_t *) bq4->qs + 2 * iqs);
+    const uint32_t q0  = (uint32_t) q01;
+    const uint32_t q1  = (uint32_t) (q01 >> 32);
+    dec.w_lo[0] = (int) ggml_cuda_iq4k_table16(q0);
+    dec.w_hi[0] = (int) ggml_cuda_iq4k_table16(q0 >> 4);
+    dec.w_lo[1] = (int) ggml_cuda_iq4k_table16(q1);
+    dec.w_hi[1] = (int) ggml_cuda_iq4k_table16(q1 >> 4);
+    dec.d = __half2float(nt_w ? load_half_nt(&bq4->d) : bq4->d);
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_iq4_nl_decoded(
+        const iq4_nl_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+    int sumi = ggml_cuda_dp4a(dec.w_lo[0], q8[0], 0);
+    sumi     = ggml_cuda_dp4a(dec.w_hi[0], q8[4], sumi);
+    sumi     = ggml_cuda_dp4a(dec.w_lo[1], q8[1], sumi);
+    sumi     = ggml_cuda_dp4a(dec.w_hi[1], q8[5], sumi);
+    return (dec.d * __low2float(bq8_1->ds)) * (float) sumi;
+}
+
+struct iq4_k_decoded {
+    int   w_lo[4];
+    int   w_hi[4];
+    float d_ls1;
+    float d_ls2;
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ iq4_k_decoded iq4_k_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_iq4_k * const bq4 = (const block_iq4_k *) vbq + kbx;
+    const int ib32 = iqs / 4;
+#if defined(GGML_USE_HIP)
+    const uint16_t extra_u = nt_w ? __builtin_nontemporal_load(&bq4->extra) : bq4->extra;
+    const uint8_t  sh_b    = nt_w ? __builtin_nontemporal_load(&bq4->scales_h[ib32/2]) : bq4->scales_h[ib32/2];
+    const uint8_t  sl_b    = nt_w ? __builtin_nontemporal_load(&bq4->scales_l[ib32])   : bq4->scales_l[ib32];
+#else
+    const uint16_t extra_u = bq4->extra;
+    const uint8_t  sh_b    = bq4->scales_h[ib32/2];
+    const uint8_t  sl_b    = bq4->scales_l[ib32];
+#endif
+    const int extra = extra_u >> (2 * ib32);
+    const uint32_t g_add1 = (extra & 1) ? 0x04040404u : 0u;
+    const uint32_t g_add2 = (extra & 2) ? 0x04040404u : 0u;
+    const uint32_t * qp = (const uint32_t *) bq4->qs + iqs;
+    const uint64_t q01  = get_u64_b8_t<nt_w>(qp + 0);
+    const uint64_t q23  = get_u64_b8_t<nt_w>(qp + 2);
+    const uint32_t qs[4] = { (uint32_t) q01, (uint32_t) (q01 >> 32), (uint32_t) q23, (uint32_t) (q23 >> 32) };
+    iq4_k_decoded dec;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        dec.w_lo[j] = (int) (ggml_cuda_iq4k_table16(qs[j])      + g_add1);
+        dec.w_hi[j] = (int) (ggml_cuda_iq4k_table16(qs[j] >> 4) + g_add2);
+    }
+    const int sh  = sh_b >> (4 * (ib32 % 2));
+    const int ls1 = ((sl_b & 0xf) | ((sh << 4) & 0x30)) - 32;
+    const int ls2 = ((sl_b >>  4) | ((sh << 2) & 0x30)) - 32;
+    const float d = __half2float(nt_w ? load_half_nt(&bq4->d) : bq4->d);
+    dec.d_ls1 = d * (float) ls1;
+    dec.d_ls2 = d * (float) ls2;
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_iq4_k_decoded(
+        const iq4_k_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const int ib32 = iqs / 4;
+    const int * q8 = (const int *) bq8_1[ib32].qs;
+    int sumi1 = 0, sumi2 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sumi1 = ggml_cuda_dp4a(dec.w_lo[j], q8[j + 0], sumi1);
+        sumi2 = ggml_cuda_dp4a(dec.w_hi[j], q8[j + 4], sumi2);
+    }
+    return __low2float(bq8_1[ib32].ds) * (dec.d_ls1 * (float) sumi1 + dec.d_ls2 * (float) sumi2);
+}
+
+struct iq3_ks_decoded {
+    int   w[2][4];
+    float d_ls[4];
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ iq3_ks_decoded iq3_ks_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iiqs) {
+    const block_iq3_ks * bq3 = (const block_iq3_ks *) vbq + kbx;
+    const int iqs   = iiqs / 4;
+    const int ib128 = iqs / 4;
+    const int il8   = iqs % 4;
+    const uint64_t head64 = get_u64_b8_t<nt_w>(bq3);
+    const uint32_t hx     = (uint32_t) head64;
+    const uint32_t hy     = (uint32_t) (head64 >> 32);
+    const uint64_t ql64   = get_u64_b8_t<nt_w>((const int *) bq3->qs + 8 * ib128 + 2 * il8);
+    const uint64_t qh64   = get_u64_b8_t<nt_w>((const int *) bq3->qh + 2 * il8);
+    const uint32_t ql[2]  = { (uint32_t) ql64, (uint32_t) (ql64 >> 32) };
+    const uint32_t qh[2]  = { (uint32_t) qh64, (uint32_t) (qh64 >> 32) };
+
+    const uint32_t extra = (hx >> 16) >> (4 * ib128);
+    const uint32_t * tab = (const uint32_t *) iq3nl_values;
+    const uint32_t t0 = tab[0], t1 = tab[1], t2 = tab[2], t3 = tab[3];
+    uint32_t lo[4], hi[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const bool g = (extra >> (8 + j)) & 1;
+        lo[j] = g ? t2 : t0;
+        hi[j] = g ? t3 : t1;
+    }
+    iq3_ks_decoded dec;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t vl = ql[i];
+        const uint32_t vh = qh[i] >> (4 * ib128);
+        const uint32_t i0 = ((vl >> 0) & 0x03030303u) | ((vh << 2) & 0x04040404u);
+        const uint32_t i1 = ((vl >> 2) & 0x03030303u) | ((vh << 1) & 0x04040404u);
+        const uint32_t i2 = ((vl >> 4) & 0x03030303u) | ((vh >> 0) & 0x04040404u);
+        const uint32_t i3 = ((vl >> 6) & 0x03030303u) | ((vh >> 1) & 0x04040404u);
+        dec.w[i][0] = ggml_cuda_perm8(hi[0], lo[0], i0);
+        dec.w[i][1] = ggml_cuda_perm8(hi[1], lo[1], i1);
+        dec.w[i][2] = ggml_cuda_perm8(hi[2], lo[2], i2);
+        dec.w[i][3] = ggml_cuda_perm8(hi[3], lo[3], i3);
+    }
+    const float d = __half2float(__ushort_as_half((unsigned short) (hx & 0xffffu)));
+    const uint32_t sc = ((hy >> (4 * ib128)) & 0x0f0f0f0fu) | ((((extra & 0x0fu) * 0x00204081u) & 0x01010101u) << 4);
+    dec.d_ls[0] = d * (float) ((int) ((sc >>  0) & 0xffu) - 16);
+    dec.d_ls[1] = d * (float) ((int) ((sc >>  8) & 0xffu) - 16);
+    dec.d_ls[2] = d * (float) ((int) ((sc >> 16) & 0xffu) - 16);
+    dec.d_ls[3] = d * (float) ((int) ((sc >> 24) & 0xffu) - 16);
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_iq3_ks_decoded(
+        const iq3_ks_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iiqs) {
+    const int iqs   = iiqs / 4;
+    const int ib128 = iqs / 4;
+    const int il8   = iqs % 4;
+    float sum = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int * q8 = (const int *) bq8_1[4 * ib128 + b].qs + 2 * il8;
+        int sumi = ggml_cuda_dp4a(dec.w[0][b], q8[0], 0);
+        sumi     = ggml_cuda_dp4a(dec.w[1][b], q8[1], sumi);
+        sum      = fmaf(dec.d_ls[b] * __low2float(bq8_1[4 * ib128 + b].ds), (float) sumi, sum);
+    }
+    return sum;
+}
+
+struct iq3_s_decoded {
+    int   w[8];
+    float d_sc;
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ iq3_s_decoded iq3_s_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_iq3_s * bq3 = (const block_iq3_s *) vbq + kbx;
+    const uint64_t qs64 = get_u64_b2_t<nt_w>((const uint16_t *) bq3->qs + 2 * iqs);
+    const uint8_t * qs  = (const uint8_t *) &qs64;
+#if defined(GGML_USE_HIP)
+    const int qh = nt_w ? __builtin_nontemporal_load(&bq3->qh[iqs/2]) : bq3->qh[iqs/2];
+    const uint32_t signs32 = (uint32_t) (nt_w ? get_int_b2_nt(bq3->signs, iqs/2) : get_int_b2(bq3->signs, iqs/2));
+    const uint8_t  sc_b    = nt_w ? __builtin_nontemporal_load(&bq3->scales[iqs/4]) : bq3->scales[iqs/4];
+#else
+    const int qh = bq3->qh[iqs/2];
+    const uint32_t signs32 = (uint32_t) get_int_b2(bq3->signs, iqs/2);
+    const uint8_t  sc_b    = bq3->scales[iqs/4];
+#endif
+    iq3_s_decoded dec;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint32_t g0 = (uint32_t) iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+        const uint32_t g1 = (uint32_t) iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+        const uint32_t sb = (signs32 >> (4 * l0)) & 0xFFu;
+        dec.w[l0 + 0] = iq3_swar_neg(g0, sb & 0x0Fu);
+        dec.w[l0 + 1] = iq3_swar_neg(g1, (sb >> 4) & 0x0Fu);
+    }
+    const int sc = 1 + 2 * ((sc_b >> ((iqs << 1) & 0x04)) & 0x0F);
+    dec.d_sc = __half2float(nt_w ? load_half_nt(&bq3->d) : bq3->d) * (float) sc;
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_iq3_s_decoded(
+        const iq3_s_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const int * q8 = (const int *) bq8_1[iqs/2].qs;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        sumi = ggml_cuda_dp4a(dec.w[l], q8[l], sumi);
+    }
+    return (dec.d_sc * __low2float(bq8_1[iqs/2].ds)) * (float) sumi;
 }

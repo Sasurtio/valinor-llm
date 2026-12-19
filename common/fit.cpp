@@ -30,6 +30,10 @@ class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// whether the model last measured has experts the MoE expert cache can serve (llama_model_moe_cache_supported); --fit
+// runs on one thread
+static bool g_fit_moe_cache_supported = true;
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const char * path_model,
         const llama_model_params * mparams,
@@ -146,6 +150,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     }
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
+    g_fit_moe_cache_supported = llama_model_moe_cache_supported(model);
 
     common_memory_breakdown_print(ctx);
 
@@ -645,7 +650,7 @@ static void common_params_fit_impl(
         // with the MoE expert cache, the dense weights go to the devices and the experts stay in system memory: the
         // device memory left after the dense weights is the cache's (it serves the experts better than whole expert
         // layers would), so no MoE layer is moved to a device
-        if (global_surplus_cpu_moe > 0 && cparams->moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF) {
+        if (global_surplus_cpu_moe > 0 && cparams->moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF && g_fit_moe_cache_supported) {
             mparams->n_gpu_layers = hp_ngl + 1; // the repeating layers and the output layer
             LOG_INF("%s: MoE expert cache: all %" PRIu32 " layers on the devices, the experts in system memory\n", __func__, hp_ngl + 1);
             // GGML_MOE_CACHE_LAYER_DEVICE=1 with several GPUs: the other GPUs are expert caches only, the dense weights and

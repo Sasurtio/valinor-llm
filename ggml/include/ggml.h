@@ -2780,6 +2780,13 @@ extern "C" {
             struct ggml_tensor * stash,
             struct ggml_tensor * ctl);
 
+    // A token that takes several recurrence steps (n_tokens above counts the steps): the K snapshots are of the states
+    // after every stride-th step from the last one (slot s = the state after the step s*stride from the end), so that
+    // slot s is the state s tokens back. 1 (the default): a snapshot of every step. K > 1 only (the snapshot kernels).
+    GGML_API void ggml_gated_delta_net_set_snap_stride(
+            struct ggml_tensor * gdn,
+            int32_t              stride);
+
     // QSA selection for an attention over the selected cells only, or over all cells with the
     // selection's mask
     //

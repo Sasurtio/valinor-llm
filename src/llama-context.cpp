@@ -16,6 +16,8 @@
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "ggml-cuda.h"
 
+bool llama_nemochonk_hot_build(const llama_model & model);   // models/nemochonk.cpp
+
 #include <algorithm>
 #include <array>
 #include <cinttypes>
@@ -200,7 +202,7 @@ llama_context::llama_context(
     int32_t stage_b = 0;
     {
         static const bool stages_on = !getenv("LLAMA_STAGES") || atoi(getenv("LLAMA_STAGES")) != 0;
-        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && model.arch == LLM_ARCH_QWEN4EXP) {
+        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK)) {
             LLAMA_LOG_WARN("%s: dual-GPU layout: mode=tensor-parallel(rank2), all layers on both GPUs\n", __func__);
         }
         if (stages_on && !tp_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -628,7 +630,7 @@ llama_context::llama_context(
         }
         const bool tp_is_mtp = (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && llama_tp_draft_on() &&
                                 llama_tp_draft_model_path() && llama_tp_draft_model_path()[0] != '\0');
-        if (tp_on && model.arch == LLM_ARCH_QWEN4EXP && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
+        if (tp_on && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
                 (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT || tp_is_mtp)) {
             llama_context_params pr = params_orig;
             pr.tp_child     = 1;
@@ -1027,7 +1029,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 static bool llama_model_has_cacheable_moe_weights(
         const llama_model & model, llama_moe_cache_mode mode, size_t budget_mib,
         const std::vector<ggml_backend_t> & backends) {
-    if (mode == LLAMA_MOE_CACHE_MODE_OFF ||
+    if (mode == LLAMA_MOE_CACHE_MODE_OFF || !llama_model_moe_cache_supported(&model) ||
         !ggml_moe_cache.query_config || !ggml_moe_cache.query_device ||
         !ggml_moe_cache.query_shape) {
         return false;
@@ -1441,6 +1443,12 @@ void llama_context::sched_reserve() {
     }
 
     kv_lent_from_update();
+
+    // NemoChonk hot experts (LLAMA_NEMOCHONK_HOT): once, now that this context's buffers are allocated and the free memory
+    // of each device is what is left for them
+    if (model.arch == LLM_ARCH_NEMOCHONK && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        llama_nemochonk_hot_build(model);
+    }
 
     const int64_t t_end_us = ggml_time_us();
 
@@ -4646,6 +4654,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_MINIMAX_M3 ||
         model.arch == LLM_ARCH_HY_V4) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+    } else if (model.arch == LLM_ARCH_NEMOCHONK) {
+        // Hybrid GDP + chunked sparse DSA + MoE: ~6k base nodes + ~4 nodes/token for chunked DSA
+        res = std::max<uint32_t>(16384u, 16u * model.n_tensors() + n_tokens * 8);
     } else if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,
         // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft

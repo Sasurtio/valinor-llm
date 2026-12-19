@@ -2006,6 +2006,13 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
+    if (limit > 0) {
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/limit)), limit);
+    }
+    return ggml_relu(ctx, x);
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -2140,7 +2147,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
                 cur = ggml_sqr(ctx0, cur);
@@ -2329,7 +2336,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -2432,6 +2439,82 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * up = nullptr;
     ggml_tensor * experts = nullptr;
 
+    // routing profile collector (nemochonk hot experts): the selected experts counted on the CPU
+    if (moe_hot && moe_hot->prof_fn) {
+        ggml_build_forward_expand(gf, ggml_map_custom1(ctx0, selected_experts, moe_hot->prof_fn, 1, moe_hot->prof_ud));
+    }
+
+    // Hot experts (nemochonk, a decode ubatch): the experts resident on the GPU are computed there, the others from the
+    // full tensors in host memory on the CPU. Both branches run on all of the ubatch's slots: the GPU's on a dummy
+    // resident expert (0) where the expert is not resident, its result zeroed by the mask; the CPU's with id -1
+    // where it is resident, which ggml's CPU mul_mat_id skips and zeroes. The sum of the two is the plain result
+    if (moe_hot && moe_hot->up && !moe_hot->prof_fn && !gate_exps && !gate_up_exps && !up_exps_b && !down_exps_b && !up_exps_s &&
+            !down_exps_s && type_op == LLM_FFN_RELU_SQR && !weight_before_ffn && n_tokens <= moe_hot->max_tokens &&
+            cur->type == GGML_TYPE_F32 && selected_experts->type == GGML_TYPE_I32) {
+        const int64_t nu = selected_experts->ne[0];
+        ggml_tensor * idsf = ggml_reshape_3d(ctx0, ggml_cast(ctx0, selected_experts, GGML_TYPE_F32), 1, nu, n_tokens);
+        ggml_tensor * map3 = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, moe_hot->map, 1, n_expert, 1), 1, n_expert, n_tokens, 1);
+        ggml_tensor * hidx = ggml_get_rows(ctx0, map3, selected_experts);                          // [1, nu, n_tokens]: -1 or the resident index
+        ggml_tensor * mask = ggml_step(ctx0, ggml_scale_bias(ctx0, hidx, 1.0f, 0.5f));              // 1 resident, 0 not
+        ggml_tensor * ids_hot  = ggml_reshape_2d(ctx0, ggml_cast(ctx0, ggml_mul(ctx0, hidx, mask), GGML_TYPE_I32), nu, n_tokens);
+        ggml_tensor * ids_cold = ggml_reshape_2d(ctx0, ggml_cast(ctx0,
+                ggml_sub(ctx0, idsf, ggml_mul(ctx0, mask, ggml_scale_bias(ctx0, idsf, 1.0f, 1.0f))), GGML_TYPE_I32), nu, n_tokens);
+        cb(ids_hot,  "ffn_moe_ids_hot",  il);
+        cb(ids_cold, "ffn_moe_ids_cold", il);
+
+        ggml_tensor * hot = build_lora_mm_id(moe_hot->up, cur, ids_hot);
+        hot = build_relu_clamp(ctx0, hot, hparams.relu_clamp);
+        hot = ggml_sqr(ctx0, hot);
+        hot = build_lora_mm_id(moe_hot->down, hot, ids_hot);
+        hot = ggml_mul(ctx0, hot, mask);
+        cb(hot, "ffn_moe_down_hot", il);
+
+        // read in place from host memory by the GPU (up_zc/down_zc) for a few tokens, else computed by the CPU from the weights
+        const bool zc = moe_hot->up_zc && moe_hot->down_zc && n_tokens <= moe_hot->zc_max_tokens;
+        ggml_tensor * cold = build_lora_mm_id(zc ? moe_hot->up_zc : up_exps, cur, ids_cold);
+        cold = build_relu_clamp(ctx0, cold, hparams.relu_clamp);
+        cold = ggml_sqr(ctx0, cold);
+        cold = build_lora_mm_id(zc ? moe_hot->down_zc : down_exps, cold, ids_cold);
+        cb(cold, "ffn_moe_down_cold", il);
+
+        experts = ggml_add(ctx0, hot, cold);
+        cb(experts, "ffn_moe_down", il);
+        if (moe_interleave) {
+            ggml_build_forward_expand(gf, experts);
+            ggml_build_forward_expand(gf, moe_interleave);
+        }
+        if (!weight_before_ffn) {
+            experts = ggml_mul(ctx0, experts, weights);
+            cb(experts, "ffn_moe_weighted", il);
+        }
+        ggml_build_forward_expand(gf, experts);
+
+        ggml_tensor * hot_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+        const uint32_t n_used_il = hparams.n_expert_used(il);
+        for (uint32_t i = 0; i < n_used_il; ++i) {
+            hot_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+            ggml_build_forward_expand(gf, hot_experts[i]);
+        }
+        ggml_tensor * hot_out = hot_experts[0];
+        for (uint32_t i = 1; i < n_used_il; ++i) {
+            hot_out = ggml_add(ctx0, hot_out, hot_experts[i]);
+            ggml_build_forward_expand(gf, hot_out);
+        }
+        cb(hot_out, "ffn_moe_out", il);
+        return hot_out;
+    }
+
+    // Direct-VRAM expert-parallel TP (nemochonk): remap global expert ids [0..n_expert-1] to this rank's
+    // local slice [0..e_cnt-1] or -1 (unowned). Unowned slots are skipped and zeroed by mmvq/mmq.
+    if (moe_tp_map && !gate_exps && !gate_up_exps && !up_exps_b && !down_exps_b && !up_exps_s && !down_exps_s &&
+            type_op == LLM_FFN_RELU_SQR && !weight_before_ffn && selected_experts->type == GGML_TYPE_I32) {
+        const int64_t nu = selected_experts->ne[0];
+        ggml_tensor * map3 = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, moe_tp_map, 1, n_expert, 1), 1, n_expert, n_tokens, 1);
+        ggml_tensor * hidx = ggml_get_rows(ctx0, map3, selected_experts); // [1, nu, n_tokens]: local id or -1
+        selected_experts   = ggml_reshape_2d(ctx0, ggml_cast(ctx0, hidx, GGML_TYPE_I32), nu, n_tokens);
+        cb(selected_experts, "ffn_moe_ids_tp", il);
+    }
+
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
         ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
@@ -2454,6 +2537,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     } else {
         // separate gate and up path
         up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s); // [n_ff, n_expert_used, n_tokens]
+        if (moe_tp_map) {
+            up->op_params[11] = 0x4e454731; // ALLOW_NEG for direct-VRAM TP/EP
+        }
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_s) {
@@ -2559,7 +2645,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 // TODO: add support for gated squared relu
                 GGML_ABORT("fatal error: gated squared relu not implemented");
             } else {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cur = ggml_sqr(ctx0, cur);
                 cb(cur, "ffn_moe_relu_sqr", il);
             } break;
@@ -2617,6 +2703,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+    if (moe_tp_map) {
+        experts->op_params[11] = 0x4e454731; // ALLOW_NEG for direct-VRAM TP/EP
+    }
     if (arch == LLM_ARCH_MISTRAL4) {
         // src1 can exceed F16 range
         ggml_prec_set_src(experts, GGML_PREC_F32, 1);

@@ -345,8 +345,26 @@ struct ggml_moe_cache_api {
     // whether the session can host the MoE block of these three expert weights (their data): 0 when a device whose pools
     // are built knows one of them and the three are not one layer of a pool (a tensor under the cache's floor,
     // GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB, is never discovered: its layer has no shape); 1 otherwise, an unknown layer
-    // included (a draft's, before its first presentation)
+    // included (a draft's, before its first presentation). gate may be NULL for 2-matrix ungated MoE (NemoChonk).
     int  (*hosts)(void * session, const void * gate, const void * up, const void * down);
+    // 2-matrix ungated clamped-ReLU^2 MoE experts on the CPU (NemoChonk):
+    // out[j] = down(max(clamp * tanh(up(act[j]) / clamp), 0)^2), k = 1, n_tokens rows.
+    // src (optional): per row, [up, down] pointers in the expert arena (2 pointers/row), NULL for tensor data.
+    void (*cpu_experts_ungated)(const struct ggml_tensor * up_w, const struct ggml_tensor * down_w,
+                                float relu_clamp, const float * act, const void * act_q8,
+                                const int32_t * experts, const void * const * src, int n_rows, float * out,
+                                int n_threads);
+    // TP disjoint expert ownership query (matching moe-cache's ranking/parity partition): true if `rank` owns
+    // `(layer, expert)` when LLAMA_TP_EXPERT_SPLIT=1 (always true when TP expert split is off).
+    bool (*tp_owns_expert)(int layer, int expert, int rank);
+    // Fused RDNA3 FP16 WMMA streaming prefill for 2-matrix ungated MoE (NemoChonk).
+    // ungated_prefill_ok: returns true if host-resident (up_w, down_w) with n_tok > 64 can run via the fused
+    // ungated streaming prefill on `backend` (kept on GPU with no scheduler split).
+    bool   (*ungated_prefill_ok)(void * session, void * backend,
+                                 const struct ggml_tensor * up_w, const struct ggml_tensor * down_w, int64_t n_tok);
+    // ungated_prefill_zone_bytes: returns per-zone size (2 contiguous zones) for NemoChonk's double-buffered
+    // miss staging buffer, or 0 if ungated streaming prefill does not apply on `backend`.
+    size_t (*ungated_prefill_zone_bytes)(void * backend, const struct ggml_tensor * up_w, const struct ggml_tensor * down_w);
 };
 
 GGML_API struct ggml_moe_cache_api ggml_moe_cache;

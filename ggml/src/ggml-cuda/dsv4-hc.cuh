@@ -15,3 +15,13 @@ bool ggml_cuda_dsv4_hc_post_norm_supported(const ggml_tensor * post_node, const 
 void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post_node,
         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out, const ggml_tensor * rms_norm,
         ggml_tensor * mul, const ggml_cuda_img img = ggml_cuda_img());
+
+// static wide-residual hyper-connection read + rms_norm + mul (NemoChonk):
+// mul_mat(weights [S,1], streams [S, D*T]) -> reshape [D, T] -> rms_norm -> mul(norm_w [D])
+void ggml_cuda_op_wres_read_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm, const ggml_tensor * rms, ggml_tensor * mul);
+
+// static wide-residual hyper-connection write (NemoChonk):
+// add(mul_mat(w [1,S], u [1,N]), mul_mat(mix [S,S], streams [S,N]))
+void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm_wu, const ggml_tensor * mm_mix, ggml_tensor * add);

@@ -352,6 +352,16 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("attn_v_b.weight")         == std::string::npos;
     }
 
+    // nemochonk: protect tiny hyper-connection weights, DSA indexer projections, and GDP alpha/beta gates
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        quantize &= name.find("hc_")              == std::string::npos;
+        quantize &= name.find("indexer.attn_q_b") == std::string::npos;
+        quantize &= name.find("indexer.attn_k")   == std::string::npos;
+        quantize &= name.find("indexer.proj")     == std::string::npos;
+        quantize &= name.find("ssm_alpha.weight") == std::string::npos;
+        quantize &= name.find("ssm_beta.weight")  == std::string::npos;
+    }
+
     // do not quantize RWKV's small yet 2D weights
     quantize &= name.find("time_mix_first.weight") == std::string::npos;
     quantize &= name.find("time_mix_w0.weight") == std::string::npos;

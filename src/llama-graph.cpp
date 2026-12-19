@@ -2504,6 +2504,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return hot_out;
     }
 
+    // Direct-VRAM expert-parallel TP (nemochonk): remap global expert ids [0..n_expert-1] to this rank's
+    // local slice [0..e_cnt-1] or -1 (unowned). Unowned slots are skipped and zeroed by mmvq/mmq.
+    if (moe_tp_map && !gate_exps && !gate_up_exps && !up_exps_b && !down_exps_b && !up_exps_s && !down_exps_s &&
+            type_op == LLM_FFN_RELU_SQR && !weight_before_ffn && selected_experts->type == GGML_TYPE_I32) {
+        const int64_t nu = selected_experts->ne[0];
+        ggml_tensor * map3 = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, moe_tp_map, 1, n_expert, 1), 1, n_expert, n_tokens, 1);
+        ggml_tensor * hidx = ggml_get_rows(ctx0, map3, selected_experts); // [1, nu, n_tokens]: local id or -1
+        selected_experts   = ggml_reshape_2d(ctx0, ggml_cast(ctx0, hidx, GGML_TYPE_I32), nu, n_tokens);
+        cb(selected_experts, "ffn_moe_ids_tp", il);
+    }
+
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
         ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
@@ -2526,6 +2537,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     } else {
         // separate gate and up path
         up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s); // [n_ff, n_expert_used, n_tokens]
+        if (moe_tp_map) {
+            up->op_params[11] = 0x4e454731; // ALLOW_NEG for direct-VRAM TP/EP
+        }
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_s) {
@@ -2689,6 +2703,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+    if (moe_tp_map) {
+        experts->op_params[11] = 0x4e454731; // ALLOW_NEG for direct-VRAM TP/EP
+    }
     if (arch == LLM_ARCH_MISTRAL4) {
         // src1 can exceed F16 range
         ggml_prec_set_src(experts, GGML_PREC_F32, 1);

@@ -536,14 +536,16 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const auto   kv_head    = mctx_cur->get_head();
     const uint32_t mem_size = mctx_cur->get_size();
 
-    const int64_t S_v          = s->ne[0];
+    const int64_t S_k          = s->ne[0];
+    const int64_t S_v          = s->ne[1];
     const int64_t H_v          = s->ne[2];
     const int64_t n_seqs       = s->ne[3];
     const int64_t n_seq_tokens = q->ne[2];
+    const bool    rect_hh      = (S_k != S_v) || (v->ne[1] != H_v);
 
     // the deferred commit (llama_memory_recurrent::gdn_replay) keeps the window's inputs instead of snapshots
     const bool replay = inp->gdn_ctl != nullptr;
-    const bool keep   = cparams.n_rs_seq > 0 && !replay;
+    const bool keep   = (cparams.n_rs_seq > 0 && !replay) || rect_hh;
 
     if (!keep) {
         auto attn_out = build_delta_net(q, k, v, g, b, s, il);
@@ -565,13 +567,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         return output;
     }
 
-    const int64_t D = S_v * S_v * H_v;
-    const int64_t K = cparams.n_rs_seq + 1;
+    const int64_t D = S_k * S_v * H_v;
+    const int64_t K = cparams.n_rs_seq > 0 ? cparams.n_rs_seq + 1 : 1;
 
-    // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
+    // state s is 4D [S_k, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
     GGML_ASSERT(steps_per_token >= 1 && n_seq_tokens % steps_per_token == 0);
-    if (steps_per_token > 1) {
+    if (steps_per_token > 1 && K > 1) {
         // the snapshots of whole tokens, not of every step
         ggml_gated_delta_net_set_snap_stride(gdn_out, (int32_t) steps_per_token);
     }
@@ -584,7 +586,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     }
 
     const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
-    const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
+    const int64_t state_size_per_snap = D * n_seqs;
 
     ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
         S_v, H_v, n_seq_tokens, n_seqs,

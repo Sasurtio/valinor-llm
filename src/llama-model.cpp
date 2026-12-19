@@ -2072,7 +2072,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         tp_rank_p   = 0;
         tp_nranks_p = 2;
     }
-    if (tp_rank_p >= 0 && arch == LLM_ARCH_QWEN4EXP) {
+    if (tp_rank_p >= 0 && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK)) {
         std::string tp_err;
         if (!llama_tp_post_load(*this, ml, tp_rank_p, tp_nranks_p, tp_err)) {
             throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));
@@ -2130,6 +2130,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
         }
+        // NemoChonk direct-VRAM expert-parallel upload (after dense VRAM compaction frees ~2 GiB/GPU)
+        if (arch == LLM_ARCH_NEMOCHONK && !ml.no_alloc) {
+            llama_nemochonk_tp_upload_experts(*this, tp_rank_p, tp_nranks_p);
+        }
+    }
+    if (arch == LLM_ARCH_NEMOCHONK && !ml.no_alloc) {
+        llama_nemochonk_upcast_1d_bf16(*this);
     }
 
     // The PLE table in RAM: read once now, in order, with O_DIRECT into anonymous memory at its mapped address
@@ -3530,11 +3537,11 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
 }
 
 bool llama_model_moe_cache_supported(const llama_model * model) {
-    // NemoChonk's routed experts are up + down only (relu^2): the cache's pools need all three tensors, so with it on its
-    // pool stays 0/0 and the experts are read over PCIe from system memory while the device memory sits idle
+    // NemoChonk's 2-matrix ungated routed experts (up + down, clamped ReLU^2) are supported
+    // by moe-cache.cu (Stage 1-3); keep GGML_NEMOCHONK_MOE_CACHE=0 as kill switch.
     if (model->arch == LLM_ARCH_NEMOCHONK) {
         const char * keep = getenv("GGML_NEMOCHONK_MOE_CACHE");
-        return keep && atoi(keep) != 0;
+        return !keep || atoi(keep) != 0;
     }
     return true;
 }

@@ -25,6 +25,11 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     return 0;
 }
 
+int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    (void) ctx; (void) cgraph; (void) i;
+    return 0;
+}
+
 void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     (void) ctx; (void) node;
 }
@@ -70,6 +75,8 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
 #include "moe-ring-ahead.h"
 #include "moe-ram-budget.h"
 #include "moe-ring.h"
+#include "moe-cache-nemochonk.cuh"
+#include "moe-f16.cuh"
 #include "mmq.cuh"
 #include <functional>
 
@@ -344,6 +351,18 @@ struct moe_cache_layer {
     int shape = -1;                  // once the pools are built
     bool guest = false;              // shown by a scheduler sharing the session (the MTP draft): not a main-model layer
 };
+
+static inline const void * moe_layer_key(const moe_cache_layer & layer) {
+    return layer.tensor[MOE_ROLE_GATE] ? layer.tensor[MOE_ROLE_GATE] : layer.tensor[MOE_ROLE_UP];
+}
+
+static inline int moe_shape_wtype(const moe_cache_shape & shape) {
+    return shape.role_type[MOE_ROLE_GATE] >= 0 ? shape.role_type[MOE_ROLE_GATE] : shape.role_type[MOE_ROLE_UP];
+}
+
+static inline const char * moe_role_type_name(int t) {
+    return t >= 0 ? ggml_type_name((ggml_type) t) : "-";
+}
 
 struct moe_cache_seen_tensor {
     size_t bytes = 0;         // the range: from the first expert to the end of the last one
@@ -2024,13 +2043,16 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             return;
         }
         for (int r = 0; r < MOE_ROLES; r++) {
+            if (j.role_bytes[r] == 0) {
+                continue;
+            }
             const size_t bytes = j.role_bytes[r] + (j.pad_follows[r] ? p->role_pad[r] : 0);
             if (!pinned(j.source[r], bytes)) {
                 memcpy(buf + p->role_offset[r], j.source[r], bytes);
             }
         }
     };
-    // the job's three copies, each from the weights, from the staging buffer or from the expert's arena slot (parts)
+    // the job's copies, each from the weights, from the staging buffer or from the expert's arena slot (parts)
     const auto copy_job = [&](const moe_cache_job & j, const moe_cache_pool * p, char * dst, const char * buf,
                               const char * const * parts) {
         cudaError_t err = cudaSuccess;
@@ -2039,6 +2061,9 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             err = cudaMemcpyAsync(dst, src, j.bytes, cudaMemcpyHostToDevice, stream);
         }
         for (int r = 0; r < MOE_ROLES && err == cudaSuccess && !j.whole; r++) {
+            if (j.role_bytes[r] == 0) {
+                continue;
+            }
             const size_t bytes = j.role_bytes[r] + (j.pad_follows[r] ? p->role_pad[r] : 0);
             const void * src = parts ? (const void *) parts[r] :
                 pinned(j.source[r], bytes) ? j.source[r] : (const void *) (buf + p->role_offset[r]);
@@ -2355,6 +2380,9 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                 error = cudaMemcpy(destination, job.source[0], job.bytes, cudaMemcpyHostToDevice);
             } else if (error == cudaSuccess) {
                 for (int r = 0; r < MOE_ROLES && error == cudaSuccess; r++) {
+                    if (job.role_bytes[r] == 0) {
+                        continue;
+                    }
                     error = cudaMemcpy(destination + pool->role_offset[r], job.source[r],
                                        job.role_bytes[r] + (job.pad_follows[r] ? pool->role_pad[r] : 0), cudaMemcpyHostToDevice);
                     if (error == cudaSuccess && pool->role_pad[r] && !job.pad_follows[r]) {
@@ -2523,12 +2551,28 @@ static int moe_cache_pool_of(const moe_cache_device & device, const void * tenso
     return device.shapes[layer->shape].pool;
 }
 
-// the shape of a complete layer (its three tensors seen, one expert count): the existing one, or a new one while the
-// pools are not built; -1 otherwise
-static int moe_cache_shape_for(moe_cache_device & device, const moe_cache_layer & layer) {
-    for (int r = 0; r < MOE_ROLES; r++) {
-        if (!layer.tensor[r] || layer.bytes[r] == 0) {
-            return -1;
+// the shape of a complete layer (all 3 roles for gated MoE, or up+down for 2-matrix ungated MoE when allow_ungated):
+// returns existing shape index, or creates a new one while pools are not built; -1 otherwise
+static int moe_cache_shape_for(moe_cache_device & device, const moe_cache_layer & layer, bool allow_ungated = false) {
+    const bool has_gate = layer.tensor[MOE_ROLE_GATE] != nullptr && layer.bytes[MOE_ROLE_GATE] > 0;
+    const bool has_up   = layer.tensor[MOE_ROLE_UP]   != nullptr && layer.bytes[MOE_ROLE_UP]   > 0;
+    const bool has_down = layer.tensor[MOE_ROLE_DOWN] != nullptr && layer.bytes[MOE_ROLE_DOWN] > 0;
+    if (!has_up || !has_down) {
+        return -1;
+    }
+    if (!has_gate) {
+        if (!allow_ungated) {
+            // Late guest layer after pools_built: only match if existing pools are ungated
+            bool existing_ungated = false;
+            for (const auto & sh : device.shapes) {
+                if (sh.role_bytes[MOE_ROLE_GATE] == 0 && sh.role_bytes[MOE_ROLE_UP] > 0) {
+                    existing_ungated = true;
+                    break;
+                }
+            }
+            if (!existing_ungated) {
+                return -1;
+            }
         }
     }
     for (int i = 0; i < (int) device.shapes.size(); i++) {
@@ -2793,7 +2837,7 @@ static bool moe_cache_allocate_pool(
             pool->role_bytes[r] = shape.role_bytes[r];
             pool->role_pad[r] = shape.role_pad[r];
         }
-        pool->wtype = shape.role_type[MOE_ROLE_GATE];
+        pool->wtype = moe_shape_wtype(shape);
         pool->slab = slab;
         pool->n_slots = (int)slot_count;
         pool->gpu_base = slab;
@@ -2829,8 +2873,8 @@ static bool moe_cache_allocate_pool(
     }
 
     MOE_CACHE_LOG("[moe-cache] CUDA%d pool[%d]: experts %s/%s/%s (up/gate/down) entry=%zu KiB slots=%zu experts=%llu coverage=%s total=%zu MiB\n",
-            device.physical, shape.pool, ggml_type_name((ggml_type)shape.role_type[MOE_ROLE_UP]),
-            ggml_type_name((ggml_type)shape.role_type[MOE_ROLE_GATE]), ggml_type_name((ggml_type)shape.role_type[MOE_ROLE_DOWN]),
+            device.physical, shape.pool, moe_role_type_name(shape.role_type[MOE_ROLE_UP]),
+            moe_role_type_name(shape.role_type[MOE_ROLE_GATE]), moe_role_type_name(shape.role_type[MOE_ROLE_DOWN]),
             shape.expert_size >> 10, slot_count,
             (unsigned long long)shape.n_entries,
             device.pools.back()->covers_all_entries ? "complete" : "partial",
@@ -3046,7 +3090,7 @@ static bool moe_cache_allocate_banded(moe_cache_session & session, moe_cache_dev
         return false;
     }
     for (const moe_cache_shape * sh : shapes) {
-        if (sh->expert_size == 0 || sh->n_layers <= 0 || sh->n_entries == 0 || ggml_type_is_exl3((ggml_type)sh->role_type[MOE_ROLE_GATE]) ||
+        if (sh->expert_size == 0 || sh->n_layers <= 0 || sh->n_entries == 0 || ggml_type_is_exl3((ggml_type)moe_shape_wtype(*sh)) ||
                 sh->expert_size > band) {
             return false;
         }
@@ -3094,7 +3138,7 @@ static bool moe_cache_allocate_banded(moe_cache_session & session, moe_cache_dev
             pool->role_bytes[r] = shape.role_bytes[r];
             pool->role_pad[r] = shape.role_pad[r];
         }
-        pool->wtype = shape.role_type[MOE_ROLE_GATE];
+        pool->wtype = moe_shape_wtype(shape);
         pool->slab = slab;   // shared: freed once, with the device's band_slab
         pool->n_slots = slot_count;
         pool->gpu_base = slab;
@@ -3121,8 +3165,8 @@ static bool moe_cache_allocate_banded(moe_cache_session & session, moe_cache_dev
         device.pools.push_back(std::move(pool));
         shape.pool = (int)device.pools.size() - 1;
         MOE_CACHE_LOG("[moe-cache] CUDA%d pool[%d]: experts %s/%s/%s (up/gate/down) entry=%zu KiB slots=%d (%.2f a band) experts=%llu coverage=%s total=%zu MiB\n",
-                device.physical, shape.pool, ggml_type_name((ggml_type)shape.role_type[MOE_ROLE_UP]),
-                ggml_type_name((ggml_type)shape.role_type[MOE_ROLE_GATE]), ggml_type_name((ggml_type)shape.role_type[MOE_ROLE_DOWN]),
+                device.physical, shape.pool, moe_role_type_name(shape.role_type[MOE_ROLE_UP]),
+                moe_role_type_name(shape.role_type[MOE_ROLE_GATE]), moe_role_type_name(shape.role_type[MOE_ROLE_DOWN]),
                 shape.expert_size >> 10, slot_count, (double)slot_count / n_bands, (unsigned long long)shape.n_entries,
                 device.pools.back()->covers_all_entries ? "complete" : "partial", ((size_t)slot_count * shape.expert_size) >> 20);
     }
@@ -3146,6 +3190,7 @@ static void moe_cache_attach_kv(moe_cache_session & session, moe_cache_device & 
 static void moe_cache_preload(const moe_cache_session & session, moe_cache_device & device);
 static void moe_cache_arena_seed(moe_cache_device & device);
 static void moe_cache_profile_save_heat(moe_cache_session & session);
+static uint8_t moe_tp_device_rank(int dev_logical);
 
 // Every expert tensor registered in place (hipHostRegister, read-only; GGML_CUDA_MOE_PIN=0 disables), once the
 // tensors are known and before any graph runs:
@@ -3755,6 +3800,9 @@ static void moe_cache_arena_create(moe_cache_device & device) {
         if (shape.n_layers > 0 && shape.n_entries > 0) {
             size_t roles = 0;
             for (int r = 0; r < MOE_ROLES; r++) {
+                if (shape.role_bytes[r] == 0) {
+                    continue;
+                }
                 roles += GGML_PAD(shape.role_bytes[r] + shape.role_pad[r] + 4096, 4096);
             }
             subs.push_back({(int) k, std::max(roles, (size_t) GGML_PAD(shape.expert_size + 4096, 4096)), shape.n_entries});
@@ -3982,6 +4030,12 @@ static void moe_cache_job_sources(const moe_cache_layer & layer, const moe_cache
                                   moe_cache_job & job) {
     job.whole = true;
     for (int r = 0; r < MOE_ROLES; r++) {
+        if (layer.bytes[r] == 0 || !layer.tensor[r]) {
+            job.source[r] = nullptr;
+            job.pad_follows[r] = false;
+            job.role_bytes[r] = 0;
+            continue;
+        }
         job.source[r] = (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
         // the pad copied from the next expert's first bytes when they follow (stride = bytes)
         job.pad_follows[r] = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
@@ -4001,7 +4055,7 @@ static int moe_arena_ranges(const moe_cache_job & j, const moe_cache_pool & p, c
     }
     for (int r = 0; r < MOE_ROLES; r++) {
         src[r] = (const char *) j.source[r];
-        n[r] = j.role_bytes[r] + (j.pad_follows[r] ? p.role_pad[r] : 0);
+        n[r] = j.role_bytes[r] ? j.role_bytes[r] + (j.pad_follows[r] ? p.role_pad[r] : 0) : 0;
     }
     return MOE_ROLES;
 }
@@ -4018,6 +4072,10 @@ static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & a
     char * const end = cur + ar.slot_bytes;
     const char * part[MOE_ROLES] = {};
     for (int r = 0; r < nr; r++) {
+        if (n[r] == 0 || !src[r]) {
+            part[r] = nullptr;
+            continue;
+        }
         const uintptr_t a = (uintptr_t) src[r];
         auto f = std::upper_bound(d.arena_files.begin(), d.arena_files.end(), a,
                                   [](uintptr_t x, const moe_cache_device::arena_file & y) { return x < y.start; });
@@ -4213,7 +4271,7 @@ static void moe_cache_build_pending(
     for (auto & [number, layer] : device.layers) {
         GGML_UNUSED(number);
         if (layer.shape < 0) {
-            layer.shape = moe_cache_shape_for(device, layer);
+            layer.shape = moe_cache_shape_for(device, layer, /*allow_ungated =*/ true);
             if (layer.shape >= 0) {
                 device.shapes[layer.shape].n_entries += (uint64_t) layer.n_expert;
                 device.shapes[layer.shape].n_layers++;
@@ -4249,8 +4307,12 @@ static void moe_cache_build_pending(
         if (!g_tp_host_claimed) {
             g_tp_host_claimed = true;
             tp_host_initializer = true;
+            // Pin rank 0's logical device before rank 1 wakes up so parallel prefill/decode
+            // never races moe_tp_device_rank() and swaps rank 0 / rank 1 ownership.
+            (void) moe_tp_device_rank(device.logical);
         } else {
             g_tp_host_cv.wait_for(lk, std::chrono::seconds(180), [] { return g_tp_host_done; });
+            (void) moe_tp_device_rank(device.logical);
             if (g_tp_host_owner && g_tp_host_owner != &device && g_tp_host_owner->host_ready) {
                 owner = g_tp_host_owner;
                 share_host = true;
@@ -4411,7 +4473,7 @@ static void moe_cache_ranking_resolve(moe_cache_device & device) {
         }
         const int pool_index = device.shapes[l->second.shape].pool;
         if (pool_index >= 0 && pool_index < (int) device.pools.size()) {
-            device.ranking.push_back({pool_index, moe_cache_key{l->second.tensor[MOE_ROLE_GATE], r.expert}, r.share});
+            device.ranking.push_back({pool_index, moe_cache_key{moe_layer_key(l->second), r.expert}, r.share});
         }
     }
     MOE_CACHE_LOG("[moe-cache] CUDA%d ranking: %zu of %zu pairs in the pools\n", device.physical, device.ranking.size(),
@@ -5221,6 +5283,9 @@ static bool moe_arena_wanted(const moe_cache_device & d, const moe_expert_arena 
         return !pinned(j.source[0], j.bytes);
     }
     for (int r = 0; r < MOE_ROLES; r++) {
+        if (j.role_bytes[r] == 0) {
+            continue;
+        }
         if (pinned(j.source[r], j.role_bytes[r] + (j.pad_follows[r] ? p.role_pad[r] : 0))) {
             return false;
         }
@@ -5568,6 +5633,9 @@ static void moe_cache_rewarm_bulk_locked(moe_cache_session & session, moe_cache_
         moe_cache_job_sources(*layer, pool, key.expert, job);
         bool direct = job.whole ? pinned(job.source[0], job.bytes) : true;
         for (int r = 0; r < MOE_ROLES && !job.whole && direct; r++) {
+            if (job.role_bytes[r] == 0) {
+                continue;
+            }
             direct = pinned(job.source[r], job.role_bytes[r] + (job.pad_follows[r] ? pool.role_pad[r] : 0));
         }
         if (!direct) {
@@ -5617,6 +5685,9 @@ static void moe_cache_rewarm_bulk_locked(moe_cache_session & session, moe_cache_
             continue;
         }
         for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+            if (j.role_bytes[r] == 0) {
+                continue;
+            }
             const size_t n = j.role_bytes[r] + (j.pad_follows[r] ? p.role_pad[r] : 0);
             err = cudaMemcpyAsync(dst[i] + p.role_offset[r], j.source[r], n, cudaMemcpyHostToDevice, st);
             if (err == cudaSuccess && p.role_pad[r] && !j.pad_follows[r]) {
@@ -5830,7 +5901,7 @@ static void moe_cache_invalidate_session(
         }
         for (int number : gone) {
             moe_cache_layer & layer = device.layers[number];
-            const void * key = layer.tensor[MOE_ROLE_GATE];
+            const void * key = moe_layer_key(layer);
             if (layer.shape >= 0 && layer.shape < (int) device.shapes.size()) {
                 moe_cache_shape & shape = device.shapes[layer.shape];
                 if (shape.pool >= 0 && shape.pool < (int) device.pools.size()) {
@@ -6270,6 +6341,9 @@ static void moe_cache_zone_check(moe_cache_device & device, moe_cache_pool & poo
     device.zone_checked++;
     bool same = true;
     for (int r = 0; r < MOE_ROLES; r++) {
+        if (pool.role_bytes[r] == 0 || !layer->tensor[r]) {
+            continue;
+        }
         const char * source = (const char *)layer->tensor[r] + (size_t)slot.key.expert * layer->stride[r];
         same = same && memcmp(host_copy.data() + pool.role_offset[r], source, pool.role_bytes[r]) == 0;
     }
@@ -6604,6 +6678,20 @@ static bool moe_tp_owns_expert(int layer, int expert, int dev_logical, int main_
     return (uint8_t) ((layer + expert) & 1) == rank;
 }
 
+static bool moe_cache_tp_owns_expert(int layer, int expert, int rank) {
+    if (!moe_tp_expert_split()) {
+        return true;
+    }
+    if (layer < 0) {
+        return true;
+    }
+    moe_tp_owner_init_once();
+    if (expert >= 0 && (uint32_t) layer < g_tp_owner_nl && (uint32_t) expert < g_tp_owner_ne) {
+        return g_tp_owner[(size_t) layer * (size_t) g_tp_owner_ne + (size_t) expert] == (uint8_t) rank;
+    }
+    return (uint8_t) ((layer + expert) & 1) == (uint8_t) rank;
+}
+
 static const char * moe_cache_profile_save_path() {
     static const char * path = getenv("GGML_CUDA_MOE_CACHE_PROFILE_SAVE") && *getenv("GGML_CUDA_MOE_CACHE_PROFILE_SAVE")
         ? getenv("GGML_CUDA_MOE_CACHE_PROFILE_SAVE") : nullptr;
@@ -6765,7 +6853,7 @@ static void moe_cache_arena_seed(moe_cache_device & device) {
         if (!moe_arena_wanted(device, ar, jb, pool)) {
             continue;
         }
-        const int t = ar->take(moe_cache_key{cl.tensor[MOE_ROLE_GATE], expert}, pi);
+        const int t = ar->take(moe_cache_key{moe_layer_key(cl), expert}, pi);
         if (t >= 0) {
             loads.push_back({ar, t, jb, &pool});
             if (loads.size() >= 256) {
@@ -6926,7 +7014,7 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
             continue;
         }
         moe_cache_pool & pool = *device.pools[pool_index];
-        const moe_cache_key key{layer.tensor[MOE_ROLE_GATE], expert};
+        const moe_cache_key key{moe_layer_key(layer), expert};
         device.ranking.push_back({pool_index, key, device.ranking_src[i].share});
         if (pool.map.count(key)) {
             psk_mapped++;
@@ -6975,6 +7063,9 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
             arena_held.push_back({ar, a});
         }
         for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+            if (pool.role_bytes[r] == 0 || !layer.tensor[r]) {
+                continue;
+            }
             const char * src = a >= 0 ? ar->slots[a].part[r] : (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
             const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
             err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
@@ -7319,9 +7410,10 @@ static int moe_cache_assigned(void * opaque, const void * host_base, void * back
 
 static int moe_cache_hosts(void * opaque, const void * gate, const void * up, const void * down) {
     moe_cache_session * session = (moe_cache_session *)opaque;
-    if (!session || !gate || !up || !down) {
+    if (!session || !up || !down) {
         return 1;
     }
+    const void * primary = gate ? gate : up;
     std::lock_guard<std::mutex> lock(session->mu);
     bool refused = false;
     for (const auto & device_ptr : session->devices) {
@@ -7334,11 +7426,11 @@ static int moe_cache_hosts(void * opaque, const void * gate, const void * up, co
         if (!device.pools_built || device.dead.load()) {
             continue;
         }
-        const int pool = moe_cache_pool_of(device, gate);
+        const int pool = moe_cache_pool_of(device, primary);
         if (pool >= 0 && moe_cache_pool_of(device, up) == pool && moe_cache_pool_of(device, down) == pool) {
             return 1;
         }
-        refused = refused || moe_cache_layer_of(device, gate) || moe_cache_layer_of(device, up) ||
+        refused = refused || (gate && moe_cache_layer_of(device, gate)) || moe_cache_layer_of(device, up) ||
                   moe_cache_layer_of(device, down);
     }
     return refused ? 0 : 1;
@@ -7399,12 +7491,27 @@ static int moe_cache_prefill_residents(void * opaque, void * backend, const ggml
         device->prefill_streamed += n_expert;
         return 0;
     }
-    const auto d = pool.direct.find(layer->tensor[MOE_ROLE_GATE]);
+    const auto d = pool.direct.find(moe_layer_key(*layer));
+    const bool tp_split = moe_tp_expert_split();
+    int lnum = -1;
+    if (tp_split) {
+        const auto lit = device->layer_of.find(w->data);
+        lnum = lit != device->layer_of.end() ? lit->second : -1;
+    }
     int n = 0;
-    if (d != pool.direct.end()) {
-        const std::vector<int32_t> & direct = d->second;
-        for (int64_t e = 0; e < n_expert && e < (int64_t) direct.size(); e++) {
-            const int s = direct[e];
+    const std::vector<int32_t> * direct_ptr = (d != pool.direct.end()) ? &d->second : nullptr;
+    for (int64_t e = 0; e < n_expert; e++) {
+        // When TP expert split is active and node allows negative ids (unpacked TP prefill),
+        // peer-owned experts are mapped to -1 and never read: assign a non-zero dummy address
+        // so the scheduler skips copying peer experts over PCIe.
+        if (tp_split && lnum >= 0 && ggml_get_op_params_i32(node, 11) == 0x4e454731 &&
+                !moe_tp_owns_expert(lnum, (int) e, device->logical, device->main_last)) {
+            addrs[e] = (uint64_t) (uintptr_t) pool.gpu_base;
+            n++;
+            continue;
+        }
+        if (direct_ptr && e < (int64_t) direct_ptr->size()) {
+            const int s = (*direct_ptr)[e];
             if (s >= 0 && pool.slots[s].state == moe_cache_slot_state::valid) {
                 pool.slots[s].readers++;
                 session->prefill_pins.push_back({&pool, s});
@@ -7473,7 +7580,7 @@ static int moe_cache_prefill_sources(void * opaque, void * backend, const ggml_t
             return 0;
         }
         pp = device->pools[pi].get();
-        key = cl->tensor[MOE_ROLE_GATE];
+        key = moe_layer_key(*cl);
         *pad = pp->role_pad[role];
         for (int64_t e = 0; e < n_expert; e++) {
             if (resident && resident[e]) {
@@ -8281,6 +8388,8 @@ struct moe_hosted_layer {
     int layer_number = -2;           // its layer (moe_cache_device::layer_of), -2 until looked up
     const ggml_tensor * up_w = nullptr;
     const ggml_tensor * down_w = nullptr;
+    bool ungated = false;
+    float relu_clamp = 0.0f;
     int64_t n_embd = 0;
     int64_t n_ff = 0;
     int n_used = 0;
@@ -10719,7 +10828,7 @@ static void moe_arena_restore_start_locked(moe_cache_session & sess, moe_cache_d
             const int pi = d->shapes[layer.shape].pool;
             for (int e = 0; e < n && e < layer.n_expert; e++) {
                 const int r = counts[(size_t) number * n + e];
-                const moe_cache_key key{layer.tensor[MOE_ROLE_GATE], e};
+                const moe_cache_key key{moe_layer_key(layer), e};
                 if (r > 0 && !ar->map.count(key)) {
                     c.push_back({r, ar, key, pi});
                 }
@@ -11299,6 +11408,9 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
             if (const moe_cache_layer * cl = moe_cache_layer_of(device, key)) {
                 packed = true;
                 for (int r = 0; r < MOE_ROLES; r++) {
+                    if (cl->bytes[r] == 0) {
+                        continue;
+                    }
                     packed = packed && cl->stride[r] == pool->expert_size &&
                         (const char *) cl->tensor[r] == (const char *) cl->tensor[0] + pool->role_offset[r];
                 }
@@ -11319,7 +11431,7 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                     if (x.e == e) { x.rows++; seen = true; }
                 }
                 if (!seen) {
-                    cand x = {e, 1, -1, 0.0, packed ? 1 : MOE_ROLES};
+                    cand x = {e, 1, -1, 0.0, packed ? 1 : (layer->ungated ? 2 : MOE_ROLES)};
                     const auto f = pool->map.find(moe_cache_key{key, e});
                     if (f != pool->map.end()) {
                         x.slot = f->second;
@@ -11338,6 +11450,9 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                         x.copies = (by_kernel ? 0.0 : moe_split_copy_tensor_us) + pool->expert_size / rate;
                     }
                     for (int k = 0; k < MOE_ROLES && !packed; k++) {
+                        if (pool->role_bytes[k] == 0) {
+                            continue;
+                        }
                         x.copies += moe_split_copy_tensor_us + pool->role_bytes[k] / rate;
                     }
                     c.push_back(x);
@@ -11712,9 +11827,14 @@ static void moe_split_gpu_bench(moe_hosted_state * st, moe_cache_device & device
     if (ok) {
         const auto call = [&](int it) {
             const uint64_t * plan = d_plan + (size_t) it * 3 * R;
-            ggml_cuda_moe_cache_mmv_fused(wtype, d_act, plan, plan + R, d_ids, d_glu, n_embd, n_ff, R, tokens,
-                                          -INFINITY, INFINITY, -INFINITY, INFINITY, stream, d_mid, padded_ff / QK8_1, d_count,
-                                          nullptr, tokens);
+            if (layer->ungated) {
+                ggml_cuda_moe_cache_mmv(wtype, d_act, plan, d_ids, d_glu, n_embd, n_ff, R, tokens, stream, nullptr, tokens);
+                ggml_cuda_nemochonk_relu2_q8_1(d_glu, plan, d_mid, n_ff, padded_ff, R, layer->relu_clamp, stream);
+            } else {
+                ggml_cuda_moe_cache_mmv_fused(wtype, d_act, plan, plan + R, d_ids, d_glu, n_embd, n_ff, R, tokens,
+                                              -INFINITY, INFINITY, -INFINITY, INFINITY, stream, d_mid, padded_ff / QK8_1, d_count,
+                                              nullptr, tokens);
+            }
             ggml_cuda_moe_cache_mmv(dtype, d_mid, plan + 2 * R, nullptr, d_out, n_ff, n_embd, R, R, stream, nullptr, tokens);
         };
         for (int it = 0; it < warm; it++) {
@@ -12156,14 +12276,20 @@ static void moe_hosted_run_cpu_rows(moe_hosted_state * st, moe_hosted_layer * la
             }
         }
         if (!slot_of.empty()) {
-            src.assign((size_t) 3 * n_cpu, nullptr);
+            const int nptr = layer->ungated ? 2 : 3;
+            src.assign((size_t) nptr * n_cpu, nullptr);
             for (int j = 0; j < n_cpu; j++) {
                 for (const auto & x : slot_of) {
                     if (x.first == ids[j]) {
                         const auto & sl = har->slots[x.second];
-                        src[3 * j + 0] = sl.part[MOE_ROLE_GATE];
-                        src[3 * j + 1] = sl.part[MOE_ROLE_UP];
-                        src[3 * j + 2] = sl.part[MOE_ROLE_DOWN];
+                        if (layer->ungated) {
+                            src[2 * j + 0] = sl.part[MOE_ROLE_UP];
+                            src[2 * j + 1] = sl.part[MOE_ROLE_DOWN];
+                        } else {
+                            src[3 * j + 0] = sl.part[MOE_ROLE_GATE];
+                            src[3 * j + 1] = sl.part[MOE_ROLE_UP];
+                            src[3 * j + 2] = sl.part[MOE_ROLE_DOWN];
+                        }
                         break;
                     }
                 }
@@ -12173,11 +12299,19 @@ static void moe_hosted_run_cpu_rows(moe_hosted_state * st, moe_hosted_layer * la
     const int call_rows = 256;
     for (int j0 = 0; j0 < n_cpu; j0 += call_rows) {
         const int n = std::min(call_rows, n_cpu - j0);
-        ggml_moe_cache.cpu_experts(layer->gate_w, layer->up_w, layer->down_w,
-                                   moe_hosted_act_f32() ? act.data() + (size_t) j0 * layer->n_embd : nullptr,
-                                   st->act8.data() + (size_t) j0 * q8_row, ids.data() + j0,
-                                   src.empty() ? nullptr : src.data() + (size_t) 3 * j0, 1, n,
-                                   out.data() + (size_t) j0 * layer->n_embd, st->n_threads);
+        if (layer->ungated) {
+            ggml_moe_cache.cpu_experts_ungated(layer->up_w, layer->down_w, layer->relu_clamp,
+                                               moe_hosted_act_f32() ? act.data() + (size_t) j0 * layer->n_embd : nullptr,
+                                               st->act8.data() + (size_t) j0 * q8_row, ids.data() + j0,
+                                               src.empty() ? nullptr : src.data() + (size_t) 2 * j0, n,
+                                               out.data() + (size_t) j0 * layer->n_embd, st->n_threads);
+        } else {
+            ggml_moe_cache.cpu_experts(layer->gate_w, layer->up_w, layer->down_w,
+                                       moe_hosted_act_f32() ? act.data() + (size_t) j0 * layer->n_embd : nullptr,
+                                       st->act8.data() + (size_t) j0 * q8_row, ids.data() + j0,
+                                       src.empty() ? nullptr : src.data() + (size_t) 3 * j0, 1, n,
+                                       out.data() + (size_t) j0 * layer->n_embd, st->n_threads);
+        }
     }
     for (const int a : held) {
         har->release(a);
@@ -13898,7 +14032,11 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
 
 static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_device & device,
                                               const ggml_tensor * gate_w, const ggml_tensor * up_w,
-                                              const ggml_tensor * down_w, int n_used, int & slot) {
+                                              const ggml_tensor * down_w, int n_used, int & slot,
+                                              bool ungated = false, float relu_clamp = 0.0f) {
+    if (ungated) {
+        gate_w = up_w;   // canonical key = up_w->data for 2-matrix ungated layers
+    }
     std::lock_guard<std::mutex> lock(st.mu);
     const auto found = st.slot_of.find(gate_w->data);
     if (found != st.slot_of.end()) {
@@ -13909,13 +14047,15 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
     layer->gate_w = gate_w;
     layer->up_w = up_w;
     layer->down_w = down_w;
+    layer->ungated = ungated;
+    layer->relu_clamp = relu_clamp;
     layer->n_embd = gate_w->ne[0];
     layer->n_ff = gate_w->ne[1];
     layer->n_used = n_used;
     layer->n_expert = gate_w->ne[2];
     {
         std::lock_guard<std::mutex> session_lock(st.session->mu);
-        // the pool of the layer's expert shape, the same for its three tensors (an entry holds a whole expert)
+        // the pool of the layer's expert shape, the same for its tensors (an entry holds a whole expert)
         layer->pool_index = moe_cache_pool_of(device, gate_w->data);
         layer->down_pool_index = layer->pool_index;
         if (layer->pool_index < 0 || moe_cache_pool_of(device, up_w->data) != layer->pool_index ||
@@ -13925,7 +14065,8 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
         const moe_cache_pool & pool = *device.pools[layer->pool_index];
         // an expert's bytes (nb[2] is an entry in a packed layer)
         if (pool.role_bytes[MOE_ROLE_UP] != (size_t) (up_w->nb[1]*up_w->ne[1]) ||
-            pool.role_bytes[MOE_ROLE_GATE] != (size_t) (gate_w->nb[1]*gate_w->ne[1]) ||
+            (!ungated && pool.role_bytes[MOE_ROLE_GATE] != (size_t) (gate_w->nb[1]*gate_w->ne[1])) ||
+            (ungated && pool.role_bytes[MOE_ROLE_GATE] != 0) ||
             pool.role_bytes[MOE_ROLE_DOWN] != (size_t) (down_w->nb[1]*down_w->ne[1])) {
             return nullptr;
         }
@@ -14473,6 +14614,7 @@ static void moe_ring_ahead_stop(moe_cache_device & device) {
 }
 
 static void moe_ring_drain(moe_cache_device & device) {
+    ggml_cuda_nemochonk_prefill_drain(device.logical, /*log_stats =*/ false);
     if (!device.ring || !device.ring->copy) {
         return;
     }
@@ -14591,6 +14733,7 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
     }
     moe_ring_state & r = *device->ring;
     if (!base) {
+        ggml_cuda_nemochonk_prefill_drain(device->logical, /*log_stats =*/ true);
         if (r.base) {
             // nothing may still copy into the zones or read them: they go back to the cache
             CUDA_CHECK(cudaStreamSynchronize(r.copy));
@@ -16269,17 +16412,30 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     if (i + 3 >= cgraph->n_nodes) {
         return -1;
     }
+    bool ungated = false;
+    float relu_clamp = 0.0f;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * up   = nullptr;
+    ggml_tensor * glu  = nullptr;
+    ggml_tensor * down = nullptr;
+
     ggml_tensor * n0 = cgraph->nodes[i];
     ggml_tensor * n1 = cgraph->nodes[i + 1];
-    ggml_tensor * glu = cgraph->nodes[i + 2];
-    ggml_tensor * down = cgraph->nodes[i + 3];
-    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
-        n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || down->op != GGML_OP_MUL_MAT_ID) {
-        return -1;
-    }
-    ggml_tensor * gate = glu->src[0];
-    ggml_tensor * up = glu->src[1];
-    if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)) || down->src[1] != glu) {
+    ggml_tensor * n2 = cgraph->nodes[i + 2];
+    ggml_tensor * n3 = cgraph->nodes[i + 3];
+    if (n2->op == GGML_OP_GLU && ggml_get_glu_op(n2) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(n2, 1) == 0 &&
+            n0->op == GGML_OP_MUL_MAT_ID && n1->op == GGML_OP_MUL_MAT_ID && n3->op == GGML_OP_MUL_MAT_ID &&
+            ((n2->src[0] == n0 && n2->src[1] == n1) || (n2->src[0] == n1 && n2->src[1] == n0)) &&
+            n3->src[1] == n2) {
+        gate = n2->src[0];
+        up   = n2->src[1];
+        glu  = n2;
+        down = n3;
+    } else if (ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &up, &down, &relu_clamp)) {
+        ungated = true;
+        gate = up;
+        glu  = up;
+    } else {
         return -1;
     }
     const ggml_tensor * act = gate->src[1];
@@ -16289,7 +16445,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     const int rows = n_used * n_tokens;
     if (up->src[1] != act || up->src[2] != ids || down->src[2] != ids || rows > moe_hosted_max_rows() || n_tokens > moe_hosted_tokens_max ||
         act->type != GGML_TYPE_F32 || act->ne[1] != 1 || !ggml_is_contiguous(act) || !ggml_is_contiguous(glu) ||
-        !ggml_is_contiguous(down) || gate->src[0]->type != up->src[0]->type) {
+        !ggml_is_contiguous(down) || (!ungated && gate->src[0]->type != up->src[0]->type)) {
         return -1;
     }
     if (g_session_stack.empty() || !g_session_stack.back().active) {
@@ -16310,7 +16466,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         return -1;
     }
     int slot = -1;
-    moe_hosted_layer * layer = moe_hosted_register(*st, *device, gate->src[0], up->src[0], down->src[0], n_used, slot);
+    moe_hosted_layer * layer = moe_hosted_register(*st, *device, gate->src[0], up->src[0], down->src[0], n_used, slot, ungated, relu_clamp);
     if (!layer) {
         return -1;
     }
@@ -16443,8 +16599,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     // tg-bench MTP -0.6 % per step
     const moe_cache_layer * cache_layer = moe_cache_layer_of(*device, gate->src[0]->data);
     const bool is_guest = cache_layer && cache_layer->guest;
-    const bool shexp_stream = shexp_stream_mode() == 4 && !is_guest;
-    const bool want_side5 = shexp_stream_mode() == 5 && !is_guest && ctx.curr_stream_no == 0 && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS;
+    const bool shexp_stream = !ungated && shexp_stream_mode() == 4 && !is_guest;
+    const bool want_side5 = !ungated && shexp_stream_mode() == 5 && !is_guest && ctx.curr_stream_no == 0 && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS;
     bool side = false;
     if (shexp_stream && ctx.curr_stream_no == 0 && i + 4 < cgraph->n_nodes && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
         const ggml_tensor * nx = cgraph->nodes[i + 4];
@@ -16610,6 +16766,12 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         return n_tokens >= 2 && rows <= MOE_GROUP_MAX_ROWS ? (const int32_t *) (plan + 3 * rows) : nullptr;
     };
     const auto up_gate = [&](const uint64_t * plan) {
+        if (ungated) {
+            ggml_cuda_moe_cache_mmv(wtype, q8_act, plan, layer->d_act_ids, (float *) glu->data,
+                                    n_embd, n_ff, rows, n_tokens, stream, groups_of(plan), (int) n_tokens);
+            ggml_cuda_nemochonk_relu2_q8_1((const float *) glu->data, plan, q8_mid, n_ff, padded_ff, rows, relu_clamp, stream);
+            return;
+        }
         if (q8_fused && n_ff % QK8_1 == 0) {
             ggml_cuda_moe_cache_mmv_fused(wtype, q8_act, plan, plan + rows, layer->d_act_ids, (float *) glu->data, n_embd, n_ff,
                                           rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY, stream, q8_mid,
@@ -16624,7 +16786,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     };
     // up / gate and down in one launch when it applies (ggml_cuda_moe_cache_mmv_gu_down; GGML_CUDA_MOE_GU_DOWN=0: two)
     const auto gu_down = [&](const uint64_t * plan) -> bool {
-        return q8_fused && n_ff % QK8_1 == 0 &&
+        return !ungated && q8_fused && n_ff % QK8_1 == 0 &&
                ggml_cuda_moe_cache_mmv_gu_down(wtype, down->src[0]->type, q8_act, plan, layer->d_act_ids, (float *) glu->data,
                                                n_embd, n_ff, rows, n_tokens, q8_mid, padded_ff / QK8_1, st->d_q8_count,
                                                (float *) down->data, groups_of(plan), (int) n_tokens, st->d_chunk_cnt, stream);
@@ -16667,7 +16829,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     }
     // PREGATE: the next layer's router (the next MUL_MAT with as many outputs as experts, F32 or BF16 weights) on this
     // layer's MoE input; queued after the resident rows, it runs while the GPU would wait for the CPU rows
-    const int pregate_k = moe_pregate_k();
+    const int pregate_k = ungated ? 0 : moe_pregate_k();
     // from 2 tokens: with one, the CPU rows (~1.5 per layer) are not the critical path and it does not pay
     if (pregate_k > 0 && n_tokens >= 2 && n_tokens * pregate_k <= rows) {
         const int64_t n_expert = gate->src[0]->ne[2];
@@ -16767,7 +16929,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     // the shared expert by the expert kernels: after the routed rows on this stream, or on stream 1 once the entry kernel
     // has written the activations' q8_1 (SHEXP_STREAM: after k_side_wait, its down kernel marks stream 1 done). Its gate
     // stays to the nodes after the merge (fused there with the experts' weighted sum)
-    const moe_shexp_match sx = side5_active ? sx_early : moe_shexp_find(cgraph, i, act, (int) n_tokens);
+    const moe_shexp_match sx = ungated ? moe_shexp_match{} : (side5_active ? sx_early : moe_shexp_find(cgraph, i, act, (int) n_tokens));
     cudaStream_t stream1 = side4 ? ctx.stream(ctx.device, 1) : nullptr;
     bool sx_on = side5_active;
     bool side_kernels = false;
@@ -16783,7 +16945,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         side_kernels = true;
     }
     // side5_active joins stream 1 via side5_ev_join BEFORE k_moe_hosted_merge launches, so sgate cannot race with stream 1.
-    const moe_sgate_args sg = moe_sgate_find(ctx, cgraph, i, act, down, (int) n_tokens, side || side4);
+    const moe_sgate_args sg = ungated ? moe_sgate_args{} : moe_sgate_find(ctx, cgraph, i, act, down, (int) n_tokens, side || side4);
     if (side4 && !side_kernels) {
         k_side_wait<<<1, 1, 0, stream1>>>(d_side, 1);   // one pause (~3 us) between two reads of the counter
         if (sx.gate && d_act8) {
@@ -16801,13 +16963,13 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     }
     g_hosted_pending = {layer, down, rows, split_on, sg, cards, st->m_split_diag, n_used, cards && w_src != nullptr, side,
                         side4 ? d_side : nullptr, side_kernels, side5_active, side5_ev_join, side5_active ? sx_early.down : nullptr};
-    if (!side4 && moe_mall_prefetch_bytes() > 0) {
+    if (!ungated && !side4 && moe_mall_prefetch_bytes() > 0) {
         g_hosted_pending.warm = moe_warm_collect(ctx, cgraph, i, down, rows, layer->d_expect + 1);
     }
     if (side) {
         ctx.curr_stream_no = 1;
     }
-    return 3;
+    return ungated ? 6 : 3;
 }
 
 void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
@@ -16865,6 +17027,174 @@ void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const ggml_tens
     }
 }
 
+static bool moe_cache_ungated_prefill_ok(
+        void * opaque, void * backend_ptr, const ggml_tensor * up_w, const ggml_tensor * down_w, int64_t n_tok) {
+    if (!ggml_cuda_nemochonk_prefill_f16_enabled() || n_tok <= 64 || !up_w || !down_w || !backend_ptr) {
+        return false;
+    }
+    ggml_backend_t backend = (ggml_backend_t) backend_ptr;
+    if (!ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    const int dev = ((ggml_backend_cuda_context *) backend->context)->device;
+    const int cc  = ggml_cuda_info().devices[dev].cc;
+    if (!ggml_cuda_moe_ungated_f16_types_ok(cc, up_w, down_w)) {
+        return false;
+    }
+    if (!moe_cache_hosts(opaque, nullptr, up_w->data, down_w->data)) {
+        return false;
+    }
+    moe_cache_session * session = (moe_cache_session *) opaque;
+    if (session) {
+        std::lock_guard<std::mutex> lock(session->mu);
+        moe_cache_device * device = moe_cache_device_for_backend(*session, backend_ptr);
+        if (device && device->pools_built && !device->arenas.empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t moe_cache_ungated_prefill_zone_bytes(
+        void * backend_ptr, const ggml_tensor * up_w, const ggml_tensor * down_w) {
+    if (!backend_ptr || !up_w || !down_w) {
+        return 0;
+    }
+    ggml_backend_t backend = (ggml_backend_t) backend_ptr;
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    const int dev = ((ggml_backend_cuda_context *) backend->context)->device;
+    const int cc  = ggml_cuda_info().devices[dev].cc;
+    return ggml_cuda_nemochonk_prefill_zone_bytes(cc, up_w, down_w);
+}
+
+int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc)) {
+        return 0;
+    }
+    if (g_session_stack.empty() || !g_session_stack.back().active) {
+        return 0;
+    }
+    moe_cache_session & session = *g_session_stack.back().active;
+    moe_cache_device * device = nullptr;
+    for (auto & d : session.devices) {
+        if (d->logical == ctx.device) {
+            device = d.get();
+            break;
+        }
+    }
+    if (!device || !device->arenas.empty()) {
+        return 0;
+    }
+
+    const ggml_tensor * wu = cgraph->nodes[i + 0]->src[0];
+    const ggml_tensor * wd = cgraph->nodes[i + 6]->src[0];
+    const int64_t n_expert = wu->ne[2];
+
+    const bool owns_ring = device->ring && device->ring->base && device->ring->owner == (const void *) &ctx;
+    void * staging_base = owns_ring ? (void *) device->ring->base : nullptr;
+    const size_t staging_bytes = owns_ring ? device->ring->bytes : 0;
+    cudaStream_t copy_stream = owns_ring ? device->ring->copy : nullptr;
+
+    static thread_local std::vector<uint64_t> res_up;
+    static thread_local std::vector<uint64_t> res_dn;
+    static thread_local std::vector<uint8_t>  owned;
+    res_up.assign((size_t) n_expert, 0ULL);
+    res_dn.assign((size_t) n_expert, 0ULL);
+    owned.assign((size_t) n_expert, 1u);
+
+    std::vector<std::pair<moe_cache_pool *, int>> local_pins;
+    bool up_pinned = false;
+    bool dn_pinned = false;
+    {
+        std::lock_guard<std::mutex> lock(session.mu);
+        const bool tp_split = moe_tp_expert_split();
+        if (tp_split) {
+            const auto lit = device->layer_of.find(wu->data);
+            const int lnum = lit != device->layer_of.end() ? lit->second : -1;
+            if (lnum >= 0 && (device->main_last < 0 || lnum <= device->main_last)) {
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    if (!moe_tp_owns_expert(lnum, (int) e, device->logical, device->main_last)) {
+                        owned[e] = 0u;
+                    }
+                }
+            }
+        }
+
+        const auto span_pinned = [&](const void * ptr, size_t nbytes) -> bool {
+            const uintptr_t p0 = (uintptr_t) ptr;
+            const uintptr_t p1 = p0 + nbytes;
+            for (const auto & rng : device->pinned) {
+                if (p0 >= rng.first && p1 <= rng.second) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        up_pinned = span_pinned(wu->data, ggml_nbytes(wu));
+        dn_pinned = span_pinned(wd->data, ggml_nbytes(wd));
+
+        const moe_cache_layer * layer = moe_cache_layer_of(*device, wu->data);
+        const int pool_index = moe_cache_pool_of(*device, wu->data);
+        if (!session.stopping && !session.dormant && !device->dead.load() && device->budget_ready &&
+                layer && pool_index >= 0 && pool_index < (int) device->pools.size() &&
+                layer->n_expert == n_expert &&
+                layer->tensor[MOE_ROLE_UP] == wu->data && layer->tensor[MOE_ROLE_DOWN] == wd->data) {
+            moe_cache_pool & pool = *device->pools[pool_index];
+            const auto d = pool.slab ? pool.direct.find(moe_layer_key(*layer)) : pool.direct.end();
+            if (d != pool.direct.end()) {
+                for (int64_t e = 0; e < n_expert && e < (int64_t) d->second.size(); ++e) {
+                    if (!owned[e]) {
+                        continue;
+                    }
+                    const int sl = d->second[e];
+                    if (sl >= 0 && pool.slots[sl].state == moe_cache_slot_state::valid) {
+                        pool.slots[sl].readers++;
+                        if (owns_ring) {
+                            session.prefill_pins.push_back({&pool, sl});
+                        } else {
+                            local_pins.push_back({&pool, sl});
+                        }
+                        const uint64_t entry = moe_cache_entry_addr(pool, sl);
+                        res_up[e] = entry + pool.role_offset[MOE_ROLE_UP];
+                        res_dn[e] = entry + pool.role_offset[MOE_ROLE_DOWN];
+                    }
+                }
+            }
+        }
+    }
+
+    int64_t n_res = 0, n_copied = 0;
+    const int covered = ggml_cuda_nemochonk_prefill_exec(
+            ctx, cgraph, i,
+            res_up.data(), res_dn.data(), owned.data(),
+            up_pinned, dn_pinned,
+            staging_base, staging_bytes, copy_stream,
+            &n_res, &n_copied);
+
+    if (!local_pins.empty()) {
+        if (covered > 0 && n_copied == 0) {
+            // If fallback stage wasn't entered (all resident), sync compute_stream before unpinning local_pins.
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        }
+        std::lock_guard<std::mutex> lock(session.mu);
+        for (const auto & pin : local_pins) {
+            if (pin.second >= 0 && pin.second < pin.first->n_slots && pin.first->slots[pin.second].readers > 0) {
+                pin.first->slots[pin.second].readers--;
+            }
+        }
+    }
+
+    if (covered > 0) {
+        std::lock_guard<std::mutex> lock(session.mu);
+        device->prefill_resident += n_res;
+        device->prefill_streamed += n_copied;
+    }
+    return covered;
+}
+
 void ggml_moe_cache_register(const void * owner) {
     if (ggml_moe_cache.owner && ggml_moe_cache.owner != owner) {
         return;
@@ -16889,6 +17219,9 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.assign = moe_cache_assign;
     ggml_moe_cache.assigned = moe_cache_assigned;
     ggml_moe_cache.hosts = moe_cache_hosts;
+    ggml_moe_cache.tp_owns_expert = moe_cache_tp_owns_expert;
+    ggml_moe_cache.ungated_prefill_ok = moe_cache_ungated_prefill_ok;
+    ggml_moe_cache.ungated_prefill_zone_bytes = moe_cache_ungated_prefill_zone_bytes;
     ggml_moe_cache.prepare_queues = moe_cache_prepare_queues;
     ggml_moe_cache.hosted_max_rows = moe_hosted_max_rows;
     ggml_moe_cache.largest_lend = moe_cache_largest_lend;

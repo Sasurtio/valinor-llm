@@ -1487,6 +1487,16 @@ struct llama_model_nemochonk : public llama_model_base {
     mutable std::shared_ptr<hot_state> hot;
     const llm_moe_hot * hot_layer(int il) const;
 
+    // direct-VRAM expert-parallel TP (LLAMA_TP=1): each rank owns a contiguous slice [e_beg, e_beg + e_cnt) of every
+    // MoE layer's up/down experts in GPU VRAM, plus a shared F32[n_expert] lookup map (global -> local or -1)
+    struct tp_exp_state;
+    mutable std::shared_ptr<tp_exp_state> tp_exp;
+    ggml_tensor * tp_exp_map() const;
+    ggml_tensor * tp_prefill_map(int il) const;
+
+    // 1D BF16 norm/bias weights upcast to F32 at load time (needed for Magnitude GGUFs where 1D norms are BF16)
+    mutable std::vector<ggml_backend_buffer_ptr> f32_norm_bufs;
+
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
         const llama_model & model;
@@ -1495,13 +1505,13 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
         // the MTP draft head (LLM_GRAPH_TYPE_DECODER_MTP): one attention + MoE block over [embedding; previous hidden state]
         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp, ggml_tensor * inp_out_ids);
-        // the key of the token into the indexer cache, then (past indexer_top_k cells) the attention mask that keeps the
-        // top-k cells of each query; nullptr: dense attention
-        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        // the key of the token into the indexer cache, then (past indexer_top_k cells) either top-k cell indices for sparse
+        // gathered attention (top_k_out) or the dense attention mask; nullptr when n_kv <= top_k (dense exact)
+        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, ggml_tensor ** top_k_out = nullptr);
         ggml_tensor * build_top_k_mask(ggml_tensor * kq_mask, ggml_tensor * top_k, int il);
-        // build_attn with the attention mask replaced
+        // build_attn with either a dense mask or sparse top-k gathered cells
         ggml_tensor * build_attn_masked(llm_graph_input_attn_kv * inp, ggml_tensor * wo, ggml_tensor * q, ggml_tensor * k,
-                ggml_tensor * v, ggml_tensor * mask, float kq_scale, int il);
+                ggml_tensor * v, ggml_tensor * mask, ggml_tensor * top_k, float kq_scale, int il);
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);

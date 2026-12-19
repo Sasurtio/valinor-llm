@@ -259,7 +259,8 @@ uint32_t llama_hparams::n_embd_s() const {
     }
 
     if (ssm_householder_count) {
-        return ssm_d_state * ssm_d_state * ssm_n_group;
+        // rectangular [S_k, S_v, H] = ssm_d_state * ssm_d_inner (128 * 64 * H for NemoChonk)
+        return ssm_d_state * ssm_d_inner;
     }
 
     // corresponds to Mamba's ssm_states size

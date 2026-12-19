@@ -496,3 +496,360 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
     }
 #undef HC_POST_NORM_LAUNCH
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Static wide-residual hyper-connection read+rms_norm and write kernels (NemoChonk, S <= 8, fast path for S == 3)
+// ---------------------------------------------------------------------------------------------------------------------
+
+template <int S, int BLOCK_SIZE>
+static __global__ void wres_read_rms_norm_f32(
+        const float * __restrict__ weights,
+        const float * __restrict__ streams,
+        const float * __restrict__ norm_w,
+        float * __restrict__ dst,
+        const int D,
+        const int64_t T,
+        const float eps) {
+    ggml_cuda_pdl_lc();
+    extern __shared__ float s_sum[];
+    const int tid = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+
+    float w[S];
+#pragma unroll
+    for (int k = 0; k < S; ++k) {
+        w[k] = weights[k];
+    }
+
+    for (int64_t t = blockIdx.x; t < T; t += gridDim.x) {
+        const float * st = streams + t * (int64_t) D * S;
+        float * out = dst + t * (int64_t) D;
+
+        float sum_sq = 0.0f;
+        if (D <= BLOCK_SIZE * 16) {
+            float vals[16];
+            int j = 0;
+            for (int col = tid; col < D; col += BLOCK_SIZE, ++j) {
+                const float * sp = st + (int64_t) col * S;
+                float v = 0.0f;
+#pragma unroll
+                for (int k = 0; k < S; ++k) {
+                    v = fmaf(w[k], sp[k], v);
+                }
+                vals[j] = v;
+                sum_sq = fmaf(v, v, sum_sq);
+            }
+            sum_sq = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum_sq, s_sum);
+            const float inv = rsqrtf(sum_sq / (float) D + eps);
+            j = 0;
+            for (int col = tid; col < D; col += BLOCK_SIZE, ++j) {
+                out[col] = vals[j] * inv * norm_w[col];
+            }
+        } else {
+            for (int col = tid; col < D; col += BLOCK_SIZE) {
+                const float * sp = st + (int64_t) col * S;
+                float v = 0.0f;
+#pragma unroll
+                for (int k = 0; k < S; ++k) {
+                    v = fmaf(w[k], sp[k], v);
+                }
+                sum_sq = fmaf(v, v, sum_sq);
+            }
+            sum_sq = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum_sq, s_sum);
+            const float inv = rsqrtf(sum_sq / (float) D + eps);
+            for (int col = tid; col < D; col += BLOCK_SIZE) {
+                const float * sp = st + (int64_t) col * S;
+                float v = 0.0f;
+#pragma unroll
+                for (int k = 0; k < S; ++k) {
+                    v = fmaf(w[k], sp[k], v);
+                }
+                out[col] = v * inv * norm_w[col];
+            }
+        }
+        if constexpr (BLOCK_SIZE > WARP_SIZE) {
+            __syncthreads();
+        }
+    }
+}
+
+// Vectorized S == 3 fast path: 4 columns = 3 coalesced float4 loads from streams + 1 float4 load from norm_w + 1 float4 store
+template <int BLOCK_SIZE>
+static __global__ void wres_read_rms_norm_s3_vec4_f32(
+        const float * __restrict__ weights,
+        const float * __restrict__ streams,
+        const float * __restrict__ norm_w,
+        float * __restrict__ dst,
+        const int D4,
+        const int64_t T,
+        const float eps) {
+    ggml_cuda_pdl_lc();
+    extern __shared__ float s_sum[];
+    const int tid = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+
+    const float w0 = weights[0];
+    const float w1 = weights[1];
+    const float w2 = weights[2];
+    const int D = D4 * 4;
+    const float4 * nw4 = (const float4 *) norm_w;
+
+    for (int64_t t = blockIdx.x; t < T; t += gridDim.x) {
+        const float4 * st4 = (const float4 *) (streams + t * (int64_t) D * 3);
+        float4 * out4 = (float4 *) (dst + t * (int64_t) D);
+
+        float sum_sq = 0.0f;
+        if (D4 <= BLOCK_SIZE * 4) {
+            float4 vals[4];
+            int j = 0;
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE, ++j) {
+                const float4 a0 = st4[3 * c4 + 0];
+                const float4 a1 = st4[3 * c4 + 1];
+                const float4 a2 = st4[3 * c4 + 2];
+                float4 v;
+                v.x = fmaf(w0, a0.x, fmaf(w1, a0.y, w2 * a0.z));
+                v.y = fmaf(w0, a0.w, fmaf(w1, a1.x, w2 * a1.y));
+                v.z = fmaf(w0, a1.z, fmaf(w1, a1.w, w2 * a2.x));
+                v.w = fmaf(w0, a2.y, fmaf(w1, a2.z, w2 * a2.w));
+                vals[j] = v;
+                sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq))));
+            }
+            sum_sq = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum_sq, s_sum);
+            const float inv = rsqrtf(sum_sq / (float) D + eps);
+            j = 0;
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE, ++j) {
+                const float4 nw = nw4[c4];
+                float4 r;
+                r.x = vals[j].x * inv * nw.x;
+                r.y = vals[j].y * inv * nw.y;
+                r.z = vals[j].z * inv * nw.z;
+                r.w = vals[j].w * inv * nw.w;
+                out4[c4] = r;
+            }
+        } else {
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE) {
+                const float4 a0 = st4[3 * c4 + 0];
+                const float4 a1 = st4[3 * c4 + 1];
+                const float4 a2 = st4[3 * c4 + 2];
+                const float vx = fmaf(w0, a0.x, fmaf(w1, a0.y, w2 * a0.z));
+                const float vy = fmaf(w0, a0.w, fmaf(w1, a1.x, w2 * a1.y));
+                const float vz = fmaf(w0, a1.z, fmaf(w1, a1.w, w2 * a2.x));
+                const float vw = fmaf(w0, a2.y, fmaf(w1, a2.z, w2 * a2.w));
+                sum_sq = fmaf(vx, vx, fmaf(vy, vy, fmaf(vz, vz, fmaf(vw, vw, sum_sq))));
+            }
+            sum_sq = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum_sq, s_sum);
+            const float inv = rsqrtf(sum_sq / (float) D + eps);
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE) {
+                const float4 a0 = st4[3 * c4 + 0];
+                const float4 a1 = st4[3 * c4 + 1];
+                const float4 a2 = st4[3 * c4 + 2];
+                const float4 nw = nw4[c4];
+                float4 r;
+                r.x = fmaf(w0, a0.x, fmaf(w1, a0.y, w2 * a0.z)) * inv * nw.x;
+                r.y = fmaf(w0, a0.w, fmaf(w1, a1.x, w2 * a1.y)) * inv * nw.y;
+                r.z = fmaf(w0, a1.z, fmaf(w1, a1.w, w2 * a2.x)) * inv * nw.z;
+                r.w = fmaf(w0, a2.y, fmaf(w1, a2.z, w2 * a2.w)) * inv * nw.w;
+                out4[c4] = r;
+            }
+        }
+        if constexpr (BLOCK_SIZE > WARP_SIZE) {
+            __syncthreads();
+        }
+    }
+}
+
+void ggml_cuda_op_wres_read_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm, const ggml_tensor * rms, ggml_tensor * mul) {
+    const ggml_tensor * weights = mm->src[0];
+    const ggml_tensor * streams = mm->src[1];
+    const ggml_tensor * norm_w  = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+
+    const int S = (int) weights->ne[0];
+    const int D = (int) mul->ne[0];
+    const int64_t T = mul->ne[1];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    const dim3 grid_dims((unsigned) std::min<int64_t>(T, 65535), 1, 1);
+
+    if (S == 3 && (D & 3) == 0 &&
+            ((uintptr_t) streams->data & 15) == 0 &&
+            ((uintptr_t) norm_w->data  & 15) == 0 &&
+            ((uintptr_t) mul->data     & 15) == 0) {
+        const int D4 = D >> 2;
+        if (D4 <= 512) {
+            const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(256, 1, 1), 32 * sizeof(float), ctx.stream());
+            ggml_cuda_kernel_launch(wres_read_rms_norm_s3_vec4_f32<256>, lp,
+                    (const float *) weights->data, (const float *) streams->data,
+                    (const float *) norm_w->data, (float *) mul->data, D4, T, eps);
+        } else {
+            const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(512, 1, 1), 32 * sizeof(float), ctx.stream());
+            ggml_cuda_kernel_launch(wres_read_rms_norm_s3_vec4_f32<512>, lp,
+                    (const float *) weights->data, (const float *) streams->data,
+                    (const float *) norm_w->data, (float *) mul->data, D4, T, eps);
+        }
+        return;
+    }
+
+    constexpr int BLOCK_SIZE = 256;
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, dim3(BLOCK_SIZE, 1, 1),
+            32 * sizeof(float), ctx.stream());
+
+#define WRES_READ_CASE(SN) \
+    case SN: \
+        ggml_cuda_kernel_launch(wres_read_rms_norm_f32<SN, BLOCK_SIZE>, launch_params, \
+                (const float *) weights->data, (const float *) streams->data, \
+                (const float *) norm_w->data, (float *) mul->data, D, T, eps); \
+        break;
+
+    switch (S) {
+        WRES_READ_CASE(2)
+        WRES_READ_CASE(3)
+        WRES_READ_CASE(4)
+        WRES_READ_CASE(5)
+        WRES_READ_CASE(6)
+        WRES_READ_CASE(7)
+        WRES_READ_CASE(8)
+        default: GGML_ABORT("wres_read_rms_norm: unsupported S=%d", S);
+    }
+#undef WRES_READ_CASE
+}
+
+static __global__ void wres_write_s3_vec4_f32(
+        const float * __restrict__ mix,
+        const float * __restrict__ weights,
+        const float * __restrict__ streams,
+        const float * __restrict__ update,
+        float * __restrict__ dst,
+        const int64_t n4) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float w0 = weights[0], w1 = weights[1], w2 = weights[2];
+
+    const float4 * st4 = (const float4 *) streams;
+    const float4 * up4 = (const float4 *) update;
+    float4 * ds4 = (float4 *) dst;
+
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        const float4 a0 = st4[3 * i + 0];
+        const float4 a1 = st4[3 * i + 1];
+        const float4 a2 = st4[3 * i + 2];
+        const float4 u  = up4[i];
+
+        float4 d0, d1, d2;
+        // col 0: (a0.x, a0.y, a0.z), u.x
+        d0.x = fmaf(m00, a0.x, fmaf(m01, a0.y, fmaf(m02, a0.z, w0 * u.x)));
+        d0.y = fmaf(m10, a0.x, fmaf(m11, a0.y, fmaf(m12, a0.z, w1 * u.x)));
+        d0.z = fmaf(m20, a0.x, fmaf(m21, a0.y, fmaf(m22, a0.z, w2 * u.x)));
+        // col 1: (a0.w, a1.x, a1.y), u.y
+        d0.w = fmaf(m00, a0.w, fmaf(m01, a1.x, fmaf(m02, a1.y, w0 * u.y)));
+        d1.x = fmaf(m10, a0.w, fmaf(m11, a1.x, fmaf(m12, a1.y, w1 * u.y)));
+        d1.y = fmaf(m20, a0.w, fmaf(m21, a1.x, fmaf(m22, a1.y, w2 * u.y)));
+        // col 2: (a1.z, a1.w, a2.x), u.z
+        d1.z = fmaf(m00, a1.z, fmaf(m01, a1.w, fmaf(m02, a2.x, w0 * u.z)));
+        d1.w = fmaf(m10, a1.z, fmaf(m11, a1.w, fmaf(m12, a2.x, w1 * u.z)));
+        d2.x = fmaf(m20, a1.z, fmaf(m21, a1.w, fmaf(m22, a2.x, w2 * u.z)));
+        // col 3: (a2.y, a2.z, a2.w), u.w
+        d2.y = fmaf(m00, a2.y, fmaf(m01, a2.z, fmaf(m02, a2.w, w0 * u.w)));
+        d2.z = fmaf(m10, a2.y, fmaf(m11, a2.z, fmaf(m12, a2.w, w1 * u.w)));
+        d2.w = fmaf(m20, a2.y, fmaf(m21, a2.z, fmaf(m22, a2.w, w2 * u.w)));
+
+        ds4[3 * i + 0] = d0;
+        ds4[3 * i + 1] = d1;
+        ds4[3 * i + 2] = d2;
+    }
+}
+
+template <int S>
+static __global__ void wres_write_scalar_f32(
+        const float * __restrict__ mix,
+        const float * __restrict__ weights,
+        const float * __restrict__ streams,
+        const float * __restrict__ update,
+        float * __restrict__ dst,
+        const int64_t N) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    float m[S * S];
+    float w[S];
+#pragma unroll
+    for (int i = 0; i < S * S; ++i) m[i] = mix[i];
+#pragma unroll
+    for (int i = 0; i < S; ++i) w[i] = weights[i];
+
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; c < N; c += stride) {
+        float s[S];
+        const float * sp = streams + c * S;
+#pragma unroll
+        for (int k = 0; k < S; ++k) s[k] = sp[k];
+        const float u = update[c];
+        float * dp = dst + c * S;
+#pragma unroll
+        for (int r = 0; r < S; ++r) {
+            float acc = w[r] * u;
+#pragma unroll
+            for (int k = 0; k < S; ++k) {
+                acc = fmaf(m[r * S + k], s[k], acc);
+            }
+            dp[r] = acc;
+        }
+    }
+}
+
+void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm_wu, const ggml_tensor * mm_mix, ggml_tensor * add) {
+    const ggml_tensor * weights = mm_wu->src[0];
+    const ggml_tensor * update  = mm_wu->src[1];
+    const ggml_tensor * mix     = mm_mix->src[0];
+    const ggml_tensor * streams = mm_mix->src[1];
+
+    const int S = (int) mix->ne[0];
+    const int64_t N = streams->ne[1];
+
+    constexpr int BLOCK_SIZE = 256;
+    if (S == 3 && (N & 3) == 0 &&
+            ((uintptr_t) streams->data & 15) == 0 &&
+            ((uintptr_t) update->data  & 15) == 0 &&
+            ((uintptr_t) add->data     & 15) == 0) {
+        const int64_t n4 = N >> 2;
+        const int64_t nb = std::min<int64_t>((n4 + BLOCK_SIZE - 1) / BLOCK_SIZE, 65535);
+        const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned) nb, 1, 1), dim3(BLOCK_SIZE, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(wres_write_s3_vec4_f32, launch_params,
+                (const float *) mix->data, (const float *) weights->data,
+                (const float *) streams->data, (const float *) update->data,
+                (float *) add->data, n4);
+        return;
+    }
+
+    const int64_t nb = std::min<int64_t>((N + BLOCK_SIZE - 1) / BLOCK_SIZE, 65535);
+    const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned) nb, 1, 1), dim3(BLOCK_SIZE, 1, 1), 0, ctx.stream());
+#define WRES_WRITE_CASE(SN) \
+    case SN: \
+        ggml_cuda_kernel_launch(wres_write_scalar_f32<SN>, launch_params, \
+                (const float *) mix->data, (const float *) weights->data, \
+                (const float *) streams->data, (const float *) update->data, \
+                (float *) add->data, N); \
+        break;
+
+    switch (S) {
+        WRES_WRITE_CASE(2)
+        WRES_WRITE_CASE(3)
+        WRES_WRITE_CASE(4)
+        WRES_WRITE_CASE(5)
+        WRES_WRITE_CASE(6)
+        WRES_WRITE_CASE(7)
+        WRES_WRITE_CASE(8)
+        default: GGML_ABORT("wres_write: unsupported S=%d", S);
+    }
+#undef WRES_WRITE_CASE
+}

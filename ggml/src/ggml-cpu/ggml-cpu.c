@@ -3305,9 +3305,10 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_GATED_DELTA_NET:
                     {
+                        const int64_t S_k = node->src[0]->ne[0];
                         const int64_t S_v = node->src[2]->ne[0];
                         const int64_t K   = ggml_get_op_params_i32(node, 0);
-                        const int64_t per_thread = S_v + (K > 1 || node->src[6] ? S_v * S_v : 0);
+                        const int64_t per_thread = (S_k > S_v ? S_k : S_v) + (K > 1 || node->src[6] ? S_k * S_v : 0);
                         cur = per_thread * sizeof(float) * n_tasks;
                     } break;
                 case GGML_OP_COUNT:
@@ -5092,6 +5093,8 @@ static void ggml_cpu_moe_experts(const struct ggml_tensor * gate_w, const struct
     }
 }
 
+#include "nemochonk-moe-cpu.h"
+
 void ggml_cpu_init(void) {
     // needed to initialize ggml_time
     {
@@ -5176,6 +5179,7 @@ void ggml_cpu_init(void) {
         }
 
         ggml_moe_cache.cpu_experts = ggml_cpu_moe_experts;
+        ggml_moe_cache.cpu_experts_ungated = ggml_cpu_nemochonk_moe_experts_ungated;
         ggml_moe_cache.cpu_team_passive = ggml_cpu_moe_team_passive;
         ggml_moe_cache.cpu_team_spin = ggml_cpu_moe_team_spin;
 

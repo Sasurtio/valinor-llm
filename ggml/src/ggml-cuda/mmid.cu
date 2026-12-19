@@ -84,7 +84,7 @@ static __global__ void mm_ids_helper(
             int iex_used = -1; // The index at which the expert is used, if any.
             for (int iex = lane; iex < n_expert_used; iex += warp_size) {
                 const int expert_used = ids[it*si1 + iex];
-                nex_prev += expert_used < expert;
+                nex_prev += (expert_used >= 0 && expert_used < expert);
                 if (expert_used == expert) {
                     iex_used = iex;
                 }
@@ -121,7 +121,7 @@ static __global__ void mm_ids_helper(
                 const int it = it00 + s*tokens_per_step + lane / neu_padded;
                 const int expert_used = expert_used_step[s];
                 const int iex_used = expert_used == expert ? iex : -1;
-                nex_prev += expert_used < expert;
+                nex_prev += (expert_used >= 0 && expert_used < expert);
 
                 // Whether the threads at this token position have used the expert:
                 const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);

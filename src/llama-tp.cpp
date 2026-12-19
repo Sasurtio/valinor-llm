@@ -75,6 +75,16 @@ extern "C" bool llama_tp_vocab_split_on(void) {
     }();
     return on;
 }
+extern "C" bool llama_tp_nemochonk_shexp_split_on(void) {
+    static const bool on = [] {
+        const char * tp = getenv("LLAMA_TP");
+        if (!tp || atoi(tp) == 0) return false;
+        const char * ss = getenv("LLAMA_TP_SHEXP_SPLIT");
+        if (ss && atoi(ss) == 0) return false;
+        return true;
+    }();
+    return on;
+}
 
 namespace {
 
@@ -183,6 +193,152 @@ std::vector<Range> ranges_for(const std::string & name, const Geometry & g, Mode
         mode = COLS; full_axis = g.FF; return { { g.rank * g.FF / g.nr, g.FF / g.nr } };
     }
     mode = NONE; full_axis = 0; return {};
+}
+
+// NemoChonk tensor-parallel slicing:
+//  - GDP layers (is_recr): split 24 heads -> 12/rank across 3 Householder steps (q[h*d], k[r][h*d], v[r][h*v])
+//  - MQA layers (!is_recr): split 16 Q heads -> 8/rank; 1 KV head and DSA indexer replicated
+//  - Dense FFN (4 layers): split n_ff (12288 -> 6144/rank)
+//  - MoE layers (28 layers): optional shared-expert split (4096 -> 2048/rank); routed experts uploaded & sliced in VRAM after compaction
+std::vector<Range> ranges_for_nemochonk(
+        const std::string & name, int il, const llama_hparams & hp, int rank, int nr,
+        Mode & mode, int64_t & full_axis) {
+    mode = NONE; full_axis = 0;
+    const bool is_recr = hp.is_recr(il);
+    if (is_recr) {
+        const int64_t h   = hp.ssm_n_group;
+        const int64_t own = h / nr;
+        const int64_t d   = hp.ssm_d_state;
+        const int64_t v   = hp.ssm_d_inner / h;
+        const int64_t r   = hp.ssm_householder_count;
+        if (ends_with(name, "attn_q.weight")) {
+            mode = ROWS; full_axis = h * d;
+            return { { rank * own * d, own * d } };
+        }
+        if (ends_with(name, "attn_k.weight")) {
+            mode = ROWS; full_axis = h * d * r;
+            std::vector<Range> res;
+            for (int64_t s = 0; s < r; ++s) {
+                res.push_back({ s * h * d + rank * own * d, own * d });
+            }
+            return res;
+        }
+        if (ends_with(name, "attn_v.weight")) {
+            mode = ROWS; full_axis = h * v * r;
+            std::vector<Range> res;
+            for (int64_t s = 0; s < r; ++s) {
+                res.push_back({ s * h * v + rank * own * v, own * v });
+            }
+            return res;
+        }
+        if (ends_with(name, "attn_gate.weight")) {
+            mode = ROWS; full_axis = h * v;
+            return { { rank * own * v, own * v } };
+        }
+        if (ends_with(name, "attn_output.weight")) {
+            mode = COLS; full_axis = h * v;
+            return { { rank * own * v, own * v } };
+        }
+        if (ends_with(name, "ssm_conv1d.weight")) {
+            mode = ROWS; full_axis = h * (d + r * (d + v));
+            std::vector<Range> res;
+            res.push_back({ rank * own * d, own * d }); // q
+            const int64_t k0 = h * d;
+            for (int64_t s = 0; s < r; ++s) {
+                res.push_back({ k0 + s * h * d + rank * own * d, own * d }); // k
+            }
+            const int64_t v0 = h * d * (1 + r);
+            for (int64_t s = 0; s < r; ++s) {
+                res.push_back({ v0 + s * h * v + rank * own * v, own * v }); // v
+            }
+            return res;
+        }
+        if (ends_with(name, "ssm_alpha.weight")) {
+            mode = ROWS; full_axis = h;
+            return { { rank * own, own } };
+        }
+        if (ends_with(name, "ssm_beta.weight")) {
+            mode = ROWS; full_axis = h * r;
+            std::vector<Range> res;
+            for (int64_t s = 0; s < r; ++s) {
+                res.push_back({ s * h + rank * own, own });
+            }
+            return res;
+        }
+        if (ends_with(name, "ssm_a.weight") || ends_with(name, "ssm_a") || ends_with(name, "ssm_dt.bias")) {
+            mode = COLS; full_axis = h;
+            return { { rank * own, own } };
+        }
+        if (ends_with(name, "ssm_norm.weight")) {
+            mode = COLS; full_axis = h * v;
+            return { { rank * own * v, own * v } };
+        }
+    } else {
+        const int64_t qh     = hp.n_head(il);
+        const int64_t own_qh = qh / nr;
+        const int64_t hd     = hp.n_embd_head_k(il);
+        if (ends_with(name, "attn_q.weight")) {
+            mode = ROWS; full_axis = qh * hd;
+            return { { rank * own_qh * hd, own_qh * hd } };
+        }
+        if (ends_with(name, "attn_output.weight")) {
+            mode = COLS; full_axis = qh * hd;
+            return { { rank * own_qh * hd, own_qh * hd } };
+        }
+        // attn_k / attn_v (n_head_kv == 1) and indexer.* stay replicated
+    }
+
+    if (!hp.n_ff_exp(il) && hp.n_ff(il) > 0) {
+        const int64_t ff = hp.n_ff(il);
+        if (ends_with(name, "ffn_up.weight")) {
+            mode = ROWS; full_axis = ff;
+            return { { rank * (ff / nr), ff / nr } };
+        }
+        if (ends_with(name, "ffn_down.weight")) {
+            mode = COLS; full_axis = ff;
+            return { { rank * (ff / nr), ff / nr } };
+        }
+    } else if (hp.n_ff_exp(il) > 0 && llama_tp_nemochonk_shexp_split_on()) {
+        const int64_t f = hp.n_ff_exp(il);
+        if (ends_with(name, "ffn_up_shexp.weight")) {
+            mode = ROWS; full_axis = f;
+            return { { rank * (f / nr), f / nr } };
+        }
+        if (ends_with(name, "ffn_down_shexp.weight")) {
+            mode = COLS; full_axis = f;
+            return { { rank * (f / nr), f / nr } };
+        }
+    }
+    return {};
+}
+
+bool localize_nemochonk(llama_hparams & hp, int nr, std::string & err) {
+    if (hp.ssm_n_group % nr || hp.ssm_dt_rank % nr || hp.ssm_d_inner % nr) {
+        err = "nemochonk tp: ssm head counts do not divide by cards";
+        return false;
+    }
+    const uint32_t nl = hp.n_layer() + (llama_tp_draft_on() ? hp.n_layer_nextn : 0);
+    for (uint32_t il = 0; il < nl; ++il) {
+        if (hp.n_head_arr[il] > 0) {
+            if (hp.n_head_arr[il] % nr) {
+                err = "nemochonk tp: layer " + std::to_string(il) + " n_head does not divide by cards";
+                return false;
+            }
+            hp.n_head_arr[il] /= nr;
+        }
+        // n_head_kv_arr[il] == 1 stays replicated on MQA layers (0 on GDP layers)
+        if (!hp.n_ff_exp(il) && hp.n_ff_arr[il] > 0) {
+            if (hp.n_ff_arr[il] % nr) {
+                err = "nemochonk tp: layer " + std::to_string(il) + " n_ff does not divide by cards";
+                return false;
+            }
+            hp.n_ff_arr[il] /= nr;
+        }
+    }
+    hp.ssm_n_group /= nr;
+    hp.ssm_dt_rank /= nr;
+    hp.ssm_d_inner /= nr;
+    return true;
 }
 
 void fix_nb(ggml_tensor * t) {
@@ -475,22 +631,32 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
             continue;
         }
         const auto & w = wit->second;
-        Geometry g;
-        g.rank = rank; g.nr = nranks;
-        g.K  = hp.ssm_n_group;
-        g.V  = hp.ssm_dt_rank;
-        g.S  = hp.ssm_d_state;
-        g.H  = hp.n_head(il);
-        g.HK = hp.n_head_kv(il);
-        g.HD = hp.n_embd_head_k(il);
-        g.FF = hp.n_ff_shexp ? hp.n_ff_shexp : hp.n_ff(il);
-        if (g.K == 0 || g.V == 0 || g.S == 0) {
-            continue;
-        }
-
         Mode mode = NONE;
         int64_t full_axis = 0;
-        std::vector<Range> ranges = ranges_for(name, g, mode, full_axis);
+        std::vector<Range> ranges;
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            if (il < 0 || (uint32_t) il >= hp.n_layer_all) {
+                continue;
+            }
+            if ((uint32_t) il >= hp.n_layer() && !llama_tp_draft_on()) {
+                continue;
+            }
+            ranges = ranges_for_nemochonk(name, il, hp, rank, nranks, mode, full_axis);
+        } else {
+            Geometry g;
+            g.rank = rank; g.nr = nranks;
+            g.K  = hp.ssm_n_group;
+            g.V  = hp.ssm_dt_rank;
+            g.S  = hp.ssm_d_state;
+            g.H  = hp.n_head(il);
+            g.HK = hp.n_head_kv(il);
+            g.HD = hp.n_embd_head_k(il);
+            g.FF = hp.n_ff_shexp ? hp.n_ff_shexp : hp.n_ff(il);
+            if (g.K == 0 || g.V == 0 || g.S == 0) {
+                continue;
+            }
+            ranges = ranges_for(name, g, mode, full_axis);
+        }
         if (mode == NONE) {
             if (getenv("LLAMA_TP_TRACE") && name.find("blk.3.") == 0) {
                 fprintf(stderr, "TPSKIP %s\n", name.c_str()); fflush(stderr);
@@ -518,6 +684,9 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
         }
     }
 
+    if (model.arch == LLM_ARCH_NEMOCHONK) {
+        return localize_nemochonk(hp, nranks, err);
+    }
     return localize(hp, nranks, err);
 }
 

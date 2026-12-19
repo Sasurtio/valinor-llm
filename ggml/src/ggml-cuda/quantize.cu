@@ -139,7 +139,10 @@ static __global__ void quantize_mmq_nvfp4(
     } else {
         const int64_t i2  = blockIdx.y % ne2;
         const int64_t i3  = blockIdx.y / ne2;
-        const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
+        const int64_t i01 = ids ? (int64_t) ids[blockIdx.x] : (int64_t) blockIdx.x;
+        if (i01 < 0) {
+            return;
+        }
         base_idx = i3 * s03 + i2 * s02 + i01 * s01;
     }
     const float * __restrict__  x_row = x + base_idx;
@@ -376,7 +379,10 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
     } else {
         const int64_t i2  = blockIdx.z % ne2;
         const int64_t i3  = blockIdx.z / ne2;
-        const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
+        const int64_t i01 = ids ? (int64_t) ids[blockIdx.x] : (int64_t) blockIdx.x;
+        if (i01 < 0) {
+            return;
+        }
         base_pos = i3 * s03 + i2 * s02 + i01 * s01;
     }
 
@@ -479,7 +485,10 @@ static __global__ void quantize_mmq_q8_1(
     } else {
         const int64_t i2  = blockIdx.z % ne2;
         const int64_t i3  = blockIdx.z / ne2;
-        const int64_t i01 = ids ? ids[row0 + blockIdx.x] : row0 + blockIdx.x;
+        const int64_t i01 = ids ? (int64_t) ids[row0 + blockIdx.x] : (int64_t) (row0 + blockIdx.x);
+        if (i01 < 0) {
+            return;
+        }
         base_idx = i3*s03 + i2*s02 + i01*s01;
     }
 
@@ -528,6 +537,9 @@ static __global__ void quantize_mmq_q8_1(
         int64_t ib;
         if constexpr (scatter) {
             const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
+            if (i < 0) {
+                continue;
+            }
             ib = k_block*ne1 + i;
         } else {
             // a row range (row0, ne1_stride: ggml_cuda_moe_block_grouped): one channel, its rows at their place

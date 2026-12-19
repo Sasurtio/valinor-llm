@@ -1118,6 +1118,9 @@ struct llm_graph_context {
     // Set by a model before build_moe_ffn (nemochonk): the layer's resident experts, see llm_moe_hot
     const llm_moe_hot * moe_hot = nullptr;
 
+    // Set by a model before build_moe_ffn (nemochonk direct-VRAM TP/EP): F32[n_expert] mapping global expert id -> local [0..e_cnt-1] or -1
+    ggml_tensor * moe_tp_map = nullptr;
+
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
 

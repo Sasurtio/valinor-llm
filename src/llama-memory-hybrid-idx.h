@@ -88,8 +88,10 @@ public:
 
     // the position of every cell of the indexer cache (-1 for an empty one) kept on the device, I32 [kv_size], brought
     // up to date by sync_device (only the cells changed since); nullptr without an indexer on a device or with several
-    // KV streams. With one sequence in the cache, its first n_kv values are the cell_pos of set_input_kpool
+    // KV streams. When cell_pos_has_seq() is true (unified cache with 2..8 sequences), each non-empty entry packs
+    // (seq_mask_low8 << GGML_POS_SEQ_SHIFT) | pos so multiple concurrent sequences share pos_mode without a dense mask.
     ggml_tensor * get_cell_pos_dev() const { return cell_pos_dev; }
+    bool cell_pos_has_seq() const;
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -237,10 +239,13 @@ public:
                          ggml_tensor * tok_rank = nullptr, ggml_tensor * layout_meta = nullptr, bool store_only = false,
                          ggml_tensor * tok_pos_rank = nullptr) const;
 
-    // masks from positions are possible: one KV stream, one sequence in the ubatch. pool_end and tok_rank
-    // then carry the order in which pools become visible (the rank of the pool's last member and of the
-    // token in order mode, positions otherwise), cell_pos and tok_pos the causal test of the cells
+    // masks from positions are possible: one KV stream, and either one sequence in the ubatch or unified packed
+    // multi-sequence mode (cell_pos_has_seq(), 2..8 sequences). pool_end and tok_rank carry the order in which pools
+    // become visible (rank in order mode, position otherwise), cell_pos and tok_pos the causal + sequence test
     bool kpool_pos_mode(const llama_ubatch & ubatch) const;
+
+    // see llama_memory_hybrid_idx::cell_pos_has_seq
+    bool cell_pos_has_seq() const;
 
     // the pool tables (pool_cells, pool_idxs, pool_end) can be built on the device from cell_pos (ggml_qsa_pool_layout):
     // positions mode, a single sequence in the cache, and the ubatch ending it (the pools it renews are the last ones):
@@ -259,6 +264,9 @@ public:
 
     // see llama_memory_hybrid_idx::get_cell_pos_dev
     ggml_tensor * get_cell_pos_dev() const;
+
+    // populate a host-input cell_pos tensor (I32 [n_kv]) when cell_pos_dev is absent (CPU / host KV cache)
+    void set_input_cell_pos(ggml_tensor * cell_pos_t) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

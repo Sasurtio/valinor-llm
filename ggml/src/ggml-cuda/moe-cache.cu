@@ -11854,8 +11854,11 @@ static void moe_split_gpu_bench(moe_hosted_state * st, moe_cache_device & device
         const auto call = [&](int it) {
             const uint64_t * plan = d_plan + (size_t) it * 3 * R;
             if (layer->ungated) {
-                ggml_cuda_moe_cache_mmv(wtype, d_act, plan, d_ids, d_glu, n_embd, n_ff, R, tokens, stream, nullptr, tokens);
-                ggml_cuda_nemochonk_relu2_q8_1(d_glu, plan, d_mid, n_ff, padded_ff, R, layer->relu_clamp, stream);
+                if (!ggml_cuda_moe_cache_mmv_ungated_q8(wtype, d_act, plan, d_ids, d_mid, padded_ff / QK8_1,
+                                                        n_embd, n_ff, R, tokens, layer->relu_clamp, stream, nullptr, tokens)) {
+                    ggml_cuda_moe_cache_mmv(wtype, d_act, plan, d_ids, d_glu, n_embd, n_ff, R, tokens, stream, nullptr, tokens);
+                    ggml_cuda_nemochonk_relu2_q8_1(d_glu, plan, d_mid, n_ff, padded_ff, R, layer->relu_clamp, stream);
+                }
             } else {
                 ggml_cuda_moe_cache_mmv_fused(wtype, d_act, plan, plan + R, d_ids, d_glu, n_embd, n_ff, R, tokens,
                                               -INFINITY, INFINITY, -INFINITY, INFINITY, stream, d_mid, padded_ff / QK8_1, d_count,
@@ -16840,6 +16843,11 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     };
     const auto up_gate = [&](const uint64_t * plan) {
         if (ungated) {
+            if (q8_fused && n_ff % QK8_1 == 0 &&
+                ggml_cuda_moe_cache_mmv_ungated_q8(wtype, q8_act, plan, layer->d_act_ids, q8_mid, padded_ff / QK8_1,
+                                                   n_embd, n_ff, rows, n_tokens, relu_clamp, stream, groups_of(plan), (int) n_tokens)) {
+                return;
+            }
             ggml_cuda_moe_cache_mmv(wtype, q8_act, plan, layer->d_act_ids, (float *) glu->data,
                                     n_embd, n_ff, rows, n_tokens, stream, groups_of(plan), (int) n_tokens);
             ggml_cuda_nemochonk_relu2_q8_1((const float *) glu->data, plan, q8_mid, n_ff, padded_ff, rows, relu_clamp, stream);
@@ -16861,9 +16869,9 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     const auto gu_down = [&](const uint64_t * plan) -> bool {
         if (ungated) {
             return q8_fused && n_ff % QK8_1 == 0 &&
-                   ggml_cuda_moe_cache_mmv_u_down(wtype, down->src[0]->type, q8_act, plan, layer->d_act_ids, (float *) glu->data,
-                                                  n_embd, n_ff, rows, n_tokens, relu_clamp, q8_mid, padded_ff / QK8_1, st->d_q8_count,
-                                                  (float *) down->data, groups_of(plan), (int) n_tokens, st->d_chunk_cnt, stream);
+                   ggml_cuda_moe_cache_mmv_ungated_up_down(wtype, down->src[0]->type, q8_act, plan, layer->d_act_ids,
+                                                           n_embd, n_ff, rows, n_tokens, relu_clamp, q8_mid, padded_ff / QK8_1,
+                                                           (float *) down->data, groups_of(plan), (int) n_tokens, st->d_chunk_cnt, stream);
         }
         return q8_fused && n_ff % QK8_1 == 0 &&
                ggml_cuda_moe_cache_mmv_gu_down(wtype, down->src[0]->type, q8_act, plan, layer->d_act_ids, (float *) glu->data,

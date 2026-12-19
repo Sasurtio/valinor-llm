@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "ggml-pos-seq.h"
 #include "lightning-indexer.cuh"
 #include "fattn-common.cuh"
 #include "convert.cuh"
@@ -7,8 +8,7 @@
 static __device__ __forceinline__ float li_mask(const half * m_row, const int32_t * cpos, const int32_t * tpos,
         const int64_t i_batch, const int64_t i_kv) {
     if (cpos) {
-        const int32_t p = cpos[i_kv];
-        return p >= 0 && p <= tpos[i_batch] ? 0.0f : -INFINITY;
+        return ggml_pos_seq_visible(cpos[i_kv], tpos[i_batch]) ? 0.0f : -INFINITY;
     }
     return __half2float(m_row[i_kv]);
 }
@@ -697,16 +697,16 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
 #pragma unroll
                 for (int q = 0; q < 4; q++) {
                     const int4 c = ((const int4 *) (cpos + base + o_c))[q];
-                    mk[q >> 1][4*(q & 1) + 0] = c.x >= 0 && c.x <= o_pos ? 0.0f : -INFINITY;
-                    mk[q >> 1][4*(q & 1) + 1] = c.y >= 0 && c.y <= o_pos ? 0.0f : -INFINITY;
-                    mk[q >> 1][4*(q & 1) + 2] = c.z >= 0 && c.z <= o_pos ? 0.0f : -INFINITY;
-                    mk[q >> 1][4*(q & 1) + 3] = c.w >= 0 && c.w <= o_pos ? 0.0f : -INFINITY;
+                    mk[q >> 1][4*(q & 1) + 0] = ggml_pos_seq_visible(c.x, o_pos) ? 0.0f : -INFINITY;
+                    mk[q >> 1][4*(q & 1) + 1] = ggml_pos_seq_visible(c.y, o_pos) ? 0.0f : -INFINITY;
+                    mk[q >> 1][4*(q & 1) + 2] = ggml_pos_seq_visible(c.z, o_pos) ? 0.0f : -INFINITY;
+                    mk[q >> 1][4*(q & 1) + 3] = ggml_pos_seq_visible(c.w, o_pos) ? 0.0f : -INFINITY;
                 }
             } else {
 #pragma unroll
                 for (int j = 0; j < 16; j++) {
                     const int32_t p = base + o_c + j < n_kv ? cpos[base + o_c + j] : -1;
-                    mk[j >> 3][j & 7] = p >= 0 && p <= o_pos ? 0.0f : -INFINITY;
+                    mk[j >> 3][j & 7] = ggml_pos_seq_visible(p, o_pos) ? 0.0f : -INFINITY;
                 }
             }
         } else if (whole) {
@@ -921,7 +921,10 @@ static __global__ void __launch_bounds__(1024) lightning_indexer_pass_smin(const
             const int64_t e = min((int64_t) (p + 1)*128, n_kv);
             for (int64_t i = (int64_t) p*128; i < e; i++) {
                 const int32_t v = cpos[i];
-                m = v >= 0 && v < m ? v : m;
+                if (v >= 0) {
+                    const int32_t vp = ggml_pos_seq_pos(v);
+                    m = vp < m ? vp : m;
+                }
             }
         }
         s[threadIdx.x] = m;
@@ -992,7 +995,10 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
     }
     __syncthreads();
     if (tid < TOK && start_batch + tid < n_batch) {
-        atomicMax(&s_last, tpos[start_batch + tid]);
+        const int32_t tp = tpos[start_batch + tid];
+        if (tp >= 0) {
+            atomicMax(&s_last, ggml_pos_seq_pos(tp));
+        }
     }
     __syncthreads();
 
@@ -1027,16 +1033,16 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
 #pragma unroll
             for (int q = 0; q < 4; q++) {
                 const int4 c = ((const int4 *) (cpos + base + o_c))[q];
-                mk[q >> 1][4*(q & 1) + 0] = c.x >= 0 && c.x <= o_pos ? 0.0f : -INFINITY;
-                mk[q >> 1][4*(q & 1) + 1] = c.y >= 0 && c.y <= o_pos ? 0.0f : -INFINITY;
-                mk[q >> 1][4*(q & 1) + 2] = c.z >= 0 && c.z <= o_pos ? 0.0f : -INFINITY;
-                mk[q >> 1][4*(q & 1) + 3] = c.w >= 0 && c.w <= o_pos ? 0.0f : -INFINITY;
+                mk[q >> 1][4*(q & 1) + 0] = ggml_pos_seq_visible(c.x, o_pos) ? 0.0f : -INFINITY;
+                mk[q >> 1][4*(q & 1) + 1] = ggml_pos_seq_visible(c.y, o_pos) ? 0.0f : -INFINITY;
+                mk[q >> 1][4*(q & 1) + 2] = ggml_pos_seq_visible(c.z, o_pos) ? 0.0f : -INFINITY;
+                mk[q >> 1][4*(q & 1) + 3] = ggml_pos_seq_visible(c.w, o_pos) ? 0.0f : -INFINITY;
             }
         } else {
 #pragma unroll
             for (int j = 0; j < 16; j++) {
                 const int32_t p = base + o_c + j < n_kv ? cpos[base + o_c + j] : -1;
-                mk[j >> 3][j & 7] = p >= 0 && p <= o_pos ? 0.0f : -INFINITY;
+                mk[j >> 3][j & 7] = ggml_pos_seq_visible(p, o_pos) ? 0.0f : -INFINITY;
             }
         }
         {

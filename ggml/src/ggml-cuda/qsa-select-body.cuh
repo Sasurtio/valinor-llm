@@ -4,6 +4,7 @@
 // query)
 
 #include "common.cuh"
+#include "ggml-pos-seq.h"
 
 struct qsa_select_args {
     const int32_t * sel; const float * top_score; const void * vis; const int32_t * tok_pos; void * dst;
@@ -19,7 +20,7 @@ static __device__ __forceinline__ half qsa_visibility(const void * vis, const in
                                                       const int64_t t, const int32_t c) {
     if constexpr (by_pos) {
         const int32_t pc = ((const int32_t *) vis)[c];
-        return pc >= 0 && pc <= tok_pos[t] ? __float2half(0.0f) : __float2half(-INFINITY);
+        return ggml_pos_seq_visible(pc, tok_pos[t]) ? __float2half(0.0f) : __float2half(-INFINITY);
     } else {
         return ((const half *) vis)[t*s_mask + c];
     }

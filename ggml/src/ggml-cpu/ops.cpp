@@ -6,6 +6,7 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
+#include "ggml-pos-seq.h"
 #include "unary-ops.h"
 #include "vec.h"
 
@@ -12836,7 +12837,7 @@ void ggml_compute_forward_lightning_indexer(
                     ggml_vec_dot_f32(n_embd, &qk, 0, (const float *) ((const char *) q->data + h*q->nb[1] + t*q->nb[2]), 0, kr, 0, 1);
                     score += MAX(qk, 0.0f)*w_row[h];
                 }
-                if (!(cpos[ik] >= 0 && cpos[ik] <= tpos[t])) {
+                if (!ggml_pos_seq_visible(cpos[ik], tpos[t])) {
                     score = -INFINITY;
                 }
                 uint32_t bits;
@@ -12928,7 +12929,7 @@ void ggml_compute_forward_lightning_indexer(
                 }
                 // apply mask
                 if (cell_pos) {
-                    dst_row[ik] = cell_pos[ik] >= 0 && cell_pos[ik] <= tok_pos[t] ? score : -INFINITY;
+                    dst_row[ik] = ggml_pos_seq_visible(cell_pos[ik], tok_pos[t]) ? score : -INFINITY;
                 } else {
                     dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
                 }
@@ -12970,8 +12971,10 @@ static void ggml_compute_forward_qsa_pool_layout(ggml_tensor * dst) {
         return;
     }
     for (int64_t c = 0; c < n_kv; c++) {
-        const int64_t d = (int64_t) cell_pos[c] - pos_min;
-        if (cell_pos[c] < 0 || d < 0 || d >= (int64_t) n_real*kpool) {
+        const int32_t raw = cell_pos[c];
+        const int32_t p = raw >= 0 ? ggml_pos_seq_pos(raw) : -1;
+        const int64_t d = (int64_t) p - pos_min;
+        if (p < 0 || d < 0 || d >= (int64_t) n_real*kpool) {
             continue;
         }
         if (members) {
@@ -13016,7 +13019,7 @@ static void ggml_compute_forward_qsa_select_tiles(ggml_tensor * dst) {
             return ((const ggml_fp16_t *) ((const char *) vis->data + t*vis->nb[1]))[c];
         }
         const int32_t pc = ((const int32_t *) vis->data)[c];
-        return pc >= 0 && pc <= ((const int32_t *) tok_pos->data)[t] ? zero : neg_inf;
+        return ggml_pos_seq_visible(pc, ((const int32_t *) tok_pos->data)[t]) ? zero : neg_inf;
     };
     if (mode == GGML_QSA_SELECT_TILE_ROWS) {
         int32_t * lists  = (int32_t *) dst->data;
@@ -13141,7 +13144,7 @@ void ggml_compute_forward_qsa_decode(const ggml_compute_params * params, ggml_te
         }
         cells.clear();
         const auto add = [&](int64_t c) {
-            if (c >= 0 && c < n_cells && cp[c] >= 0 && cp[c] <= tp) {
+            if (c >= 0 && c < n_cells && ggml_pos_seq_visible(cp[c], tp)) {
                 cells.push_back(c);
             }
         };
@@ -13217,7 +13220,7 @@ void ggml_compute_forward_qsa_select(const ggml_compute_params * params, ggml_te
                 return m_row[c];
             }
             const int32_t pc = ((const int32_t *) vis->data)[c];
-            return pc >= 0 && pc <= q ? zero : neg_inf;
+            return ggml_pos_seq_visible(pc, q) ? zero : neg_inf;
         };
         if (mode == GGML_QSA_SELECT_CAUSAL) {
             for (int64_t c = 0; c < n_kv; c++) {

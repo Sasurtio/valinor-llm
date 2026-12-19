@@ -895,16 +895,30 @@ struct llm_graph_params {
         }
 
         if (samplers.size() > 0) {
-            if (!ubatch.data || !other.ubatch.data) {
+            if (!ubatch.data || !other.ubatch.data || !ubatch.output || !other.ubatch.output) {
                 return false;
             }
 
-            // check that the outputs are the same for all samplers
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                if (ubatch.output[i]    != other.ubatch.output[i] ||
-                    ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
+            // build_sampling() only depends on the compacted sequence of seq_ids for output tokens;
+            // out_ids dynamically gathers arbitrary output positions without changing graph topology
+            uint32_t i = 0;
+            uint32_t j = 0;
+            while (true) {
+                while (i < ubatch.n_tokens && !ubatch.output[i]) {
+                    ++i;
+                }
+                while (j < other.ubatch.n_tokens && !other.ubatch.output[j]) {
+                    ++j;
+                }
+                if (i >= ubatch.n_tokens && j >= other.ubatch.n_tokens) {
+                    break;
+                }
+                if (i >= ubatch.n_tokens || j >= other.ubatch.n_tokens ||
+                        ubatch.seq_id[i][0] != other.ubatch.seq_id[j][0]) {
                     return false;
                 }
+                ++i;
+                ++j;
             }
         }
 
@@ -979,6 +993,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_logits_d2t  = nullptr; // non-null when t_logits holds cut-vocab logits (mapped via d2t on host)
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
@@ -1471,6 +1486,7 @@ struct llm_graph_context {
     // sampling (backend sampling)
     //
 
+    bool can_skip_d2t_scatter() const;
     void build_sampling() const;
 
     //

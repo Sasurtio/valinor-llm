@@ -580,6 +580,52 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
 }
 
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+    if (is_empty()) {
+        // No recurrent layers (e.g. MTP draft context): track per-sequence positions directly in
+        // cells[seq_id] without requiring equal_seqs() or cell swapping.
+        int32_t min_id = (int32_t) size - 1;
+        int32_t max_id = 0;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const llama_seq_id seq_id = ubatch.seq_id[i][j];
+                if (seq_id < 0 || (uint32_t) seq_id >= size) {
+                    LLAMA_LOG_ERROR("%s: seq_id=%d >= n_seq_max=%u Try using a bigger --parallel value\n", __func__, seq_id, n_seq_max);
+                    return false;
+                }
+                auto & cell = cells[seq_id];
+                if (cell.tail >= 0 && cell.tail != seq_id) {
+                    auto & old_cell = cells[cell.tail];
+                    old_cell.seq_id.erase(seq_id);
+                    if (old_cell.seq_id.empty()) {
+                        old_cell.pos = -1;
+                        old_cell.src = -1;
+                    }
+                }
+                cell.tail = seq_id;
+                cell.seq_id.clear();
+                cell.seq_id.insert(seq_id);
+                cell.pos  = ubatch.pos[i];
+                cell.src  = seq_id;
+                cell.src0 = seq_id;
+                if (min_id > seq_id) { min_id = seq_id; }
+                if (max_id < seq_id) { max_id = seq_id; }
+            }
+        }
+        if (min_id > max_id) {
+            min_id = 0;
+            max_id = 0;
+        }
+        head = (uint32_t) min_id;
+        n    = (uint32_t) (max_id - min_id + 1);
+        rs_z = 0;
+        for (uint32_t i = head; i < head + n && i < size; ++i) {
+            cells[i].src0 = (int32_t) i;
+        }
+        used = std::count_if(cells.begin(), cells.end(),
+            [](const mem_cell & cell){ return !cell.is_empty(); });
+        return true;
+    }
+
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
 

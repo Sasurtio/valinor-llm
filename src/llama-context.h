@@ -544,6 +544,11 @@ private:
 
         // optimization
         std::vector<llama_token> token_ids_full_vocab;
+
+        // cut-vocab (d2t) fast backend top-k: translate the k winning cut-vocab IDs on host after sync
+        std::vector<llama_token> d2t_map;
+        bool     d2t_pending = false;
+        uint32_t d2t_rows    = 0;
     };
 
     sampling_info sampling;

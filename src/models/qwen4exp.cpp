@@ -1261,9 +1261,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->pos_mode = mctx_hyb->kpool_pos_mode(ubatch);
     const bool layout_on_device = inp->pos_mode && mctx_hyb->kpool_layout_on_device(ubatch);
     if (inp->pos_mode) {
-        // the cells' positions: read from their copy on the device when one sequence fills the cache (as the layout on
-        // the device requires), uploaded otherwise
-        ggml_tensor * cell_pos_dev = layout_on_device ? mctx_hyb->get_cell_pos_dev() : nullptr;
+        // the cells' positions: read from their copy on the device when one sequence fills the cache (layout_on_device)
+        // or when cell_pos_dev packs the 8-bit sequence mask (unified multi-seq, 2..8 slots); uploaded otherwise
+        ggml_tensor * cell_pos_dev = (layout_on_device || mctx_hyb->cell_pos_has_seq()) ? mctx_hyb->get_cell_pos_dev() : nullptr;
         if (cell_pos_dev) {
             inp->cell_pos = ggml_view_1d(ctx0, cell_pos_dev, fixed ? cell_pos_dev->ne[0] : mctx_idx->get_n_kv(), 0);
         } else {
@@ -1357,6 +1357,13 @@ void llama_model_qwen4exp::graph::add_new_pool_inputs(llm_graph_input_kpool * in
     }
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
+
+    // set_input_kpool always fills these even when !cache_safe (shared prefix) takes the short-context causal path
+    for (ggml_tensor * t : { inp->new_pool_idxs, inp->new_pool_rep, inp->new_pool_pos }) {
+        if (t) {
+            ggml_build_forward_expand(gf, t);
+        }
+    }
 }
 
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
@@ -1662,7 +1669,12 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         n_tokens > 64 && n_kv > qsa_query_min_kv() && ggml_moe_cache.qsa_list &&
         ggml_moe_cache.qsa_list(mctx_hyb->get_attn()->type_k(), mctx_hyb->get_attn()->type_v(), (int) hparams.n_embd_head_k(),
             (int) n_head, (int) n_head_kv);
-    const bool    qsa_tiles = qsa_tiles_be || qsa_list;
+    // k_qsa_tile_rows / k_qsa_query_rows hold a 1-bit/cell shared-memory bitmap capped at 480 Ki cells (60 KiB);
+    // above that (e.g. 2x262k = 524,288 unified cells) fall back cleanly to chunked dense_slice instead of asserting.
+    // The GPU sparse tile-mask MMA kernel (fattn.cu:749) only supports DKQ==256, DV==256, and gqa_ratio % 4 == 0.
+    const bool    qsa_tiles_geom = hparams.n_embd_head_k(il) == 256 && hparams.n_embd_head_v(il) == 256 &&
+                                   (hparams.n_head(il) / hparams.n_head_kv(il)) % 4 == 0;
+    const bool    qsa_tiles = (qsa_tiles_be || qsa_list) && qsa_tiles_geom && n_kv <= (480 << 10);
     int32_t qsa_cols = qsa_list ? 1 : qsa_tile_cols(n_kv);
     // tiles of 16 queries (a mask of n_kv x n_tokens F16 while n_kv is under qsa_query_min_kv: the first batches of a prompt)
     // only within the room ubatch_fit left above its line, measured at a full context, where the attention takes lists:

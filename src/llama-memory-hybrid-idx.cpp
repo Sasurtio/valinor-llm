@@ -1,4 +1,5 @@
 #include "llama-memory-hybrid-idx.h"
+#include "ggml-pos-seq.h"
 
 #include <algorithm>
 #include <cmath>
@@ -105,6 +106,21 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     }
 }
 
+static inline int32_t llama_pos_pack_seq(llama_pos p, llama_seq_id s) {
+    if (p < 0 || p > GGML_POS_SEQ_POS_MASK || s < 0 || s >= GGML_POS_SEQ_MAX) {
+        return -1;
+    }
+    return (int32_t) (((1u << s) << GGML_POS_SEQ_SHIFT) | (uint32_t) p);
+}
+
+bool llama_memory_hybrid_idx::cell_pos_has_seq() const {
+    return mem_idx != nullptr &&
+           mem_idx->get_n_stream() == 1 &&
+           mem_idx->get_n_seq_max() > 1 &&
+           mem_idx->get_n_seq_max() <= GGML_POS_SEQ_MAX &&
+           mem_idx->get_size() <= (uint32_t) GGML_POS_SEQ_POS_MASK;
+}
+
 void llama_memory_hybrid_idx::sync_device(ggml_backend_sched_t sched) {
     // DIAGNOSTIC (LLAMA_UBATCH_TIMING_1=1): the host time of this call, by path, every 1000 calls
     static const bool t_on = getenv("LLAMA_UBATCH_TIMING_1") && atoi(getenv("LLAMA_UBATCH_TIMING_1")) != 0;
@@ -146,7 +162,21 @@ void llama_memory_hybrid_idx::sync_device(ggml_backend_sched_t sched) {
     }
     static_assert(sizeof(llama_pos) == sizeof(int32_t), "llama_pos is 32 bits");
     const size_t offs = (size_t) lo*sizeof(int32_t), size = (size_t) (hi - lo)*sizeof(int32_t);
-    memcpy(cell_pos_stage + lo, cells.pos_data() + lo, size);
+    if (cell_pos_has_seq()) {
+        for (uint32_t j = lo; j < hi; ++j) {
+            if (cells.is_empty(j)) {
+                cell_pos_stage[j] = -1;
+            } else {
+                const llama_pos p = cells.pos_get(j);
+                const uint32_t sm = cells.seq_mask_low8(j);
+                cell_pos_stage[j] = (p >= 0 && p <= GGML_POS_SEQ_POS_MASK && sm != 0)
+                    ? (int32_t) ((sm << GGML_POS_SEQ_SHIFT) | (uint32_t) p)
+                    : -1;
+            }
+        }
+    } else {
+        memcpy(cell_pos_stage + lo, cells.pos_data() + lo, size);
+    }
     // on the backend that runs the graph, ahead of it: no wait, and no write under a graph still reading the copy
     ggml_backend_t backend = nullptr;
     for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
@@ -197,13 +227,18 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+            const bool unified = (get_mem_attn()->get_n_stream() == 1);
+
+            if (get_mem_recr()->is_empty()) {
+                // No recurrent layers (e.g. MTP draft context): follow pure KV-cache splitting so unequal
+                // per-sequence catch-up batches stay in a single ubatch instead of running twice.
+                ubatch = unified ? balloc.split_simple(n_ubatch)
+                                 : (embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0));
+            } else if (embd_all) {
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (get_mem_attn()->get_n_stream() == 1);
-
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid
@@ -1059,9 +1094,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // pools are laid out per sequence
-    std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
-    std::vector<llama_pos> pool_end;
+    std::vector<uint32_t>     seq_pool_start(LLAMA_MAX_SEQ, 0);
+    std::vector<llama_pos>    pool_end;
+    std::vector<llama_seq_id> pool_seq;
     pool_end.reserve(n_pool);
+    pool_seq.reserve(n_pool);
 
     int32_t * pcell = no_tables ? nullptr : (int32_t *) pool_cells->data;
     int32_t * pidx  = no_tables ? nullptr : (int32_t *) pool_idxs->data;
@@ -1088,6 +1125,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 --pi0;
             }
             pool_end.resize(pool_end.size() + pi0);   // not read on the device path, counted only
+            pool_seq.resize(pool_seq.size() + pi0, s);
         }
         for (size_t pi = pi0; pi < sq.pools.size(); ++pi) {
             const uint32_t j  = sq.pools[pi];
@@ -1126,6 +1164,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
 
             pool_end.push_back(sq.cells[j + kpool - 1].first);
+            pool_seq.push_back(s);
         }
     }
     GGML_ASSERT(i_new == n_new);
@@ -1234,27 +1273,35 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     };
     if (pool_mask == nullptr) {
         // the graph tests pool_end <= tok_rank for a pool (as fill_mask does: the pool's last member against
-        // the token, by rank in order mode, by position otherwise) and cell_pos <= tok_pos for a cell
+        // the token, by rank in order mode, by position otherwise) and cell_pos <= tok_pos for a cell;
+        // in unified multi-sequence mode (pack_cell / pack_pool), upper bits 23..30 also enforce sequence membership
         GGML_ASSERT(pool_end_t && cell_pos_t && tok_pos_t && tok_rank_t);
         GGML_ASSERT(pool_end_t->ne[0] == (int64_t) n_pool && tok_pos_t->ne[0] == (int64_t) n_tokens &&
                     tok_rank_t->ne[0] == (int64_t) n_tokens && cell_pos_t->ne[0] >= (int64_t) n_kv);
         const llama_seq_id s0 = ubatch->seq_id[0][0];
+        const bool pack_cell  = mem->cell_pos_has_seq();
+        const bool pack_pool  = !on_device && pack_cell;
         int32_t * pe = on_device ? nullptr : (int32_t *) pool_end_t->data;
         for (uint32_t ip = 0; ip < n_pool && !on_device; ++ip) {
             if (ip >= pool_end.size()) {
                 pe[ip] = -1;
-            } else if (by_order) {
-                // fill_mask counts the first (rank + 1)/kpool pools of the sequence as visible
-                pe[ip] = (int32_t) ((ip - seq_pool_start[s0] + 1)*kpool - 1);
             } else {
-                pe[ip] = (int32_t) pool_end[ip];
+                const llama_seq_id ps = pool_seq[ip];
+                const int32_t val = by_order
+                    // fill_mask counts the first (rank + 1)/kpool pools of the sequence as visible
+                    ? (int32_t) ((ip - seq_pool_start[ps] + 1)*kpool - 1)
+                    : (int32_t) pool_end[ip];
+                pe[ip] = pack_pool ? llama_pos_pack_seq(val, ps) : (ps == s0 ? val : -1);
             }
         }
         int32_t * tp = (int32_t *) tok_pos_t->data;
         int32_t * tr = (int32_t *) tok_rank_t->data;
         for (uint32_t i = 0; i < n_tokens; ++i) {
-            tp[i] = (int32_t) ubatch->pos[i];
-            tr[i] = by_order ? (int32_t) rank[i] : (int32_t) ubatch->pos[i];
+            const llama_seq_id si = ubatch->seq_id[i][0];
+            const int32_t p_raw   = (int32_t) ubatch->pos[i];
+            const int32_t r_raw   = by_order ? (int32_t) rank[i] : p_raw;
+            tp[i] = pack_cell ? llama_pos_pack_seq(p_raw, si) : p_raw;
+            tr[i] = pack_pool ? llama_pos_pack_seq(r_raw, si) : r_raw;
         }
         if (tok_pos_rank_t != nullptr) {
             GGML_ASSERT(ggml_backend_buffer_is_host(tok_pos_rank_t->buffer));
@@ -1268,6 +1315,18 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         int32_t * cp = (int32_t *) cell_pos_t->data;
         if (cell_pos_t->view_src != nullptr && cell_pos_t->view_src == mem->get_cell_pos_dev()) {
             // read from the copy on the device, see sync_device
+        } else if (pack_cell) {
+            for (uint32_t j = 0; j < n_kv; ++j) {
+                if (cells.is_empty(j)) {
+                    cp[j] = -1;
+                } else {
+                    const llama_pos p = cells.pos_get(j);
+                    const uint32_t sm = cells.seq_mask_low8(j);
+                    cp[j] = (p >= 0 && p <= GGML_POS_SEQ_POS_MASK && sm != 0)
+                        ? (int32_t) ((sm << GGML_POS_SEQ_SHIFT) | (uint32_t) p)
+                        : -1;
+                }
+            }
         } else if (cells.get_used() == cells.seq_pos_get(s0).size()) {
             // every used cell carries s0: the positions as they are (-1 for an empty cell)
             static_assert(sizeof(llama_pos) == sizeof(int32_t), "llama_pos is 32 bits");
@@ -1321,6 +1380,40 @@ ggml_tensor * llama_memory_hybrid_idx_context::get_cell_pos_dev() const {
     return mem ? mem->get_cell_pos_dev() : nullptr;
 }
 
+bool llama_memory_hybrid_idx_context::cell_pos_has_seq() const {
+    return mem && mem->cell_pos_has_seq();
+}
+
+void llama_memory_hybrid_idx_context::set_input_cell_pos(ggml_tensor * cell_pos_t) const {
+    if (!cell_pos_t || !mem || !mem->get_mem_idx()) {
+        return;
+    }
+    if (cell_pos_t->view_src != nullptr && cell_pos_t->view_src == mem->get_cell_pos_dev()) {
+        return;
+    }
+    const auto & cells = mem->get_mem_idx()->get_cells(0);
+    const uint32_t n_kv = (uint32_t) cell_pos_t->ne[0];
+    GGML_ASSERT(n_kv <= cells.size());
+    if (mem->cell_pos_has_seq()) {
+        std::vector<int32_t> cp(n_kv);
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            if (cells.is_empty(j)) {
+                cp[j] = -1;
+            } else {
+                const llama_pos p = cells.pos_get(j);
+                const uint32_t sm = cells.seq_mask_low8(j);
+                cp[j] = (p >= 0 && p <= GGML_POS_SEQ_POS_MASK && sm != 0)
+                    ? (int32_t) ((sm << GGML_POS_SEQ_SHIFT) | (uint32_t) p)
+                    : -1;
+            }
+        }
+        ggml_backend_tensor_set(cell_pos_t, cp.data(), 0, (size_t) n_kv * sizeof(int32_t));
+    } else {
+        static_assert(sizeof(llama_pos) == sizeof(int32_t), "llama_pos is 32 bits");
+        ggml_backend_tensor_set(cell_pos_t, cells.pos_data(), 0, (size_t) n_kv * sizeof(int32_t));
+    }
+}
+
 bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) const {
     static const bool enabled = !getenv("LLAMA_QSA_FIXED") || atoi(getenv("LLAMA_QSA_FIXED")) != 0;
     // past the context where the indexer selects (more complete pools than its top-k): below, every cell is attended,
@@ -1361,7 +1454,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_fixed() const {
 
 bool llama_memory_hybrid_idx_context::kpool_layout_on_device(const llama_ubatch & ubatch) const {
     static const bool enabled = !getenv("LLAMA_QSA_DEVICE_LAYOUT") || atoi(getenv("LLAMA_QSA_DEVICE_LAYOUT")) != 0;
-    if (!enabled || !kpool_pos_mode(ubatch) || ubatch.n_tokens == 0) {
+    if (!enabled || ubatch.n_seqs_unq != 1 || !kpool_pos_mode(ubatch) || ubatch.n_tokens == 0) {
         return false;
     }
     const uint32_t     kpool = mem->get_kpool();
@@ -1425,5 +1518,38 @@ bool llama_memory_hybrid_idx_context::kpool_layout_on_device(const llama_ubatch 
 }
 
 bool llama_memory_hybrid_idx_context::kpool_pos_mode(const llama_ubatch & ubatch) const {
-    return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_mem_idx()->get_n_stream() == 1 && ubatch.n_seqs_unq == 1;
+    if (mem == nullptr || mem->get_mem_idx() == nullptr || mem->get_mem_idx()->get_n_stream() != 1 ||
+            mem->get_mem_idx()->get_size() > (uint32_t) GGML_POS_SEQ_POS_MASK) {
+        return false;
+    }
+    if (!mem->cell_pos_has_seq()) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            if (ubatch.pos[i] > GGML_POS_SEQ_POS_MASK) {
+                return false;
+            }
+        }
+        return ubatch.n_seqs_unq == 1;
+    }
+    // Unified multi-sequence packed pos_mode (2 <= n_seq_max <= 8): require single seq_id per token (< 8)
+    // and positions within the 23-bit packed range. Note: ubatch_reserve leaves n_seq_id[] == 0 and seq_id[] == nullptr.
+    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+        if (ubatch.seq_id_unq[s] < 0 || ubatch.seq_id_unq[s] >= GGML_POS_SEQ_MAX) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] > 1) {
+            return false;
+        }
+        if (ubatch.n_seq_id[i] == 1) {
+            const llama_seq_id s = ubatch.seq_id[i][0];
+            if (s < 0 || s >= GGML_POS_SEQ_MAX) {
+                return false;
+            }
+        }
+        if (ubatch.pos[i] > GGML_POS_SEQ_POS_MASK) {
+            return false;
+        }
+    }
+    return true;
 }

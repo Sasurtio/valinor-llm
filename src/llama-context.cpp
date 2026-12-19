@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-pos-seq.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -105,7 +106,7 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
 };
 
 // the graphs of small ubatches kept, one per shape (LLAMA_GRAPH_SMALL_MAX_TOKENS, llama_context::gf_res_small)
-#define LLAMA_GRAPH_SMALL_MAX_SHAPES 8
+#define LLAMA_GRAPH_SMALL_MAX_SHAPES 24
 
 // the memory of the last stage of a pipeline over several GPUs (the default, LLAMA_STAGES=0 turns it off), paired with its first stage's: a batch
 // goes to the own memory only (each stage splits and applies it itself, in its decode), every sequence and state operation
@@ -736,6 +737,15 @@ llama_context::llama_context(
                     }
                 }
             }
+        }
+    }
+
+    if (model.d2t && model.d2t->buffer && model.d2t->data && model.d2t->type == GGML_TYPE_I64 && model.d2t->ne[0] > 0) {
+        std::vector<int64_t> tmp((size_t) model.d2t->ne[0]);
+        ggml_backend_tensor_get(model.d2t, tmp.data(), 0, tmp.size() * sizeof(int64_t));
+        sampling.d2t_map.resize(tmp.size());
+        for (size_t di = 0; di < tmp.size(); ++di) {
+            sampling.d2t_map[di] = (llama_token) tmp[di];
         }
     }
 
@@ -1402,7 +1412,10 @@ void llama_context::sched_reserve() {
         // one sequence (qwen4exp QSA: its per-cell score and mask tensors grow with n_kv).
         // Reserve that case too, so the compute buffer never has to grow during a long
         // prompt; the allocator keeps the largest of the reservations.
-        if (n_seqs > 1 && model.arch != LLM_ARCH_MINIMAX_01) {
+        // Only valid with unified KV (n_stream == 1): when !kv_unified, mctx_full holds
+        // n_stream == n_seqs streams while ubatch_reserve(..., 1) builds a 1-stream kq_mask,
+        // causing mask/key stream mismatches in lightning-indexer models (nemochonk, deepseek32, etc.).
+        if (n_seqs > 1 && cparams.kv_unified && model.arch != LLM_ARCH_MINIMAX_01) {
             gf = graph_reserve(n_tokens, 1, n_outputs_pp, mctx.get(), split_only);
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers (single sequence)");
@@ -1462,6 +1475,29 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    if (sampling.d2t_pending && !sampling.d2t_map.empty()) {
+        sampling.d2t_pending = false;
+        const size_t stride = model.vocab.n_tokens();
+        const size_t n_d2t  = sampling.d2t_map.size();
+        for (uint32_t row = 0; row < sampling.d2t_rows; ++row) {
+            if (sampling.candidates.has_data() && row < sampling.candidates_count.size()) {
+                llama_token * c = sampling.candidates.data + (size_t) row * stride;
+                const uint32_t cnt = sampling.candidates_count[row];
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const llama_token id = c[k];
+                    if (id >= 0 && (size_t) id < n_d2t) {
+                        c[k] = sampling.d2t_map[(size_t) id];
+                    }
+                }
+            }
+            if (sampling.sampled.has_data() && (size_t) row < sampling.sampled.size) {
+                const llama_token id = sampling.sampled.data[row];
+                if (id >= 0 && (size_t) id < n_d2t) {
+                    sampling.sampled.data[row] = sampling.d2t_map[(size_t) id];
+                }
+            }
+        }
+    }
     if (tp_rank1) {
         tp_rank1->synchronize();
         llama_tp_check();
@@ -3017,7 +3053,7 @@ bool llama_context::ub_line_measure(const llama_memory_context_i * mctx, uint32_
     static const bool li_half_env = !getenv("LLAMA_LI_SLICE_HALF") || atoi(getenv("LLAMA_LI_SLICE_HALF")) != 0;
     const bool li_fused = (!getenv("LLAMA_LI_TOPK") || atoi(getenv("LLAMA_LI_TOPK")) != 0) &&   // as qwen4exp
                           ggml_moe_cache.indexer_topk && ggml_moe_cache.indexer_topk() &&
-                          (cparams.kv_unified || cparams.n_seq_max == 1);
+                          (cparams.n_seq_max == 1 || (cparams.kv_unified && cparams.n_seq_max <= GGML_POS_SEQ_MAX));
     if (ub_cb_per_token > 0.0 && li_half_env && !li_fused) {
         std::fill(sz_full.begin(), sz_full.end(), 0);
         std::fill(sz.begin(), sz.end(), 0);
@@ -3451,11 +3487,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr tp_mctx1;
     if (tp_rank1) {
-        tp_rank1->memory_update(false);
+        tp_rank1->memory_update(did_optimize);
         tp_mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
         if (!tp_mctx1 || llama_memory_status_is_fail(tp_mctx1->get_status())) {
-            LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
-            return -4;
+            if (!did_optimize && tp_rank1->memory_update(true)) {
+                tp_mctx1 = tp_rank1->memory->init_batch(*balloc, n_ubatch_cur, embd_all);
+            }
+            if (!tp_mctx1 || llama_memory_status_is_fail(tp_mctx1->get_status())) {
+                LLAMA_LOG_ERROR("%s: tensor-parallel: rank 1 memory context failed\n", __func__);
+                return -4;
+            }
         }
     }
 
@@ -3494,6 +3535,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     };
 
     // start a new sampling transaction for this logical batch
+    sampling.d2t_pending = false;
+    sampling.d2t_rows    = 0;
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
     }
@@ -3638,6 +3681,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         dflash_src.row0 = n_tokens_prev;
         kv_rows_ahead  = (int64_t) n_tokens_all - n_tokens_prev - ubatch.n_tokens;
+        if (tp_rank1) {
+            tp_rank1->kv_rows_ahead = kv_rows_ahead;
+        }
 
         llm_graph_result * res = nullptr;
         if (stage_first) {
@@ -3812,6 +3858,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 tp_cv.wait(lk, [this]() { return tp_finished; });
                 if (!tp_ok) {
                     LLAMA_LOG_ERROR("%s: tensor-parallel rank 1 failed\n", __func__);
+                    llama_pos pos_min[LLAMA_MAX_SEQ];
+                    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                        pos_min[s] = std::numeric_limits<llama_pos>::max();
+                    }
+                    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                        const auto & seq_id = ubatch.seq_id[i][0];
+                        pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                    }
+                    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                        if (pos_min[s] != std::numeric_limits<llama_pos>::max()) {
+                            memory->seq_rm(s, pos_min[s], -1);
+                        }
+                    }
+                    kv_rows_ahead = 0;
+                    tp_rank1->kv_rows_ahead = 0;
                     return -4;
                 }
             }
@@ -4176,6 +4237,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            if (res->t_logits_d2t != nullptr && n_outputs > 0) {
+                sampling.d2t_pending = true;
+                sampling.d2t_rows    = n_outputs_prev + n_outputs;
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -4189,6 +4254,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     } while (mctx->next());
     kv_rows_ahead = 0;
+    if (tp_rank1) {
+        tp_rank1->kv_rows_ahead = 0;
+    }
     if (final_q_set) {
         // the rows are in the staging buffer (the copy is queued on the target's stream): the loan back, the restoration
         // started, then the draft's pass
@@ -4691,8 +4759,13 @@ llm_graph_result * llama_context::get_gf_res_small(const llama_ubatch & ubatch) 
     // place, each rebuilding (and recapturing) the other at every request
     // and the kind of input: a DFlash draft's KV injection (embeddings, from the host or the device) and its block (tokens),
     // of the same size and without outputs, rebuilt each other's graph at every step
-    const uint32_t kind = (ubatch.embd ? 1u : 0u) + (dflash_src.n_src > 0 ? 2u : 0u);
-    const uint32_t key = (ubatch.n_tokens * (LLAMA_GRAPH_SMALL_MAX_TOKENS + 1) + (uint32_t) std::min<int64_t>(n_outputs, LLAMA_GRAPH_SMALL_MAX_TOKENS)) * 4 + kind;
+    const uint32_t kind = (ubatch.embd ? 1u : 0u) + (dflash_src.n_src > 0 ? 2u : 0u) + (ubatch.equal_seqs() ? 4u : 0u);
+    const uint32_t n_tok = std::min<uint32_t>(ubatch.n_tokens, LLAMA_GRAPH_SMALL_MAX_TOKENS);
+    const uint32_t n_out = (uint32_t) std::min<int64_t>(n_outputs, LLAMA_GRAPH_SMALL_MAX_TOKENS);
+    const uint32_t n_sq  = std::min<uint32_t>(ubatch.n_seqs, 15u);
+    const uint32_t n_unq = std::min<uint32_t>(ubatch.n_seqs_unq, 15u);
+    const uint32_t s0    = (ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq) ? ((uint32_t) ubatch.seq_id_unq[0] & 0xFu) : 0u;
+    const uint32_t key = (n_tok) | (n_out << 4) | (n_sq << 8) | (n_unq << 12) | (s0 << 16) | (kind << 20);
     for (size_t i = 0; i < gf_res_small.size(); i++) {
         if (gf_res_small[i].first == key) {
             std::rotate(gf_res_small.begin(), gf_res_small.begin() + i, gf_res_small.begin() + i + 1);

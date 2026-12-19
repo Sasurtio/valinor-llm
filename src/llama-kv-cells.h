@@ -270,10 +270,10 @@ public:
 
         seq[i].reset(seq_id);
         seq_pos_dec(seq_id, i);
+        pos_dirty_add(i);
 
         if (seq[i].none()) {
             pos[i] = -1;
-            pos_dirty_add(i);
             ext[i].reset();
             shift[i] = 0;
 
@@ -290,6 +290,9 @@ public:
         assert(i < pos.size());
 
         if (seq[i].test(seq_id)) {
+            if (seq[i].count() > 1) {
+                pos_dirty_add(i);
+            }
             seq_pos_rm(i);
             seq[i].reset();
 
@@ -367,6 +370,19 @@ public:
         return ext[(--it)->second].tok;
     }
 
+    // low 8-bit sequence membership mask for packed cell_pos_dev (sequences 0..7)
+    uint32_t seq_mask_low8(uint32_t i) const {
+        assert(i < pos.size());
+
+        uint32_t m = 0;
+        for (int s = 0; s < 8 && s < LLAMA_MAX_SEQ; ++s) {
+            if (seq[i].test(s)) {
+                m |= (1u << s);
+            }
+        }
+        return m;
+    }
+
     // note: call only if the cell is not empty and the seq_id is not in the cell
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
@@ -375,6 +391,7 @@ public:
 
         seq[i].set(seq_id);
         seq_pos_inc(seq_id, i);
+        pos_dirty_add(i);
     }
 
     // return the sequence id of this cell

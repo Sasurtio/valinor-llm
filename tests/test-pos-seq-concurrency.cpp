@@ -379,24 +379,31 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 
 static bool silent_progress(float, void *) { return true; }
 
-static gguf_context_ptr make_synth_gguf(llm_arch arch, uint32_t indexer_top_k) {
+static gguf_context_ptr make_synth_gguf(llm_arch arch, uint32_t indexer_top_k, bool qsa_tile_geom = false) {
     gguf_context_ptr ret(gguf_init_empty());
     llama_model_saver ms(arch, ret.get());
 
     const uint32_t n_ctx   = 512;
     const uint32_t n_vocab = 128;
-    uint32_t n_embd  = 256;
-    uint32_t n_head  = 2;
-    uint32_t n_ff    = 384;
-    uint32_t n_layer = 2;
+    uint32_t n_embd    = 256;
+    uint32_t n_head    = 2;
+    uint32_t n_head_kv = 2;
+    uint32_t n_ff      = 384;
+    uint32_t n_layer   = 2;
 
     if (arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_DEEPSEEK32) {
-        n_embd = 128;
-        n_head = 1;
-        n_ff   = 192;
+        n_embd    = 128;
+        n_head    = 1;
+        n_head_kv = 1;
+        n_ff      = 192;
+    } else if (arch == LLM_ARCH_QWEN4EXP && qsa_tile_geom) {
+        // Real Carnelian Agnes QSA geometry (DKQ=DV=256, GQA ratio=4) so GPU qsa_tiles MMA kernel runs
+        n_embd    = 256;
+        n_head    = 4;
+        n_head_kv = 1;
     }
 
-    const uint32_t n_embd_head = n_embd / n_head;
+    const uint32_t n_embd_head = qsa_tile_geom ? 256u : (n_embd / n_head);
     const bool moe = (arch != LLM_ARCH_LLAMA);
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llm_arch_name(arch));
@@ -427,7 +434,12 @@ static gguf_context_ptr make_synth_gguf(llm_arch arch, uint32_t indexer_top_k) {
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, uint32_t(128));
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,    n_head);
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_kv);
+        if (qsa_tile_geom) {
+            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
+            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
+            ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   uint32_t(64));
+        }
     }
 
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_EPS,     1e-5f);
@@ -462,14 +474,15 @@ static gguf_context_ptr make_synth_gguf(llm_arch arch, uint32_t indexer_top_k) {
     }
 
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   uint32_t(64));
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(128));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   (arch == LLM_ARCH_QWEN4EXP && !qsa_tile_geom) ? n_embd_head : uint32_t(128));
     // Realistic small top_k so sparse DSA / QSA selection genuinely runs during multi-seq concurrency!
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        indexer_top_k);
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   uint32_t(4));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL,        uint32_t(4));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
-    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({ n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4 }));
+    const uint32_t n_rot_eff = qsa_tile_geom ? 64u : n_embd_head;
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({ n_rot_eff/4, n_rot_eff/4, n_rot_eff/4, n_rot_eff/4 }));
 
     std::vector<std::string> toks(n_vocab);
     std::vector<float> scores(n_vocab, 0.0f);
@@ -491,7 +504,7 @@ static gguf_context_ptr make_synth_gguf(llm_arch arch, uint32_t indexer_top_k) {
         ms.add_kv(LLM_KV_EXPERTS_PER_GROUP,                 uint32_t(1));
     }
 
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,     arch == LLM_ARCH_QWEN4EXP ? 256u : 2u * n_embd);
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,     arch == LLM_ARCH_QWEN4EXP ? (n_head * 128u) : 2u * n_embd);
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    uint32_t(4));
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,     uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, n_head);
@@ -572,11 +585,11 @@ static std::vector<std::vector<float>> run_single_seq_ref(
     return out;
 }
 
-static void test_e2e_arch(llm_arch arch, ggml_backend_dev_t dev, uint32_t indexer_top_k) {
-    printf("[3/3] Testing E2E multi-seq concurrency for arch=%s (top_k=%u, dev=%s)...\n",
-           llm_arch_name(arch), indexer_top_k, ggml_backend_dev_name(dev));
+static void test_e2e_arch(llm_arch arch, ggml_backend_dev_t dev, uint32_t indexer_top_k, bool qsa_tile_geom = false) {
+    printf("[3/3] Testing E2E multi-seq concurrency for arch=%s (top_k=%u%s, dev=%s)...\n",
+           llm_arch_name(arch), indexer_top_k, qsa_tile_geom ? ", qsa_tiles=D256/GQA4" : "", ggml_backend_dev_name(dev));
 
-    gguf_context_ptr gguf = make_synth_gguf(arch, indexer_top_k);
+    gguf_context_ptr gguf = make_synth_gguf(arch, indexer_top_k, qsa_tile_geom);
     llama_model_params mp = llama_model_default_params();
     mp.progress_callback = silent_progress;
     std::vector<ggml_backend_dev_t> devs = { dev, nullptr };
@@ -801,9 +814,10 @@ int main(int argc, char ** argv) {
     test_pos_seq_helpers();
     test_op_packed_vs_dense(backend);
 
-    // Sparse top_k=16 (exercises packed pos_mode DSA/QSA selection) AND large top_k=131072 (exercises QSA_SELECT_CAUSAL)
+    // Sparse top_k=16 (exercises packed pos_mode DSA/QSA selection), QSA tile-mask D256/GQA4, AND large top_k=131072
     test_e2e_arch(LLM_ARCH_NEMOCHONK,  dev, 16);
-    test_e2e_arch(LLM_ARCH_QWEN4EXP,   dev, 16);
+    test_e2e_arch(LLM_ARCH_QWEN4EXP,   dev, 16, false);
+    test_e2e_arch(LLM_ARCH_QWEN4EXP,   dev, 16, true);
     test_e2e_arch(LLM_ARCH_QWEN4EXP,   dev, 131072);
     test_e2e_arch(LLM_ARCH_GLM5_NEXT,  dev, 16);
     test_e2e_arch(LLM_ARCH_DEEPSEEK32, dev, 16);

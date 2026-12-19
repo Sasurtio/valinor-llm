@@ -1670,8 +1670,11 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_moe_cache.qsa_list(mctx_hyb->get_attn()->type_k(), mctx_hyb->get_attn()->type_v(), (int) hparams.n_embd_head_k(),
             (int) n_head, (int) n_head_kv);
     // k_qsa_tile_rows / k_qsa_query_rows hold a 1-bit/cell shared-memory bitmap capped at 480 Ki cells (60 KiB);
-    // above that (e.g. 2x262k = 524,288 unified cells) fall back cleanly to chunked dense_slice instead of asserting
-    const bool    qsa_tiles = (qsa_tiles_be || qsa_list) && n_kv <= (480 << 10);
+    // above that (e.g. 2x262k = 524,288 unified cells) fall back cleanly to chunked dense_slice instead of asserting.
+    // The GPU sparse tile-mask MMA kernel (fattn.cu:749) only supports DKQ==256, DV==256, and gqa_ratio % 4 == 0.
+    const bool    qsa_tiles_geom = hparams.n_embd_head_k(il) == 256 && hparams.n_embd_head_v(il) == 256 &&
+                                   (hparams.n_head(il) / hparams.n_head_kv(il)) % 4 == 0;
+    const bool    qsa_tiles = (qsa_tiles_be || qsa_list) && qsa_tiles_geom && n_kv <= (480 << 10);
     int32_t qsa_cols = qsa_list ? 1 : qsa_tile_cols(n_kv);
     // tiles of 16 queries (a mask of n_kv x n_tokens F16 while n_kv is under qsa_query_min_kv: the first batches of a prompt)
     // only within the room ubatch_fit left above its line, measured at a full context, where the attention takes lists:

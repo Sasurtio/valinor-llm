@@ -1,4 +1,4 @@
-<p align="center"><img src="media/avalon-social-card.png" alt="Avalon-tp — Full Tensor Parallel &amp; Native GPU DFlash2 on 2× RX 7900 XT" width="100%"></p>
+<p align="center"><img src="media/nemochonk-betterbench-card.png" alt="NemoChonk Nano on 7900 XT — BetterBench MTP Results" width="100%"></p>
 
 # Avalon
 
@@ -80,6 +80,8 @@ The full 256k context fits with the MTP draft model, the KV cache in q8_0 / q4_0
 of VRAM.
 
 ### 2-GPU Tensor Parallel & Fork Gains (2× RX 7900 XT, ROCm 10.2)
+
+<p align="center"><img src="media/avalon-social-card.png" alt="Avalon-tp — Full Tensor Parallel &amp; Native GPU DFlash2 on 2× RX 7900 XT" width="100%"></p>
 
 Measured head-to-head on the same host (**2× AMD Radeon RX 7900 XT 20 GiB**, AMD EPYC 7542, 120 GiB DDR4, ROCm 10.2)
 using upstream's exact `README.md` benchmark protocol (`-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`,
@@ -599,8 +601,6 @@ tokens):
 A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
 
 ## NemoChonk-Nano-95B-A7B-Preview
-
-<p align="center"><img src="media/nemochonk-betterbench-card.png" alt="NemoChonk Nano on 7900 XT — BetterBench MTP Results" width="100%"></p>
 
 This fork adds end-to-end RDNA3, single-GPU, and dual-GPU Tensor Parallel support for [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (95B MoE, 7B active, 10/512 ungated `relu2_clamped` experts across 28 MoE + 4 dense layers, 32 Householder GDP layers + 8 MQA/DSA layers, 262k context):
 

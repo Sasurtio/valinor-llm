@@ -356,7 +356,12 @@ void df2_dspine_rms_norm(const float* h, float* h_norm, float* rms_out, float* r
 void df2_dspine_mat_mul(const void* W, bool w_bf16, const float* X, float* Y, int M, int K, int B, void* stream);
 void df2_dspine_l2norm_anchor(float* codes, const void* codebook, int cb_fmt, const int32_t* anchor_tok, int B, int code, float eps, void* stream);
 void df2_dspine_gate_msg(const float* q, const float* s, const float* v, const float* bias, float* msg, int rows, int rank, void* stream);
+void df2_dspine_gate_qsv_msg(const void* wg, bool wg_bf16, const void* wpg, bool wpg_bf16, const void* wpv, bool wpv_bf16,
+                             const float* bias, const float* codes, float* q_out, float* msg_out,
+                             int rank, int code, int B, void* stream);
 void df2_dspine_add_scaled(float* h, const float* delta, const float* rms, int rows, int N, void* stream);
+void df2_dspine_write_add(const void* W, bool w_bf16, const float* msg, float* h_dst, const float* rms_dst,
+                          int N, int rank, int rows, void* stream);
 void df2_dspine_refine_walk(
     const float* ds_raw, const float* ds_rms, const float* ds_q,
     const void* codebook, int cb_fmt,

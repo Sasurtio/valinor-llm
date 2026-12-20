@@ -3552,6 +3552,17 @@ __device__ __forceinline__ float dspine_load_w(const void* W, bool w_bf16, size_
     return w_bf16 ? bf16f(static_cast<const uint16_t*>(W)[idx]) : static_cast<const float*>(W)[idx];
 }
 
+__device__ __forceinline__ void dspine_unpack_bf16_u4(uint4 v, float (&out)[8]) {
+    out[0] = bf16f((uint16_t) (v.x & 0xffffu));
+    out[1] = bf16f((uint16_t) (v.x >> 16));
+    out[2] = bf16f((uint16_t) (v.y & 0xffffu));
+    out[3] = bf16f((uint16_t) (v.y >> 16));
+    out[4] = bf16f((uint16_t) (v.z & 0xffffu));
+    out[5] = bf16f((uint16_t) (v.z >> 16));
+    out[6] = bf16f((uint16_t) (v.w & 0xffffu));
+    out[7] = bf16f((uint16_t) (v.w >> 16));
+}
+
 template <bool W_BF16, int B_STATIC>
 __global__ void dspine_mat_mul_kernel(const void* __restrict__ W, const float* __restrict__ X,
                                       float* __restrict__ Y, int M, int K, int B_dyn) {
@@ -3577,6 +3588,204 @@ __global__ void dspine_mat_mul_kernel(const void* __restrict__ W, const float* _
         if (B_STATIC > 0 || b < B) {
             const float s = df2_wave_sum(acc[b]);
             if (lane == 0) Y[(size_t) b * M + m] = s;
+        }
+    }
+}
+
+// Vectorized BF16 x FP32 matmul (uint4 = 8xBF16 weights, two float4 = 8xFP32 inputs per lane).
+// Caller guarantees K % 8 == 0 and 16-byte alignment for W and X.
+template <int B_STATIC>
+__global__ void dspine_mat_mul_bf16_vec8_kernel(const uint16_t* __restrict__ W, const float* __restrict__ X,
+                                                float* __restrict__ Y, int M, int K, int B_dyn) {
+    const int m = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (m >= M) return;
+    const int B = (B_STATIC > 0) ? B_STATIC : B_dyn;
+    const int K8 = K >> 3;
+    const uint4* wv4 = reinterpret_cast<const uint4*>(W + (size_t) m * K);
+    const float4* xf4 = reinterpret_cast<const float4*>(X);
+    const int X4_stride = K >> 2;
+    float acc[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) acc[b] = 0.0f;
+    for (int k8 = lane; k8 < K8; k8 += 32) {
+        float w[8];
+        dspine_unpack_bf16_u4(wv4[k8], w);
+        const int xoff = k8 << 1;
+        if constexpr (B_STATIC > 0) {
+#pragma unroll
+            for (int b = 0; b < B_STATIC; ++b) {
+                const float4 x0 = xf4[(size_t) b * X4_stride + xoff];
+                const float4 x1 = xf4[(size_t) b * X4_stride + xoff + 1];
+                float a = acc[b];
+                a = fmaf(w[0], x0.x, a); a = fmaf(w[1], x0.y, a);
+                a = fmaf(w[2], x0.z, a); a = fmaf(w[3], x0.w, a);
+                a = fmaf(w[4], x1.x, a); a = fmaf(w[5], x1.y, a);
+                a = fmaf(w[6], x1.z, a); a = fmaf(w[7], x1.w, a);
+                acc[b] = a;
+            }
+        } else {
+            for (int b = 0; b < B; ++b) {
+                const float4 x0 = xf4[(size_t) b * X4_stride + xoff];
+                const float4 x1 = xf4[(size_t) b * X4_stride + xoff + 1];
+                float a = acc[b];
+                a = fmaf(w[0], x0.x, a); a = fmaf(w[1], x0.y, a);
+                a = fmaf(w[2], x0.z, a); a = fmaf(w[3], x0.w, a);
+                a = fmaf(w[4], x1.x, a); a = fmaf(w[5], x1.y, a);
+                a = fmaf(w[6], x1.z, a); a = fmaf(w[7], x1.w, a);
+                acc[b] = a;
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < (B_STATIC > 0 ? B_STATIC : 8); ++b) {
+        if (B_STATIC > 0 || b < B) {
+            const float s = df2_wave_sum(acc[b]);
+            if (lane == 0) Y[(size_t) b * M + m] = s;
+        }
+    }
+}
+
+// Fused DSpine bridge write + scaled residual add: h_dst[b,m] += dot(W[m], msg[b]) * rms_dst[b]
+// Caller guarantees K % 8 == 0 and 16-byte alignment for W and msg.
+template <int ROWS_STATIC>
+__global__ void dspine_write_add_b_bf16_vec8_kernel(const uint16_t* __restrict__ W, const float* __restrict__ msg,
+                                                    float* __restrict__ h_dst, const float* __restrict__ rms_dst,
+                                                    int M, int K, int rows_dyn) {
+    const int m = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (m >= M) return;
+    const int rows = (ROWS_STATIC > 0) ? ROWS_STATIC : rows_dyn;
+    const int K8 = K >> 3;
+    const uint4* wv4 = reinterpret_cast<const uint4*>(W + (size_t) m * K);
+    const float4* xf4 = reinterpret_cast<const float4*>(msg);
+    const int X4_stride = K >> 2;
+    float acc[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) acc[b] = 0.0f;
+    for (int k8 = lane; k8 < K8; k8 += 32) {
+        float w[8];
+        dspine_unpack_bf16_u4(wv4[k8], w);
+        const int xoff = k8 << 1;
+        if constexpr (ROWS_STATIC > 0) {
+#pragma unroll
+            for (int b = 0; b < ROWS_STATIC; ++b) {
+                const float4 x0 = xf4[(size_t) b * X4_stride + xoff];
+                const float4 x1 = xf4[(size_t) b * X4_stride + xoff + 1];
+                float a = acc[b];
+                a = fmaf(w[0], x0.x, a); a = fmaf(w[1], x0.y, a);
+                a = fmaf(w[2], x0.z, a); a = fmaf(w[3], x0.w, a);
+                a = fmaf(w[4], x1.x, a); a = fmaf(w[5], x1.y, a);
+                a = fmaf(w[6], x1.z, a); a = fmaf(w[7], x1.w, a);
+                acc[b] = a;
+            }
+        } else {
+            for (int b = 0; b < rows; ++b) {
+                const float4 x0 = xf4[(size_t) b * X4_stride + xoff];
+                const float4 x1 = xf4[(size_t) b * X4_stride + xoff + 1];
+                float a = acc[b];
+                a = fmaf(w[0], x0.x, a); a = fmaf(w[1], x0.y, a);
+                a = fmaf(w[2], x0.z, a); a = fmaf(w[3], x0.w, a);
+                a = fmaf(w[4], x1.x, a); a = fmaf(w[5], x1.y, a);
+                a = fmaf(w[6], x1.z, a); a = fmaf(w[7], x1.w, a);
+                acc[b] = a;
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < (ROWS_STATIC > 0 ? ROWS_STATIC : 8); ++b) {
+        if (ROWS_STATIC > 0 || b < rows) {
+            const float s = df2_wave_sum(acc[b]);
+            if (lane == 0) h_dst[(size_t) b * M + m] += s * rms_dst[b];
+        }
+    }
+}
+
+// Fused DSpine gate projection: computes q = wg*codes (rows 0..B-1), s = wpg*codes (0..B-2), v = wpv*codes (0..B-2),
+// and msg[b,m] = sigmoid(q[b+1,m] + s[b,m] + bias[m]) * v[b,m] in a single kernel launch reading codes once.
+// Caller guarantees code % 8 == 0, B == 8, and 16-byte alignment for wg, wpg, wpv, codes.
+__global__ void dspine_gate_qsv_msg_bf16_vec8_b8_kernel(
+    const uint16_t* __restrict__ wg,
+    const uint16_t* __restrict__ wpg,
+    const uint16_t* __restrict__ wpv,
+    const float* __restrict__ bias,
+    const float* __restrict__ codes,
+    float* __restrict__ q_out,
+    float* __restrict__ msg_out,
+    int rank, int code) {
+    const int m = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (m >= rank) return;
+    const int K8 = code >> 3;
+    const int X4_stride = code >> 2;
+    const uint4* wgv = reinterpret_cast<const uint4*>(wg + (size_t) m * code);
+    const uint4* wsv = reinterpret_cast<const uint4*>(wpg + (size_t) m * code);
+    const uint4* wvv = reinterpret_cast<const uint4*>(wpv + (size_t) m * code);
+    const float4* xf4 = reinterpret_cast<const float4*>(codes);
+
+    float aq[8], as[7], av[7];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) aq[b] = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 7; ++b) { as[b] = 0.0f; av[b] = 0.0f; }
+
+    for (int k8 = lane; k8 < K8; k8 += 32) {
+        const uint4 g4 = wgv[k8];
+        const uint4 s4 = wsv[k8];
+        const uint4 v4 = wvv[k8];
+        float wf[8];
+        const int xoff = k8 << 1;
+        dspine_unpack_bf16_u4(g4, wf);
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float4 x0 = xf4[(size_t) b * X4_stride + xoff];
+            const float4 x1 = xf4[(size_t) b * X4_stride + xoff + 1];
+            float q = aq[b];
+            q = fmaf(wf[0], x0.x, q); q = fmaf(wf[1], x0.y, q);
+            q = fmaf(wf[2], x0.z, q); q = fmaf(wf[3], x0.w, q);
+            q = fmaf(wf[4], x1.x, q); q = fmaf(wf[5], x1.y, q);
+            q = fmaf(wf[6], x1.z, q); q = fmaf(wf[7], x1.w, q);
+            aq[b] = q;
+        }
+        dspine_unpack_bf16_u4(s4, wf);
+#pragma unroll
+        for (int b = 0; b < 7; ++b) {
+            const float4 x0 = xf4[(size_t) b * X4_stride + xoff];
+            const float4 x1 = xf4[(size_t) b * X4_stride + xoff + 1];
+            float s = as[b];
+            s = fmaf(wf[0], x0.x, s); s = fmaf(wf[1], x0.y, s);
+            s = fmaf(wf[2], x0.z, s); s = fmaf(wf[3], x0.w, s);
+            s = fmaf(wf[4], x1.x, s); s = fmaf(wf[5], x1.y, s);
+            s = fmaf(wf[6], x1.z, s); s = fmaf(wf[7], x1.w, s);
+            as[b] = s;
+        }
+        dspine_unpack_bf16_u4(v4, wf);
+#pragma unroll
+        for (int b = 0; b < 7; ++b) {
+            const float4 x0 = xf4[(size_t) b * X4_stride + xoff];
+            const float4 x1 = xf4[(size_t) b * X4_stride + xoff + 1];
+            float v = av[b];
+            v = fmaf(wf[0], x0.x, v); v = fmaf(wf[1], x0.y, v);
+            v = fmaf(wf[2], x0.z, v); v = fmaf(wf[3], x0.w, v);
+            v = fmaf(wf[4], x1.x, v); v = fmaf(wf[5], x1.y, v);
+            v = fmaf(wf[6], x1.z, v); v = fmaf(wf[7], x1.w, v);
+            av[b] = v;
+        }
+    }
+    float qr[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        qr[b] = df2_wave_sum(aq[b]);
+        if (lane == 0) q_out[(size_t) b * rank + m] = qr[b];
+    }
+    const float bm = bias[m];
+#pragma unroll
+    for (int b = 0; b < 7; ++b) {
+        const float sr = df2_wave_sum(as[b]);
+        const float vr = df2_wave_sum(av[b]);
+        if (lane == 0) {
+            const float g = 1.0f / (1.0f + __expf(-(qr[b + 1] + sr + bm)));
+            msg_out[(size_t) b * rank + m] = g * vr;
         }
     }
 }
@@ -3814,11 +4023,203 @@ void df2_dspine_rms_norm(const float* h, float* h_norm, float* rms_out, float* r
     check("dspine_rms_norm");
 }
 
+// Fused code_lookup + refine_msg: loads pred_code into LDS once per block, vectorized uint4 BF16 dot products.
+// Caller guarantees code % 8 == 0, code <= 4096, and 16-byte alignment for w_pred_gate and w_prev.
+__global__ void dspine_refine_msg_fused_bf16_vec8_kernel(
+    const void* __restrict__ codebook, int cb_fmt,
+    const int32_t* __restrict__ tok_ptr,
+    const uint16_t* __restrict__ w_pred_gate,
+    const uint16_t* __restrict__ w_prev,
+    const float* __restrict__ q_row, const float* __restrict__ bias,
+    int code, int rank, float* __restrict__ out_msg) {
+    extern __shared__ float s_code[];
+    const int64_t tok = (int64_t) (*tok_ptr);
+    const float sc = sqrtf((float) code);
+    for (int i = threadIdx.x; i < code; i += blockDim.x) {
+        s_code[i] = sc * dspine_cb_at(codebook, cb_fmt, tok, i, code);
+    }
+    __syncthreads();
+    const int m = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (m >= rank) return;
+    const int K8 = code >> 3;
+    const uint4* wgv = reinterpret_cast<const uint4*>(w_pred_gate + (size_t) m * code);
+    const uint4* wpv = reinterpret_cast<const uint4*>(w_prev      + (size_t) m * code);
+    float gp = 0.0f, pv = 0.0f;
+    for (int k8 = lane; k8 < K8; k8 += 32) {
+        float wf[8];
+        const int base = k8 << 3;
+        const float4 c0 = *reinterpret_cast<const float4*>(&s_code[base]);
+        const float4 c1 = *reinterpret_cast<const float4*>(&s_code[base + 4]);
+        dspine_unpack_bf16_u4(wgv[k8], wf);
+        gp = fmaf(wf[0], c0.x, gp); gp = fmaf(wf[1], c0.y, gp);
+        gp = fmaf(wf[2], c0.z, gp); gp = fmaf(wf[3], c0.w, gp);
+        gp = fmaf(wf[4], c1.x, gp); gp = fmaf(wf[5], c1.y, gp);
+        gp = fmaf(wf[6], c1.z, gp); gp = fmaf(wf[7], c1.w, gp);
+        dspine_unpack_bf16_u4(wpv[k8], wf);
+        pv = fmaf(wf[0], c0.x, pv); pv = fmaf(wf[1], c0.y, pv);
+        pv = fmaf(wf[2], c0.z, pv); pv = fmaf(wf[3], c0.w, pv);
+        pv = fmaf(wf[4], c1.x, pv); pv = fmaf(wf[5], c1.y, pv);
+        pv = fmaf(wf[6], c1.z, pv); pv = fmaf(wf[7], c1.w, pv);
+    }
+    gp = df2_wave_sum(gp);
+    pv = df2_wave_sum(pv);
+    if (lane == 0) {
+        const float g = 1.0f / (1.0f + __expf(-(gp + q_row[m] + bias[m])));
+        out_msg[m] = g * pv;
+    }
+}
+
+// Vectorized write_add: preloads msg into LDS once per block, vectorized uint4 BF16 dot product.
+// Caller guarantees rank % 8 == 0, rank <= 2048, and 16-byte alignment for w_write.
+__global__ void dspine_write_add_bf16_vec8_kernel(
+    const uint16_t* __restrict__ w_write,
+    const float* __restrict__ msg, const float* __restrict__ raw_row,
+    const float* __restrict__ rms_ptr, int N, int rank,
+    float* __restrict__ ref_h) {
+    extern __shared__ float s_msg[];
+    for (int i = threadIdx.x; i < rank; i += blockDim.x) {
+        s_msg[i] = msg[i];
+    }
+    __syncthreads();
+    const int d = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (d >= N) return;
+    const int K8 = rank >> 3;
+    const uint4* wv = reinterpret_cast<const uint4*>(w_write + (size_t) d * rank);
+    float acc = 0.0f;
+    for (int k8 = lane; k8 < K8; k8 += 32) {
+        float wf[8];
+        const int base = k8 << 3;
+        const float4 m0 = *reinterpret_cast<const float4*>(&s_msg[base]);
+        const float4 m1 = *reinterpret_cast<const float4*>(&s_msg[base + 4]);
+        dspine_unpack_bf16_u4(wv[k8], wf);
+        acc = fmaf(wf[0], m0.x, acc); acc = fmaf(wf[1], m0.y, acc);
+        acc = fmaf(wf[2], m0.z, acc); acc = fmaf(wf[3], m0.w, acc);
+        acc = fmaf(wf[4], m1.x, acc); acc = fmaf(wf[5], m1.y, acc);
+        acc = fmaf(wf[6], m1.z, acc); acc = fmaf(wf[7], m1.w, acc);
+    }
+    acc = df2_wave_sum(acc);
+    if (lane == 0) {
+        ref_h[d] = raw_row[d] + acc * (*rms_ptr);
+    }
+}
+
+// Fused rmsnorm_vec + score16_pick: keeps normalized ref_h in LDS (eliminates 16x global re-reads + 1 kernel launch).
+__global__ void __launch_bounds__(512) dspine_rmsnorm_score16_pick_kernel(
+    const uint8_t* __restrict__ dhead, bool dhead_q4, bool wmma_tile, int64_t n_dvocab_pad,
+    const float* __restrict__ ref_h, const float* __restrict__ gamma,
+    const int32_t* __restrict__ toptok, const int32_t* __restrict__ topidx,
+    int N, float eps, float logit_scale, float logit_softcap,
+    int32_t* __restrict__ out_tok, float* __restrict__ out_prob, int32_t* __restrict__ prev_tok_out) {
+    extern __shared__ float s_h[];
+    __shared__ float red[16];
+    __shared__ float scores[kDf2TopK];
+    const int tid = threadIdx.x;
+    const int k = tid >> 5;
+    const int lane = tid & 31;
+
+    float ss = 0.0f;
+    for (int i = tid; i < N; i += 512) {
+        const float v = ref_h[i];
+        s_h[i] = v;
+        ss = fmaf(v, v, ss);
+    }
+    ss = df2_wave_sum(ss);
+    if (lane == 0) red[k] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 16; ++w) tot += red[w];
+    const float inv = rsqrtf(tot / (float) N + eps);
+    for (int i = tid; i < N; i += 512) {
+        s_h[i] = s_h[i] * inv * gamma[i];
+    }
+    __syncthreads();
+
+    const int row = topidx[k];
+    const int nb = N / 32;
+    const int g = row / 8;
+    const int r = row % 8;
+    const int g16 = row / 16;
+    const int r16 = row % 16;
+
+    float acc = 0.0f;
+    if (dhead_q4) {
+        const uint8_t* qs = dhead;
+        const __half* dpl = reinterpret_cast<const __half*>(dhead + (size_t) n_dvocab_pad * (size_t) (N / 2));
+        const int half   = lane >> 4;
+        const int in_h   = lane & 15;
+        const int w      = in_h >> 3;
+        const int in_w   = in_h & 7;
+        const int hi_nib = in_w >> 2;
+        const int p_byte = in_w & 3;
+        const int b_off  = (half * 8) + (w * 4) + p_byte;
+#pragma unroll 4
+        for (int blk = 0; blk < nb; ++blk) {
+            const int st = blk / 16, bi = blk % 16;
+            const float d = wmma_tile
+                ? __half2float(dpl[(size_t) g16 * 16 * nb + (size_t) st * 256 + bi * 16 + r16])
+                : __half2float(dpl[(size_t) g * 8 * nb + (size_t) st * 128 + r * 16 + bi]);
+            const uint8_t byte = wmma_tile
+                ? qs[(size_t) g16 * 16 * (N / 2) + (size_t) st * 4096 + bi * 256 + r16 * 16 + b_off]
+                : qs[(size_t) g * 8 * (N / 2) + (size_t) st * 2048 + r * 256 + bi * 16 + b_off];
+            const int q = hi_nib ? (byte >> 4) : (byte & 15);
+            acc = fmaf(((float) (q - 8)) * d, s_h[blk * 32 + lane], acc);
+        }
+    } else {
+        const int8_t* qs = reinterpret_cast<const int8_t*>(dhead);
+        const __half* dpl = reinterpret_cast<const __half*>(dhead + (size_t) n_dvocab_pad * (size_t) N);
+#pragma unroll 4
+        for (int blk = 0; blk < nb; ++blk) {
+            const int st = blk / 16, bi = blk % 16;
+            const float d = wmma_tile
+                ? __half2float(dpl[(size_t) g16 * 16 * nb + (size_t) st * 256 + bi * 16 + r16])
+                : __half2float(dpl[(size_t) g * 8 * nb + (size_t) st * 128 + r * 16 + bi]);
+            const int8_t q = wmma_tile
+                ? qs[(size_t) g16 * 16 * N + (size_t) st * 8192 + bi * 512 + r16 * 32 + lane]
+                : qs[(size_t) g * 8 * N + (size_t) st * 4096 + r * 512 + bi * 32 + lane];
+            acc = fmaf(((float) q) * d, s_h[blk * 32 + lane], acc);
+        }
+    }
+    acc = df2_wave_sum(acc);
+    if (lane == 0) {
+        if (logit_scale != 0.0f) acc *= logit_scale;
+        if (logit_softcap > 0.0f) acc = logit_softcap * tanhf(acc / logit_softcap);
+        scores[k] = acc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int best = 0;
+        float best_v = scores[0];
+        for (int i = 1; i < kDf2TopK; ++i) {
+            if (scores[i] > best_v) {
+                best_v = scores[i];
+                best = i;
+            }
+        }
+        float sum = 0.0f;
+        for (int i = 0; i < kDf2TopK; ++i) {
+            sum += expf(scores[i] - best_v);
+        }
+        const int32_t best_tok = toptok[best];
+        *out_tok = best_tok;
+        *out_prob = 1.0f / sum;
+        *prev_tok_out = best_tok;
+    }
+}
+
 void df2_dspine_mat_mul(const void* W, bool w_bf16, const float* X, float* Y, int M, int K, int B, void* stream) {
     if (B < 1 || B > 8) throw std::invalid_argument("df2_dspine_mat_mul: B must be in 1..8");
     const dim3 grid((M + 3) / 4);
     cudaStream_t st = (cudaStream_t) stream;
-    if (w_bf16) {
+    const bool vec8 = w_bf16 && (K % 8 == 0) && (((uintptr_t) W & 15) == 0) && (((uintptr_t) X & 15) == 0);
+    if (vec8) {
+        const uint16_t* wb = static_cast<const uint16_t*>(W);
+        if (B == 8)      dspine_mat_mul_bf16_vec8_kernel<8><<<grid, 128, 0, st>>>(wb, X, Y, M, K, 8);
+        else if (B == 7) dspine_mat_mul_bf16_vec8_kernel<7><<<grid, 128, 0, st>>>(wb, X, Y, M, K, 7);
+        else             dspine_mat_mul_bf16_vec8_kernel<0><<<grid, 128, 0, st>>>(wb, X, Y, M, K, B);
+    } else if (w_bf16) {
         if (B == 8)      dspine_mat_mul_kernel<true, 8><<<grid, 128, 0, st>>>(W, X, Y, M, K, 8);
         else if (B == 7) dspine_mat_mul_kernel<true, 7><<<grid, 128, 0, st>>>(W, X, Y, M, K, 7);
         else             dspine_mat_mul_kernel<true, 0><<<grid, 128, 0, st>>>(W, X, Y, M, K, B);
@@ -3828,6 +4229,38 @@ void df2_dspine_mat_mul(const void* W, bool w_bf16, const float* X, float* Y, in
         else             dspine_mat_mul_kernel<false, 0><<<grid, 128, 0, st>>>(W, X, Y, M, K, B);
     }
     check("dspine_mat_mul");
+}
+
+void df2_dspine_gate_qsv_msg(const void* wg, bool wg_bf16, const void* wpg, bool wpg_bf16, const void* wpv, bool wpv_bf16,
+                             const float* bias, const float* codes, float* q_out, float* msg_out,
+                             int rank, int code, int B, void* stream) {
+    const bool fast = wg_bf16 && wpg_bf16 && wpv_bf16 && B == 8 && (code % 8 == 0) &&
+                      (((uintptr_t) wg & 15) == 0) && (((uintptr_t) wpg & 15) == 0) &&
+                      (((uintptr_t) wpv & 15) == 0) && (((uintptr_t) codes & 15) == 0);
+    if (!fast) {
+        throw std::invalid_argument("df2_dspine_gate_qsv_msg: unsupported geometry/alignment");
+    }
+    const dim3 grid((rank + 3) / 4);
+    dspine_gate_qsv_msg_bf16_vec8_b8_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(wg),
+        static_cast<const uint16_t*>(wpg),
+        static_cast<const uint16_t*>(wpv),
+        bias, codes, q_out, msg_out, rank, code);
+    check("dspine_gate_qsv_msg");
+}
+
+void df2_dspine_write_add(const void* W, bool w_bf16, const float* msg, float* h_dst, const float* rms_dst,
+                          int N, int rank, int rows, void* stream) {
+    const bool fast = w_bf16 && (rank % 8 == 0) && (((uintptr_t) W & 15) == 0) && (((uintptr_t) msg & 15) == 0);
+    if (!fast) {
+        throw std::invalid_argument("df2_dspine_write_add: unsupported geometry/alignment");
+    }
+    const dim3 grid((N + 3) / 4);
+    cudaStream_t st = (cudaStream_t) stream;
+    const uint16_t* wb = static_cast<const uint16_t*>(W);
+    if (rows == 7) dspine_write_add_b_bf16_vec8_kernel<7><<<grid, 128, 0, st>>>(wb, msg, h_dst, rms_dst, N, rank, 7);
+    else           dspine_write_add_b_bf16_vec8_kernel<0><<<grid, 128, 0, st>>>(wb, msg, h_dst, rms_dst, N, rank, rows);
+    check("dspine_write_add");
 }
 
 void df2_dspine_l2norm_anchor(float* codes, const void* codebook, int cb_fmt, const int32_t* anchor_tok, int B, int code, float eps, void* stream) {
@@ -3868,19 +4301,43 @@ void df2_dspine_refine_walk(
 #else
     const bool wmma_tile = false;
 #endif
+    const bool fused_ref_msg = wpg_bf16 && wpv_bf16 && (code % 8 == 0) && (code <= 4096) &&
+                               (((uintptr_t) w_pred_gate & 15) == 0) && (((uintptr_t) w_prev & 15) == 0);
+    const bool fast_write = ww_bf16 && (rank % 8 == 0) && (rank <= 2048) && (((uintptr_t) w_write_last & 15) == 0);
+    const bool fused_pick = (N <= 8192);
     for (int p = 0; p < ndraft; ++p) {
         const int32_t* prev_ptr = (p == 0) ? anchor_tok : prev_tok_buf;
-        dspine_code_lookup_kernel<<<(code + 255) / 256, 256, 0, st>>>(codebook, cb_fmt, prev_ptr, code, pred_code_buf);
-        dspine_refine_msg_kernel<<<(rank + 3) / 4, 128, 0, st>>>(
-            w_pred_gate, wpg_bf16, w_prev, wpv_bf16,
-            ds_q + (size_t) (p + 1) * rank, gate_b, pred_code_buf, code, rank, ref_msg_buf);
-        dspine_write_add_kernel<<<(N + 3) / 4, 128, 0, st>>>(
-            w_write_last, ww_bf16, ref_msg_buf, ds_raw + (size_t) p * N, ds_rms + (p + 1), N, rank, ref_h_buf);
-        dspine_rmsnorm_vec_kernel<<<1, 256, 0, st>>>(ref_h_buf, norm_w, N, eps);
-        dspine_score16_pick_kernel<<<1, 512, 0, st>>>(
-            dhead, dhead_q4, wmma_tile, n_dvocab_pad, ref_h_buf,
-            toptok + (size_t) p * kDf2TopK, topidx + (size_t) p * kDf2TopK,
-            N, logit_scale, logit_softcap, out_tok + p, out_prob + p, prev_tok_buf);
+        if (fused_ref_msg) {
+            dspine_refine_msg_fused_bf16_vec8_kernel<<<(rank + 3) / 4, 128, (size_t) code * sizeof(float), st>>>(
+                codebook, cb_fmt, prev_ptr,
+                static_cast<const uint16_t*>(w_pred_gate), static_cast<const uint16_t*>(w_prev),
+                ds_q + (size_t) (p + 1) * rank, gate_b, code, rank, ref_msg_buf);
+        } else {
+            dspine_code_lookup_kernel<<<(code + 255) / 256, 256, 0, st>>>(codebook, cb_fmt, prev_ptr, code, pred_code_buf);
+            dspine_refine_msg_kernel<<<(rank + 3) / 4, 128, 0, st>>>(
+                w_pred_gate, wpg_bf16, w_prev, wpv_bf16,
+                ds_q + (size_t) (p + 1) * rank, gate_b, pred_code_buf, code, rank, ref_msg_buf);
+        }
+        if (fast_write) {
+            dspine_write_add_bf16_vec8_kernel<<<(N + 3) / 4, 128, (size_t) rank * sizeof(float), st>>>(
+                static_cast<const uint16_t*>(w_write_last), ref_msg_buf, ds_raw + (size_t) p * N,
+                ds_rms + (p + 1), N, rank, ref_h_buf);
+        } else {
+            dspine_write_add_kernel<<<(N + 3) / 4, 128, 0, st>>>(
+                w_write_last, ww_bf16, ref_msg_buf, ds_raw + (size_t) p * N, ds_rms + (p + 1), N, rank, ref_h_buf);
+        }
+        if (fused_pick) {
+            dspine_rmsnorm_score16_pick_kernel<<<1, 512, (size_t) N * sizeof(float), st>>>(
+                dhead, dhead_q4, wmma_tile, n_dvocab_pad, ref_h_buf, norm_w,
+                toptok + (size_t) p * kDf2TopK, topidx + (size_t) p * kDf2TopK,
+                N, eps, logit_scale, logit_softcap, out_tok + p, out_prob + p, prev_tok_buf);
+        } else {
+            dspine_rmsnorm_vec_kernel<<<1, 256, 0, st>>>(ref_h_buf, norm_w, N, eps);
+            dspine_score16_pick_kernel<<<1, 512, 0, st>>>(
+                dhead, dhead_q4, wmma_tile, n_dvocab_pad, ref_h_buf,
+                toptok + (size_t) p * kDf2TopK, topidx + (size_t) p * kDf2TopK,
+                N, logit_scale, logit_softcap, out_tok + p, out_prob + p, prev_tok_buf);
+        }
     }
     check("dspine_refine_walk");
 }

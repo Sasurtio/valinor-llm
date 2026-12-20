@@ -128,7 +128,9 @@ static void test_dual_7900xt_128gb_qwen38_dflash2() {
 
     CHECK(plan.active);
     CHECK(plan.use_tp);
+    CHECK(plan.add_cpu_moe);
     CHECK(plan.device_name == "ROCm0");
+    CHECK(avalon_format_plan_summary(plan, false).find("gfx1100,") != std::string::npos);
     CHECK(!plan.set_hip_visible);
     CHECK(plan.tp_expert_pct0 >= 45 && plan.tp_expert_pct0 <= 49);
     CHECK(!plan.partial_arena_expected);
@@ -160,7 +162,9 @@ static void test_dual_7900xtx_64gb_nemochonk_mxfp4() {
 
     CHECK(plan.active);
     CHECK(plan.use_tp);
+    CHECK(plan.add_cpu_moe);
     CHECK(plan.device_name == "ROCm0");
+    CHECK(avalon_format_plan_summary(plan, false).find("gfx1100,") != std::string::npos);
     CHECK(plan.partial_arena_expected);
     CHECK(plan.host_tier_desc == "PARTIAL_ARENA");
     CHECK(plan.cache_ram_mib == 0); // must not compete with partial arena
@@ -492,6 +496,10 @@ static void test_gguf_probe_and_companion_discovery() {
     CHECK(avalon_probe_model(s1, d_dspine).draft_kind  == AVALON_DRAFT_DSPINE);
     CHECK(avalon_probe_model(s1, d_dspine2).draft_kind == AVALON_DRAFT_DSPINE2);
     CHECK(avalon_probe_model(s1, d_mtp).draft_kind     == AVALON_DRAFT_MTP);
+
+    // Ranking files that include the MTP layer (block_count + 1) must be accepted
+    write_strp_ranking(ranking, 41, 512);
+    CHECK(avalon_probe_model(s1, "").discovered_ranking_path == ranking);
 
     // Mismatched expert count in ranking file must be rejected
     write_strp_ranking(ranking, 28, 256);

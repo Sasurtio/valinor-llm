@@ -25,7 +25,6 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr uint64_t AVALON_MIB = 1024ull * 1024ull;
-constexpr uint64_t AVALON_GIB = 1024ull * 1024ull * 1024ull;
 
 // Minimum VRAM to distinguish a discrete GPU from an APU/iGPU.
 constexpr uint64_t AVALON_MIN_DISCRETE_VRAM_MIB = 8192;
@@ -236,7 +235,8 @@ static bool validate_ranking_file(const std::string & path, uint32_t block_count
     }
     const uint32_t r_layers  = hdr[1];
     const uint32_t r_experts = hdr[2];
-    if (r_layers == 0 || (block_count > 0 && r_layers > block_count)) {
+    // Real Avalon/Strata ranking files include the MTP layer (block_count + 1).
+    if (r_layers == 0 || (block_count > 0 && r_layers > block_count + 1)) {
         return false;
     }
     if (expert_count > 0 && r_experts != expert_count) {
@@ -989,6 +989,7 @@ avalon_plan avalon_compute_plan(
             plan.n_ubatch = 2048;
         }
     } else if (is_qwen4exp) {
+        plan.add_cpu_moe = true;
         if (plan.partial_arena_expected || (avail_mib > 0 && avail_mib < 48 * 1024)) {
             plan.n_batch  = 8192;
             plan.n_ubatch = 8192;
@@ -1133,8 +1134,15 @@ std::string avalon_format_plan_summary(const avalon_plan & plan, bool verbose) {
         if (shown > 0) {
             oss << ", ";
         }
+        const uint32_t gv = g.gfx_target_version;
+        char gfx_buf[24];
+        if (gv >= 10000) {
+            std::snprintf(gfx_buf, sizeof(gfx_buf), "gfx%u%x%x", gv / 10000, (gv / 100) % 100, gv % 100);
+        } else {
+            std::snprintf(gfx_buf, sizeof(gfx_buf), "gfx%u", gv);
+        }
         oss << "ROCm" << g.rocm_ordinal << "=" << avalon_gpu_arch_name(g.arch)
-            << "(gfx" << g.gfx_target_version << ", "
+            << "(" << gfx_buf << ", "
             << g.vram_free_mib << "/" << g.vram_total_mib << " MiB free"
             << (g.is_free ? "" : ", busy/iGPU") << ")";
         ++shown;

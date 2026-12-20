@@ -197,6 +197,8 @@ struct ggml_cuda_dflash2 {
     bool bf16_ring = false;
     int N = 2560, L = 5, NH = 32, NKV = 8, HD = 128, I = 7680, window = 2048, window_full = 2048, group = 16, rank = 256, mask_token = 0;
     int B = 8, max_drafts = 7, k_conv = 2, top_k = 16;
+    bool is_dspine = false;
+    int code = 0;
     uint32_t no_rope_mask = 0, full_attn_mask = 0;
     int  layer_window[8]     = {};
     int  layer_ring[8]       = {};
@@ -206,7 +208,7 @@ struct ggml_cuda_dflash2 {
     float logit_scale = 0.0f, logit_softcap = 0.0f;
     std::vector<int> taps;
     bool causal = false;   // the block's rows see the block's earlier keys only (Qwen4's drafter: is_causal)
-    int conv_stride() const { return 2 * k_conv * (N / group); }   // two convolutions of k_conv taps each
+    int conv_stride() const { return is_dspine ? 0 : 2 * k_conv * (N / group); }   // two convolutions of k_conv taps each
 
     // the head: the draft vocabulary's rows of the LM head, padded to a multiple of 16 and tiled for df2_gemm
     uint8_t * dhead = nullptr;
@@ -243,6 +245,12 @@ struct ggml_cuda_dflash2 {
     float    * o = nullptr, * gate = nullptr, * up = nullptr, * mlp = nullptr, * part = nullptr, * fn = nullptr;
     float    * logits = nullptr, * topval = nullptr, * hsel = nullptr, * pair_scratch = nullptr;
     int32_t  * toptok = nullptr;
+    // DSpine scratch (allocated only when is_dspine == true)
+    int32_t  * topidx = nullptr;
+    float    * ds_hnorm = nullptr, * ds_rms = nullptr, * ds_raw = nullptr;
+    float    * ds_codes = nullptr, * ds_q = nullptr, * ds_s = nullptr, * ds_v = nullptr, * ds_msg = nullptr, * ds_delta = nullptr;
+    float    * ds_pred_code = nullptr, * ds_ref_msg = nullptr, * ds_ref_h = nullptr;
+    int32_t  * ds_prev_tok = nullptr;
     // upstream fused GEMM + elementwise launches (LLAMA_DFLASH_FUSE bits: 1 akp/mkp+conv, 2 qkv+norm/rope, 8 ctx kv+ring)
     int fmask = 0;
     uint8_t * xqp2 = nullptr; float * xdp2 = nullptr;
@@ -328,6 +336,8 @@ struct ggml_cuda_dflash2 {
         }
         fr(fcy); fr(kc); fr(vc); fr(h); fr(xn); fr(dyn); fr(q); fr(qn); fr(k); fr(v); fr(kblk); fr(o); fr(gate); fr(up); fr(mlp);
         fr(part); fr(fn); fr(logits); fr(topval); fr(hsel); fr(pair_scratch); fr(toptok); fr(topscratch); fr(landing); fr(ctx_taps); fr(ctx_pos); fr(dbg);
+        fr(topidx); fr(ds_hnorm); fr(ds_rms); fr(ds_raw); fr(ds_codes); fr(ds_q); fr(ds_s); fr(ds_v); fr(ds_msg); fr(ds_delta);
+        fr(ds_pred_code); fr(ds_ref_msg); fr(ds_ref_h); fr(ds_prev_tok);
         if (h_meta)     { cudaFreeHost(h_meta); }
         if (h_tap_ptrs) { cudaFreeHost(h_tap_ptrs); }
         if (h_embd)     { cudaFreeHost(h_embd); }
@@ -336,6 +346,16 @@ struct ggml_cuda_dflash2 {
     }
 
     bool check_geometry(std::string & err) const {
+        if (is_dspine) {
+            if (tensors.empty() || taps.empty() || taps.size() > 8 || L < 1 || L > 8 || HD != kDf2Hd ||
+                    NKV < 1 || NH < NKV || NH % NKV != 0 || B != 8 || top_k != 16 || !causal ||
+                    N < 512 || N > 3072 || N % 512 || I % 512 || code <= 0 || code % 32 ||
+                    rank <= 0 || rank % 32 || window <= 0 || window > 16384 || window_full <= 0 || window_full > 16384) {
+                err = "dflash2: unsupported DSpine geometry (heads, 512-wide tiles, code/rank multiple of 32, B=8, top_k=16, causal, window <= 16384)";
+                return false;
+            }
+            return true;
+        }
         if (tensors.empty() || taps.empty() || taps.size() > 8 || L < 1 || L > 8 || HD != kDf2Hd ||
                 NKV < 1 || NH < NKV || NH % NKV != 0 ||
                 (B != 8 && B != 16) || (k_conv != 2 && k_conv != 4) || (top_k != 16 && top_k != 32) ||
@@ -451,6 +471,8 @@ struct ggml_cuda_dflash2 {
         rank           = cfg.rank;
         mask_token     = cfg.mask_token;
         causal         = cfg.causal != 0;
+        is_dspine      = cfg.is_dspine != 0;
+        code           = cfg.dspine_code;
         B              = cfg.block_size > 0 ? cfg.block_size : 8;
         k_conv         = cfg.conv_kernel > 0 ? cfg.conv_kernel : 2;
         top_k          = cfg.top_k > 0 ? cfg.top_k : 16;
@@ -508,7 +530,7 @@ struct ggml_cuda_dflash2 {
         struct TmpFree { uint8_t * p; ~TmpFree() { cudaFree(p); } } tmp_free{ tmp };
         for (int i = 0; i < n_descs; ++i) {
             const Tensor & t = tensors[(size_t) i];
-            const bool is_cb = t.name.find("_codebook") != std::string::npos;
+            const bool is_cb = t.name.find("_codebook") != std::string::npos || t.name.find("dspine_") != std::string::npos;
             if (t.dtype == "q8_0" && !is_cb) {
                 cudaMemcpy(tmp, descs[i].data, (size_t) t.bytes, cudaMemcpyHostToDevice);
                 df2_q8_tile(tmp, blob + t.off, blob + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
@@ -568,12 +590,28 @@ struct ggml_cuda_dflash2 {
                   dev(&xqc, (size_t) 80 * tap_n + 4096) && dev(&xdc, (size_t) 80 * (tap_n / 32) + 64) &&
                   dev(&rt_ctx, (size_t) 64 * 128 + (size_t) kMaxRows * 128) &&
                   dev(&rope_inv, 64) && dev(&fcy, 64 * (size_t) N) && dev(&kc, 64 * (size_t) NKV * HD) && dev(&vc, 64 * (size_t) NKV * HD) &&
-                  dev(&h, Bs * N) && dev(&xn, Bs * N) && dev(&dyn, Bs * (size_t) conv_stride()) && dev(&q, Bs * NH * HD) && dev(&qn, Bs * NH * HD) &&
+                  dev(&h, Bs * N) && dev(&xn, Bs * N) && (is_dspine || dev(&dyn, Bs * (size_t) conv_stride())) && dev(&q, Bs * NH * HD) && dev(&qn, Bs * NH * HD) &&
                   dev(&k, Bs * NKV * HD) && dev(&v, Bs * NKV * HD) && dev(&kblk, Bs * NKV * HD) && dev(&o, Bs * N) && dev(&gate, Bs * I) &&
                   dev(&up, Bs * I) && dev(&mlp, Bs * N) && dev(&part, (size_t) max_chunks_all * (size_t) (attn_groups * row_tiles) * 32 * 130) && dev(&fn, Bs * N) &&
                   dev(&topval, Ds * (size_t) top_k) && dev(&toptok, Ds * (size_t) top_k) && dev(&hsel, Ds * (size_t) rank) &&
                   dev(&pair_scratch, pair_n) &&
                   dev(&topscratch, Ds * (size_t) kDf2TopBlocks * (size_t) top_k * 2) && dev(&landing, Bs * tap_n) && dev(&ctx_taps, 64 * tap_n) && dev(&ctx_pos, 64);
+        if (ok && is_dspine) {
+            ok = dev(&topidx, Ds * (size_t) top_k) &&
+                 dev(&ds_hnorm, Bs * N) &&
+                 dev(&ds_rms, Bs) &&
+                 dev(&ds_raw, Ds * N) &&
+                 dev(&ds_codes, Bs * (size_t) code) &&
+                 dev(&ds_q, Bs * (size_t) rank) &&
+                 dev(&ds_s, Bs * (size_t) rank) &&
+                 dev(&ds_v, Bs * (size_t) rank) &&
+                 dev(&ds_msg, Ds * (size_t) rank) &&
+                 dev(&ds_delta, Ds * N) &&
+                 dev(&ds_pred_code, (size_t) code) &&
+                 dev(&ds_ref_msg, (size_t) rank) &&
+                 dev(&ds_ref_h, (size_t) N) &&
+                 dev(&ds_prev_tok, 1);
+        }
         for (int l = 0; ok && l < L; ++l) {
             const size_t rl = (size_t) layer_ring[l];
             if (f16_ring || bf16_ring) {
@@ -588,7 +626,7 @@ struct ggml_cuda_dflash2 {
         {
             const char * fe = getenv("LLAMA_DFLASH_FUSE");
             fmask = fe && fe[0] ? atoi(fe) : 11;
-            if (B != 8 || k_conv != 2 || f16_ring || bf16_ring || no_rope_mask != 0 || full_attn_mask != 0 || !df2_fused_supported(N, N, group) || (NH * HD) % 512 != 0 || NH + NKV > 256) {
+            if (is_dspine || B != 8 || k_conv != 2 || f16_ring || bf16_ring || no_rope_mask != 0 || full_attn_mask != 0 || !df2_fused_supported(N, N, group) || (NH * HD) % 512 != 0 || NH + NKV > 256) {
                 fmask = 0;
             }
             if (ok && fmask != 0) {
@@ -969,6 +1007,95 @@ struct ggml_cuda_dflash2 {
         }
     }
 
+    static int dspine_fmt_id(const std::string & dt) {
+        if (dt == "bf16") return 1;
+        if (dt == "q8_0") return 2;
+        if (dt == "q4_0") return 3;
+        return 0;
+    }
+
+    void record_block_dspine() {
+        df2_fill_block_embd_kernel<<<dim3((unsigned) ((N + 255) / 256), (unsigned) B), 256, 0, cs>>>(
+            tok_embd_dev, tok_row_bytes, tok_embd_fmt, tok_embd_scale, m_embd, d_mask_embd, d_meta, N, h);
+        dbg_save(0, h);
+
+        const Tensor & t_cb  = find("dspine_codebook.weight");
+        const Tensor & t_wg  = find("dspine_gate.weight");
+        const Tensor & t_wpg = find("dspine_pred_gate.weight");
+        const Tensor & t_wpv = find("dspine_prev.weight");
+        const float  * bg    = f32("dspine_gate.bias");
+        const int      cb_fmt = dspine_fmt_id(t_cb.dtype);
+        const bool     wg_bf16  = (t_wg.dtype == "bf16");
+        const bool     wpg_bf16 = (t_wpg.dtype == "bf16");
+        const bool     wpv_bf16 = (t_wpv.dtype == "bf16");
+
+        for (int l = 0; l < L; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            // 1. Attention
+            df2_rms_quant(h, f32(p + "input_layernorm.weight"), nullptr, B, N, eps, xqp, xdp, cs);
+            gemm({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
+                 { q, k, v }, B, xqp, xdp);
+            df2_norm_rope_qk(q, k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
+                             layer_no_rope[l] ? nullptr : rt_blk, qn, kblk, B, NH, NKV, eps, cs);
+            if (f16_ring) {
+                df2_attention_f16(qn, kring16[l], vring16[l], kblk, v, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, tag[l], d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
+            } else if (bf16_ring) {
+                df2_attention_bf16(qn, kring16[l], vring16[l], kblk, v, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, tag[l], d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
+            } else {
+                df2_attention(qn, kring[l], vring[l], kblk, v, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, tag[l], d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
+            }
+            gemm({ (p + "self_attn.o_proj.weight").c_str() }, { o }, B, xqp, xdp);
+            df2_add_rms_quant(o, h, f32(p + "post_attention_layernorm.weight"), B, N, eps, xqp, xdp, cs);
+            // 2. MLP
+            gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp, xdp);
+            df2_swiglu_quant(gate, up, B, I, xqp, xdp, cs);
+            gemm({ (p + "mlp.down_proj.weight").c_str() }, { mlp }, B, xqp, xdp);
+            df2_add_inplace(h, mlp, B * N, cs);
+            // 3. DSpine code bridge write (stash raw/rms/q on final layer)
+            const Tensor & t_wr = find(p + "dspine_read.weight");
+            const Tensor & t_ww = find(p + "dspine_write.weight");
+            df2_dspine_rms_norm(h, ds_hnorm, ds_rms, (l == L - 1) ? ds_raw : nullptr, B, N, eps, cs);
+            df2_dspine_mat_mul(blob + t_wr.off, t_wr.dtype == "bf16", ds_hnorm, ds_codes, code, N, B, cs);
+            df2_dspine_l2norm_anchor(ds_codes, blob + t_cb.off, cb_fmt, d_meta + kMetaAnchor, B, code, eps, cs);
+            df2_dspine_mat_mul(blob + t_wg.off,  wg_bf16,  ds_codes, ds_q, rank, code, B, cs);
+            df2_dspine_mat_mul(blob + t_wpg.off, wpg_bf16, ds_codes, ds_s, rank, code, B, cs);
+            df2_dspine_mat_mul(blob + t_wpv.off, wpv_bf16, ds_codes, ds_v, rank, code, B, cs);
+            df2_dspine_gate_msg(ds_q + (size_t) rank, ds_s, ds_v, bg, ds_msg, B - 1, rank, cs);
+            df2_dspine_mat_mul(blob + t_ww.off, t_ww.dtype == "bf16", ds_msg, ds_delta, N, rank, B - 1, cs);
+            df2_dspine_add_scaled(h + (size_t) N, ds_delta, ds_rms + 1, B - 1, N, cs);
+            dbg_save(l + 1, h);
+        }
+
+        // 4. Final norm + pass-1 LM head logits (rows 1..ndraft)
+        const float * norm_w = f32("norm.weight");
+        df2_rms_quant(h, norm_w, fn, B, N, eps, xqp, xdp, cs);
+        dbg_save(L + 1, fn);
+        const uint8_t * xq_d = xqp + (size_t) N;
+        const float   * xd_d = xdp + (size_t) (N / 32);
+        Df2Mat mh{ dhead, logits, (int) n_dvocab_pad, dhead_q4 };
+        df2_gemm(&mh, 1, xq_d, xd_d, N, ndraft, cs);
+        if (logit_scale != 0.0f || logit_softcap > 0.0f) {
+            df2_logit_post(logits, (int) n_dvocab, (int) n_dvocab_pad, ndraft, logit_scale, logit_softcap, cs);
+        }
+        // 5. Top-16 (both target token IDs in toptok and raw draft indices in topidx) + serial 7-step refine walk
+        df2_topk_strided_idx(logits, (int) n_dvocab, (int) n_dvocab_pad, dvocab, ndraft, topscratch, topval, toptok, topidx, cs);
+        const Tensor & t_ww_last = find("layers." + std::to_string(L - 1) + ".dspine_write.weight");
+        df2_dspine_refine_walk(
+            ds_raw, ds_rms, ds_q,
+            blob + t_cb.off, cb_fmt,
+            blob + t_wpg.off, wpg_bf16,
+            blob + t_wpv.off, wpv_bf16,
+            bg,
+            blob + t_ww_last.off, t_ww_last.dtype == "bf16",
+            norm_w,
+            dhead, dhead_q4, n_dvocab_pad,
+            toptok, topidx,
+            d_meta + kMetaAnchor,
+            N, code, rank, ndraft, eps, logit_scale, logit_softcap,
+            ds_pred_code, ds_ref_msg, ds_ref_h, ds_prev_tok,
+            out_tok, out_prob, cs);
+    }
+
     bool capture(int n, std::string & err) {
         if (exec[n]) {
             return true;
@@ -985,7 +1112,11 @@ struct ggml_cuda_dflash2 {
             } else {
                 df2_rope_table_inv(d_meta + kMetaBlkPos, B, rope_inv, rt_blk, cs);
             }
-            record_block();
+            if (is_dspine) {
+                record_block_dspine();
+            } else {
+                record_block();
+            }
         } catch (const std::exception & e) {
             err = e.what();
             ok = false;
@@ -1096,16 +1227,24 @@ ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init_tensors(const ggml_cuda_dflas
         return nullptr;
     }
     const char * cb_str = "BF16";
+    const char * cb_name = d->is_dspine ? "dspine_codebook.weight" : "candidate_selector.predecessor_codebook";
     for (const auto & t : d->tensors) {
-        if (t.name == "candidate_selector.predecessor_codebook") {
+        if (t.name == cb_name) {
             cb_str = t.dtype == "q8_0" ? "Q8_0" : (t.dtype == "q4_0" ? "Q4_0" : "BF16");
             break;
         }
     }
-    std::fprintf(stderr, "dflash2: native GGUF GPU drafter (dev %d): %lld-token %s head, %.0f MiB VRAM, %s block, %s cb, %s KV ring, B=%d k_conv=%d top_k=%d win=%d/%d no_rope=0x%x, taps",
-                 cfg->device, (long long) n_vocab, d->dhead_q4 ? "Q4_0" : "Q8_0", (double) d->vram / 1048576.0,
-                 d->q4 ? "Q4_0" : "Q8_0", cb_str, d->f16_ring ? "FP16" : (d->bf16_ring ? "BF16" : "FP32"),
-                 d->B, d->k_conv, d->top_k, d->window, d->window_full, d->no_rope_mask);
+    if (d->is_dspine) {
+        std::fprintf(stderr, "dspine: native GGUF GPU drafter (dev %d): %lld-token %s head, %.0f MiB VRAM, %s block, %s cb, code %d, rank %d, win %d, %s KV ring, taps",
+                     cfg->device, (long long) n_vocab, d->dhead_q4 ? "Q4_0" : "Q8_0", (double) d->vram / 1048576.0,
+                     d->q4 ? "Q4_0" : "Q8_0", cb_str, d->code, d->rank, d->window,
+                     d->f16_ring ? "FP16" : (d->bf16_ring ? "BF16" : "FP32"));
+    } else {
+        std::fprintf(stderr, "dflash2: native GGUF GPU drafter (dev %d): %lld-token %s head, %.0f MiB VRAM, %s block, %s cb, %s KV ring, B=%d k_conv=%d top_k=%d win=%d/%d no_rope=0x%x, taps",
+                     cfg->device, (long long) n_vocab, d->dhead_q4 ? "Q4_0" : "Q8_0", (double) d->vram / 1048576.0,
+                     d->q4 ? "Q4_0" : "Q8_0", cb_str, d->f16_ring ? "FP16" : (d->bf16_ring ? "BF16" : "FP32"),
+                     d->B, d->k_conv, d->top_k, d->window, d->window_full, d->no_rope_mask);
+    }
     for (int t : d->taps) {
         std::fprintf(stderr, " %d", t);
     }
@@ -1377,7 +1516,11 @@ bool ggml_backend_cuda_dflash2_draft(ggml_cuda_dflash2 * d, const float * const 
         } else {
             df2_rope_table_inv(d->d_meta + ggml_cuda_dflash2::kMetaBlkPos, d->B, d->rope_inv, d->rt_blk, d->cs);
         }
-        d->record_block();
+        if (d->is_dspine) {
+            d->record_block_dspine();
+        } else {
+            d->record_block();
+        }
         d->dbg_on = false;
         if (cudaStreamSynchronize(d->cs) != cudaSuccess) {
             return false;
@@ -1428,7 +1571,11 @@ bool ggml_backend_cuda_dflash2_draft(ggml_cuda_dflash2 * d, const float * const 
             df2_copy_i32_kernel<<<1, ggml_cuda_dflash2::kMetaSize, 0, d->cs>>>(d->m_meta, d->d_meta, ggml_cuda_dflash2::kMetaSize);
             df2_rope_table_inv(d->d_meta, 16, d->rope_inv, d->rt_ctx, d->cs);
             d->record_context(d->landing, n_new);
+            if (d->is_dspine) {
+            d->record_block_dspine();
+        } else {
             d->record_block();
+        }
             fn[pass].resize(nf); tv[pass].resize(nt); tt[pass].resize(nt);
             cudaMemcpyAsync(fn[pass].data(), d->fn, nf * 4, cudaMemcpyDeviceToHost, d->cs);
             cudaMemcpyAsync(tv[pass].data(), d->topval, nt * 4, cudaMemcpyDeviceToHost, d->cs);

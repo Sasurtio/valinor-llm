@@ -1383,6 +1383,8 @@ struct df2_c_cfg {
     uint32_t no_rope_mask;
     uint32_t full_attn_mask;
     int32_t  window_full;
+    int32_t  is_dspine;
+    int32_t  dspine_code;
 };
 
 struct df2_c_tensor_desc {
@@ -1433,6 +1435,20 @@ static bool df2_native_env_on() {
         return false;
     }
     return df2_proc("ggml_backend_cuda_dflash2_init_tensors") != nullptr;
+}
+
+static bool df2_dspine_native_env_on() {
+    const char * e = getenv("LLAMA_DSPINE_NATIVE");
+    if (e && atoi(e) == 0) {
+        return false;
+    }
+    return df2_native_env_on();
+}
+
+static int32_t df2_dspine_window_env() {
+    const char * e = getenv("LLAMA_DSPINE_WINDOW");
+    const int32_t w = (e && e[0]) ? atoi(e) : 2048;
+    return std::max<int32_t>(128, std::min<int32_t>(w, 16384));
 }
 
 // a token's row of a model's embedding table as floats
@@ -1601,6 +1617,57 @@ static bool df2_read_codebook_tensor(const ggml_tensor * t, bool force_q4, std::
     return true;
 }
 
+// DSpine bridge projections: keep BF16 or F32 verbatim; convert anything else to F32.
+static bool df2_read_dspine_bridge_tensor(const ggml_tensor * t, std::vector<uint8_t> & out, int32_t & out_fmt) {
+    if (!t || !t->buffer) {
+        return false;
+    }
+    if (t->type == GGML_TYPE_BF16 && ggml_is_contiguous(t)) {
+        out.resize(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, out.data(), 0, out.size());
+        out_fmt = DF2_C_FMT_BF16;
+        return true;
+    }
+    out_fmt = DF2_C_FMT_F32;
+    return df2_read_tensor_as_f32(t, out);
+}
+
+// DSpine token codebook: keep Q8_0, Q4_0, BF16, or F32 verbatim; convert anything else to Q8_0.
+static bool df2_read_dspine_codebook_tensor(const ggml_tensor * t, std::vector<uint8_t> & out, int32_t & out_fmt) {
+    if (!t || !t->buffer) {
+        return false;
+    }
+    const size_t rows = (size_t) t->ne[1];
+    const size_t cols = (size_t) t->ne[0];
+    std::vector<uint8_t> raw(rows * t->nb[1]);
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    if (t->type == GGML_TYPE_Q8_0) {
+        out = std::move(raw);
+        out_fmt = DF2_C_FMT_Q8_0;
+        return true;
+    }
+    if (t->type == GGML_TYPE_Q4_0) {
+        out = std::move(raw);
+        out_fmt = DF2_C_FMT_Q4_0;
+        return true;
+    }
+    if (t->type == GGML_TYPE_BF16) {
+        out = std::move(raw);
+        out_fmt = DF2_C_FMT_BF16;
+        return true;
+    }
+    if (t->type == GGML_TYPE_F32) {
+        out = std::move(raw);
+        out_fmt = DF2_C_FMT_F32;
+        return true;
+    }
+    if (!df2_convert_rows_to_q(raw.data(), t->type, t->nb[1], rows, cols, GGML_TYPE_Q8_0, out)) {
+        return false;
+    }
+    out_fmt = DF2_C_FMT_Q8_0;
+    return true;
+}
+
 // Build native GPU DFlash2 directly from a loaded DFlash2 GGUF llama_model (supports Q8_0, Q4_0, Q4_K_M, BF16, etc.,
 // spliced FR65k, --spec-draft-vocab, full 248k vocab, and LLAMA_TP_VOCAB_SPLIT=1).
 static void * df2_native_create_from_model(const llama_model * model_tgt, const llama_model * model_dft,
@@ -1617,17 +1684,18 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         return nullptr;
     }
 
-    // Check DFlash2 selector & geometry compatibility (fallback cleanly to ggml for non-matching architectures)
+    // Check DFlash2 / DSpine selector & geometry compatibility (fallback cleanly to ggml for non-matching architectures)
+    const bool is_dspine = llama_model_is_dspine(model_dft);
     const int32_t top_k = llama_model_dflash_selector_top_k(model_dft);
-    if (top_k != 16 && top_k != 32) {
+    if (is_dspine ? (top_k != 16) : (top_k != 16 && top_k != 32)) {
         return nullptr;
     }
     char buf[64] = {};
-    int32_t block_size = 16;
+    int32_t block_size = is_dspine ? 8 : 16;
     if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
         block_size = atoi(buf);
     }
-    if (block_size != 8 && block_size != 16) {
+    if (is_dspine ? (block_size != 8) : (block_size != 8 && block_size != 16)) {
         return nullptr;
     }
     // Reject exotic features not modeled by dflash2.cu (fc scales, post norms, attention sinks, shared KV)
@@ -1643,21 +1711,42 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     const ggml_tensor * t_fc      = llama_model_get_tensor_by_name(model_dft, "fc.weight");
     const ggml_tensor * t_hnorm   = llama_model_get_tensor_by_name(model_dft, "enc.output_norm.weight");
     const ggml_tensor * t_norm    = llama_model_get_tensor_by_name(model_dft, "output_norm.weight");
-    const ggml_tensor * t_sel_h   = llama_model_get_tensor_by_name(model_dft, "selector_hidden.weight");
-    const ggml_tensor * t_sel_p   = llama_model_get_tensor_by_name(model_dft, "selector_predecessor.weight");
-    const ggml_tensor * t_sel_s   = llama_model_get_tensor_by_name(model_dft, "selector_successor.weight");
+    const ggml_tensor * t_sel_h   = is_dspine ? nullptr : llama_model_get_tensor_by_name(model_dft, "selector_hidden.weight");
+    const ggml_tensor * t_sel_p   = is_dspine ? nullptr : llama_model_get_tensor_by_name(model_dft, "selector_predecessor.weight");
+    const ggml_tensor * t_sel_s   = is_dspine ? nullptr : llama_model_get_tensor_by_name(model_dft, "selector_successor.weight");
     const ggml_tensor * t_qnorm0  = llama_model_get_tensor_by_name(model_dft, "blk.0.attn_q_norm.weight");
     const ggml_tensor * t_gate0   = llama_model_get_tensor_by_name(model_dft, "blk.0.ffn_gate.weight");
-    const ggml_tensor * t_cbase0  = llama_model_get_tensor_by_name(model_dft, "blk.0.attn_conv_base");
-    const ggml_tensor * t_cproj0  = llama_model_get_tensor_by_name(model_dft, "blk.0.attn_conv_proj.weight");
+    const ggml_tensor * t_cbase0  = is_dspine ? nullptr : llama_model_get_tensor_by_name(model_dft, "blk.0.attn_conv_base");
+    const ggml_tensor * t_cproj0  = is_dspine ? nullptr : llama_model_get_tensor_by_name(model_dft, "blk.0.attn_conv_proj.weight");
     const ggml_tensor * t_v0      = llama_model_get_tensor_by_name(model_dft, "blk.0.attn_v.weight");
-    if (!t_fc || !t_hnorm || !t_norm || !t_sel_h || !t_sel_p || !t_sel_s ||
-        !t_qnorm0 || !t_gate0 || !t_cbase0 || !t_cproj0 || !t_v0) {
+    const ggml_tensor * t_ds_cb   = is_dspine ? llama_model_get_tensor_by_name(model_dft, "dspine_codebook.weight") : nullptr;
+    const ggml_tensor * t_ds_wg   = is_dspine ? llama_model_get_tensor_by_name(model_dft, "dspine_gate.weight") : nullptr;
+    const ggml_tensor * t_ds_bg   = is_dspine ? llama_model_get_tensor_by_name(model_dft, "dspine_gate.bias") : nullptr;
+    const ggml_tensor * t_ds_wpg  = is_dspine ? llama_model_get_tensor_by_name(model_dft, "dspine_pred_gate.weight") : nullptr;
+    const ggml_tensor * t_ds_wpv  = is_dspine ? llama_model_get_tensor_by_name(model_dft, "dspine_prev.weight") : nullptr;
+    if (!t_fc || !t_hnorm || !t_norm || !t_qnorm0 || !t_gate0 || !t_v0) {
         return nullptr;
     }
-    const int32_t k_conv = (int32_t) t_cbase0->ne[1];
-    if ((k_conv != 2 && k_conv != 4) || t_sel_h->ne[1] != 256 || t_qnorm0->ne[0] != 128) {
-        return nullptr;
+    int32_t k_conv = 2;
+    int32_t ds_code = 0;
+    int32_t ds_rank = 0;
+    if (is_dspine) {
+        if (!t_ds_cb || !t_ds_wg || !t_ds_bg || !t_ds_wpg || !t_ds_wpv || t_qnorm0->ne[0] != 128) {
+            return nullptr;
+        }
+        ds_code = (int32_t) t_ds_cb->ne[0];
+        ds_rank = (int32_t) t_ds_wg->ne[1];
+        if (ds_code <= 0 || ds_code % 32 != 0 || ds_rank <= 0 || ds_rank % 32 != 0) {
+            return nullptr;
+        }
+    } else {
+        if (!t_sel_h || !t_sel_p || !t_sel_s || !t_cbase0 || !t_cproj0) {
+            return nullptr;
+        }
+        k_conv = (int32_t) t_cbase0->ne[1];
+        if ((k_conv != 2 && k_conv != 4) || t_sel_h->ne[1] != 256 || t_qnorm0->ne[0] != 128) {
+            return nullptr;
+        }
     }
 
     const int32_t N   = llama_model_n_embd(model_dft);
@@ -1666,21 +1755,24 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     const int32_t NKV = llama_model_n_head_kv(model_dft);
     const int32_t HD  = (int32_t) t_qnorm0->ne[0];
     const int32_t I   = (int32_t) t_gate0->ne[1];
-    const int32_t dyn_rows = (int32_t) t_cproj0->ne[1];
-    const int32_t conv_mult = 2 * k_conv;
-    if (dyn_rows <= 0 || dyn_rows % conv_mult != 0 || N % (dyn_rows / conv_mult) != 0) {
-        return nullptr;
+    int32_t conv_group = 16;
+    if (!is_dspine) {
+        const int32_t dyn_rows = (int32_t) t_cproj0->ne[1];
+        const int32_t conv_mult = 2 * k_conv;
+        if (dyn_rows <= 0 || dyn_rows % conv_mult != 0 || N % (dyn_rows / conv_mult) != 0) {
+            return nullptr;
+        }
+        conv_group = N / (dyn_rows / conv_mult);
     }
-    const int32_t conv_group = N / (dyn_rows / conv_mult);
     const uint32_t all_l_mask   = L < 32 ? ((1u << L) - 1u) : ~0u;
-    const uint32_t swa_mask     = llama_model_swa_pattern_mask(model_dft) & all_l_mask;
+    const uint32_t swa_mask     = is_dspine ? all_l_mask : (llama_model_swa_pattern_mask(model_dft) & all_l_mask);
     const uint32_t full_mask    = all_l_mask & ~swa_mask;
-    const uint32_t rope_mask    = llama_model_rope_pattern_mask(model_dft) & all_l_mask;
+    const uint32_t rope_mask    = is_dspine ? all_l_mask : (llama_model_rope_pattern_mask(model_dft) & all_l_mask);
     const uint32_t no_rope_mask = all_l_mask & ~rope_mask;
 
-    int32_t window = llama_model_swa_window(model_dft);
+    int32_t window = is_dspine ? df2_dspine_window_env() : llama_model_swa_window(model_dft);
     int32_t window_full = window;
-    if (full_mask != 0) {
+    if (!is_dspine && full_mask != 0) {
         const char * fw_env = getenv("LLAMA_DFLASH_FULL_WINDOW");
         const int32_t req_fw = fw_env ? atoi(fw_env) : 4096;
         window_full = std::max(std::max(window, 1024), std::min(req_fw, 16384));
@@ -1710,7 +1802,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     cfg.n_ff           = I;
     cfg.window         = window;
     cfg.conv_group     = conv_group;
-    cfg.rank           = (int32_t) t_sel_h->ne[1];
+    cfg.rank           = is_dspine ? ds_rank : (int32_t) t_sel_h->ne[1];
     cfg.mask_token     = (int32_t) llama_vocab_mask(llama_model_get_vocab(model_dft));
     cfg.n_taps         = (int32_t) n_taps;
     cfg.block_size     = block_size;
@@ -1719,6 +1811,8 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     cfg.no_rope_mask   = no_rope_mask;
     cfg.full_attn_mask = full_mask;
     cfg.window_full    = window_full;
+    cfg.is_dspine      = is_dspine ? 1 : 0;
+    cfg.dspine_code    = ds_code;
     for (uint32_t i = 0; i < n_taps; ++i) {
         cfg.taps[i] = tap_ids[i];
     }
@@ -1732,6 +1826,11 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     }
     if (llama_model_meta_val_str(model_dft, "dflash.attention.causal", buf, sizeof(buf)) >= 0 && strcmp(buf, "true") == 0) {
         cfg.causal = 1;
+    } else if (is_dspine) {
+        cfg.causal = 1;
+    }
+    if (is_dspine && !cfg.causal) {
+        return nullptr;
     }
     if (llama_model_meta_val_str(model_dft, "dflash.logit_scale", buf, sizeof(buf)) >= 0) {
         cfg.logit_scale = (float) atof(buf);
@@ -1802,34 +1901,76 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         return true;
     };
 
+    auto add_bridge = [&](const char * canon, const ggml_tensor * t) -> bool {
+        if (!t) { return false; }
+        OwnedTensor o;
+        o.name = canon;
+        o.cols = t->ne[0];
+        o.rows = t->ne[1];
+        if (!df2_read_dspine_bridge_tensor(t, o.data, o.fmt)) { return false; }
+        owned.push_back(std::move(o));
+        return true;
+    };
+    auto add_dspine_cb = [&](const char * canon, const ggml_tensor * t) -> bool {
+        if (!t) { return false; }
+        OwnedTensor o;
+        o.name = canon;
+        o.cols = t->ne[0];
+        o.rows = t->ne[1];
+        if (!df2_read_dspine_codebook_tensor(t, o.data, o.fmt)) { return false; }
+        owned.push_back(std::move(o));
+        return true;
+    };
+
     if (!add_mat("fc.weight", t_fc) ||
         !add_f32("hidden_norm.weight", t_hnorm) ||
-        !add_f32("norm.weight", t_norm) ||
-        !add_mat("candidate_selector.hidden_projection.weight", t_sel_h) ||
-        !add_cb ("candidate_selector.predecessor_codebook", t_sel_p) ||
-        !add_cb ("candidate_selector.successor_codebook", t_sel_s)) {
+        !add_f32("norm.weight", t_norm)) {
         return nullptr;
+    }
+    if (is_dspine) {
+        if (!add_dspine_cb("dspine_codebook.weight", t_ds_cb) ||
+            !add_bridge   ("dspine_gate.weight", t_ds_wg) ||
+            !add_f32      ("dspine_gate.bias", t_ds_bg) ||
+            !add_bridge   ("dspine_pred_gate.weight", t_ds_wpg) ||
+            !add_bridge   ("dspine_prev.weight", t_ds_wpv)) {
+            return nullptr;
+        }
+    } else {
+        if (!add_mat("candidate_selector.hidden_projection.weight", t_sel_h) ||
+            !add_cb ("candidate_selector.predecessor_codebook", t_sel_p) ||
+            !add_cb ("candidate_selector.successor_codebook", t_sel_s)) {
+            return nullptr;
+        }
     }
 
     for (int l = 0; l < L; ++l) {
         const std::string gp = "blk." + std::to_string(l) + ".";
         const std::string cp = "layers." + std::to_string(l) + ".";
-        if (!add_f32((cp + "input_layernorm.weight").c_str(),                  llama_model_get_tensor_by_name(model_dft, (gp + "attn_norm.weight").c_str())) ||
-            !add_f32((cp + "post_attention_layernorm.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "ffn_norm.weight").c_str())) ||
-            !add_mat((cp + "self_attn.q_proj.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_q.weight").c_str())) ||
-            !add_mat((cp + "self_attn.k_proj.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_k.weight").c_str())) ||
-            !add_mat((cp + "self_attn.v_proj.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_v.weight").c_str())) ||
-            !add_mat((cp + "self_attn.o_proj.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_output.weight").c_str())) ||
-            !add_f32((cp + "self_attn.q_norm.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_q_norm.weight").c_str())) ||
-            !add_f32((cp + "self_attn.k_norm.weight").c_str(),                 llama_model_get_tensor_by_name(model_dft, (gp + "attn_k_norm.weight").c_str())) ||
-            !add_mat((cp + "mlp.gate_proj.weight").c_str(),                    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_gate.weight").c_str())) ||
-            !add_mat((cp + "mlp.up_proj.weight").c_str(),                      llama_model_get_tensor_by_name(model_dft, (gp + "ffn_up.weight").c_str())) ||
-            !add_mat((cp + "mlp.down_proj.weight").c_str(),                    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_down.weight").c_str())) ||
-            !add_f32((cp + "attention_conv.base_kernel").c_str(),              llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_base").c_str())) ||
-            !add_mat((cp + "attention_conv.kernel_projection.weight").c_str(), llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_proj.weight").c_str())) ||
-            !add_f32((cp + "mlp_conv.base_kernel").c_str(),                    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_base").c_str())) ||
-            !add_mat((cp + "mlp_conv.kernel_projection.weight").c_str(),       llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_proj.weight").c_str()))) {
+        if (!add_f32((cp + "input_layernorm.weight").c_str(),          llama_model_get_tensor_by_name(model_dft, (gp + "attn_norm.weight").c_str())) ||
+            !add_f32((cp + "post_attention_layernorm.weight").c_str(), llama_model_get_tensor_by_name(model_dft, (gp + "ffn_norm.weight").c_str())) ||
+            !add_mat((cp + "self_attn.q_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_q.weight").c_str())) ||
+            !add_mat((cp + "self_attn.k_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_k.weight").c_str())) ||
+            !add_mat((cp + "self_attn.v_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_v.weight").c_str())) ||
+            !add_mat((cp + "self_attn.o_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_output.weight").c_str())) ||
+            !add_f32((cp + "self_attn.q_norm.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_q_norm.weight").c_str())) ||
+            !add_f32((cp + "self_attn.k_norm.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_k_norm.weight").c_str())) ||
+            !add_mat((cp + "mlp.gate_proj.weight").c_str(),            llama_model_get_tensor_by_name(model_dft, (gp + "ffn_gate.weight").c_str())) ||
+            !add_mat((cp + "mlp.up_proj.weight").c_str(),              llama_model_get_tensor_by_name(model_dft, (gp + "ffn_up.weight").c_str())) ||
+            !add_mat((cp + "mlp.down_proj.weight").c_str(),            llama_model_get_tensor_by_name(model_dft, (gp + "ffn_down.weight").c_str()))) {
             return nullptr;
+        }
+        if (is_dspine) {
+            if (!add_bridge((cp + "dspine_read.weight").c_str(),  llama_model_get_tensor_by_name(model_dft, (gp + "dspine_read.weight").c_str())) ||
+                !add_bridge((cp + "dspine_write.weight").c_str(), llama_model_get_tensor_by_name(model_dft, (gp + "dspine_write.weight").c_str()))) {
+                return nullptr;
+            }
+        } else {
+            if (!add_f32((cp + "attention_conv.base_kernel").c_str(),              llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_base").c_str())) ||
+                !add_mat((cp + "attention_conv.kernel_projection.weight").c_str(), llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_proj.weight").c_str())) ||
+                !add_f32((cp + "mlp_conv.base_kernel").c_str(),                    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_base").c_str())) ||
+                !add_mat((cp + "mlp_conv.kernel_projection.weight").c_str(),       llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_proj.weight").c_str()))) {
+                return nullptr;
+            }
         }
     }
 
@@ -2527,10 +2668,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             g_df2_pre          = nullptr;
             g_df2_pre_gpu_embd = false;
             g_df2_pre_src.clear();
-        } else if (pack) {
+        } else if (pack && !llama_model_is_dspine(model_dft)) {
             nat.d = df2_native_create(pack, model_tgt, model_dft, nat.gpu_embd);
             src_label = pack;
-        } else if (df2_native_env_on()) {
+        } else if (llama_model_is_dspine(model_dft) ? df2_dspine_native_env_on() : df2_native_env_on()) {
             nat.d = df2_native_create_from_model(model_tgt, model_dft, {}, nat.gpu_embd);
             src_label = "GGUF";
         }
@@ -2538,8 +2679,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         nat.set_max(nat.d, this->params.n_max);
-        LOG_INF("%s: - native GPU DFlash2 drafter (%s, %s anchor lookup), up to %d drafts\n",
-                __func__, src_label.empty() ? "GGUF" : src_label.c_str(),
+        LOG_INF("%s: - native GPU %s drafter (%s, %s anchor lookup), up to %d drafts\n",
+                __func__, llama_model_is_dspine(model_dft) ? "DSpine" : "DFlash2",
+                src_label.empty() ? "GGUF" : src_label.c_str(),
                 nat.gpu_embd ? "GPU" : "host", this->params.n_max);
     }
 
@@ -2990,6 +3132,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         // turn on extraction of the target layers' input embeddings (DIAGNOSTIC LLAMA_DFLASH_NO_TAPS=1: off, the drafts
         // then worthless, to measure what the extraction costs the target)
+        // DSpine uses pre-attn_norm (post_wres_read) taps on wide-residual targets; DFlash2 uses post-attn_norm.
+        llama_set_embeddings_layer_inp_pre_norm(ctx_tgt, llama_model_is_dspine(model_dft));
         for (uint32_t k = 0; k < target_layer_ids_n && !df2_no_taps(); ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
@@ -2999,7 +3143,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         if (is_dflash2 && n_seq == 1) {
             const char * pack = df2_pack_env();
-            if (g_df2_pre || pack || df2_native_env_on()) {
+            const bool allow_nat = llama_model_is_dspine(model_dft) ? df2_dspine_native_env_on() : (pack || df2_native_env_on());
+            if (g_df2_pre || allow_nat) {
                 nat_init(pack, model_tgt, model_dft);
             }
         } else if (df2_pack_env()) {
@@ -3010,7 +3155,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // sends just those (a prompt's other rows were 51-61 KB a token device -> host -> device); LLAMA_DFLASH_TAIL=0 sends all
         {
             static const bool tail_on = !(getenv("LLAMA_DFLASH_TAIL") && atoi(getenv("LLAMA_DFLASH_TAIL")) == 0);
-            int32_t tail_window = llama_model_swa_window_all(model_dft);
+            int32_t tail_window = llama_model_is_dspine(model_dft) ? df2_dspine_window_env() : llama_model_swa_window_all(model_dft);
             if (tail_window <= 0 && nat.d != nullptr) {
                 const int32_t swa_w = llama_model_swa_window(model_dft);
                 const char * fw_env = getenv("LLAMA_DFLASH_FULL_WINDOW");
@@ -5979,7 +6124,7 @@ common_speculative_init_result::common_speculative_init_result(
         const bool df2_cmp        = getenv("LLAMA_DFLASH_CMP") && atoi(getenv("LLAMA_DFLASH_CMP")) != 0;
         const char * df2_pack     = df2_pack_env();
         const bool want_df2_nat   = spec_dflash && cparams.n_seq_max == 1 && !g_df2_pre &&
-                                    (df2_pack != nullptr || df2_native_env_on());
+                                    (df2_pack != nullptr || df2_native_env_on() || df2_dspine_native_env_on());
         bool nat_active           = false;
 
         llama_model * model_dft = nullptr;
@@ -5991,8 +6136,10 @@ common_speculative_init_result::common_speculative_init_result(
                 LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
                 return;
             }
-            if (llama_model_dflash_selector_top_k(model_dft) > 0) {
-                if (df2_pack) {
+            const bool is_ds = llama_model_is_dspine(model_dft);
+            const bool allow_nat = is_ds ? df2_dspine_native_env_on() : (df2_pack != nullptr || df2_native_env_on());
+            if (allow_nat && llama_model_dflash_selector_top_k(model_dft) > 0) {
+                if (df2_pack && !is_ds) {
                     g_df2_pre     = df2_native_create(df2_pack, model_tgt, model_dft, g_df2_pre_gpu_embd);
                     g_df2_pre_src = df2_pack;
                 } else {
@@ -6036,12 +6183,16 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         if (want_df2_nat && df2_cmp && !g_df2_pre && llama_model_dflash_selector_top_k(model_dft) > 0) {
-            if (df2_pack) {
-                g_df2_pre     = df2_native_create(df2_pack, model_tgt, model_dft, g_df2_pre_gpu_embd);
-                g_df2_pre_src = df2_pack;
-            } else {
-                g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd);
-                g_df2_pre_src = model_path;
+            const bool is_ds = llama_model_is_dspine(model_dft);
+            const bool allow_nat = is_ds ? df2_dspine_native_env_on() : (df2_pack != nullptr || df2_native_env_on());
+            if (allow_nat) {
+                if (df2_pack && !is_ds) {
+                    g_df2_pre     = df2_native_create(df2_pack, model_tgt, model_dft, g_df2_pre_gpu_embd);
+                    g_df2_pre_src = df2_pack;
+                } else {
+                    g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd);
+                    g_df2_pre_src = model_path;
+                }
             }
         }
 

@@ -347,6 +347,31 @@ void df2_logit_post(float* logits, int n, int row_stride, int rows, float scale,
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
 void df2_topk_strided(const float* logits, int n, int row_stride, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream, int top_k = kDf2TopK);
+void df2_topk_strided_idx(const float* logits, int n, int row_stride, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, int32_t* raw_idx, void* stream);
+
+// ---- DSpine code bridge & serial lattice refinement kernels (HIP Wave32 / CUDA Warp32)
+void df2_add_rms_quant(const float* x, float* h, const float* gamma, int rows, int N, float eps, void* xq, float* xd, void* stream);
+void df2_add_inplace(float* dst, const float* src, int n, void* stream);
+void df2_dspine_rms_norm(const float* h, float* h_norm, float* rms_out, float* raw_out, int rows, int N, float eps, void* stream);
+void df2_dspine_mat_mul(const void* W, bool w_bf16, const float* X, float* Y, int M, int K, int B, void* stream);
+void df2_dspine_l2norm_anchor(float* codes, const void* codebook, int cb_fmt, const int32_t* anchor_tok, int B, int code, float eps, void* stream);
+void df2_dspine_gate_msg(const float* q, const float* s, const float* v, const float* bias, float* msg, int rows, int rank, void* stream);
+void df2_dspine_add_scaled(float* h, const float* delta, const float* rms, int rows, int N, void* stream);
+void df2_dspine_refine_walk(
+    const float* ds_raw, const float* ds_rms, const float* ds_q,
+    const void* codebook, int cb_fmt,
+    const void* w_pred_gate, bool wpg_bf16,
+    const void* w_prev, bool wpv_bf16,
+    const float* gate_b,
+    const void* w_write_last, bool ww_bf16,
+    const float* norm_w,
+    const uint8_t* dhead, bool dhead_q4, int64_t n_dvocab_pad,
+    const int32_t* toptok, const int32_t* topidx,
+    const int32_t* anchor_tok,
+    int N, int code, int rank, int ndraft, float eps,
+    float logit_scale, float logit_softcap,
+    float* pred_code_buf, float* ref_msg_buf, float* ref_h_buf, int32_t* prev_tok_buf,
+    int32_t* out_tok, float* out_prob, void* stream);
 
 /// Selector codebook storage format for df2_select_fmt.
 enum Df2CbFmt : int { DF2_CB_BF16 = 0, DF2_CB_Q4_0 = 1, DF2_CB_Q8_0 = 2 };

@@ -151,6 +151,13 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     }
 
     const struct ggml_tensor * selector_meta = ml->get_tensor_meta("selector_hidden.weight");
+    const struct ggml_tensor * dspine_meta   = ml->get_tensor_meta("dspine_codebook.weight");
+    if (selector_meta && dspine_meta) {
+        throw std::runtime_error("DFlash model cannot carry both DFlash2 selector and DSpine code bridge tensors");
+    }
+    if (dspine_meta) {
+        load_tensors_dspine();
+    }
     if (selector_meta) {
         const int64_t rank = hparams.dflash_selector_rank;
         if (rank <= 0 || hparams.dflash_block_size <= 0 || hparams.dflash_selector_top_k <= 0 ||
@@ -753,6 +760,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     res->add_input(std::move(inp));
 
+    dspine_stash dspine;
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
@@ -844,6 +853,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         if (layer.out_scale) {
             cur = ggml_mul(ctx0, cur, layer.out_scale);
         }
+        if (layer.dspine_write) {
+            cur = build_dspine_write(*this, model, cur, inp_tokens, il, il == n_layer - 1 ? &dspine : nullptr);
+        }
         cb(cur, "l_out", il);
 
         inpL = cur;
@@ -871,9 +883,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         output_s = model_other->output_s;
     }
 
-    // DFlash2 never reads logits for the anchor row (pos 0 of each block): skip it in the LM head matmul
+    // DFlash2 and DSpine never read logits for the anchor row (pos 0 of each block): skip it in the LM head matmul
+    const bool use_lattice = model.dflash_selector_hidden != nullptr || model.dspine_codebook != nullptr;
     ggml_tensor * cur_out = cur;
-    if (model.dflash_selector_hidden != nullptr) {
+    if (use_lattice) {
         const int64_t n_blocks = ubatch.n_seqs_unq;
         if (n_blocks > 0 && n_tokens % n_blocks == 0 && (n_tokens / n_blocks) > 1) {
             const int64_t tpb = n_tokens / n_blocks;
@@ -890,9 +903,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     cur = build_lora_mm(output, cur_out, output_s);
 
-    // DFlash2 feeds these logits to the selector, so they need the target's output
+    // DFlash2 and DSpine feed these logits to the selector/lattice, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead
-    if (model.dflash_selector_hidden) {
+    if (use_lattice) {
         if (hparams.f_logit_scale != 0.0f) {
             cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
         }
@@ -902,6 +915,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
         }
     }
+
+    ggml_tensor * logits_draft = cur;
 
     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
     if (model.d2t) {
@@ -930,6 +945,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     if (model.dflash_selector_hidden) {
         build_dflash2_selector(*this, model, inp_tokens);
+    }
+
+    if (model.dspine_codebook) {
+        build_dspine_lattice(*this, model, inp_tokens, output, logits_draft, dspine);
     }
 }
 

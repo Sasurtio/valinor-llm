@@ -2266,7 +2266,7 @@ __global__ void topk_part_kernel(const float* logits_, int n, int row_stride, fl
 
 template <int TOP_K>
 __global__ void topk_merge_kernel(const float* cval_, const int32_t* cidx_, const int32_t* idx_map,
-                                  float* val_, int32_t* tok_) {
+                                  float* val_, int32_t* tok_, int32_t* raw_idx_ = nullptr) {
     const float* DF2_PDL_RESTRICT cval = cval_;
     const int32_t* DF2_PDL_RESTRICT cidx = cidx_;
     float* DF2_PDL_RESTRICT val = val_;
@@ -2315,6 +2315,7 @@ __global__ void topk_merge_kernel(const float* cval_, const int32_t* cidx_, cons
             win_p = p;
             if (p >= 0) { si[p] = -1; }
             val[row * TOP_K + k] = v;
+            if (raw_idx_) raw_idx_[row * TOP_K + k] = p >= 0 ? ix : 0;
             tok[row * TOP_K + k] = p >= 0 ? (idx_map ? idx_map[ix] : ix) : 0;
         }
         __syncthreads();
@@ -3167,16 +3168,26 @@ void df2_topk_strided(const float* logits, int n, int row_stride, const int32_t*
     if (top_k == 16) {
         launch_pdl(topk_part_kernel<16>, dim3(rows, kDf2TopBlocks), dim3(256), 0, (cudaStream_t) stream, logits, n, row_stride, cval, cidx);
         check("topk_part");
-        launch_pdl(topk_merge_kernel<16>, dim3(rows), dim3(256), 0, (cudaStream_t) stream, cval, cidx, idx_map, val, tok);
+        launch_pdl(topk_merge_kernel<16>, dim3(rows), dim3(256), 0, (cudaStream_t) stream, cval, cidx, idx_map, val, tok, (int32_t*) nullptr);
         check("topk_merge");
     } else if (top_k == 32) {
         launch_pdl(topk_part_kernel<32>, dim3(rows, kDf2TopBlocks), dim3(256), 0, (cudaStream_t) stream, logits, n, row_stride, cval, cidx);
         check("topk_part");
-        launch_pdl(topk_merge_kernel<32>, dim3(rows), dim3(256), 0, (cudaStream_t) stream, cval, cidx, idx_map, val, tok);
+        launch_pdl(topk_merge_kernel<32>, dim3(rows), dim3(256), 0, (cudaStream_t) stream, cval, cidx, idx_map, val, tok, (int32_t*) nullptr);
         check("topk_merge");
     } else {
         throw std::invalid_argument("df2_topk: top_k must be 16 or 32");
     }
+}
+
+void df2_topk_strided_idx(const float* logits, int n, int row_stride, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, int32_t* raw_idx, void* stream) {
+    if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
+    float* cval = reinterpret_cast<float*>(scratch);
+    int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
+    launch_pdl(topk_part_kernel<16>, dim3(rows, kDf2TopBlocks), dim3(256), 0, (cudaStream_t) stream, logits, n, row_stride, cval, cidx);
+    check("topk_part");
+    launch_pdl(topk_merge_kernel<16>, dim3(rows), dim3(256), 0, (cudaStream_t) stream, cval, cidx, idx_map, val, tok, raw_idx);
+    check("topk_merge");
 }
 
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
@@ -3474,6 +3485,404 @@ void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const
     kern<<<2 * k.n_out / 4, 128, 0, (cudaStream_t) stream>>>(segs, static_cast<const int8_t*>(xq_in), xd_in, n_in, ncols, gk, pos, table, kring, vring, slots, heads,
                                                              eps, tag, epoch, cnt);
     check("gemm_kv_ring");
+}
+
+// ============================================================================
+// DSpine code bridge & serial 7-step lattice refinement kernels (HIP/CUDA)
+// ============================================================================
+
+namespace {
+
+__global__ void add_rms_quant_kernel(const float* __restrict__ x, float* __restrict__ h,
+                                     const float* __restrict__ gamma, int N, float eps,
+                                     int8_t* __restrict__ xq, float* __restrict__ xd) {
+    const int col = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float red[8];
+    const size_t base = (size_t) col * N;
+    float ss = 0.0f;
+    for (int i = tid; i < N; i += 256) {
+        const float v = h[base + i] + x[base + i];
+        h[base + i] = v;
+        ss += v * v;
+    }
+    ss = df2_wave_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int w = 0; w < 8; ++w) tot += red[w];
+    const float scale = rsqrtf(tot / (float) N + eps);
+    for (int blk = warp; blk * 32 < N; blk += 8) {
+        const int i = blk * 32 + lane;
+        const float v = h[base + i] * scale * gamma[i];
+        quant_block(v, blk, col, N, xq, xd);
+    }
+}
+
+__global__ void add_inplace_kernel(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+__global__ void dspine_rms_norm_kernel(const float* __restrict__ h, float* __restrict__ h_norm,
+                                       float* __restrict__ rms_out, float* __restrict__ raw_out,
+                                       int N, float eps) {
+    const int b = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float red[8];
+    const size_t base = (size_t) b * N;
+    float ss = 0.0f;
+    for (int i = tid; i < N; i += 256) {
+        const float v = h[base + i];
+        if (raw_out && b > 0) raw_out[(size_t) (b - 1) * N + i] = v;
+        ss += v * v;
+    }
+    ss = df2_wave_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int w = 0; w < 8; ++w) tot += red[w];
+    const float ms = tot / (float) N;
+    if (tid == 0) rms_out[b] = sqrtf(ms); // matches dspine.cpp:105 (no eps)
+    const float inv = rsqrtf(ms + eps);
+    for (int i = tid; i < N; i += 256) {
+        h_norm[base + i] = h[base + i] * inv;
+    }
+}
+
+__device__ __forceinline__ float dspine_load_w(const void* W, bool w_bf16, size_t idx) {
+    return w_bf16 ? bf16f(static_cast<const uint16_t*>(W)[idx]) : static_cast<const float*>(W)[idx];
+}
+
+template <bool W_BF16, int B_STATIC>
+__global__ void dspine_mat_mul_kernel(const void* __restrict__ W, const float* __restrict__ X,
+                                      float* __restrict__ Y, int M, int K, int B_dyn) {
+    const int m = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (m >= M) return;
+    const int B = (B_STATIC > 0) ? B_STATIC : B_dyn;
+    const size_t wbase = (size_t) m * K;
+    float acc[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) acc[b] = 0.0f;
+    for (int k = lane; k < K; k += 32) {
+        const float wv = dspine_load_w(W, W_BF16, wbase + k);
+        if constexpr (B_STATIC > 0) {
+#pragma unroll
+            for (int b = 0; b < B_STATIC; ++b) acc[b] = fmaf(wv, X[(size_t) b * K + k], acc[b]);
+        } else {
+            for (int b = 0; b < B; ++b) acc[b] = fmaf(wv, X[(size_t) b * K + k], acc[b]);
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < (B_STATIC > 0 ? B_STATIC : 8); ++b) {
+        if (B_STATIC > 0 || b < B) {
+            const float s = df2_wave_sum(acc[b]);
+            if (lane == 0) Y[(size_t) b * M + m] = s;
+        }
+    }
+}
+
+__device__ __forceinline__ float dspine_cb_at(const void* codebook, int cb_fmt, int64_t tok, int i, int code) {
+    if (cb_fmt == 2) { // Q8_0: 34 bytes per 32 values
+        const size_t rb = (size_t) (code / 32) * 34;
+        return q8row_at(static_cast<const uint8_t*>(codebook) + tok * rb, i);
+    }
+    if (cb_fmt == 3) { // Q4_0: 18 bytes per 32 values
+        const size_t rb = (size_t) (code / 32) * 18;
+        return q4row_at(static_cast<const uint8_t*>(codebook) + tok * rb, i);
+    }
+    if (cb_fmt == 1) { // BF16
+        return bf16f(static_cast<const uint16_t*>(codebook)[tok * code + i]);
+    }
+    return static_cast<const float*>(codebook)[tok * code + i];
+}
+
+__global__ void dspine_l2norm_anchor_kernel(float* __restrict__ codes, const void* __restrict__ codebook,
+                                            int cb_fmt, const int32_t* __restrict__ anchor_tok,
+                                            int code, float eps) {
+    const int b = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float sc = sqrtf((float) code);
+    if (b == 0) {
+        const int64_t tok = (int64_t) (*anchor_tok);
+        for (int i = tid; i < code; i += 256) {
+            codes[i] = sc * dspine_cb_at(codebook, cb_fmt, tok, i, code);
+        }
+        return;
+    }
+    __shared__ float red[8];
+    const size_t base = (size_t) b * code;
+    float ss = 0.0f;
+    for (int i = tid; i < code; i += 256) {
+        const float v = codes[base + i];
+        ss += v * v;
+    }
+    ss = df2_wave_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int w = 0; w < 8; ++w) tot += red[w];
+    const float inv = sc * rsqrtf(fmaxf(tot, eps * eps));
+    for (int i = tid; i < code; i += 256) {
+        codes[base + i] *= inv;
+    }
+}
+
+__global__ void dspine_gate_msg_kernel(const float* __restrict__ q, const float* __restrict__ s,
+                                       const float* __restrict__ v, const float* __restrict__ bias,
+                                       float* __restrict__ msg, int rows, int rank) {
+    const int r = blockIdx.y;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || j >= rank) return;
+    const size_t idx = (size_t) r * rank + j;
+    const float g = 1.0f / (1.0f + __expf(-(q[idx] + s[idx] + bias[j])));
+    msg[idx] = g * v[idx];
+}
+
+__global__ void dspine_add_scaled_kernel(float* __restrict__ h, const float* __restrict__ delta,
+                                         const float* __restrict__ rms, int rows, int N) {
+    const int r = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || i >= N) return;
+    h[(size_t) r * N + i] += delta[(size_t) r * N + i] * rms[r];
+}
+
+__global__ void dspine_code_lookup_kernel(const void* __restrict__ codebook, int cb_fmt,
+                                          const int32_t* __restrict__ tok_ptr, int code,
+                                          float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= code) return;
+    const int64_t tok = (int64_t) (*tok_ptr);
+    out[i] = sqrtf((float) code) * dspine_cb_at(codebook, cb_fmt, tok, i, code);
+}
+
+__global__ void dspine_refine_msg_kernel(const void* __restrict__ w_pred_gate, bool wpg_bf16,
+                                         const void* __restrict__ w_prev, bool wpv_bf16,
+                                         const float* __restrict__ q_row, const float* __restrict__ bias,
+                                         const float* __restrict__ pred_code, int code, int rank,
+                                         float* __restrict__ out_msg) {
+    const int m = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (m >= rank) return;
+    const size_t wbase = (size_t) m * code;
+    float gp = 0.0f, pv = 0.0f;
+    for (int k = lane; k < code; k += 32) {
+        const float c = pred_code[k];
+        gp = fmaf(dspine_load_w(w_pred_gate, wpg_bf16, wbase + k), c, gp);
+        pv = fmaf(dspine_load_w(w_prev,      wpv_bf16, wbase + k), c, pv);
+    }
+    gp = df2_wave_sum(gp);
+    pv = df2_wave_sum(pv);
+    if (lane == 0) {
+        const float g = 1.0f / (1.0f + __expf(-(gp + q_row[m] + bias[m])));
+        out_msg[m] = g * pv;
+    }
+}
+
+__global__ void dspine_write_add_kernel(const void* __restrict__ w_write, bool ww_bf16,
+                                        const float* __restrict__ msg, const float* __restrict__ raw_row,
+                                        const float* __restrict__ rms_ptr, int N, int rank,
+                                        float* __restrict__ ref_h) {
+    const int d = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (d >= N) return;
+    const size_t wbase = (size_t) d * rank;
+    float acc = 0.0f;
+    for (int r = lane; r < rank; r += 32) {
+        acc = fmaf(dspine_load_w(w_write, ww_bf16, wbase + r), msg[r], acc);
+    }
+    acc = df2_wave_sum(acc);
+    if (lane == 0) {
+        ref_h[d] = raw_row[d] + acc * (*rms_ptr);
+    }
+}
+
+__global__ void dspine_rmsnorm_vec_kernel(float* __restrict__ x, const float* __restrict__ gamma,
+                                          int N, float eps) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float red[8];
+    float ss = 0.0f;
+    for (int i = tid; i < N; i += 256) {
+        const float v = x[i];
+        ss += v * v;
+    }
+    ss = df2_wave_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int w = 0; w < 8; ++w) tot += red[w];
+    const float inv = rsqrtf(tot / (float) N + eps);
+    for (int i = tid; i < N; i += 256) {
+        x[i] = x[i] * inv * gamma[i];
+    }
+}
+
+// 1 block x 512 threads (16 warps, 1 warp per candidate k = 0..15).
+// Dots tiled Q8_0 or Q4_0 dhead row `topidx[k]` directly against `ref_h` (matching q8_tile_kernel / q4_tile_kernel).
+__global__ void __launch_bounds__(512) dspine_score16_pick_kernel(
+    const uint8_t* __restrict__ dhead, bool dhead_q4, bool wmma_tile, int64_t n_dvocab_pad,
+    const float* __restrict__ ref_h,
+    const int32_t* __restrict__ toptok, const int32_t* __restrict__ topidx,
+    int N, float logit_scale, float logit_softcap,
+    int32_t* __restrict__ out_tok, float* __restrict__ out_prob, int32_t* __restrict__ prev_tok_out) {
+    __shared__ float scores[kDf2TopK];
+    const int k = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = topidx[k];
+    const int nb = N / 32;
+    const int g = row / 8;
+    const int r = row % 8;
+    const int g16 = row / 16;
+    const int r16 = row % 16;
+
+    float acc = 0.0f;
+    if (dhead_q4) {
+        const uint8_t* qs = dhead;
+        const __half* dpl = reinterpret_cast<const __half*>(dhead + (size_t) n_dvocab_pad * (size_t) (N / 2));
+        // Matches q4_tile_kernel / q4_tile_wmma_kernel packing exactly:
+        const int half   = lane >> 4;
+        const int in_h   = lane & 15;
+        const int w      = in_h >> 3;
+        const int in_w   = in_h & 7;
+        const int hi_nib = in_w >> 2;
+        const int p_byte = in_w & 3;
+        const int b_off  = (half * 8) + (w * 4) + p_byte;
+        for (int blk = 0; blk < nb; ++blk) {
+            const int st = blk / 16, bi = blk % 16;
+            const float d = wmma_tile
+                ? __half2float(dpl[(size_t) g16 * 16 * nb + (size_t) st * 256 + bi * 16 + r16])
+                : __half2float(dpl[(size_t) g * 8 * nb + (size_t) st * 128 + r * 16 + bi]);
+            const uint8_t byte = wmma_tile
+                ? qs[(size_t) g16 * 16 * (N / 2) + (size_t) st * 4096 + bi * 256 + r16 * 16 + b_off]
+                : qs[(size_t) g * 8 * (N / 2) + (size_t) st * 2048 + r * 256 + bi * 16 + b_off];
+            const int q = hi_nib ? (byte >> 4) : (byte & 15);
+            acc = fmaf(((float) (q - 8)) * d, ref_h[blk * 32 + lane], acc);
+        }
+    } else {
+        const int8_t* qs = reinterpret_cast<const int8_t*>(dhead);
+        const __half* dpl = reinterpret_cast<const __half*>(dhead + (size_t) n_dvocab_pad * (size_t) N);
+        for (int blk = 0; blk < nb; ++blk) {
+            const int st = blk / 16, bi = blk % 16;
+            const float d = wmma_tile
+                ? __half2float(dpl[(size_t) g16 * 16 * nb + (size_t) st * 256 + bi * 16 + r16])
+                : __half2float(dpl[(size_t) g * 8 * nb + (size_t) st * 128 + r * 16 + bi]);
+            const int8_t q = wmma_tile
+                ? qs[(size_t) g16 * 16 * N + (size_t) st * 8192 + bi * 512 + r16 * 32 + lane]
+                : qs[(size_t) g * 8 * N + (size_t) st * 4096 + r * 512 + bi * 32 + lane];
+            acc = fmaf(((float) q) * d, ref_h[blk * 32 + lane], acc);
+        }
+    }
+    acc = df2_wave_sum(acc);
+    if (lane == 0) {
+        if (logit_scale != 0.0f) acc *= logit_scale;
+        if (logit_softcap > 0.0f) acc = logit_softcap * tanhf(acc / logit_softcap);
+        scores[k] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int best = 0;
+        float best_v = scores[0];
+        for (int i = 1; i < kDf2TopK; ++i) {
+            if (scores[i] > best_v) { // strict > ties to lower index (matches std::max_element)
+                best_v = scores[i];
+                best = i;
+            }
+        }
+        float sum = 0.0f;
+        for (int i = 0; i < kDf2TopK; ++i) {
+            sum += expf(scores[i] - best_v);
+        }
+        const int32_t best_tok = toptok[best];
+        *out_tok = best_tok;
+        *out_prob = 1.0f / sum;
+        *prev_tok_out = best_tok;
+    }
+}
+
+}  // namespace
+
+void df2_add_rms_quant(const float* x, float* h, const float* gamma, int rows, int N, float eps, void* xq, float* xd, void* stream) {
+    add_rms_quant_kernel<<<dim3(rows), dim3(256), 0, (cudaStream_t) stream>>>(x, h, gamma, N, eps, static_cast<int8_t*>(xq), xd);
+    check("add_rms_quant");
+}
+
+void df2_add_inplace(float* dst, const float* src, int n, void* stream) {
+    add_inplace_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(dst, src, n);
+    check("add_inplace");
+}
+
+void df2_dspine_rms_norm(const float* h, float* h_norm, float* rms_out, float* raw_out, int rows, int N, float eps, void* stream) {
+    dspine_rms_norm_kernel<<<dim3(rows), dim3(256), 0, (cudaStream_t) stream>>>(h, h_norm, rms_out, raw_out, N, eps);
+    check("dspine_rms_norm");
+}
+
+void df2_dspine_mat_mul(const void* W, bool w_bf16, const float* X, float* Y, int M, int K, int B, void* stream) {
+    if (B < 1 || B > 8) throw std::invalid_argument("df2_dspine_mat_mul: B must be in 1..8");
+    const dim3 grid((M + 3) / 4);
+    cudaStream_t st = (cudaStream_t) stream;
+    if (w_bf16) {
+        if (B == 8)      dspine_mat_mul_kernel<true, 8><<<grid, 128, 0, st>>>(W, X, Y, M, K, 8);
+        else if (B == 7) dspine_mat_mul_kernel<true, 7><<<grid, 128, 0, st>>>(W, X, Y, M, K, 7);
+        else             dspine_mat_mul_kernel<true, 0><<<grid, 128, 0, st>>>(W, X, Y, M, K, B);
+    } else {
+        if (B == 8)      dspine_mat_mul_kernel<false, 8><<<grid, 128, 0, st>>>(W, X, Y, M, K, 8);
+        else if (B == 7) dspine_mat_mul_kernel<false, 7><<<grid, 128, 0, st>>>(W, X, Y, M, K, 7);
+        else             dspine_mat_mul_kernel<false, 0><<<grid, 128, 0, st>>>(W, X, Y, M, K, B);
+    }
+    check("dspine_mat_mul");
+}
+
+void df2_dspine_l2norm_anchor(float* codes, const void* codebook, int cb_fmt, const int32_t* anchor_tok, int B, int code, float eps, void* stream) {
+    dspine_l2norm_anchor_kernel<<<dim3(B), dim3(256), 0, (cudaStream_t) stream>>>(codes, codebook, cb_fmt, anchor_tok, code, eps);
+    check("dspine_l2norm_anchor");
+}
+
+void df2_dspine_gate_msg(const float* q, const float* s, const float* v, const float* bias, float* msg, int rows, int rank, void* stream) {
+    const dim3 grid((rank + 255) / 256, rows);
+    dspine_gate_msg_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(q, s, v, bias, msg, rows, rank);
+    check("dspine_gate_msg");
+}
+
+void df2_dspine_add_scaled(float* h, const float* delta, const float* rms, int rows, int N, void* stream) {
+    const dim3 grid((N + 255) / 256, rows);
+    dspine_add_scaled_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(h, delta, rms, rows, N);
+    check("dspine_add_scaled");
+}
+
+void df2_dspine_refine_walk(
+    const float* ds_raw, const float* ds_rms, const float* ds_q,
+    const void* codebook, int cb_fmt,
+    const void* w_pred_gate, bool wpg_bf16,
+    const void* w_prev, bool wpv_bf16,
+    const float* gate_b,
+    const void* w_write_last, bool ww_bf16,
+    const float* norm_w,
+    const uint8_t* dhead, bool dhead_q4, int64_t n_dvocab_pad,
+    const int32_t* toptok, const int32_t* topidx,
+    const int32_t* anchor_tok,
+    int N, int code, int rank, int ndraft, float eps,
+    float logit_scale, float logit_softcap,
+    float* pred_code_buf, float* ref_msg_buf, float* ref_h_buf, int32_t* prev_tok_buf,
+    int32_t* out_tok, float* out_prob, void* stream) {
+    cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool wmma_tile = (g_gemm_variant == 0 && df2_wmma_gemm_enabled() && (n_dvocab_pad % 16) == 0);
+#else
+    const bool wmma_tile = false;
+#endif
+    for (int p = 0; p < ndraft; ++p) {
+        const int32_t* prev_ptr = (p == 0) ? anchor_tok : prev_tok_buf;
+        dspine_code_lookup_kernel<<<(code + 255) / 256, 256, 0, st>>>(codebook, cb_fmt, prev_ptr, code, pred_code_buf);
+        dspine_refine_msg_kernel<<<(rank + 3) / 4, 128, 0, st>>>(
+            w_pred_gate, wpg_bf16, w_prev, wpv_bf16,
+            ds_q + (size_t) (p + 1) * rank, gate_b, pred_code_buf, code, rank, ref_msg_buf);
+        dspine_write_add_kernel<<<(N + 3) / 4, 128, 0, st>>>(
+            w_write_last, ww_bf16, ref_msg_buf, ds_raw + (size_t) p * N, ds_rms + (p + 1), N, rank, ref_h_buf);
+        dspine_rmsnorm_vec_kernel<<<1, 256, 0, st>>>(ref_h_buf, norm_w, N, eps);
+        dspine_score16_pick_kernel<<<1, 512, 0, st>>>(
+            dhead, dhead_q4, wmma_tile, n_dvocab_pad, ref_h_buf,
+            toptok + (size_t) p * kDf2TopK, topidx + (size_t) p * kDf2TopK,
+            N, logit_scale, logit_softcap, out_tok + p, out_prob + p, prev_tok_buf);
+    }
+    check("dspine_refine_walk");
 }
 
 }  // namespace strata::kernels

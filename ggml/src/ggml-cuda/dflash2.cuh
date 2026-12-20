@@ -50,6 +50,8 @@ struct ggml_cuda_dflash2_cfg {
     uint32_t no_rope_mask;   // bit l = 1 => skip RoPE on layer l
     uint32_t full_attn_mask; // bit l = 1 => layer l uses window_full instead of window
     int32_t  window_full;    // context ring window for full-attention layers (0 => window)
+    int32_t  is_dspine;      // 1 => DSpine code bridge + serial lattice refinement (no conv, causal)
+    int32_t  dspine_code;    // code bridge dimension (e.g. 768)
 };
 
 struct ggml_cuda_dflash2_tensor_desc {

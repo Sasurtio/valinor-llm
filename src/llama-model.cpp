@@ -3600,6 +3600,10 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }
 
+bool llama_model_is_dspine(const llama_model * model) {
+    return model != nullptr && model->dspine_codebook != nullptr;
+}
+
 int32_t llama_model_n_head(const llama_model * model) {
     return model->hparams.n_head();
 }

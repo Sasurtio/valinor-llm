@@ -109,6 +109,9 @@ struct llama_cparams {
     uint32_t embeddings_layer_inp_tail = 0;
     // a one-ubatch batch's layer inputs left on the device only (llama_set_embeddings_layer_inp_dev_only)
     bool embeddings_layer_inp_dev_only = false;
+    // when true, wide-residual architectures (NemoChonk) emit pre-attn_norm sum_2d (DSpine post_wres_read)
+    // instead of post-attn_norm readout (DFlash2 block_readout)
+    bool embeddings_layer_inp_pre_norm = false;
     // keep res->t_embd (final mixer output before lm_head) resident on GPU for DSpine2
     bool keep_embd_dev = false;
 

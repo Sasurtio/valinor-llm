@@ -6986,6 +6986,12 @@ void llama_set_embeddings_layer_inp_dev_only(llama_context * ctx, bool dev_only)
     ctx->set_embeddings_layer_inp_dev_only(dev_only);
 }
 
+void llama_set_embeddings_layer_inp_pre_norm(llama_context * ctx, bool pre_norm) {
+    if (ctx) {
+        ctx->set_embeddings_layer_inp_pre_norm(pre_norm);
+    }
+}
+
 void llama_set_keep_embd_dev(llama_context * ctx, bool enable) {
     if (ctx) {
         ctx->set_keep_embd_dev(enable);

@@ -235,6 +235,8 @@ LLAMA_API void    llama_set_embeddings_layer_inp_tail(struct llama_context * ctx
 // the layer inputs of a decode whose batch is one ubatch stay on the device only (read there by a DFlash draft,
 // llama_set_dflash_feat_from): no copy to the host buffers, which llama_get_embeddings_layer_inp then refuses
 LLAMA_API void    llama_set_embeddings_layer_inp_dev_only(struct llama_context * ctx, bool dev_only);
+// emit pre-attn_norm wide-residual readout (DSpine post_wres_read) instead of post-attn_norm (DFlash2)
+LLAMA_API void    llama_set_embeddings_layer_inp_pre_norm(struct llama_context * ctx, bool pre_norm);
 // the batch row of the host layer-input buffers' row 0 (0 without a tail)
 LLAMA_API int32_t llama_get_embeddings_layer_inp_first(struct llama_context * ctx);
 // the next decode of ctx (a DFlash draft's batch of target features) reads them on the device from tgt's last decode:
@@ -262,6 +264,7 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 //
 
 LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+LLAMA_API bool    llama_model_is_dspine(const struct llama_model * model);
 
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);

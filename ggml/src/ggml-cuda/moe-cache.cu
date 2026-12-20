@@ -2598,7 +2598,13 @@ static const moe_cache_layer * moe_cache_layer_of(const moe_cache_device & devic
 #define MOE_SPLIT_WAIT_BUDGET 5000000000ull
 #endif
 static bool moe_cache_expert_split() {
-    static const bool on = getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0;
+    static const bool on = [] {
+        const char * tp = getenv("LLAMA_TP");
+        if (tp && atoi(tp) != 0) {
+            return false;
+        }
+        return getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0;
+    }();
     return on;
 }
 
@@ -6932,7 +6938,7 @@ static void moe_cache_arena_seed(moe_cache_device & device) {
     auto sh = device.arena_shared;
     const int64_t t0 = ggml_time_us();
     std::vector<std::pair<int, int>> order;   // (layer number, expert)
-    if (const char * path = getenv("GGML_CUDA_MOE_CACHE_PRELOAD"); path && *path) {
+    if (const char * path = moe_cache_preload_path(); path && *path) {
         std::vector<moe_cache_ranked_expert> ranking;
         uint32_t n_layers = 0, n_experts = 0;
         if (moe_cache_ranking_read(path, ranking, n_layers, n_experts)) {

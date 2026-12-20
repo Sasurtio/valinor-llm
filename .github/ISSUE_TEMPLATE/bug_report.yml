@@ -1,0 +1,59 @@
+name: Bug Report
+description: Report a crash, hang, OOM, or performance issue in Avalon-TP
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Avalon-TP! Running `--avalon-auto-dry-run` gives us your exact GPU topology, VRAM, RAM tier, and resolved defaults in < 1 second.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the crash, hang, or unexpected behavior.
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & OS
+      description: GPUs, system RAM, CPU, Linux kernel, and ROCm version
+      placeholder: "e.g. 2x RX 7900 XTX, 64 GB DDR5, Ubuntu 24.04, kernel 6.14, ROCm 7.2"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model & Drafter GGUF
+      placeholder: "e.g. NemoChonk-Nano-IQ3_XXS.gguf + NemoChonk-Nano-DFlash2-Q4_0_Q8cb.gguf"
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact launch command (including any env vars)
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: dry_run
+    attributes:
+      label: Output of `llama-server --avalon-auto-dry-run -m <model> [-md <draft>]`
+      description: Paste the full dry-run output (include any env vars/flags you normally pass).
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Startup & failure logs (`[avalon-auto]` and `[moe-cache]` lines + crash/dmesg)
+      description: Include the startup lines showing GPU/RAM/arena sizing and the last ~50 lines before the failure.
+      render: text
+    validations:
+      required: true

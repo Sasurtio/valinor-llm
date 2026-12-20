@@ -1680,7 +1680,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // 22 / 26 1585 - 1598. Kept out when -ts is given
     {
         static const bool stages_on = !getenv("LLAMA_STAGES") || atoi(getenv("LLAMA_STAGES")) != 0;
-        if (stages_on && all_zero && n_devices() == 2 && arch == LLM_ARCH_QWEN4EXP && split_mode == LLAMA_SPLIT_MODE_LAYER &&
+        static const bool tp_on     = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0;
+        if (stages_on && !tp_on && all_zero && n_devices() == 2 && arch == LLM_ARCH_QWEN4EXP && split_mode == LLAMA_SPLIT_MODE_LAYER &&
                 i_gpu_start == 0 && act_gpu_layers > (int) hparams.n_layer()) {
             const float k = 1.8f;
             const float h = 0.27f;

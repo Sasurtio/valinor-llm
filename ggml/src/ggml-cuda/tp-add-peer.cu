@@ -1309,7 +1309,7 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     const int32_t self_idx = ggml_get_op_params_i32(dst, 0);
     const int n_embd   = (int) self->ne[0];
     const int n_tokens = (int) ggml_nrows(self);
-    static const bool fp16_all   = getenv("GGML_TP_FP16") && atoi(getenv("GGML_TP_FP16")) != 0;
+    static const bool fp16_all   = !getenv("GGML_TP_FP16") || atoi(getenv("GGML_TP_FP16")) != 0;
     static const bool dec_q8     = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
     static const bool one_blk    = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
     static const bool force_spin = getenv("GGML_TP_FORCE_SPIN") && atoi(getenv("GGML_TP_FORCE_SPIN")) != 0;
@@ -1365,7 +1365,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     void        * pay    = (void *) tp_pay_ptr();
     tp_hdr      * hdr    = tp_hdr_ptr();
 
-    static const bool fp16_all   = getenv("GGML_TP_FP16") && atoi(getenv("GGML_TP_FP16")) != 0;
+    static const bool fp16_all   = !getenv("GGML_TP_FP16") || atoi(getenv("GGML_TP_FP16")) != 0;
     static const bool fp16_pre   = !getenv("GGML_TP_PREFILL_FP16") || atoi(getenv("GGML_TP_PREFILL_FP16")) != 0;
     const bool use_fp16          = fp16_all || (fp16_pre && n_tokens > 32);
     static const bool force_spin = getenv("GGML_TP_FORCE_SPIN") && atoi(getenv("GGML_TP_FORCE_SPIN")) != 0;

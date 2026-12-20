@@ -1,6 +1,6 @@
 # Avalon-TP Fork Changes & Default History
 
-Living changelog of features, default changes, and stability fixes added on top of upstream `freriadoc/Avalon` in `chaples55/Avalon`.
+Living changelog of features, default changes, and stability fixes added on top of upstream `freriadoc/Avalon` in `chaples55/Avalon-TP`.
 
 > **Maintainer rule:** Every feature merge or default change into `main` appends a dated entry here noting affected hardware/models and any override flags.
 

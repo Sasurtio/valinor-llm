@@ -1,6 +1,6 @@
-# Avalon Autopilot: Hardware, RAM, and Default Configuration Guide
+# Avalon-TP Autopilot: Hardware, RAM, and Default Configuration Guide
 
-Avalon's `llama-server` includes a built-in auto-configuration pass (**Avalon Autopilot**) that inspects your AMD GPUs, free VRAM, available system/cgroup RAM, and target/draft GGUF headers before ROCm initializes, then applies safe, fast defaults automatically.
+Avalon-TP's `llama-server` includes a built-in auto-configuration pass (**Avalon-TP Autopilot**) that inspects your AMD GPUs, free VRAM, available system/cgroup RAM, and target/draft GGUF headers before ROCm initializes, then applies safe, fast defaults automatically.
 
 In most cases you only need:
 
@@ -57,7 +57,7 @@ This prints your detected GPUs, free VRAM, available RAM, model expert size, and
 
 ## RAM Tiers & Quant Fit Matrix
 
-Avalon keeps dense weights and the hot MoE expert cache in VRAM, and holds cold MoE experts in host RAM. Whether experts fit 100% in RAM (`PIN_ALL`) or spill into a partial host arena (`PARTIAL_ARENA`, streaming cold experts from SSD via `O_DIRECT`) depends on usable RAM minus `GGML_CUDA_MOE_ARENA_MARGIN_MB`.
+Avalon-TP keeps dense weights and the hot MoE expert cache in VRAM, and holds cold MoE experts in host RAM. Whether experts fit 100% in RAM (`PIN_ALL`) or spill into a partial host arena (`PARTIAL_ARENA`, streaming cold experts from SSD via `O_DIRECT`) depends on usable RAM minus `GGML_CUDA_MOE_ARENA_MARGIN_MB`.
 
 | Usable Host RAM | Auto `ARENA_MARGIN_MB` | NemoChonk IQ3_XXS (`32.9 GiB` exp) | NemoChonk MXFP4 (`45.9 GiB` exp) | Qwen3.8 IQ3_KS (`~81 GiB` exp) | Qwen4-35B (`~35 GiB` exp) |
 |---|---|---|---|---|---|
@@ -71,7 +71,7 @@ Avalon keeps dense weights and the hot MoE expert cache in VRAM, and holds cold 
 
 ## Model & Drafter Defaults Applied Automatically
 
-Autopilot only activates for Avalon MoE architectures (`qwen4exp` and `nemochonk`). All other GGUF architectures (`llama`, `qwen2`, `qwen3`, `deepseek2`, etc.) are left completely untouched.
+Autopilot only activates for Avalon-TP MoE architectures (`qwen4exp` and `nemochonk`). All other GGUF architectures (`llama`, `qwen2`, `qwen3`, `deepseek2`, etc.) are left completely untouched.
 
 | Setting | `qwen4exp` (Qwen3.8 / Agnes / Qwen4-35B) | `nemochonk` (NemoChonk-Nano) |
 |---|---|---|
@@ -93,7 +93,7 @@ Autopilot only activates for Avalon MoE architectures (`qwen4exp` and `nemochonk
 Precedence is strictly:
 
 ```
-Explicit CLI flag  >  Explicit environment variable  >  Avalon Autopilot  >  C++ built-in default
+Explicit CLI flag  >  Explicit environment variable  >  Avalon-TP Autopilot  >  C++ built-in default
 ```
 
 | Goal | How to Override |

@@ -1,0 +1,180 @@
+# Avalon-TP Flags & Environment Variables Reference
+
+Complete reference of Avalon-TP CLI flags and environment variables, their built-in C++ defaults, what **Avalon-TP Autopilot** sets automatically on Linux, and what each setting does.
+
+> **Override precedence:**
+> `Explicit CLI flag` > `Explicit environment variable` > `Avalon-TP Autopilot` > `C++ built-in default`
+>
+> Run `./build/bin/llama-server --avalon-auto-dry-run -m <model.gguf> [-md <draft.gguf>]` on Linux to see the exact resolved values for your hardware without loading the model.
+
+---
+
+## CLI Flags
+
+### Auto-Configuration (Autopilot)
+
+| Flag | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `--avalon-auto on\|off` | `on` | `on` (Linux AMD GPUs) | Enable or disable Avalon-TP Autopilot. |
+| `--no-avalon-auto` | off | — | Shorthand for `--avalon-auto off`. |
+| `--avalon-auto-dry-run` | off | — | Print detected GPUs, RAM tier, and resolved settings (~20 ms), then exit without loading the model. |
+
+### MoE Expert Cache & Routing
+
+| Flag | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `--moe-cache MODE` | `auto` | `auto` | Adaptively cache the hottest CPU-resident MoE experts in spare VRAM (`auto`, `on`, `off`). |
+| `--moe-cache-expert-parallel N` | `0` | `0` | Split cached MoE expert rows across devices (`0` = disabled; forced off under `LLAMA_TP=1`). |
+| `--moe-cache-cpu-overlap auto\|N` | `auto` | `auto` | Number of cached expert rows assigned to CPU per op (`0` keeps all cache hits on GPU, `1..8` forces a CPU share). |
+| `--moe-tail-skip R` | `7` (Qwen3.8), `0` (Qwen4) | `5` (512-expert Qwen3.8), default otherwise | Skip non-resident (missed) experts that every decode token routes only at top-k rank `R` or lower (`0` disables). |
+| `-cmoe` / `--cpu-moe` | off | on for `nemochonk` | Keep MoE expert weights in host RAM (cached dynamically on GPU via `moe-cache`). |
+
+### RAM Conversation Cache & Checkpoints
+
+| Flag | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `-cram`, `--cache-ram N` | `8192` (`0` if model > RAM) | `16384` / `10240` (128 GB), `4096` (64 GB `PIN_ALL`), `0` (`PARTIAL_ARENA`) | Maximum RAM (MiB) for Strata-style parked conversations (`0` = off, `-1` = unlimited). |
+| `--cache-ram-min-tokens N` | `4096` | `4096` | Minimum prompt length (tokens) required to park a conversation in RAM (`0` = no minimum). |
+| `--cache-ram-park-gain N` | `2048` | `2048` | Minimum unique tokens beyond the incoming prefix match required before parking an outgoing slot. |
+| `--cache-ram-slots N` | `0` | `0` | Maximum number of parked conversations (`0` = unlimited, bounded by `--cache-ram`). |
+| `--cache-ram-headroom-mib N` | `4096` | `4096` | Minimum live host/cgroup free RAM (MiB) required before parking a conversation (`0` = disabled). |
+| `--cache-ram-park-checkpoints N` | `2` | `2` | Max context checkpoints kept per parked conversation (`-1` = keep all, `0` = drop all). |
+| `-ctxcp`, `--ctx-checkpoints N` | `32` | `8` (NemoChonk), `32` otherwise | Max context checkpoints created per active slot. |
+
+### Unified KV Cache & Multi-Sequence Concurrency
+
+| Flag | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `-kvu`, `--kv-unified` | off (`on` if slots=auto) | off (`--parallel 1`) | Share a single unified KV buffer across all parallel slots. |
+| `--kv-unified-per-slot N` | unset (`0`) | unset | Per-slot context cap when using `--kv-unified`; if `-c` is unset, sizes shared KV pool to `n_parallel × N`. |
+
+### Speculative Decoding (DFlash2 / DSpine / DSpine2 / MTP)
+
+| Flag | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `-md`, `--spec-draft-model FNAME` | unused | — | Path to draft GGUF (DFlash2, DSpine, DSpine2, or MTP). |
+| `--spec-type LIST` | `none` | `draft-dflash`, `draft-dspine2`, or `draft-mtp` (auto-detected from `-md`) | Comma-separated speculative decoding type(s) (e.g. `draft-dflash`, `draft-dspine2`, `draft-mtp`, `ngram-simple,draft-mtp`). |
+| `--spec-draft-vocab FNAME` | unused | Auto-discovers `nemochonk-en65k.bin` / `draft-vocab.bin` for NemoChonk | Path to little-endian `int32` token ID list used to cut the draft LM head (FR-Spec). |
+| `--spec-draft-n-max N` | `16` | `6` (Qwen DFlash2), `7` (NemoChonk DFlash2 / DSpine2), `4` (Qwen MTP), `2` (NemoChonk MTP) | Maximum number of draft tokens proposed per step. |
+| `--spec-draft-n-min N` | `0` | `1` (NemoChonk), `0` otherwise | Minimum number of draft tokens proposed per step. |
+| `--spec-draft-p-min P` | `0.75` | `0.0` (DFlash2 / DSpine2 / NemoChonk MTP) | Minimum draft probability threshold for greedy speculative decoding. |
+| `-ubd`, `--ubatch-size-draft N` | `512` | `256` (Qwen DFlash2 & MTP) | Physical micro-batch size for the draft model. |
+| `-ctkd` / `-ctvd TYPE` | `f16` | `q8_0` / `q8_0` (Qwen DFlash2 & MTP) | KV cache data type for draft model K / V. |
+
+---
+
+## Environment Variables
+
+### Autopilot & GPU Visibility
+
+| Variable | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `AVALON_AUTO` | `1` | `1` | Set to `0` to disable Avalon-TP Autopilot completely (same as `--avalon-auto off`). |
+| `HIP_VISIBLE_DEVICES` | unset | Reorders larger-VRAM GPU to rank 0 on mixed XT+XTX when unset | Comma-separated AMD GPU indices visible to ROCm/HIP. Setting explicitly preserves your GPU order (e.g., `0` forces single-GPU). |
+| `ROCR_VISIBLE_DEVICES` | unset | untouched | Low-level ROCr device visibility filter (respected by Autopilot if set). |
+| `GPU_MAX_HW_QUEUES` | ROCm default (`4`) | `3` (RDNA3 Qwen3.8/Qwen4), untouched on RDNA2/NemoChonk | Limits ROCm hardware queues to avoid queue-slot contention when using `GGML_CUDA_MOE_SHEXP_STREAM=5`. |
+
+### 2-GPU Tensor Parallel (`LLAMA_TP` & `GGML_TP`)
+
+| Variable | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `LLAMA_TP` | `0` | `1` (when 2 free compatible AMD GPUs detected), `0` otherwise | Enable 2-GPU Full Tensor Parallel (`1` = on, `0` = off). |
+| `LLAMA_TP_MODEL` | unset (uses `-m`) | unset | Explicit model path for rank 1 (rarely needed; defaults to `-m`). |
+| `LLAMA_TP_COMPACT_VRAM` | `1` | `1` | Compact sliced model weight buffers after load, returning ~1.3 GiB/GPU to the MoE expert cache. |
+| `LLAMA_TP_VOCAB_SPLIT` | `1` (when `LLAMA_TP=1`) | `1` | Slice the LM head (`output.weight`) across both GPUs. |
+| `LLAMA_TP_VOCAB_TOPK` | `1` (when vocab split on) | `1` | Summarize top-128 logits + log-sum-exp on-device (`vtopk`) to avoid 248k-float D2H copies during sampling. |
+| `LLAMA_TP_SHEXP_SPLIT` | `1` (when `LLAMA_TP=1`) | `1` | Slice shared experts across both GPUs. |
+| `LLAMA_TP_EXPERT_SPLIT` | `1` (when `LLAMA_TP=1` & `moe-cache` on) | `1` | Give each GPU a disjoint subset of routed MoE experts (~2× combined cached experts). |
+| `LLAMA_TP_EXPERT_VRAM` | `0` (NemoChonk) | `0` | Keep NemoChonk routed experts in host RAM + `moe-cache` (`0`) vs direct VRAM upload (`1`). |
+| `LLAMA_TP_EXPERT_VRAM_MARGIN_MB` | `0` | unset | Extra VRAM margin (MiB) reserved when `LLAMA_TP_EXPERT_VRAM=1`. |
+| `LLAMA_TP_DRAFT` | `0` | `0` | Opt-in: also TP-split the MTP draft model across both GPUs (normally slower for 1-layer drafts). |
+| `GGML_TP_EXPERT_PCT0` | `50` | Auto (~`47`–`48` symmetric w/ draft, ~`54` mixed XTX+XT) | Percentage of routed MoE experts owned by GPU 0 (`1`–`99`). |
+| `GGML_TP_EXPERT_COUNT0` | unset | unset | Exact count of routed experts owned by GPU 0 (overrides `GGML_TP_EXPERT_PCT0`). |
+| `GGML_TP_FP16` | `1` | `1` | Exchange FP16 hidden partials across PCIe and enable fused `TP_ADD_PEER` decode kernels. |
+| `GGML_TP_PREFILL_FP16` | `1` | `1` | Use FP16 partials during prefill TP exchanges. |
+| `GGML_TP_PREFILL_Q8` | `1` | `1` | Use Q8-quantized partials during prefill TP exchanges when eligible. |
+| `GGML_TP_DECODE_Q8` | `0` | `0` | Opt-in Q8-quantized partials during decode TP exchanges. |
+| `GGML_TP_FUSE_K1` | `1` | `1` | Fuse `TP_ADD_PEER` allreduce directly into the Hyper-Connection K1/K2 kernel. |
+| `GGML_TP_PREFILL_SDMA` | `1` | `1` | Use SDMA copy path for large prefill TP exchanges. |
+| `GGML_TP_SDMA_MIN_TOK` | `1024` | `1024` | Minimum token count in a batch to use the SDMA prefill exchange path. |
+| `GGML_TP_PREFILL_PIPE` | `1` | `1` | Pipeline prefill TP exchanges across chunks. |
+| `GGML_TP_PREFILL_FULLDUP` | `1` | `1` | Use full-duplex peer exchange during prefill. |
+| `GGML_TP_SPIN_1BLK` | `1` | `1` | Use single-block spin kernel for low-latency decode TP barrier. |
+| `GGML_TP_FORCE_SPIN` | `0` | `0` | Force spin-wait exchange path instead of host/SDMA fallback. |
+| `GGML_TP_SPIN_CAP_MS` | `15000` | `15000` | Spin-wait timeout cap (ms) in TP exchange kernels before aborting. |
+| `GGML_TP_TIMEOUT_MS` | `15000` | `15000` | Host-side TP exchange timeout (ms). |
+| `GGML_TP_NMAX` | `1024` | `1024` | Max token rows per TP exchange slot buffer. |
+| `GGML_TP_PAY_NONCOHERENT` | `1` | `1` | Allow non-coherent host-mapped payload buffers for faster PCIe writes. |
+
+### MoE Expert Cache & Host RAM Arena
+
+| Variable | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `GGML_CUDA_MOE_CACHE_MODE` | `auto` | `auto` | Env equivalent of `--moe-cache` (`auto`, `on`, `off`). |
+| `GGML_CUDA_MOE_CACHE_RESERVE_MB` | `400` (calculated) | `1024` (`qwen4exp`), `768` (`nemochonk`) | Extra VRAM (MiB) kept free outside the GPU expert cache. |
+| `GGML_CUDA_MOE_CACHE_PRELOAD` | unset | Auto-discovers `moe-cache-ranking*.bin` in model dir | Path to expert heat-ranking `.bin` file used to prefill the GPU cache and host arena. |
+| `GGML_CUDA_MOE_CACHE_RANKING_PRELOAD` | unset | unset | Alias for `GGML_CUDA_MOE_CACHE_PRELOAD`. |
+| `GGML_CUDA_MOE_ARENA_MARGIN_MB` | `4096` | `10240` (128 GB), `4096` (64 GB), `2048` (32 GB) | System RAM (MiB) left free when auto-sizing the host expert arena. |
+| `GGML_CUDA_MOE_ARENA_MB` | auto | auto | Fix the host expert arena to an exact size in MiB (`0` disables the arena and uses OS page cache). |
+| `GGML_CUDA_MOE_MLOCK` | `1` | `1` | Lock host-arena experts in RAM (`mlock`) so Linux compaction cannot move them (`0` disables). |
+| `GGML_CUDA_MOE_PIN` | `1` | `1` | Register host expert memory with the GPU driver for zero-copy DMA (`0` disables). |
+| `GGML_CUDA_MOE_GPU_FAST` | `1` under `LLAMA_TP=1`, `0` on 1-GPU | `1` (TP=2 & NemoChonk) | Enable GPU-direct fast-path MoE execution when all active experts are cache hits. |
+| `GGML_CUDA_MOE_SHEXP_STREAM` | `0` | `5` (RDNA3 Qwen3.8/Qwen4), `0` (RDNA2 / RDNA4 / NemoChonk) | Run shared expert concurrently on a second HIP stream (`5` = lock-free HIP-event DAG overlap; `0` = off). |
+| `GGML_CUDA_MOE_TAIL_SKIP` | `7` (Qwen3.8), `0` (Qwen4) | `5` (512-expert Qwen3.8) | Env equivalent of `--moe-tail-skip`. |
+| `GGML_CUDA_MOE_CACHE_KV_LEND` | `1` | `1` | Lend unused tail of the KV cache to the GPU expert cache until context grows into it. |
+| `GGML_MOE_CACHE_EXPERT_SPLIT` | `0` (forced `0` under `LLAMA_TP=1`) | `0` | Env equivalent of `--moe-cache-expert-parallel`. |
+| `GGML_MOE_CACHE_LAYER_DEVICE` | `0` | `0` | Experimental (with `LLAMA_STAGES=0`): use a second GPU purely as extra expert cache. |
+
+### Speculative Decoding (DFlash2, DSpine, DSpine2, MTP)
+
+| Variable | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `LLAMA_DFLASH_NATIVE` | `1` | `1` | Use Avalon-TP's native RDNA3 GPU DFlash2 engine (`0` forces ggml fallback). |
+| `LLAMA_DFLASH_NT` | `0` | `1` (Qwen DFlash2) | Use non-temporal loads (`HIP_NT`) in RDNA3 `Q8_0` DFlash2 GEMMs. |
+| `LLAMA_DFLASH_HEAD_Q4` | `0` | `1` (NemoChonk DFlash2) | Quantize the DFlash2 draft LM head to `Q4_0` on load to save VRAM. |
+| `LLAMA_DFLASH_WEIGHT_Q4` | `0` | `0` | Quantize DFlash2 draft block weights to `Q4_0` on load to save VRAM. |
+| `LLAMA_DFLASH_CONF` | `0` (disabled) | `0.20` (NemoChonk DFlash2) | Confidence cutoff for adaptive DFlash2 draft length. |
+| `LLAMA_DFLASH_FULL_WINDOW` | `0` | `4096` (NemoChonk DFlash2) | Full-attention KV ring window size for NemoChonk DFlash2. |
+| `LLAMA_DFLASH_CAL_FILE` | unset | unset | Optional calibration table file for sampled DFlash2 draft-length tuning. |
+| `LLAMA_DFLASH_FP16_RING` | `1` | `1` | Store DFlash2 KV ring in FP16 (halves ring VRAM & bandwidth). |
+| `LLAMA_DSPINE_NATIVE` | `1` | `1` | Use native RDNA3 GPU DSpine engine for NemoChonk DSpine drafters (`0` forces fallback). |
+| `LLAMA_DSPINE_WINDOW` | `0` | unset | Override sliding window size for DSpine drafter. |
+| `LLAMA_DSPINE2_HEAD_Q4` | `0` | `0` | Quantize DSpine2 draft LM head to `Q4_0` to save VRAM. |
+| `LLAMA_MTP_ADAPT` | `1` | `1` | Enable token-by-token adaptive MTP draft length (`0` drafts fixed `--spec-draft-n-max` every step). |
+| `LLAMA_MTP_WINDOW` | `0` (disabled) | `4096` (MTP) | Sliding window size for MTP draft KV cache. |
+
+### RDNA3 Kernels, Model Paths & Pipeline Stages
+
+| Variable | C++ Default | Autopilot Default | Description |
+|---|---|---|---|
+| `GGML_CUDA_RDNA_HEAD` | `1` | `1` | Enable RDNA3 Wave32 LM-head GEMV kernel optimization. |
+| `GGML_CUDA_QWEN4_HC_DP4A` | `0` | `1` (RDNA3 `qwen4exp`) | Use DP4A quantized Hyper-Connection kernels on RDNA3. |
+| `GGML_CUDA_QWEN4_HC_REPACK` | `0` | `3` (RDNA3 `qwen4exp`) | In-place weight repacking mode for Qwen3.8/Qwen4 Hyper-Connection kernels. |
+| `GGML_CUDA_MMQ_J_MAX` | `128` | `64` (RDNA3 `qwen4exp`) | Maximum MMQ tile J-dimension on RDNA3 (`8`–`128`). |
+| `GGML_CUDA_NEMOCHONK_PREFILL_F16` | `1` | `1` | Enable fused RDNA3 FP16 WMMA streaming prefill for NemoChonk (`0` = kill switch). |
+| `GGML_CUDA_NEMOCHONK_PREFILL_CHUNK` | auto | auto | Override chunk size for NemoChonk streaming prefill. |
+| `LLAMA_STAGES` | auto (forced `0` under `LLAMA_TP=1`) | `0` (under TP=2) | Upstream 2-stage pipeline mode across two GPUs when `LLAMA_TP=0` (`0` = plain layer split). |
+| `LLAMA_STAGES_FULL_UBATCH_FROM` | `0` (off) | `0` | Pipeline stages: run full ubatch per stage for prompts ≥ N tokens. |
+
+---
+
+## Diagnostic & Verification Environment Variables
+
+Useful for debugging, profiling, or verifying numerical parity (all default to `0` / off):
+
+| Variable | Default | Description |
+|---|---|---|
+| `LLAMA_TP_VOCAB_TOPK_VERIFY` | `0` | Cross-check `vtopk` on-device top-k results against full-vocab logits and log any mismatches. |
+| `LLAMA_TP_VOCAB_TOPK_STATS` | `0` | Print `vtopk` hit/fallback statistics. |
+| `LLAMA_TP_TRACE` | `0` | Print TP tensor-slicing and exchange trace logs. |
+| `LLAMA_TP_NO_SLICE` | `0` | Debug bisect: disable weight slicing under `LLAMA_TP=1`. |
+| `LLAMA_TP_NO_SUM` | `0` | Debug bisect: skip cross-GPU partial reduction under `LLAMA_TP=1`. |
+| `GGML_TP_TIME` | `0` | Print TP exchange timing every `GGML_TP_TIME_N` (default `96`) calls. |
+| `GGML_TP_FUSE_STATS` | `0` | Print fused `TP_ADD_PEER + K1` kernel statistics. |
+| `GGML_CUDA_MOE_CACHE_VERIFY` | `0` | Verify GPU expert cache contents against host source tensors. |
+| `GGML_CUDA_MOE_HOSTED_STATS` | `0` | Print hosted-MoE GPU hit / CPU miss / DMA transfer statistics. |
+| `LLAMA_DFLASH_STATS` | `0` | Print DFlash2 acceptance and step statistics. |
+| `LLAMA_DFLASH_ROUND_TIMING` | `0` | Print per-round DFlash2 latency breakdown. |
+| `LLAMA_MTP_STATS` | `0` | Print MTP acceptance and adaptive draft-length statistics. |
+| `LLAMA_SPEC_TIMING` | `0` | Print speculative decoding verification timing breakdown. |
+| `LLAMA_KV_CACHE_DEBUG` | `0` | Print verbose KV cache state/parking debug logs. |

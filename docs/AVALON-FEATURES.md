@@ -1,0 +1,151 @@
+# Avalon-TP Features, Architecture & Manual Launch Guide
+
+In most cases on Linux, **Avalon-TP Autopilot** configures everything automatically from a single `llama-server -m model.gguf [-md draft.gguf]` command (see [AVALON-AUTOPILOT.md](AVALON-AUTOPILOT.md)).
+
+This document covers the underlying Avalon-TP features, environment variables, and full manual launch recipes when you want to tune settings by hand or run with `--avalon-auto off`.
+
+---
+
+## 1. Full 2-GPU Tensor Parallel (`LLAMA_TP=1`)
+
+Setting `LLAMA_TP=1` runs all model layers in lockstep across both GPUs for both prompt prefill and token generation:
+
+- **Post-load weight slicing & VRAM compaction:** Attention heads (QSA & Q/K/V/O), GDN/GDP heads, shared experts, and the LM head (`output.weight`) are sliced across both cards after loading standard unmodified GGUF files. Weight buffers are compacted (`LLAMA_TP_COMPACT_VRAM=1`, default on), returning ~1.3 GiB/card straight to each GPU's MoE expert cache.
+- **Disjoint GPU MoE caches + zero RAM duplication:** Rank 1 shares Rank 0's host-backed routed experts and PLE table in place (`0` extra host RAM or disk I/O), while each GPU caches a disjoint subset of routed experts (balanced by `GGML_TP_EXPERT_PCT0`).
+- **Fused cross-GPU exchange & shared-expert overlap:** Custom `TP_ADD_PEER` allreduce kernels fuse directly into DP4A in-place repacked Hyper-Connection kernels (`94/96` exchanges fused). Optional lock-free HIP-event overlap (`GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3`) executes the shared expert concurrently on a second RDNA3 hardware queue alongside the routed MoE fast-path.
+- **Exact vocab-split `vtopk` sampling:** Each GPU computes half of `output.weight` and summarizes its top-128 logits + exact log-sum-exp on-device, avoiding full 248k-float D2H copies for greedy, `top_k`, `min_p`, `top_p`, and monotone penalty chains (falling back automatically whenever mathematical sufficiency is not guaranteed).
+
+### Key Tensor-Parallel Options
+
+- `LLAMA_TP=1` + `--device ROCm0` (or `CUDA0`): Enable 2-GPU TP (auto-enabled by Autopilot when 2 free compatible AMD GPUs are detected; set `LLAMA_TP=0` or `-sm layer` to opt out).
+- `GGML_TP_FP16=1` *(default `1`)*: Exchange FP16 hidden partials across PCIe and enable fused `TP_ADD_PEER` decode kernels.
+- `GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3`: Lock-free stream-1 shared-expert overlap on RDNA3 Qwen3.8 (auto-enabled on RDNA3; kept at `0` on RDNA2 and NemoChonk).
+- `GGML_TP_EXPERT_PCT0`: Percentage of routed experts owned by GPU0 (auto-computed by Autopilot — ~47–48 on symmetric pairs with a drafter, ~54 on mixed 7900 XTX + 7900 XT).
+- `--moe-tail-skip R` (`0..9`, default `7`, auto `5` on 512-expert Qwen3.8): CLI flag for `GGML_CUDA_MOE_TAIL_SKIP`.
+- `LLAMA_TP_VOCAB_SPLIT=0` / `LLAMA_TP_VOCAB_TOPK=0`: Disable vocab-split LM head or on-device top-k summary.
+- `LLAMA_TP_EXPERT_VRAM=1` *(default `0`)*: Opt into NemoChonk direct-VRAM expert upload instead of `moe-cache`.
+- `LLAMA_TP_DRAFT=1` *(opt-in, default `0`)*: Also TP-split the MTP draft model across both GPUs.
+
+---
+
+## 2. Native GPU DFlash2, DSpine & DSpine2 Speculative Decoding
+
+Avalon-TP includes a native RDNA3 GPU DFlash2/DSpine drafter (`ggml/src/ggml-cuda/dflash2*.{cu,cuh}`, `dspine2*.{cu,cuh}`) that loads standard DFlash2/DSpine GGUF files directly — no sidecar packing required — while keeping stock `--spec-type draft-mtp` intact:
+
+- **RDNA3 kernel suite:** Wave32 `Q8_0` and `Q4_0` GEMMs, FP16 KV ring, dynamic split-K attention, native `Q8_0` selector codebooks, arbitrary draft vocabulary filtering (`--spec-draft-vocab`), in-graph GPU tap gather, and fused head+selector projection.
+- **Full TP & RAM cache support:** Reads target LM head rows directly from GGUF shards when vocab split is active, places the drafter on the GPU hosting tap layers, and serializes the active KV ring window for `--cache-ram` park/restore.
+- **Low VRAM footprint:** `833 MiB` (`65k Q8_0` on Flash-Next), `565 MiB` (`Q8_0` + `en-fr.bin` on Qwen4), or `794 MiB` (`Q4_0_Q8cb` + `Q4_0` 65k head on NemoChonk).
+
+### Key Drafter Options
+
+- `--spec-type draft-dflash` / `draft-dspine2` / `draft-mtp`: Select speculative decoder (auto-detected from `-md` by Autopilot).
+- `--spec-draft-n-max N`: Adaptive draft-length ceiling (`5` on 100+ GiB Agnes, `7` on Stock `IQ3_KS`, Qwen4, and NemoChonk).
+- `--spec-draft-vocab <file>`: Cut the draft LM head to a frequency-ranked vocabulary list (e.g., `data/draft-vocab/en-fr.bin` or `nemochonk-en65k.bin`).
+- `LLAMA_DFLASH_NT=1`: Non-temporal loads in RDNA3 `Q8_0` GEMMs.
+- `LLAMA_DFLASH_WEIGHT_Q4=1` / `LLAMA_DFLASH_HEAD_Q4=1`: Quantize draft block/head weights to `Q4_0` to save VRAM.
+- `LLAMA_DFLASH_CONF=0.20` / `LLAMA_DFLASH_FULL_WINDOW=4096`: NemoChonk DFlash2 confidence threshold and full-attention window.
+- `LLAMA_DFLASH_NATIVE=0`: Force the ggml DFlash2 fallback path.
+
+---
+
+## 3. Supported Models & Model-Specific Notes
+
+### NemoChonk-Nano-95B-A7B-Preview
+- End-to-end 1× and 2× GPU TP support for [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`IQ3_XXS` `36.5 GiB` and `MXFP4_MOE` `51.0 GiB`, 262k context).
+- **Ungated `moe-cache` + AVX2 CPU miss executor:** Supports 2-matrix (`up + down`) `relu2_clamped` experts with fused quantization, parallel AVX2 `MXFP4 × Q8_0` CPU miss execution, KV-tail lending, and `GGML_CUDA_MOE_CACHE_PRELOAD`.
+- **Fused RDNA3 FP16 WMMA streaming prefill:** Runs VRAM-resident experts in place via FP16 WMMA while double-buffer DMA'ing missed experts (`GGML_CUDA_NEMOCHONK_PREFILL_F16=0` kill switch).
+- **Native GPU DFlash2 & DSpine:** Supports [TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) (`1.95 ms` avg draft, `794 MiB` VRAM), custom DSpine `b=8`, and stock MTP.
+- **Vision & Multi-Sequence Concurrency:** Supports Pixtral `--mmproj` (`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`) and unified multi-sequence concurrency (`--parallel 2 --kv-unified`, 2–8 slots without multi-GiB `kq_mask`).
+
+### Qwen3.8-Flash-Next (125B MoE) & Agnes
+- Supports [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF) (`89.0 GiB`), [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF) (`97.4 GiB`), and [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (`101.8 GiB`, recommended).
+- Works with Native GPU DFlash2 (`Q8_0-FR65k`) and stock MTP.
+
+### Qwen4-35B-A3B
+- Supports [freriadoc/Qwen4-35B-A3B-Avalon-GGUF](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF) and standard stock GGUFs, with Native GPU DFlash2 (`dflash2-Qwen4-35B-A3B-Q8_0.gguf` + `data/draft-vocab/en-fr.bin`), Native GPU DSpine2, and MTP.
+
+---
+
+## 4. RAM Conversation Caching & Host Expert Arena
+
+### Host Expert Arena
+Avalon-TP holds cold MoE experts in a dedicated, GPU-registered host RAM arena rather than relying on the OS page cache:
+- When all experts fit in available RAM minus `GGML_CUDA_MOE_ARENA_MARGIN_MB`, they are loaded once with `O_DIRECT` and pinned in place (`PIN_ALL`).
+- On smaller-RAM machines (32–64 GB), a partial LRU arena (`PARTIAL_ARENA`) streams cold experts from NVMe via `O_DIRECT` without crashing the GPU driver.
+- Override with `GGML_CUDA_MOE_ARENA_MARGIN_MB=N` (free RAM margin), `GGML_CUDA_MOE_ARENA_MB=N` (fixed arena size), or `GGML_CUDA_MOE_ARENA_MB=0` (use OS page cache).
+
+### Strata-Style RAM Conversation Caching
+Allows `--parallel 1` servers to switch between long conversations without re-prefilling from scratch:
+- `--cache-ram MiB`: Bounded RAM budget for parked KV + recurrent + MTP/DFlash2 draft states (auto-sized by Autopilot, automatically disabled under partial arenas).
+- `--cache-ram-park-checkpoints N` *(default `2`)*, `--cache-ram-min-tokens 4096`, `--cache-ram-park-gain 2048`: Controls checkpoint trimming and minimum parking thresholds.
+- `--cache-ram-headroom-mib 4096` / `--cache-ram-slots N`: Inspects `/proc/meminfo` and Linux cgroup limits before parking to prevent OOM.
+- Exposes `avalon:prompt_cache_*` counters and byte gauges on `/metrics`.
+
+---
+
+## 5. `IQ4_KS` Quantization
+
+Avalon-TP includes full `IQ4_KS` support across GGML, CPU (scalar + AVX2), CUDA/HIP (`vec_dot`, `mmvq`, `mmq`, fused hosted-MoE `gu_down` decode, and RDNA3 `moe-f16` prefill), `gguf-py`, and `test-backend-ops`.
+
+> **GGUF type ID note:** `GGML_TYPE_IQ4_KS` uses type ID **`48`** on Avalon-TP (upstream assigned IDs `45`–`47` to `IQ4_K` / `IQ5_K` / `IQ6_K`). Packs written before Dec 7, 2026 with type ID `45` must be requantized or have their `IQ4_KS` tensor type rewritten from `45` to `48`.
+
+---
+
+## 6. Manual Launch Recipes (Without Autopilot)
+
+Use these as reference if running on Windows, disabling Autopilot (`--avalon-auto off`), or tuning every knob explicitly.
+
+### Qwen3.8-Flash-Next / Agnes (2× RX 7900 XT, DFlash2)
+
+```bash
+LLAMA_TP=1 GGML_TP_FP16=1 GGML_TP_EXPERT_PCT0=48 \
+GGML_CUDA_MOE_SHEXP_STREAM=5 GPU_MAX_HW_QUEUES=3 \
+GGML_CUDA_MOE_CACHE_RESERVE_MB=1024 LLAMA_DFLASH_NT=1 \
+./build/bin/llama-server \
+  -m avalon-agnes-iq4xs-packed.gguf --device ROCm0 \
+  -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
+  -md Qwen3.8-Flash-Next-DFlash2-Q8_0-FR65k.gguf \
+  --spec-type draft-dflash --spec-draft-n-max 5 --spec-draft-p-min 0.0 \
+  -ubd 256 -ctkd q8_0 -ctvd q8_0 --moe-tail-skip 5 --cache-ram 10240
+```
+
+### NemoChonk-Nano-95B-A7B-Preview (2× RX 7900 XT, DFlash2)
+
+```bash
+HIP_VISIBLE_DEVICES=0,1 \
+LLAMA_TP=1 \
+LLAMA_TP_EXPERT_VRAM=0 \
+GGML_TP_FP16=1 \
+GGML_TP_EXPERT_PCT0=48 \
+GGML_CUDA_RDNA_HEAD=1 \
+GGML_CUDA_MOE_GPU_FAST=1 \
+GGML_MOE_CACHE_EXPERT_SPLIT=0 \
+GGML_CUDA_MOE_ARENA_MARGIN_MB=10240 \
+GGML_CUDA_MOE_SHEXP_STREAM=0 \
+GGML_CUDA_MOE_CACHE_RESERVE_MB=768 \
+GGML_CUDA_MOE_CACHE_PRELOAD=/path/to/moe-cache-ranking.bin \
+LLAMA_DFLASH_HEAD_Q4=1 \
+LLAMA_DFLASH_CONF=0.20 \
+LLAMA_DFLASH_FULL_WINDOW=4096 \
+./build/bin/llama-server \
+  -m /path/to/NemoChonk-Nano-IQ3_XXS.gguf \
+  --device ROCm0 -ngl 99 -cmoe -c 262144 -b 2048 -ub 2048 -fa on \
+  -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
+  -md /path/to/NemoChonk-Nano-DFlash2-Q4_0_Q8cb.gguf \
+  --spec-type draft-dflash \
+  --spec-draft-vocab /path/to/nemochonk-en65k.bin \
+  --spec-draft-n-max 7 --spec-draft-n-min 1 --spec-draft-p-min 0.0 \
+  --cache-ram 16384 --ctx-checkpoints 8 --cache-ram-park-checkpoints 2
+```
+
+For **1× RX 7900 XT**, omit `LLAMA_TP*` / `GGML_TP*`, set `HIP_VISIBLE_DEVICES=0`, and use `-b 2048 -ub 2048` (or `-b 4096 -ub 4096` for higher prefill). For `MXFP4_MOE` on 2× TP, set `GGML_TP_EXPERT_PCT0=47` and `-b 4096 -ub 4096`.
+
+### Building with CUDA (Linux)
+
+Avalon-TP is primarily tuned for AMD RDNA3 (ROCm), but also builds with CUDA (set `CMAKE_CUDA_ARCHITECTURES` to your GPU):
+
+```bash
+git clone https://github.com/chaples55/Avalon-TP && cd Avalon-TP
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc) --target llama-server
+```

@@ -168,6 +168,7 @@ endif ()
 
 llama_build(test-recurrent-state-rollback.cpp)
 llama_build(test-save-load-state.cpp)
+llama_build(test-dspine.cpp)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
@@ -371,6 +372,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml-backend-moe-cache.h
     llama_build_and_test(test-moe-ringzone.cpp LINK ggml)
+
+    llama_build(test-dspine2.cpp LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

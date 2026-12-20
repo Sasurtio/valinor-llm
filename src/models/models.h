@@ -1468,6 +1468,30 @@ struct llama_model_dflash : public llama_model_base {
         graph_dsv4(const llama_model & model, const llm_graph_params & params);
     };
 
+    // DSpine pre-write state of the last layer, read again by the lattice
+    struct dspine_stash {
+        ggml_tensor * raw = nullptr; // [n_embd, n_tokens]
+        ggml_tensor * rms = nullptr; // [1, n_tokens]
+        ggml_tensor * q   = nullptr; // [rank, n_tokens]
+    };
+
+    // Cached I32 copy of model.d2t ([1, n_draft_vocab]) on d2t's backend for ggml_get_rows
+    struct d2t_i32_cache {
+        const ggml_tensor     * src_d2t = nullptr;
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor           * tensor  = nullptr;
+    };
+    mutable d2t_i32_cache d2t_i32;
+
+    void load_tensors_dspine();
+    ggml_tensor * get_d2t_i32() const;
+
+    static ggml_tensor * build_dspine_write(llm_graph_context & g, const llama_model & model,
+            ggml_tensor * cur, ggml_tensor * tokens, int il, dspine_stash * stash);
+    static void build_dspine_lattice(llm_graph_context & g, const llama_model & model,
+            ggml_tensor * tokens, ggml_tensor * output, ggml_tensor * logits_draft, const dspine_stash & stash);
+
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 

@@ -44,6 +44,10 @@ set(LLAMA_CORE_SOURCES
     unicode.cpp
 )
 
+if (NOT GGML_CUDA AND NOT GGML_HIP AND NOT GGML_MUSA)
+    list(APPEND LLAMA_CORE_SOURCES llama-cuda-stubs.cpp)
+endif()
+
 add_library(llama
             ../include/llama.h
             ${LLAMA_CORE_SOURCES}

@@ -273,7 +273,7 @@ command of [Run](#run). Two models: **Qwen3.8-Flash-Next** (~89 GiB, the referen
 **[Qwen4-35B-A3B](#qwen4-35b-a3b)** (~39 GiB, with ggml-org's MTP head, measured with 64 GB of RAM). Each gets its own
 launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` starts the one installed last. Settings
 (environment): `AVALON_MODEL=qwen3.8` or `qwen4` (no question asked), `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
-`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`, `AVALON_HRX=1` (below); see the top
+`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`, `AVALON_HC_BF16=1` ([Qwen4](#qwen4-35b-a3b)), `AVALON_HRX=1` (below); see the top
 of `install.sh`.
 
 MTP draft vocabulary: the draft proposes only the tokens of a list, its LM head cut to them at load
@@ -287,10 +287,13 @@ Qwen3.8-Flash-Next with `en-fr`, against its former MTP head (drluoto's list alo
 
 Kernel memory settings: the experts fill most of the RAM and are registered with the GPU driver; when the kernel
 compacts memory it moves their pages and the driver stops the GPU until it has remapped them (steps of 0.5 - 2.5 s).
-The installer checks three settings and prints them when they are missing; `AVALON_TUNE=1` writes them once to
+The installer checks four settings and prints them when they are missing; `AVALON_TUNE=1` writes them once to
 `/etc/sysctl.d/99-avalon-mem.conf` (sudo): `vm.compaction_proactiveness = 0`, `vm.watermark_boost_factor = 0`,
-`vm.watermark_scale_factor = 30`. The launcher also runs the server in a systemd scope that never swaps (no root
-needed). Measured here with both: no GPU stall over 10 servers at 64, 32 and 16 GB. Then:
+`vm.watermark_scale_factor = 30`, `vm.compact_unevictable_allowed = 0`. The launcher also runs the server in a systemd
+scope that never swaps (no root needed). Measured here with the first three: no GPU stall over 10 servers at 64, 32 and
+16 GB. The server also locks its experts in RAM (`mlock`), which needs an unlimited memlock limit (`ulimit -l`; the
+installer prints how to lift it): with the fourth setting the kernel's compaction then never moves them (first 19k prompt:
+0.8 - 1.2 s of stalls in 2 servers of 3 unlocked, none locked; `GGML_CUDA_MOE_MLOCK=0` leaves them unlocked). Then:
 
 ```bash
 avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra arguments go to llama-server
@@ -298,12 +301,14 @@ avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra a
 
 **HRX runtime (option, Linux).** [HRX](https://github.com/ROCm/hrx-system) is AMD's experimental HIP runtime (not an
 official ROCm component). `AVALON_HRX=1` downloads our build of it (the branch
-[`avalon-1213`](https://github.com/freriadoc/hrx-system/tree/avalon-1213): the prompt ring's copies on the SDMA copy
-engine, one GPU queue at start; glibc 2.27 or later, SHA-256 checked) and the launcher preloads it in place of ROCm's
-`libamdhip64.so.7`; `AVALON_HRX=0 avalon-server` goes back to ROCm's for one start. Measured on an RX 7900 XT (13 Dec.):
-generation step −7.4 % with Qwen3.8-Flash-Next (21.2 against 22.9 ms), −11 % with Qwen4-35B-A3B (12.3 against 13.9 ms),
-prompt processing equal, nothing busy at idle. Measured on a gfx1100 only; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is
-off under HRX (the ggml drafter runs instead). Our report and prototype motivated HRX's per-device queue policy
+[`avalon-1219`](https://github.com/freriadoc/hrx-system/tree/avalon-1219): HRX upstream of 15 Dec. and the prompt ring's
+copies on the SDMA copy engine, on a queue of their own; glibc 2.27 or later, SHA-256 checked) and the launcher preloads it
+in place of ROCm's `libamdhip64.so.7`; `AVALON_HRX=0 avalon-server` goes back to ROCm's for one start. Measured on an RX
+7900 XT (19 Dec.): generation step −9 % with Qwen3.8-Flash-Next (20.8 against 22.7 – 22.9 ms, MTP), −17 to −19 % with
+Qwen4-35B-A3B (DFlash2 drafter, 256-token prompts: 8.8 against 10.6 ms in prose, 10.2 against 12.6 in code), prompt
+processing equal at 4k tokens (5 139 / 5 187 against 5 148 / 5 045 t/s). Under HRX, sampling runs on the card by default
+(`-no-bs` turns it off). Measured on a gfx1100 only; the DFlash2 GPU drafter (`LLAMA_DFLASH_PACK`) is off under HRX (the
+ggml drafter runs instead). Our report and prototype motivated HRX's per-device queue policy
 ([ROCm/hrx-system#3778](https://github.com/ROCm/hrx-system/pull/3778): "The queue footprint reported in #3695 and
 @freriadoc's prototype in #3731 motivated the per-device resource policy").
 
@@ -563,6 +568,14 @@ IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balance
 | Unsloth UD-Q4_K_XL | 5.32 | 91.27 % | 0.0723 | 1.31 |
 | ggml-org Q4_K | 4.50 | 90.67 % | 0.0917 | 1.57 |
 
+**Hyper-connection FFN weights in Q8_0 (Dec 14).** The published GGUF had its 120 `hc_ffn_*` tensors in BF16 (the
+attention side's are Q8_0); they are now Q8_0 too, read at every token by every layer:
+[bilboquet](https://github.com/bilboquet) and [valantur](https://github.com/valantur) measured it in
+[#148](https://github.com/freriadoc/Avalon/issues/148): decode step −2.4 to −4.8 % on an RX 6800 XT, generation +3.0 to +5.7 % on an RX 7800 XT; −1.5 % of step on our RX 7900 XT.
+The cost, against BF16 with the experts on the CPU (deterministic): mean KL +0.0027 (0.0591 → 0.0618 on 23 × 1,000
+tokens, 0.0660 → 0.0687 on Strata's set), top-1 −0.2 point, KL p99 unchanged. `AVALON_HC_BF16=1` at install takes the
+BF16 ones (`hc-bf16/` in the repository). Thank you, bilboquet and valantur.
+
 **Language fix (option).** Qwen4 sometimes drifts into Chinese characters when it answers in another language.
 [LPFchan's LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (Apache 2.0, 18 MB, on the LM
 head only) corrects it; the installer downloads it (`SKIP_LANGFIX=1` skips it) and `AVALON_LANGFIX=1 avalon-server`
@@ -570,7 +583,7 @@ loads it (`AVALON_LANGFIX=0.5` for half its strength). Measured here: answers wi
 7 of 18 → 1 of 18 (7 languages, 3 seeds); on the quality set above, perplexity +0.9 % (+3.4 % on its docs part,
 −0.3 % on its multilingual part), so it stays off by default; generation 1.5 % slower over three answers (its text differs). Thank you, LPFchan.
 
-**Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best), greedy, 512
+**Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (the installer uses 4 since Dec 14, #162), greedy, 512
 tokens after the prompt, no prompt cache, medians of 3 runs, one server per run:
 
 | machine | | short chat | 19k | 32k | 65k | 131k | 250k |

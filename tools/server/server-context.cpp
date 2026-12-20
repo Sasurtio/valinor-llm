@@ -286,6 +286,9 @@ struct server_batch {
 struct server_slot {
     int id;
 
+    // the server's warm-up (post_spec_warmup): the next step's draft length, n_max down to 0, all accepted; -1 otherwise
+    int warm_k = -1;
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
@@ -409,6 +412,7 @@ struct server_slot {
     // sampling
     json json_schema;
 
+    common_sampler_pool smpl_pool; // before smpl: freed after it
     common_sampler_ptr smpl;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
@@ -585,6 +589,13 @@ struct server_slot {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
+        // and the configured length, which sized the batch's outputs (server_output_limits): 0 drafts nothing, where
+        // an implementation reads it as no limit (#161)
+        n_draft_max = std::min(n_draft_max, common_speculative_n_max(spec));
+        if (warm_k >= 0) {
+            n_draft_max = std::min(n_draft_max, warm_k);
+        }
+
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
@@ -636,6 +647,7 @@ struct server_slot {
 
     void release() {
         if (g_spec_timing.on) g_spec_timing.release();
+        warm_k = -1;
         if (is_processing()) {
             GGML_ASSERT(task);
 
@@ -1378,12 +1390,12 @@ private:
                 model_dft = spec_init->model();
                 ctx_dft   = spec_init->context();
 
-                if (has_draft && model_dft == nullptr) {
+                if (has_draft && model_dft == nullptr && !spec_init->has_native_engine()) {
                     SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
                     return false;
                 }
 
-                if (ctx_dft == nullptr) {
+                if (ctx_dft == nullptr && !spec_init->has_native_engine()) {
                     SRV_ERR("%s", "failed to create MTP context\n");
                     return false;
                 }
@@ -1446,7 +1458,7 @@ private:
 
         // before the warmup: sharing makes the target reserve (which sizes the MoE cache on what is left
         // after both draft and mmproj are loaded), then the draft reserves with buffers borrowed from the cache
-        if (has_spec && share_moe_cache_with_draft && llama_share_moe_cache(ctx_dft, ctx_tgt)) {
+        if (has_spec && ctx_dft && share_moe_cache_with_draft && llama_share_moe_cache(ctx_dft, ctx_tgt)) {
             SRV_INF("%s", "MoE expert cache shared with the draft context\n");
         }
 
@@ -2042,6 +2054,46 @@ private:
         return output;
     }
 
+    // the graphs of every verification and draft injection size built and captured at load, not during the first
+    // requests: a short generation whose steps draft n_max, n_max - 1, ..., 0 tokens, all accepted (a DFlash2 draft of 7
+    // built ~25 graphs in its first request, ~350 ms; the MTP's ~20, ~200 ms, 18 Dec.). LLAMA_SPEC_WARMUP=0: off
+    void post_spec_warmup() {
+        static const bool on = !getenv("LLAMA_SPEC_WARMUP") || atoi(getenv("LLAMA_SPEC_WARMUP")) != 0;
+        if (!on || !spec || !params_base.warmup) {
+            return;
+        }
+        const int n_max = common_speculative_n_max(spec.get());
+        if (n_max <= 0) {
+            return;
+        }
+        const std::string text = "The quick brown fox jumps over the lazy dog. A journey of a thousand miles begins with a single step. "
+                                 "def main():\n    for i in range(10):\n        print(i * i)\n";
+        const auto post = [&](bool warm, json extra) {
+            extra["ignore_eos"]   = true;
+            extra["cache_prompt"] = false;
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id        = queue_tasks.get_new_id();
+            task.spec_warm = warm;
+            task.tokens    = server_tokens(common_tokenize(vocab, text, true, true), false);
+            task.params    = server_schema::eval_llama_cmpl_schema(vocab, params_base, params_base.sampling.logit_bias_eog, extra);
+            queue_tasks.post(std::move(task));
+        };
+        const json n_warm = 1 + (n_max + 1)*(n_max + 2)/2;
+        // backend sampling: the graphs of a greedy and of a sampled chain differ (the chain is in the graph), and a chain
+        // of a new shape reserves the scheduler again, which drops every graph kept. A token with the greedy chain first,
+        // so that both shapes are reserved before the graphs of the sampled then the greedy chain are built (a greedy
+        // request after a sampled warm-up rebuilt ~15 graphs and the next sampled one ~9, ~170 + 140 ms, 19 Dec.)
+        const bool both = params_base.sampling.backend_sampling && params_base.sampling.temp > 0.0f;
+        if (both) {
+            post(false, json { { "n_predict", 1 }, { "temperature", 0.0 } });
+        }
+        post(true, json { { "n_predict", n_warm } });
+        if (both) {
+            post(true, json { { "n_predict", n_warm }, { "temperature", 0.0 } });
+        }
+        SRV_INF("speculative warm-up: draft lengths %d to 0 once each%s\n", n_max, both ? ", sampled and greedy chains" : "");
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         // process per-request lora adapters
         if (!task.params.lora.empty()) {
@@ -2118,7 +2170,8 @@ private:
         // initialize samplers
         if (task.need_sampling()) {
             try {
-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                slot.smpl.reset(); // its chain back to the pool first: the same settings take it again
+                slot.smpl.reset(common_sampler_init_pooled(model_tgt, task.params.sampling, &slot.smpl_pool));
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
@@ -2154,6 +2207,8 @@ private:
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+
+        slot.warm_k = task.spec_warm && spec ? common_speculative_n_max(spec.get()) : -1;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
@@ -2812,7 +2867,7 @@ private:
         }
         // a checkpoint from a snapshot takes the draft's state after the whole batch: a restore removes the later
         // positions (seq_rm) after loading it
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (ctx_dft) cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -3713,7 +3768,13 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // the whole context copied, for the n-gram drafters only (LLAMA_SPEC_PROMPT_COPY=1: always)
+                        static const bool copy_all = getenv("LLAMA_SPEC_PROMPT_COPY") && atoi(getenv("LLAMA_SPEC_PROMPT_COPY")) != 0;
+                        if (copy_all || common_speculative_reads_prompt(spec.get())) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        } else {
+                            slot.spec_prompt.clear();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3728,6 +3789,7 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+                        common_speculative_get_draft_params(spec.get(), slot.id).fixed = slot.warm_k >= 0;
 
                         drafting.push_back(&slot);
                     }
@@ -4097,7 +4159,7 @@ private:
                                     if (!do_reset) {
                                         // restore the context checkpoint
                                         if (!it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                            !it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                            (ctx_dft && !it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY))) {
                                             if (it->id_task != -1) {
                                                 GGML_ABORT("failed to restore context checkpoint\n");
                                             }
@@ -4596,7 +4658,7 @@ private:
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd()) {
+        if (spec && model_dft && batch.has_embd()) {
             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
@@ -4628,10 +4690,17 @@ private:
         }
 
         int ret = 0;
+        bool spec_done = false, spec_ok = true;   // the draft's processing done early (common_speculative_process_early)
         const int64_t dt0 = ggml_time_us(); int64_t dw0 = 0, dw1 = 0;
         queue_tasks.yield_to_queue([&]() {
             dw0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // the draft's processing of the batch queued behind the target's graph, before the host waits for it: the
+            // device goes from the verification to the draft's injection without a host round trip
+            if (ret == 0 && spec && common_speculative_process_early(spec.get())) {
+                spec_ok = common_speculative_process(spec.get(), batch.view);
+                spec_done = true;
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4697,9 +4766,9 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
+            bool ok = spec_ok;
             const int64_t st0 = ggml_time_us(); int64_t sw0 = 0, sw1 = 0;
-            queue_tasks.yield_to_queue([&]() {
+            if (!spec_done) queue_tasks.yield_to_queue([&]() {
                 sw0 = ggml_time_us();
                 ok = common_speculative_process(spec.get(), batch.view);
                 sw1 = ggml_time_us();
@@ -4917,7 +4986,13 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (slot.warm_k >= 0) {
+                    // the warm-up: every draft accepted, so that the injection of k + 1 tokens follows the verification
+                    accepted = server_sample_and_accept_synth(
+                            slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
+                            std::vector<double>(slot.spec_draft.size(), 1.0), slot.spec_synth_rng, slot.spec_is_replay);
+                    slot.warm_k--;
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
@@ -5186,6 +5261,7 @@ bool server_context::load_model(common_params & params) {
 
 void server_context::start_loop() {
     auto & params = impl->params_base;
+    impl->post_spec_warmup();
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }
 

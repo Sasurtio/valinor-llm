@@ -318,6 +318,19 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
                       float eps, void* stream);
 /// The context update's write: K (norm + rope) and V of `rows` rows into the head-major rings at slot pos[r] % slots.  With `tag` (int64 per slot) the slot is
 /// stamped (*epoch << 32 | pos) and the attention (same tag / epoch) ignores a slot whose stamp is not the position it expects.
+/// The drafter's GEMMs fused with the elementwise step after them (one launch each, after Strata-rdna3's q4dfuse, 25c78ed):
+/// the GEMM reads xq_in / xd_in (8 planar columns unless noted), the step's quantized output must not overlap them; `cnt`:
+/// launch-private counters, zero before the launch and after it (a word a head).
+bool df2_fused_supported(int n_in, int H, int group);
+/// akp / mkp -> m.y, then df2_conv_quant(x, m.y, 4 H / group, base, 8 rows, H, group) -> xq / xd.
+void df2_gemm_conv_quant(const Df2Mat& m, const void* xq_in, const float* xd_in, int n_in, const float* x, const float* base, int H, int group, void* xq,
+                         float* xd, void* stream);
+/// q, k, v -> their y, then df2_norm_rope_qk(q.y, k.y, gq, gk, table, qo, ko, 8 rows, q heads, k heads).  cnt: q heads + k heads words.
+void df2_gemm_qkv_norm_rope(const Df2Mat& q, const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, const float* gq, const float* gk,
+                            const float* table, float* qo, float* ko, float eps, uint32_t* cnt, void* stream);
+/// The context's k, v (ncols <= 8 columns) -> their y, then df2_kv_ring(k.y, v.y, ...).  cnt: heads words.
+void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, int ncols, const float* gk, const int32_t* pos,
+                      const float* table, float* kring, float* vring, int slots, float eps, int64_t* tag, const int32_t* epoch, uint32_t* cnt, void* stream);
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 /// BF16 ring variant of df2_kv_ring (writes round-to-nearest-even bf16 bits matching attn_part_tc_kernel bit-for-bit).
@@ -334,6 +347,36 @@ void df2_logit_post(float* logits, int n, int row_stride, int rows, float scale,
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
 void df2_topk_strided(const float* logits, int n, int row_stride, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream, int top_k = kDf2TopK);
+void df2_topk_strided_idx(const float* logits, int n, int row_stride, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, int32_t* raw_idx, void* stream);
+
+// ---- DSpine code bridge & serial lattice refinement kernels (HIP Wave32 / CUDA Warp32)
+void df2_add_rms_quant(const float* x, float* h, const float* gamma, int rows, int N, float eps, void* xq, float* xd, void* stream);
+void df2_add_inplace(float* dst, const float* src, int n, void* stream);
+void df2_dspine_rms_norm(const float* h, float* h_norm, float* rms_out, float* raw_out, int rows, int N, float eps, void* stream);
+void df2_dspine_mat_mul(const void* W, bool w_bf16, const float* X, float* Y, int M, int K, int B, void* stream);
+void df2_dspine_l2norm_anchor(float* codes, const void* codebook, int cb_fmt, const int32_t* anchor_tok, int B, int code, float eps, void* stream);
+void df2_dspine_gate_msg(const float* q, const float* s, const float* v, const float* bias, float* msg, int rows, int rank, void* stream);
+void df2_dspine_gate_qsv_msg(const void* wg, bool wg_bf16, const void* wpg, bool wpg_bf16, const void* wpv, bool wpv_bf16,
+                             const float* bias, const float* codes, float* q_out, float* msg_out,
+                             int rank, int code, int B, void* stream);
+void df2_dspine_add_scaled(float* h, const float* delta, const float* rms, int rows, int N, void* stream);
+void df2_dspine_write_add(const void* W, bool w_bf16, const float* msg, float* h_dst, const float* rms_dst,
+                          int N, int rank, int rows, void* stream);
+void df2_dspine_refine_walk(
+    const float* ds_raw, const float* ds_rms, const float* ds_q,
+    const void* codebook, int cb_fmt,
+    const void* w_pred_gate, bool wpg_bf16,
+    const void* w_prev, bool wpv_bf16,
+    const float* gate_b,
+    const void* w_write_last, bool ww_bf16,
+    const float* norm_w,
+    const uint8_t* dhead, bool dhead_q4, int64_t n_dvocab_pad,
+    const int32_t* toptok, const int32_t* topidx,
+    const int32_t* anchor_tok,
+    int N, int code, int rank, int ndraft, float eps,
+    float logit_scale, float logit_softcap,
+    float* pred_code_buf, float* ref_msg_buf, float* ref_h_buf, int32_t* prev_tok_buf,
+    int32_t* out_tok, float* out_prob, void* stream);
 
 /// Selector codebook storage format for df2_select_fmt.
 enum Df2CbFmt : int { DF2_CB_BF16 = 0, DF2_CB_Q4_0 = 1, DF2_CB_Q8_0 = 2 };

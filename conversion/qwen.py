@@ -740,7 +740,7 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
 
-@ModelBase.register("DFlashDraftModel", "DFlash2DraftModel")
+@ModelBase.register("DFlashDraftModel", "DFlash2DraftModel", "DSpineDraftModel")
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.DFLASH
@@ -760,13 +760,19 @@ class DFlashModel(Qwen3Model):
         from . import get_model_class
         with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
             target_hparams = json.load(f)
-        target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
-        target_cls = get_model_class(target_arch)
+        try:
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            target_cls = get_model_class(target_arch)
+        except NotImplementedError:
+            target_arch = ""
+            target_cls = None
 
-        if target_cls is not type(self):
+        if target_cls is not None and target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
             target_cls.set_vocab(self)  # ty: ignore[unresolved-attribute]
+        elif target_cls is None:
+            ModelBase.set_vocab(self)
         else:
             super().set_vocab()
 
@@ -819,7 +825,10 @@ class DFlashModel(Qwen3Model):
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
-            extract_layer_ids = [i + 1 for i in target_layer_ids]
+            if self._use_exact_target_layers():
+                extract_layer_ids = [int(i) for i in target_layer_ids]
+            else:
+                extract_layer_ids = [int(i) + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
@@ -839,6 +848,8 @@ class DFlashModel(Qwen3Model):
         causal = self.hparams.get("is_causal")
         if causal is None:
             causal = dflash_config.get("causal")
+        if causal is None and self._is_dspine():
+            causal = True
         if causal is not None:
             self.gguf_writer.add_causal_attention(bool(causal))
 
@@ -847,6 +858,62 @@ class DFlashModel(Qwen3Model):
         if self._target_uses_mrope():
             head_dim = self.hparams.get("head_dim") or self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
             self.gguf_writer.add_rope_dimension_sections([head_dim // 2, 0, 0, 0])
+
+        if self._is_dspine():
+            self.gguf_writer.add_selector_top_k(self._dspine_head_topk())
+
+    # DSpine = DFlash + a code bridge after every layer + the serial last-write refinement.
+    # Supports both SpecForge DSpineDraftModel checkpoints and Tencent HF selected_prefix_code_bridge exports.
+    def _is_dspine_specforge(self) -> bool:
+        return "dspine_config" in self.hparams or "DSpineDraftModel" in (self.hparams.get("architectures") or [])
+
+    def _is_dspine_tencent(self) -> bool:
+        return "selected_prefix_code_bridge" in self.hparams.get("dflash_config", {})
+
+    def _is_dspine(self) -> bool:
+        return self._is_dspine_specforge() or self._is_dspine_tencent()
+
+    def _use_exact_target_layers(self) -> bool:
+        tap_point = self.hparams.get("tap_point") or self.hparams.get("dflash_config", {}).get("tap_point")
+        if tap_point is None:
+            meta_path = self.dir_model / "pipeline_meta.json"
+            if meta_path.is_file():
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    tap_point = json.load(f).get("tap_point")
+        return tap_point in ("post_wres_read", "layer_input", "exact")
+
+    def _dspine_head_topk(self) -> int:
+        if self._is_dspine_specforge() and not self._is_dspine_tencent():
+            if self.hparams.get("is_causal") is False:
+                raise ValueError("DSpine: the draft block must be causal")
+            dspine_cfg = self.hparams.get("dspine_config") or {}
+            top_k = int(dspine_cfg.get("top_k", 16))
+            if top_k < 2 or top_k * (top_k + 1) > self.hparams["hidden_size"]:
+                raise ValueError("DSpine: top_k does not fit the lattice rows")
+            return top_k
+
+        cfg = self.hparams["dflash_config"]
+        n_layer = self.hparams["num_hidden_layers"]
+        if cfg.get("selected_prefix_terminal", True) or cfg.get("selected_prefix_terminal_residual_rank", 0):
+            raise ValueError("DSpine: only terminal-disabled code bridges are supported")
+        if cfg.get("selected_prefix_feature_write_mode") != "independent" or cfg.get("selected_prefix_feature_writes") is not True:
+            raise ValueError("DSpine: only independent learned feature writes are supported")
+        if not cfg.get("draft_block_causal") or not self.hparams.get("is_causal", True):
+            raise ValueError("DSpine: the draft block must be causal")
+        if cfg.get("selected_prefix_feature_next_token_rows", False):
+            raise ValueError("DSpine: next-token rows are not supported")
+        if list(cfg.get("selected_prefix_feature_layers", [])) != list(range(1, n_layer + 1)):
+            raise ValueError("DSpine: every draft layer must carry a bridge write")
+        second = self.hparams.get("code_bridge_second_pass", {})
+        if second.get("mode") != "serial_table" or int(second.get("first_exact", -1)) != n_layer - 1:
+            raise ValueError("DSpine: only the serial_table refinement of the last write is supported")
+        top_k = int(second["head_topk"])
+        refine = cfg.get("selected_prefix_last_write_refine")
+        if refine is not None and (refine.get("kind") != "exact_sender" or int(refine.get("head_topk", top_k)) != top_k):
+            raise ValueError("DSpine: unsupported selected_prefix_last_write_refine")
+        if top_k < 2 or top_k * (top_k + 1) > self.hparams["hidden_size"]:
+            raise ValueError("DSpine: head_topk does not fit the lattice rows")
+        return top_k
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         yield from super().generate_extra_tensors()
@@ -943,6 +1010,65 @@ class DFlashModel(Qwen3Model):
             "model.candidate_selector.predecessor_codebook",
             "model.candidate_selector.successor_codebook",
         ):
+            name += ".weight"
+
+        if self._is_dspine():
+            yield from self._modify_dspine_tensors(data_torch, name, bid)
+            return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def _modify_dspine_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # SpecForge DSpineDraftModel keys
+        if name == "model.transfer_ready":
+            if not bool(LazyTorchTensor.to_eager(data_torch).item()):
+                raise ValueError("DSpine: SpecForge checkpoint has transfer_ready=False")
+            return
+        if name == "model.transfer_codes":
+            yield from super().modify_tensors(data_torch, "model.transfer_codes.weight", bid)
+            return
+        if name == "model.injection.bias":
+            yield from super().modify_tensors(data_torch, "model.injection.receiver_gate.bias", bid)
+            return
+        if name.startswith("model.injection.readouts.") and name.endswith(".weight"):
+            il = int(name.split(".")[3])
+            yield from super().modify_tensors(data_torch, f"model.layers.{il}.selected_prefix_bridge.read.weight", il)
+            return
+        if name.startswith("model.injection.writes.") and name.endswith(".weight"):
+            il = int(name.split(".")[3])
+            yield from super().modify_tensors(data_torch, f"model.layers.{il}.selected_prefix_bridge.write.weight", il)
+            return
+
+        # Tencent HF selected_prefix_bridge keys
+        bridge = "model.selected_prefix_bridge."
+        n_layer = self.hparams["num_hidden_layers"]
+
+        # format version markers: validate and drop
+        if name in ("model.draft_block_causal_version", "model.last_write_refine_version",
+                    bridge + "independent_write_version", bridge + "terminal_disabled_version"):
+            if int(LazyTorchTensor.to_eager(data_torch).item()) != 1:
+                raise ValueError(f"DSpine: unsupported {name}")
+            return
+
+        # terminal projection is disabled, its weight must be all zero
+        if name == bridge + "out.weight":
+            if torch.count_nonzero(LazyTorchTensor.to_eager(data_torch)).item() != 0:
+                raise ValueError("DSpine: terminal-disabled checkpoint has a nonzero terminal projection")
+            return
+
+        # split the stacked per-layer read/write weights; the last layer reads with read_weight
+        if name == bridge + "early_read_weights":
+            for il in range(n_layer - 1):
+                yield from super().modify_tensors(data_torch[il], f"model.layers.{il}.selected_prefix_bridge.read.weight", il)
+            return
+        if name == bridge + "read_weight":
+            yield from super().modify_tensors(data_torch, f"model.layers.{n_layer - 1}.selected_prefix_bridge.read.weight", n_layer - 1)
+            return
+        if name == bridge + "feature_write_weights":
+            for il in range(n_layer):
+                yield from super().modify_tensors(data_torch[il], f"model.layers.{il}.selected_prefix_bridge.write.weight", il)
+            return
+        if name == bridge + "codebook":
             name += ".weight"
 
         yield from super().modify_tensors(data_torch, name, bid)

@@ -1392,6 +1392,27 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+bool llama_kv_cache::get_dspine2_layer(int32_t il, const ggml_tensor * & k_out, const ggml_tensor * & v_out,
+                                       uint32_t & n_rot_k_out, uint32_t & n_rot_v_out, uint32_t & n_used_out) const {
+    if (v_trans) {
+        return false;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return false;
+    }
+    const auto & layer = layers[it->second];
+    if (!layer.k || !layer.v || !layer.k->data || !layer.v->data) {
+        return false;
+    }
+    k_out = layer.k;
+    v_out = layer.v;
+    n_rot_k_out = n_rot_k;
+    n_rot_v_out = n_rot_v;
+    n_used_out = v_cells.empty() ? 0 : (uint32_t) v_cells[0].used_max_p1();
+    return true;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 

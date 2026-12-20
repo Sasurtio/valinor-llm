@@ -487,7 +487,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     bool any_recr = false;
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
-        auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
+        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        ggml_tensor * cur = nullptr;
+        if (tap && cparams.embeddings_layer_inp_pre_norm) {
+            // DSpine target tap point: exact post_wres_read (PRE-attn_norm), matching
+            // PyTorch layer.attention_connection.reader hook in training 1:1.
+            auto * sum_2d = ggml_reshape_2d(ctx0, build_lora_mm(l.hc_attn_read, streams), n_embd, n_tokens);
+            emit_tap(sum_2d, il);
+            cur = build_norm(sum_2d, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+        } else {
+            cur = read(l.hc_attn_read, l.attn_norm, il);
+        }
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
@@ -498,7 +508,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         // DFlash2 "block_readout" target tap: post-attn_norm readout entering block il (which is the
         // exact post-block readout after block il - 1, matching target_layer_ids + 1 = [1, 11, 20, 30]).
         // Emitted via ggml_cont after both reads are queued so wres_read2_rms_norm stays 100% fused!
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        if (tap && !cparams.embeddings_layer_inp_pre_norm) {
             emit_tap(cur, il);
         }
         // Opt-in Shortcut-MoE Hoist (LLAMA_NEMOCHONK_SHORTCUT_HOIST=1):

@@ -106,6 +106,9 @@ struct llama_batch_ext {
     size_t n_embd = 0;
     size_t n_embd_state = 0;
 
+    // the rows' embeddings are placeholders (llama_embd_placeholder): no values stored
+    bool embd_placeholder = false;
+
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
         bool         has_embd = false; // whether embd_off is set
@@ -235,6 +238,7 @@ private:
     std::vector<llama_token>    token_vec;      // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;       // owned embeddings built from llama_batch_ext
     std::vector<float>          embd_state_vec; // owned state embeddings built from llama_batch_ext
+    bool                        embd_placeholder = false; // llama_embd_placeholder rows: embd_vec holds one value
     std::vector<int8_t>         is_embd_vec;  // mixed batch only (= 1 if embd, 0 if text token)
     std::vector<llama_seq_id>   seq_id_data;  // flat storage for seq_id pointers below
 

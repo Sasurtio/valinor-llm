@@ -362,6 +362,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("ssm_beta.weight")  == std::string::npos;
     }
 
+    // dspine: the code bridge projections are small and steer every draft row, keep them accurate
+    if (arch == LLM_ARCH_DFLASH) {
+        quantize &= name.find("dspine_") == std::string::npos || name.find("dspine_codebook") != std::string::npos;
+    }
+
     // do not quantize RWKV's small yet 2D weights
     quantize &= name.find("time_mix_first.weight") == std::string::npos;
     quantize &= name.find("time_mix_w0.weight") == std::string::npos;

@@ -294,6 +294,21 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         }
         LLAMA_LOG_INFO("%s: Qwen4-35B-A3B: expert tail skip off (GGML_CUDA_MOE_TAIL_SKIP=7 turns it on)\n", __func__);
     }
+    // Qwen4-35B-A3B: the side group (GGML_CUDA_SIDE: a layer's small products and the indexer's chain on a second stream
+    // beside its big products; under HRX only, ggml-cuda) on by default; not for Qwen3.8 (a replay hung). A value set by the
+    // user is kept (GGML_CUDA_SIDE=0 turns it off)
+    static bool side_here = false;
+    if (type == LLM_TYPE_35B_A3B && (side_here || !getenv("GGML_CUDA_SIDE"))) {
+        if (!side_here) {
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_SIDE", "1");
+#else
+            setenv("GGML_CUDA_SIDE", "1", 0);
+#endif
+            side_here = true;
+        }
+        LLAMA_LOG_INFO("%s: Qwen4-35B-A3B: side group on under HRX (GGML_CUDA_SIDE=0 turns it off)\n", __func__);
+    }
 }
 
 void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
@@ -901,6 +916,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+    if (cparams.keep_embd_dev) {
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+    }
 
     cur = build_lora_mm(model.output, cur, model.output_s);
     cb(cur, "result_output", -1);
@@ -1077,6 +1096,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
             nullptr, nullptr, il);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+    if (cparams.keep_embd_dev) {
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+    }
 
     if (model.output) {
         cur = build_lora_mm(model.output, cur, model.output_s);
@@ -2475,9 +2498,16 @@ public:
     // the predecessor tokens live in the attention KV cells (ext.tok)
     const llama_kv_cache_context * mctx;
 
-    // scratch, reused across set_input() calls
+    // scratch, reused across set_input() calls (M1.4 zero-alloc fast gather)
     std::vector<llama_token> prev;
+    std::vector<int32_t>     idx_buf;
+    std::vector<int64_t>     ctx_buf;
 };
+
+static inline bool ple_fast_gather_on() {
+    static const bool on = !getenv("LLAMA_PLE_FAST_GATHER") || atoi(getenv("LLAMA_PLE_FAST_GATHER")) != 0;
+    return on;
+}
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const auto & hparams = model.hparams;
@@ -2500,7 +2530,10 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx_buf.resize((size_t) (n_heads * n_tokens));
+    ctx_buf.resize((size_t) n_gram);
+    int32_t * idx = idx_buf.data();
+    int64_t * ctx = ctx_buf.data();
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -2516,7 +2549,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
         ctx[0] = tok_of(i);
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -2541,7 +2573,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     if (host_out) {
-        host_idx = idx;
+        host_idx = idx_buf;
         qwen4exp_host_rows().task(host_task, this);
         return;
     }
@@ -2556,13 +2588,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 #else
         static const bool by_threads = false;
 #endif
-        const bool prefetch = model.can_prefetch.count(ple) && !(by_threads && idx.size() >= 65536);
+        const bool prefetch = model.can_prefetch.count(ple) && !(by_threads && idx_buf.size() >= 65536);
         if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+            llama_prefetch_rows(ple, idx_buf.data(), idx_buf.size());
         }
     }
 
-    ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    ggml_backend_tensor_set(rows, idx_buf.data(), 0, idx_buf.size()*ggml_element_size(rows));
 }
 
 void llm_graph_input_qwen4exp_ple::host_task(void * user) {
@@ -2573,12 +2605,40 @@ void llm_graph_input_qwen4exp_ple::host_task(void * user) {
     }
     const auto * tt = ggml_get_type_traits(ple->type);
     const int64_t ne0 = ple->ne[0];
-    for (size_t i = 0; i < self->host_idx.size(); ++i) {
-        const char * row = (const char *) ple->data + (size_t) self->host_idx[i] * ple->nb[1];
+    const size_t n_rows = self->host_idx.size();
+    const bool fast = ple_fast_gather_on() && n_rows >= 8;
+    // Direct-mapped 256-slot reuse table to avoid duplicate dequants of repeated n-gram rows
+    constexpr size_t kCacheSlots = 256;
+    struct cache_slot { int32_t row_id; size_t dst_idx; };
+    cache_slot cache[kCacheSlots];
+    if (fast) {
+        for (size_t s = 0; s < kCacheSlots; ++s) {
+            cache[s].row_id = -1;
+        }
+    }
+    constexpr size_t kPrefetchAhead = 8;
+    for (size_t i = 0; i < n_rows; ++i) {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (fast && i + kPrefetchAhead < n_rows) {
+            const char * pf_row = (const char *) ple->data + (size_t) self->host_idx[i + kPrefetchAhead] * ple->nb[1];
+            __builtin_prefetch(pf_row, 0, 3);
+        }
+#endif
+        const int32_t row_id = self->host_idx[i];
+        float * dst = self->host_buf + i * ne0;
+        if (fast) {
+            const size_t slot = ((uint32_t) row_id * 2654435761u) >> 24;
+            if (cache[slot].row_id == row_id) {
+                memcpy(dst, self->host_buf + cache[slot].dst_idx * ne0, (size_t) ne0 * sizeof(float));
+                continue;
+            }
+            cache[slot] = { row_id, i };
+        }
+        const char * row = (const char *) ple->data + (size_t) row_id * ple->nb[1];
         if (ple->type == GGML_TYPE_F32) {
-            memcpy(self->host_buf + i * ne0, row, ne0 * sizeof(float));
+            memcpy(dst, row, (size_t) ne0 * sizeof(float));
         } else {
-            tt->to_float(row, self->host_buf + i * ne0, ne0);
+            tt->to_float(row, dst, ne0);
         }
     }
 }

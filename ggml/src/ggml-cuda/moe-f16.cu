@@ -95,6 +95,13 @@ static __device__ __forceinline__ uint32_t table16_one(const uint32_t x, const u
     const uint32_t a = __builtin_amdgcn_perm(t1, t0, p), b = __builtin_amdgcn_perm(t3, t2, p);
     return __builtin_amdgcn_perm(b, a, ((x >> 1) & 0x04040404u) | 0x03020100u);
 }
+// conv4_biased: input q already carries ^0x80808080u folded into the LUT; replaces (h + (-1152))*sc with hfma2(h, sc, -1152*sc)
+static __device__ __forceinline__ void conv4_biased(const uint32_t u, const h2 sc, const h2 neg1152_sc, uint32_t & w0, uint32_t & w1) {
+    const h2 h0 = __builtin_bit_cast(h2, __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u));
+    const h2 h1 = __builtin_bit_cast(h2, __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u));
+    w0 = __builtin_bit_cast(uint32_t, h0 * sc + neg1152_sc);
+    w1 = __builtin_bit_cast(uint32_t, h1 * sc + neg1152_sc);
+}
 // 4 indices (0..31) through a 32-entry int8 table held in 8 words; 0..63 through 64 entries in 16 words
 static __device__ __forceinline__ uint32_t table32_one(const uint32_t x, const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3,
         const uint32_t t4, const uint32_t t5, const uint32_t t6, const uint32_t t7) {
@@ -248,21 +255,24 @@ template <int WT> static __device__ __forceinline__ void put_unit(const uint32_t
             d = (_Float16) ((float) d*(float) ((int) (raw[4] >> 16) - 32));
         }
         const h2 sc = {d, d};
+        const h2 nsc = {(_Float16) (-1152.0f * (float) d), (_Float16) (-1152.0f * (float) d)};
 #pragma unroll
         for (int k = 0; k < 4; k++) {
-            conv4(table16_one(raw[k],      0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u), sc, hw[2*k],     hw[2*k + 1]);
-            conv4(table16_one(raw[k] >> 4, 0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u), sc, hw[2*k + 8], hw[2*k + 9]);
+            // IQ4_NL/XS LUT pre-XOR'd with 0x80808080u (verified 64/64 across all 16 nibbles x 4 byte lanes)
+            conv4_biased(table16_one(raw[k],      0x3f2d1801u, 0x766a5d4fu, 0xa6998d81u, 0xf1d9c5b5u), sc, nsc, hw[2*k],     hw[2*k + 1]);
+            conv4_biased(table16_one(raw[k] >> 4, 0x3f2d1801u, 0x766a5d4fu, 0xa6998d81u, 0xf1d9c5b5u), sc, nsc, hw[2*k + 8], hw[2*k + 9]);
         }
-    } else if constexpr (WT == T_IQ4_KS) {   // iq4k_values: row 0 = IQ4_NL's, row 1 (grid bit) = row 0 + 4
+    } else if constexpr (WT == T_IQ4_KS) {   // iq4k_values: row 0 = IQ4_NL's, row 1 (grid bit) = row 0 + 4 (pre-XOR'd with 0x80808080u)
         const float d = __builtin_bit_cast(float, raw[4])*(float) ((int) (raw[5] & 254) - 127);
         const h2 sc = {(_Float16) d, (_Float16) d};
+        const h2 nsc = {(_Float16) (-1152.0f * d), (_Float16) (-1152.0f * d)};
         const bool g = raw[5] & 1;
-        const uint32_t t0 = g ? 0xC3B19C85u : 0xBFAD9881u, t1 = g ? 0xFAEEE1D3u : 0xF6EADDCFu;
-        const uint32_t t2 = g ? 0x2A1D1105u : 0x26190D01u, t3 = g ? 0x755D4939u : 0x71594535u;
+        const uint32_t t0 = g ? 0x43311c05u : 0x3f2d1801u, t1 = g ? 0x7a6e6153u : 0x766a5d4fu;
+        const uint32_t t2 = g ? 0xaa9d9185u : 0xa6998d81u, t3 = g ? 0xf5ddc9b9u : 0xf1d9c5b5u;
 #pragma unroll
         for (int k = 0; k < 4; k++) {
-            conv4(table16_one(raw[k],      t0, t1, t2, t3), sc, hw[2*k],     hw[2*k + 1]);
-            conv4(table16_one(raw[k] >> 4, t0, t1, t2, t3), sc, hw[2*k + 8], hw[2*k + 9]);
+            conv4_biased(table16_one(raw[k],      t0, t1, t2, t3), sc, nsc, hw[2*k],     hw[2*k + 1]);
+            conv4_biased(table16_one(raw[k] >> 4, t0, t1, t2, t3), sc, nsc, hw[2*k + 8], hw[2*k + 9]);
         }
     } else if constexpr (WT == T_Q2_0) {   // a code c as the half 1024 + 256 c, / 256 - 5 = c - 1 (Strata's Q2FAST)
         const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[2]);

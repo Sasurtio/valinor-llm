@@ -232,8 +232,11 @@ LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uin
 // the layer inputs of each ubatch's last n_tail rows only, the host buffers holding the batch's last n_tail rows
 // (0: every row). For a DFlash draft whose attention is a sliding window of n_tail positions: it reads only those
 LLAMA_API void    llama_set_embeddings_layer_inp_tail(struct llama_context * ctx, uint32_t n_tail);
-// when true, single-ubatch in-order decodes skip async D2H layer-input copies when the GPU consumer reads layer_inp_dev directly
-LLAMA_API void    llama_set_embeddings_layer_inp_dev_only(struct llama_context * ctx, bool value);
+// the layer inputs of a decode whose batch is one ubatch stay on the device only (read there by a DFlash draft,
+// llama_set_dflash_feat_from): no copy to the host buffers, which llama_get_embeddings_layer_inp then refuses
+LLAMA_API void    llama_set_embeddings_layer_inp_dev_only(struct llama_context * ctx, bool dev_only);
+// emit pre-attn_norm wide-residual readout (DSpine post_wres_read) instead of post-attn_norm (DFlash2)
+LLAMA_API void    llama_set_embeddings_layer_inp_pre_norm(struct llama_context * ctx, bool pre_norm);
 // the batch row of the host layer-input buffers' row 0 (0 without a tail)
 LLAMA_API int32_t llama_get_embeddings_layer_inp_first(struct llama_context * ctx);
 // the next decode of ctx (a DFlash draft's batch of target features) reads them on the device from tgt's last decode:
@@ -261,6 +264,7 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 //
 
 LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+LLAMA_API bool    llama_model_is_dspine(const struct llama_model * model);
 
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
@@ -278,3 +282,38 @@ LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, fl
 // if dst == NULL, only fills out_type, out_row_bytes, and out_n_vocab without reading data.
 LLAMA_API bool llama_model_read_output_rows(const struct llama_model * model, const int32_t * ids, size_t n_ids,
                                             void * dst, int32_t * out_type, size_t * out_row_bytes, int64_t * out_n_vocab);
+
+// DSpine2 target hooks (zero-cost when disabled)
+LLAMA_API void          llama_set_keep_embd_dev(struct llama_context * ctx, bool enable);
+LLAMA_API const float * llama_get_embd_dev(struct llama_context * ctx, int64_t * n_rows);
+
+struct llama_dspine2_kv_info {
+    const void * k_data;
+    const void * v_data;
+    int32_t      k_type;
+    int32_t      v_type;
+    size_t       k_row_bytes;
+    size_t       v_row_bytes;
+    int32_t      n_kvh;
+    int32_t      head_dim;
+    int32_t      n_cells;
+    int32_t      n_kv_used;
+    int32_t      n_rot_k;
+    int32_t      n_rot_v;
+    const void * peer_k_data;
+    const void * peer_v_data;
+    int32_t      peer_dev;
+};
+
+struct llama_dspine2_gdn_info {
+    const void * s_data;
+    int32_t      n_hv;
+    int32_t      head_dim;
+    int64_t      cell_stride_f32;
+    int32_t      cell_row;
+    const void * peer_s_data;
+    int32_t      peer_dev;
+};
+
+LLAMA_API bool llama_get_dspine2_kv_layer(struct llama_context * ctx, int32_t il, struct llama_dspine2_kv_info * out);
+LLAMA_API bool llama_get_dspine2_gdn_layer(struct llama_context * ctx, int32_t il, llama_seq_id seq_id, struct llama_dspine2_gdn_info * out);

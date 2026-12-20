@@ -1533,6 +1533,36 @@ class TensorNameMap:
             "model.candidate_selector.hidden_projection",
         ),
 
+        MODEL_TENSOR.DSPINE_CODEBOOK: (
+            "model.selected_prefix_bridge.codebook",  # dspine (Tencent HF)
+            "model.transfer_codes",                   # dspine (SpecForge)
+        ),
+
+        MODEL_TENSOR.DSPINE_GATE: (
+            "model.selected_prefix_bridge.gate",      # dspine (Tencent HF)
+            "model.injection.receiver_gate",          # dspine (SpecForge)
+        ),
+
+        MODEL_TENSOR.DSPINE_PRED_GATE: (
+            "model.selected_prefix_bridge.predecessor_gate",  # dspine (Tencent HF)
+            "model.injection.predecessor_gate",               # dspine (SpecForge)
+        ),
+
+        MODEL_TENSOR.DSPINE_PREV: (
+            "model.selected_prefix_bridge.prev",      # dspine (Tencent HF)
+            "model.injection.message",                # dspine (SpecForge)
+        ),
+
+        MODEL_TENSOR.DSPINE_READ: (
+            "model.layers.{bid}.selected_prefix_bridge.read", # dspine (Tencent HF, split)
+            "model.injection.readouts.{bid}",                 # dspine (SpecForge)
+        ),
+
+        MODEL_TENSOR.DSPINE_WRITE: (
+            "model.layers.{bid}.selected_prefix_bridge.write", # dspine (Tencent HF, split)
+            "model.injection.writes.{bid}",                    # dspine (SpecForge)
+        ),
+
         MODEL_TENSOR.CLS: (
             "classifier",       # jina
             "classifier.dense", # roberta

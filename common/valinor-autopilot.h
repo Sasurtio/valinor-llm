@@ -95,16 +95,20 @@ struct valinor_user_overrides {
     bool        ctx_explicit            = false;
     int32_t     ctx_value               = 0;
     bool        batch_explicit          = false;
+    int32_t     batch_value             = 0;
     bool        ubatch_explicit         = false;
+    int32_t     ubatch_value            = 0;
     bool        fa_explicit             = false;
     bool        ctk_explicit            = false;
     bool        ctv_explicit            = false;
     bool        parallel_explicit       = false;
     bool        jinja_explicit          = false;
     bool        cache_ram_explicit      = false;
+    int32_t     cache_ram_value         = 0;
     bool        ctx_checkpoints_explicit  = false;
     bool        park_checkpoints_explicit = false;
     bool        moe_tail_skip_explicit  = false;
+    int32_t     moe_tail_skip_value     = -1;
 
     bool        spec_type_explicit      = false;
     bool        spec_n_max_explicit     = false;
@@ -117,8 +121,11 @@ struct valinor_user_overrides {
 
     bool        preload_env_explicit    = false;
     bool        pct0_env_explicit       = false;
+    int         pct0_env_value          = 50;
     bool        margin_env_explicit     = false;
+    int64_t     margin_env_value        = 0;
     bool        reserve_env_explicit    = false;
+    int32_t     reserve_env_value       = 0;
     bool        shexp_stream_env_explicit = false;
     bool        hw_queues_env_explicit  = false;
     bool        dflash_env_explicit     = false;
@@ -131,6 +138,7 @@ struct valinor_plan {
     bool        use_tp                  = false;
     bool        same_gpu_tp             = false;
     int         tp_expert_pct0          = 50;
+    bool        pct0_from_user          = false;
     std::string device_name;            // e.g. "ROCm0" when TP=2 or single discrete GPU selected
     std::vector<int> selected_kfd_indices;
     bool        set_hip_visible         = false;
@@ -139,14 +147,19 @@ struct valinor_plan {
     bool        partial_arena_expected  = false;
     std::string host_tier_desc;         // "PIN_ALL" or "PARTIAL_ARENA"
     int64_t     arena_margin_mib        = 4096;
+    bool        margin_from_user        = false;
     int32_t     cache_reserve_mib       = 1024;
+    bool        reserve_from_user       = false;
     int32_t     cache_ram_mib           = 0;
+    bool        cache_ram_from_user     = false;
     int32_t     ctx_checkpoints         = 8;
     int32_t     park_checkpoints        = 2;
 
     int32_t     n_ctx                   = 0;
+    bool        ctx_from_user           = false;
     int32_t     n_batch                 = 0;
     int32_t     n_ubatch                = 0;
+    bool        batch_from_user         = false;
     int32_t     n_gpu_layers            = -1;
     bool        add_cpu_moe             = false;
     bool        set_flash_attn          = false;
@@ -154,6 +167,7 @@ struct valinor_plan {
     bool        set_jinja               = false;
     bool        set_parallel_1          = false;
     int32_t     moe_tail_skip           = -1;
+    bool        tail_skip_from_user     = false;
 
     bool                    set_spec_type = false;
     common_speculative_type spec_type     = COMMON_SPECULATIVE_TYPE_NONE;

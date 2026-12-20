@@ -828,6 +828,123 @@ static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
     }
 }
 
+static void test_user_override_reflection_and_partial_arena_margin() {
+    // 1) User's exact 64 GB Ubuntu 26.04 box (55.4 GiB avail) + 2x 7900 XTX + Qwen3.8 IQ3_KS (83.2 GiB exp) + DFlash2:
+    //    Linux PARTIAL_ARENA bumps proportional margin to 11% (>= 6144 MiB on 48+ GiB avail).
+    valinor_hw_snapshot hw;
+    hw.probed        = true;
+    hw.ram_total_mib = 64 * 1024;
+    hw.ram_avail_mib = 56730; // 55.4 GiB
+    hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 738));
+    hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 26));
+
+    const auto q38 = make_qwen38(85197, 5120, VALINOR_DRAFT_DFLASH2, 1100);
+    {
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, q38, ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "PARTIAL_ARENA");
+        CHECK(plan.arena_margin_mib == 6144);
+        CHECK(!plan.margin_from_user);
+        CHECK(plan.cache_ram_mib == 0);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "6144");
+        const std::string s = valinor_format_plan_summary(plan, false);
+        CHECK(s.find("margin 6144 MiB)") != std::string::npos);
+        CHECK(s.find("[user]") == std::string::npos);
+    }
+
+    // 2) Explicit user env + CLI overrides are reflected accurately in plan calculations & [user] summary tags
+    {
+        valinor_user_overrides ov;
+        ov.margin_env_explicit    = true;
+        ov.margin_env_value       = 8192;
+        ov.reserve_env_explicit   = true;
+        ov.reserve_env_value      = 2048;
+        ov.pct0_env_explicit      = true;
+        ov.pct0_env_value         = 45;
+        ov.ctx_explicit           = true;
+        ov.ctx_value              = 184320;
+        ov.batch_explicit         = true;
+        ov.batch_value            = 4096;
+        ov.ubatch_explicit        = true;
+        ov.ubatch_value           = 4096;
+        ov.moe_tail_skip_explicit = true;
+        ov.moe_tail_skip_value    = 7;
+
+        const auto plan = valinor_compute_plan(hw, q38, ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.arena_margin_mib == 8192);
+        CHECK(plan.margin_from_user);
+        CHECK(plan.cache_reserve_mib == 2048);
+        CHECK(plan.reserve_from_user);
+        CHECK(plan.tp_expert_pct0 == 45);
+        CHECK(plan.pct0_from_user);
+        CHECK(plan.n_ctx == 184320 && plan.ctx_from_user);
+        CHECK(plan.n_batch == 4096 && plan.n_ubatch == 4096 && plan.batch_from_user);
+        CHECK(plan.moe_tail_skip == 7 && plan.tail_skip_from_user);
+
+        // User-set env vars must NOT be emitted into plan.env_vars
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_CACHE_RESERVE_MB").empty());
+        CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
+        // Other Autopilot settings stay intact
+        CHECK(find_env(plan, "LLAMA_TP") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "5");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES") == "3");
+
+        const std::string compact = valinor_format_plan_summary(plan, false);
+        CHECK(compact.find("45/55 [user]") != std::string::npos);
+        CHECK(compact.find("margin 8192 MiB [user]") != std::string::npos);
+        CHECK(compact.find("ctx=184320 [user]") != std::string::npos);
+        CHECK(compact.find("batch=4096/4096 [user]") != std::string::npos);
+        CHECK(compact.find("reserve=2048 MiB [user]") != std::string::npos);
+        CHECK(compact.find("tail_skip=7 [user]") != std::string::npos);
+
+        const std::string verbose = valinor_format_plan_summary(plan, true);
+        CHECK(verbose.find("GGML_TP_EXPERT_PCT0=45  [user env kept]") != std::string::npos);
+        CHECK(verbose.find("GGML_CUDA_MOE_ARENA_MARGIN_MB=8192  [user env kept]") != std::string::npos);
+        CHECK(verbose.find("GGML_CUDA_MOE_CACHE_RESERVE_MB=2048  [user env kept]") != std::string::npos);
+    }
+
+    // 3) Explicit user margin feeds into cache_ram_mib headroom calculation
+    {
+        valinor_hw_snapshot hw64 = hw;
+        hw64.ram_avail_mib = 60 * 1024;
+        valinor_user_overrides ov;
+        ov.margin_env_explicit = true;
+        ov.margin_env_value    = 24576; // leaves only ~36 GiB room for 32.9 GiB experts (< 6 GiB headroom)
+        const auto plan = valinor_compute_plan(hw64, make_nemochonk(32928, 4433), ov);
+        CHECK(plan.active);
+        CHECK(!plan.partial_arena_expected);
+        CHECK(plan.arena_margin_mib == 24576 && plan.margin_from_user);
+        CHECK(plan.cache_ram_mib == 0);
+    }
+
+    // 4) Linux PARTIAL_ARENA 11% margin remains monotonic across 16..256 GB
+    {
+        const uint64_t tiers_gb[] = { 16, 24, 32, 48, 64, 80, 96, 128 };
+        int64_t prev_margin = 0;
+        for (uint64_t gb : tiers_gb) {
+            valinor_hw_snapshot h;
+            h.probed        = true;
+            h.ram_total_mib = gb * 1024;
+            h.ram_avail_mib = (gb * 90 / 100) * 1024;
+            h.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+            const auto p = valinor_compute_plan(h, make_qwen38(120000, 5120), {});
+            CHECK(p.active);
+            CHECK(p.partial_arena_expected);
+            CHECK(p.arena_margin_mib >= prev_margin);
+            if (h.ram_avail_mib >= 48 * 1024) {
+                CHECK(p.arena_margin_mib >= 6144);
+            }
+            prev_margin = p.arena_margin_mib;
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -847,6 +964,7 @@ int main() {
     test_dual_rdna4_tp_and_pci_classifier();
     test_unusual_ram_capacities_linux_and_windows();
     test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp();
+    test_user_override_reflection_and_partial_arena_margin();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

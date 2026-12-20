@@ -6,6 +6,13 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-20 — Autopilot Override Visibility & Linux `PARTIAL_ARENA` Margin Polish
+
+- **Reflect explicit user overrides in `[valinor-auto] plan:` and dry-run output (`common/valinor-autopilot.{h,cpp}`):**
+  - Explicit `GGML_CUDA_MOE_ARENA_MARGIN_MB`, `GGML_CUDA_MOE_CACHE_RESERVE_MB`, `GGML_TP_EXPERT_PCT0`, `-c`, `-b`/`-ub`, `--cache-ram`, and `--moe-tail-skip` values now feed directly into Autopilot's downstream calculations (`ram_room_mib`, `cache_ram_mib`, `slab0`/`slab1`) and render with `[user]` tags in the startup banner (plus `[user env kept]` lines in `--valinor-auto-dry-run`).
+- **Safer Linux `PARTIAL_ARENA` host RAM margin (`common/valinor-autopilot.cpp`):**
+  - When experts still spill into Linux `PARTIAL_ARENA` (after the `PIN_ALL` rescue nudge), raise the proportional OS/runtime safety margin from `8.5%` to `11%` (with a `6144 MiB` floor at ≥ 48 GiB available RAM, e.g., `4608 → 6144 MiB` on a 64 GB desktop running Qwen3.8 IQ3_KS) to give Ubuntu + KFD page tables + mmap'd PLE + long-prompt buffers extra headroom. Zero behavior change for `PIN_ALL` or Windows configs.
+
 ## 2026-12-20 — Rebrand Project to Valinor (`chaples55/valinor-llm`)
 
 - Rebranded the project from **Avalon-TP** to **Valinor** (`chaples55/valinor-llm`), while preserving full attribution to upstream `freriadoc/Avalon` and `ggml-org/llama.cpp` as well as GGUF binary compatibility (`avalon.experts_packed.blk.N` and existing published GGUF pack names).

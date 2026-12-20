@@ -1027,17 +1027,53 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
         ov.ctx_value    = std::atoi(std::getenv("LLAMA_ARG_CTX_SIZE"));
     }
 
-    ov.batch_explicit     = flag_in_argv(argc, argv, { "-b", "--batch-size" }) || env_is_set("LLAMA_ARG_BATCH");
-    ov.ubatch_explicit    = flag_in_argv(argc, argv, { "-ub", "--ubatch-size" }) || env_is_set("LLAMA_ARG_UBATCH");
+    std::string batch_str;
+    if (flag_in_argv(argc, argv, { "-b", "--batch-size" }, &batch_str)) {
+        ov.batch_explicit = true;
+        ov.batch_value    = std::atoi(batch_str.c_str());
+    } else if (env_is_set("LLAMA_ARG_BATCH")) {
+        ov.batch_explicit = true;
+        ov.batch_value    = std::atoi(std::getenv("LLAMA_ARG_BATCH"));
+    }
+
+    std::string ubatch_str;
+    if (flag_in_argv(argc, argv, { "-ub", "--ubatch-size" }, &ubatch_str)) {
+        ov.ubatch_explicit = true;
+        ov.ubatch_value    = std::atoi(ubatch_str.c_str());
+    } else if (env_is_set("LLAMA_ARG_UBATCH")) {
+        ov.ubatch_explicit = true;
+        ov.ubatch_value    = std::atoi(std::getenv("LLAMA_ARG_UBATCH"));
+    }
+
     ov.fa_explicit        = flag_in_argv(argc, argv, { "-fa", "--flash-attn" }) || env_is_set("LLAMA_ARG_FLASH_ATTN");
     ov.ctk_explicit       = flag_in_argv(argc, argv, { "-ctk", "--cache-type-k" }) || env_is_set("LLAMA_ARG_CACHE_TYPE_K");
     ov.ctv_explicit       = flag_in_argv(argc, argv, { "-ctv", "--cache-type-v" }) || env_is_set("LLAMA_ARG_CACHE_TYPE_V");
     ov.parallel_explicit  = flag_in_argv(argc, argv, { "-np", "--parallel" }) || env_is_set("LLAMA_ARG_N_PARALLEL");
     ov.jinja_explicit     = flag_in_argv(argc, argv, { "--jinja", "--no-jinja" }) || env_is_set("LLAMA_ARG_JINJA");
-    ov.cache_ram_explicit = flag_in_argv(argc, argv, { "-cram", "--cache-ram" }) || env_is_set("LLAMA_ARG_CACHE_RAM");
+
+    std::string cram_str;
+    if (flag_in_argv(argc, argv, { "-cram", "--cache-ram" }, &cram_str)) {
+        ov.cache_ram_explicit = true;
+        ov.cache_ram_value    = std::atoi(cram_str.c_str());
+    } else if (env_is_set("LLAMA_ARG_CACHE_RAM")) {
+        ov.cache_ram_explicit = true;
+        ov.cache_ram_value    = std::atoi(std::getenv("LLAMA_ARG_CACHE_RAM"));
+    }
+
     ov.ctx_checkpoints_explicit  = flag_in_argv(argc, argv, { "-ctxcp", "--ctx-checkpoints", "--swa-checkpoints" }) || env_is_set("LLAMA_ARG_CTX_CHECKPOINTS");
     ov.park_checkpoints_explicit = flag_in_argv(argc, argv, { "--cache-ram-park-checkpoints" }) || env_is_set("LLAMA_ARG_CACHE_RAM_PARK_CHECKPOINTS");
-    ov.moe_tail_skip_explicit    = flag_in_argv(argc, argv, { "--moe-tail-skip" }) || env_is_set("LLAMA_ARG_MOE_TAIL_SKIP") || env_is_set("GGML_CUDA_MOE_TAIL_SKIP");
+
+    std::string tskip_str;
+    if (flag_in_argv(argc, argv, { "--moe-tail-skip" }, &tskip_str)) {
+        ov.moe_tail_skip_explicit = true;
+        ov.moe_tail_skip_value    = std::atoi(tskip_str.c_str());
+    } else if (env_is_set("LLAMA_ARG_MOE_TAIL_SKIP")) {
+        ov.moe_tail_skip_explicit = true;
+        ov.moe_tail_skip_value    = std::atoi(std::getenv("LLAMA_ARG_MOE_TAIL_SKIP"));
+    } else if (env_is_set("GGML_CUDA_MOE_TAIL_SKIP")) {
+        ov.moe_tail_skip_explicit = true;
+        ov.moe_tail_skip_value    = std::atoi(std::getenv("GGML_CUDA_MOE_TAIL_SKIP"));
+    }
 
     ov.spec_type_explicit   = flag_in_argv(argc, argv, { "--spec-type" }) || env_is_set("LLAMA_ARG_SPEC_TYPE");
     ov.spec_n_max_explicit  = flag_in_argv(argc, argv, { "--spec-draft-n-max", "--draft-max", "--draft" }) || env_is_set("LLAMA_ARG_SPEC_DRAFT_MAX");
@@ -1049,9 +1085,18 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
     ov.spec_ctv_explicit    = flag_in_argv(argc, argv, { "-ctvd", "--spec-draft-cache-type-v", "--cache-type-v-draft" }) || env_is_set("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V");
 
     ov.preload_env_explicit      = env_is_set("GGML_CUDA_MOE_CACHE_PRELOAD") || env_is_set("GGML_CUDA_MOE_CACHE_RANKING_PRELOAD");
-    ov.pct0_env_explicit         = env_is_set("GGML_TP_EXPERT_PCT0");
-    ov.margin_env_explicit       = env_is_set("GGML_CUDA_MOE_ARENA_MARGIN_MB");
-    ov.reserve_env_explicit      = env_is_set("GGML_CUDA_MOE_CACHE_RESERVE_MB");
+    if (env_is_set("GGML_TP_EXPERT_PCT0")) {
+        ov.pct0_env_explicit = true;
+        ov.pct0_env_value    = std::atoi(std::getenv("GGML_TP_EXPERT_PCT0"));
+    }
+    if (env_is_set("GGML_CUDA_MOE_ARENA_MARGIN_MB")) {
+        ov.margin_env_explicit = true;
+        ov.margin_env_value    = std::atoll(std::getenv("GGML_CUDA_MOE_ARENA_MARGIN_MB"));
+    }
+    if (env_is_set("GGML_CUDA_MOE_CACHE_RESERVE_MB")) {
+        ov.reserve_env_explicit = true;
+        ov.reserve_env_value    = std::atoi(std::getenv("GGML_CUDA_MOE_CACHE_RESERVE_MB"));
+    }
     ov.shexp_stream_env_explicit = env_is_set("GGML_CUDA_MOE_SHEXP_STREAM");
     ov.hw_queues_env_explicit    = env_is_set("GPU_MAX_HW_QUEUES");
     ov.dflash_env_explicit       = env_is_set("LLAMA_DFLASH_NT") || env_is_set("LLAMA_DFLASH_HEAD_Q4") ||
@@ -1266,10 +1311,14 @@ valinor_plan valinor_compute_plan(
             }
         }
     } else {
-        plan.n_ctx = ov.ctx_value > 0 ? ov.ctx_value : 262144;
+        plan.n_ctx         = ov.ctx_value > 0 ? ov.ctx_value : 262144;
+        plan.ctx_from_user = true;
     }
 
-    if (gpu0.is_unified) {
+    if (ov.reserve_env_explicit && ov.reserve_env_value >= 0) {
+        plan.cache_reserve_mib = ov.reserve_env_value;
+        plan.reserve_from_user = true;
+    } else if (gpu0.is_unified) {
         plan.cache_reserve_mib = 1536;
     } else if (plan.same_gpu_tp) {
         plan.cache_reserve_mib = 768;
@@ -1280,20 +1329,25 @@ valinor_plan valinor_compute_plan(
     }
 
     if (plan.use_tp && !plan.same_gpu_tp) {
-        // Estimate free VRAM slab per card after dense weights, KV cache, scratch, reserve, and rank-0 draft.
-        const double dense_mib       = (double) model.dense_bytes / (double) VALINOR_MIB;
-        const double dense_rank_mib  = (dense_mib > 0.0 ? dense_mib : (is_nemochonk ? 4400.0 : 5200.0)) * 0.60;
-        const double kv_rank_mib     = estimate_kv_per_rank_mib(model, plan.n_ctx, true);
-        const double scratch_mib     = min_free_vram_mib >= 14336 ? 1536.0 : 1024.0;
-        double draft_rank0_mib       = 0.0;
-        if (model.draft_kind != VALINOR_DRAFT_NONE) {
-            const double df_file_mib = (double) model.draft_bytes / (double) VALINOR_MIB;
-            draft_rank0_mib = std::max(1024.0, df_file_mib + 512.0);
-        }
+        if (ov.pct0_env_explicit) {
+            plan.tp_expert_pct0 = std::clamp(ov.pct0_env_value, 10, 90);
+            plan.pct0_from_user = true;
+        } else {
+            // Estimate free VRAM slab per card after dense weights, KV cache, scratch, reserve, and rank-0 draft.
+            const double dense_mib       = (double) model.dense_bytes / (double) VALINOR_MIB;
+            const double dense_rank_mib  = (dense_mib > 0.0 ? dense_mib : (is_nemochonk ? 4400.0 : 5200.0)) * 0.60;
+            const double kv_rank_mib     = estimate_kv_per_rank_mib(model, plan.n_ctx, true);
+            const double scratch_mib     = min_free_vram_mib >= 14336 ? 1536.0 : 1024.0;
+            double draft_rank0_mib       = 0.0;
+            if (model.draft_kind != VALINOR_DRAFT_NONE) {
+                const double df_file_mib = (double) model.draft_bytes / (double) VALINOR_MIB;
+                draft_rank0_mib = std::max(1024.0, df_file_mib + 512.0);
+            }
 
-        const double slab0 = std::max(1024.0, (double) gpu0.vram_free_mib - dense_rank_mib - kv_rank_mib - scratch_mib - (double) plan.cache_reserve_mib - draft_rank0_mib);
-        const double slab1 = std::max(1024.0, (double) gpu1.vram_free_mib - dense_rank_mib - kv_rank_mib - scratch_mib - (double) plan.cache_reserve_mib);
-        plan.tp_expert_pct0 = std::clamp((int) std::lround(100.0 * slab0 / (slab0 + slab1)), 35, 65);
+            const double slab0 = std::max(1024.0, (double) gpu0.vram_free_mib - dense_rank_mib - kv_rank_mib - scratch_mib - (double) plan.cache_reserve_mib - draft_rank0_mib);
+            const double slab1 = std::max(1024.0, (double) gpu1.vram_free_mib - dense_rank_mib - kv_rank_mib - scratch_mib - (double) plan.cache_reserve_mib);
+            plan.tp_expert_pct0 = std::clamp((int) std::lround(100.0 * slab0 / (slab0 + slab1)), 35, 65);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1303,7 +1357,10 @@ valinor_plan valinor_compute_plan(
     const int64_t expert_mib = (int64_t) (model.expert_bytes / VALINOR_MIB);
 
     int64_t margin_mib = 4096;
-    if (avail_mib > 0) {
+    if (!hw.is_windows && ov.margin_env_explicit && ov.margin_env_value >= 0) {
+        margin_mib            = ov.margin_env_value;
+        plan.margin_from_user = true;
+    } else if (avail_mib > 0) {
         // Proportional OS/runtime safety margin (8.5% Linux, 10% Windows) rounded to 512 MiB,
         // avoiding brittle 32/64/128 GB step cliffs on 24, 48, 80, 96, 192, or 256 GB systems.
         const int64_t pct   = hw.is_windows ? 100 : 85; // per-mille
@@ -1325,6 +1382,20 @@ valinor_plan valinor_compute_plan(
                 margin_mib = nudge_margin;
             }
         }
+
+        // Under Linux PARTIAL_ARENA the arena consumes RAM right up to (avail - margin) with zero
+        // spare expert headroom left over for mmap'd PLE, KFD page tables, long-prompt scratch, or
+        // desktop memory spikes. Raise the proportional margin to 11% (and >= 6144 MiB on 48+ GiB
+        // systems) only when experts still do not fit after the PIN_ALL rescue nudge above.
+        const int64_t check_room = avail_mib > margin_mib ? (avail_mib - margin_mib) : 0;
+        const bool will_be_partial = (expert_mib > 0 && expert_mib > check_room);
+        if (!hw.is_windows && !gpu0.is_unified && will_be_partial) {
+            int64_t partial_m = std::clamp<int64_t>(round_down_512((avail_mib * 110) / 1000), min_m, max_m);
+            if (avail_mib >= 48 * 1024) {
+                partial_m = std::max<int64_t>(partial_m, 6144);
+            }
+            margin_mib = std::max<int64_t>(margin_mib, partial_m);
+        }
     }
     plan.arena_margin_mib = margin_mib;
 
@@ -1338,7 +1409,10 @@ valinor_plan valinor_compute_plan(
         plan.host_tier_desc = plan.partial_arena_expected ? "PARTIAL_ARENA" : "PIN_ALL";
     }
 
-    if (avail_mib > 0) {
+    if (ov.cache_ram_explicit) {
+        plan.cache_ram_mib       = ov.cache_ram_value;
+        plan.cache_ram_from_user = true;
+    } else if (avail_mib > 0) {
         if (plan.partial_arena_expected || headroom_mib < 6144) {
             plan.cache_ram_mib = 0; // protect host expert arena / page cache from prompt-cache RAM pressure
         } else {
@@ -1417,6 +1491,20 @@ valinor_plan valinor_compute_plan(
         if (is_qwen38) {
             plan.moe_tail_skip = 5;
         }
+    }
+
+    // Reflect explicit CLI/env overrides into the plan summary fields (apply_params still skips writing them).
+    if (ov.batch_explicit && ov.batch_value > 0) {
+        plan.n_batch         = ov.batch_value;
+        plan.batch_from_user = true;
+    }
+    if (ov.ubatch_explicit && ov.ubatch_value > 0) {
+        plan.n_ubatch        = ov.ubatch_value;
+        plan.batch_from_user = true;
+    }
+    if (ov.moe_tail_skip_explicit && ov.moe_tail_skip_value >= 0) {
+        plan.moe_tail_skip       = ov.moe_tail_skip_value;
+        plan.tail_skip_from_user = true;
     }
 
     // Draft model auto-configuration (when -md is given and --spec-type was not explicitly set)
@@ -1598,18 +1686,19 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
     if (plan.same_gpu_tp) {
         oss << "TP=2 same-GPU diagnostic (" << (plan.device_name.empty() ? "default" : plan.device_name) << ")";
     } else if (plan.use_tp) {
-        oss << "TP=2 (expert split " << plan.tp_expert_pct0 << "/" << (100 - plan.tp_expert_pct0) << ")";
+        oss << "TP=2 (expert split " << plan.tp_expert_pct0 << "/" << (100 - plan.tp_expert_pct0)
+            << (plan.pct0_from_user ? " [user]" : "") << ")";
     } else {
         oss << "single-GPU (" << (plan.device_name.empty() ? "default" : plan.device_name) << ")";
     }
     oss << ", host=" << plan.host_tier_desc
-        << " (margin " << plan.arena_margin_mib << " MiB)"
-        << ", cache_ram=" << plan.cache_ram_mib << " MiB"
-        << ", ctx=" << plan.n_ctx
-        << ", batch=" << plan.n_batch << "/" << plan.n_ubatch
-        << ", reserve=" << plan.cache_reserve_mib << " MiB";
+        << " (margin " << plan.arena_margin_mib << " MiB" << (plan.margin_from_user ? " [user]" : "") << ")"
+        << ", cache_ram=" << plan.cache_ram_mib << " MiB" << (plan.cache_ram_from_user ? " [user]" : "")
+        << ", ctx=" << plan.n_ctx << (plan.ctx_from_user ? " [user]" : "")
+        << ", batch=" << plan.n_batch << "/" << plan.n_ubatch << (plan.batch_from_user ? " [user]" : "")
+        << ", reserve=" << plan.cache_reserve_mib << " MiB" << (plan.reserve_from_user ? " [user]" : "");
     if (plan.moe_tail_skip >= 0) {
-        oss << ", tail_skip=" << plan.moe_tail_skip;
+        oss << ", tail_skip=" << plan.moe_tail_skip << (plan.tail_skip_from_user ? " [user]" : "");
     }
     oss << "\n";
 
@@ -1623,6 +1712,15 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
             const bool overridden = env_is_set(kv.first.c_str());
             oss << "  " << kv.first << "=" << kv.second
                 << (overridden ? "  [user env kept]" : "") << "\n";
+        }
+        if (plan.pct0_from_user) {
+            oss << "  GGML_TP_EXPERT_PCT0=" << plan.tp_expert_pct0 << "  [user env kept]\n";
+        }
+        if (plan.margin_from_user) {
+            oss << "  GGML_CUDA_MOE_ARENA_MARGIN_MB=" << plan.arena_margin_mib << "  [user env kept]\n";
+        }
+        if (plan.reserve_from_user) {
+            oss << "  GGML_CUDA_MOE_CACHE_RESERVE_MB=" << plan.cache_reserve_mib << "  [user env kept]\n";
         }
         oss << "[valinor-auto] cli defaults (explicit flags always override):\n";
         if (!plan.device_name.empty()) {

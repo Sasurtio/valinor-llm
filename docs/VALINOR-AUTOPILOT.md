@@ -64,7 +64,7 @@ This prints your detected GPUs, free VRAM, available RAM, model expert size, and
 
 Valinor keeps dense weights and the hot MoE expert cache in VRAM, and holds cold MoE experts (+ PLE tables) in host RAM. Rather than brittle 32/64/128 GB step cliffs, Autopilot uses smooth 512-MiB-aligned proportional formulas so non-power-of-two capacities (**24, 48, 80, 96, 192 GB**) are sized accurately without wasting RAM or risking OOM:
 
-- **OS/runtime safety margin (`GGML_CUDA_MOE_ARENA_MARGIN_MB`):** `clamp(floor_512(avail * 8.5%), min_m, 10240)` on Linux (`10%` on Windows), with a generalized `-1024 MiB` rescue nudge if experts barely miss fitting 100% in RAM (`PIN_ALL`).
+- **OS/runtime safety margin (`GGML_CUDA_MOE_ARENA_MARGIN_MB`):** `clamp(floor_512(avail * 8.5%), min_m, 10240)` on Linux (`10%` on Windows), with a generalized `-1024 MiB` rescue nudge if experts barely miss fitting 100% in RAM (`PIN_ALL`). When experts still spill into Linux `PARTIAL_ARENA` (leaving zero spare expert headroom for mmap'd PLE, KFD page tables, and long-prompt buffers), the proportional margin rises to `11%` (with a `6144 MiB` floor at ≥ 48 GiB available RAM). Higher values keep **more** system RAM free outside the arena.
 - **Prompt cache (`--cache-ram`):** `0` whenever `PARTIAL_ARENA` / `WIN_PAGING` is expected or post-expert headroom is `< 6 GiB`; otherwise `clamp(floor_512((headroom - 4096) * 45%), 1024, 32768)` on Linux (`40%` on Windows, capped at `8192` on Strix Halo unified memory).
 
 | Host RAM (Typical Avail) | Auto Margin (Linux / Win) | Qwen4-35B (`~31 GiB` host) | NemoChonk IQ3 (`32.9 GiB` exp) | NemoChonk MXFP4 (`45.9 GiB` exp) | Qwen3.8 IQ3 (`~81 GiB` exp) |
@@ -116,6 +116,8 @@ Explicit CLI flag  >  Explicit environment variable  >  Valinor Autopilot  >  C+
 | Force layer split instead of TP=2 | `-sm layer` (automatically blocks auto-TP) |
 | Pin exact GPU order (e.g., mixed XT+XTX) | `HIP_VISIBLE_DEVICES=0,1` |
 | Override TP expert split ratio | `GGML_TP_EXPERT_PCT0=48` |
+| Keep more system RAM free (avoid host RAM OOM on long prompts) | `GGML_CUDA_MOE_ARENA_MARGIN_MB=8192` (higher = more free RAM, smaller arena) |
+| Keep more GPU VRAM free (avoid VRAM OOM on long prompts) | `GGML_CUDA_MOE_CACHE_RESERVE_MB=2048` (higher = more free VRAM per card) |
 | Override context / batch / prompt cache | `-c 131072`, `-b 4096 -ub 4096`, `--cache-ram 0` |
 | Disable host expert arena (use OS page cache) | `GGML_CUDA_MOE_ARENA_MB=0` (or `GGML_CUDA_MOE_ARENA_MB=0 GGML_CUDA_MOE_PIN=0`) |
 | Opt back into NemoChonk direct VRAM experts | `LLAMA_TP_EXPERT_VRAM=1` |

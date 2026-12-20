@@ -349,7 +349,7 @@ struct ggml_cuda_dflash2 {
         if (is_dspine) {
             if (tensors.empty() || taps.empty() || taps.size() > 8 || L < 1 || L > 8 || HD != kDf2Hd ||
                     NKV < 1 || NH < NKV || NH % NKV != 0 || B != 8 || top_k != 16 || !causal ||
-                    N < 512 || N > 3072 || N % 512 || I % 512 || code <= 0 || code % 32 ||
+                    N < 512 || N > 8192 || N % 512 || I % 512 || code <= 0 || code % 32 ||
                     rank <= 0 || rank % 32 || window <= 0 || window > 16384 || window_full <= 0 || window_full > 16384) {
                 err = "dflash2: unsupported DSpine geometry (heads, 512-wide tiles, code/rank multiple of 32, B=8, top_k=16, causal, window <= 16384)";
                 return false;
@@ -359,7 +359,7 @@ struct ggml_cuda_dflash2 {
         if (tensors.empty() || taps.empty() || taps.size() > 8 || L < 1 || L > 8 || HD != kDf2Hd ||
                 NKV < 1 || NH < NKV || NH % NKV != 0 ||
                 (B != 8 && B != 16) || (k_conv != 2 && k_conv != 4) || (top_k != 16 && top_k != 32) ||
-                N < 512 || N > 3072 || N % 512 || I % 512 || group <= 0 || N % group || conv_stride() % 16 || rank != 256 ||
+                N < 512 || N > 8192 || N % 512 || I % 512 || group <= 0 || N % group || conv_stride() % 16 || rank != 256 ||
                 window <= 0 || window > 16384 || window_full <= 0 || window_full > 16384) {
             err = "dflash2: unsupported geometry (attention heads, 512-wide GEMM tiles, convolution, window or selector)";
             return false;

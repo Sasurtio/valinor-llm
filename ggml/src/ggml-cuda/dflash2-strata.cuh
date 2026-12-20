@@ -310,7 +310,7 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
-/// rows <= 16, H <= 3072 (H a multiple of 32), k_conv = 2 or 4.
+/// rows <= 16, H <= 8192 (H a multiple of 32), k_conv = 2 or 4.
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int k_conv = 2);
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).

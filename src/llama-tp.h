@@ -5,7 +5,11 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
+struct ggml_context;
+struct ggml_backend_buffer;
 struct llama_model_base;
 struct llama_model_loader;
 
@@ -14,6 +18,19 @@ struct llama_model_loader;
 // then localizes the model hparams. call right after load_all_data, before ctx creation
 bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
                         int rank, int nranks, std::string & err);
+// zero-bloat load-time TP for dense architectures (e.g. muse-glimmer): shrinks sliced tensor
+// shapes BEFORE backend buffer allocation so peak VRAM stays at 1.0x sliced size (allows Q8_0 /
+// Q6_K / Q5_K_XL on 2x 20 GiB cards without OOMing during full-model staging).
+bool llama_tp_pre_alloc(llama_model_base & model, llama_model_loader & ml,
+                        int rank, int nranks, bool & did_pre_slice, std::string & err);
+// streams only this rank's sliced rows/cols straight from GGUF files into the pre-allocated
+// buffers and localizes model hparams.
+bool llama_tp_load_sliced_data(llama_model_base & model, llama_model_loader & ml,
+                               const std::vector<std::pair<ggml_context *, std::vector<ggml_backend_buffer *>>> & ctx_bufs,
+                               int rank, int nranks,
+                               bool (*progress_callback)(float progress, void * user_data),
+                               void * progress_callback_user_data,
+                               std::string & err);
 // when LLAMA_TP_VOCAB_SPLIT slices rank 0's output.weight to half the vocabulary, remember the shard file path
 // and offset of the full tensor so llama_model::cut_mtp_head() can still cut any target vocab id at load time
 bool llama_tp_get_output_source(const struct ggml_tensor * output, std::string & path, size_t & offs,

@@ -1913,6 +1913,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 
+    // Zero-bloat load-time TP pre-slicing for dense models (e.g. muse-glimmer):
+    // shrinks tensor shapes BEFORE backend buffer allocation so peak VRAM is 1.0x sliced size.
+    int tp_rank_p   = params.tp_rank;
+    int tp_nranks_p = params.tp_nranks;
+    if (tp_rank_p < 0 && !params.load_mtp && getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0) {
+        tp_rank_p   = 0;
+        tp_nranks_p = 2;
+    }
+    bool tp_pre_sliced = false;
+    if (tp_rank_p >= 0 && arch == LLM_ARCH_MUSE_GLIMMER) {
+        std::string tp_err;
+        if (!llama_tp_pre_alloc(*this, ml, tp_rank_p, tp_nranks_p, tp_pre_sliced, tp_err)) {
+            throw std::runtime_error(format("tensor-parallel pre-alloc failed: %s", tp_err.c_str()));
+        }
+    }
+
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -1953,7 +1969,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (!tp_pre_sliced && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2058,9 +2074,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // load tensor data
-    for (auto & [ctx, bufs] : ctx_bufs) {
-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
-            return false;
+    if (tp_pre_sliced) {
+        std::string tp_err;
+        if (!llama_tp_load_sliced_data(*this, ml, ctx_bufs, tp_rank_p, tp_nranks_p,
+                                       params.progress_callback, params.progress_callback_user_data, tp_err)) {
+            throw std::runtime_error(format("tensor-parallel sliced load failed: %s", tp_err.c_str()));
+        }
+        LLAMA_LOG_INFO("%s: tensor-parallel (load-time sliced): rank %d of %d - heads %u/%u, n_ff %u\n",
+                __func__, tp_rank_p, tp_nranks_p, hparams.n_head(0), hparams.n_head_kv(0), hparams.n_ff(0));
+    } else {
+        for (auto & [ctx, bufs] : ctx_bufs) {
+            if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+                return false;
+            }
         }
     }
 
@@ -2115,15 +2141,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // tensor-parallel (plan T2): slice the loaded tensors down to this rank, then localize the hparams
-    int tp_rank_p   = params.tp_rank;
-    int tp_nranks_p = params.tp_nranks;
-    if (tp_rank_p < 0 && !params.load_mtp && getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0) {
-        // the primary model is rank 0: the flag reaches it through the environment,
-        // since model_params are assembled by the common path without TP plumbing
-        tp_rank_p   = 0;
-        tp_nranks_p = 2;
-    }
-    if (tp_rank_p >= 0 && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK)) {
+    if (!tp_pre_sliced && tp_rank_p >= 0 && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK)) {
         std::string tp_err;
         if (!llama_tp_post_load(*this, ml, tp_rank_p, tp_nranks_p, tp_err)) {
             throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));

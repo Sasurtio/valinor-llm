@@ -50,6 +50,13 @@ Valinor includes a native RDNA3 GPU DFlash2/DSpine drafter (`ggml/src/ggml-cuda/
 
 ## 3. Supported Models & Model-Specific Notes
 
+### Muse-Glimmer-1.5-30B (Dense + Vision)
+- Full 1× and **zero-bloat load-time 2-GPU Tensor Parallel (`LLAMA_TP=1`)** support for [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) across **all quant families**: `BF16` (`51.9 GB`), `Q8_0` (`27.6 GB`), `UD-Q6_K_XL` (`24.4 GB`), `UD-Q5_K_XL/L/M` (`17.9–20.3 GB`), **`NVFP4`** (`15.2 GB`, with full `.scale` / `.input_scale` wiring), `UD-Q4_K_XL` (`14.6 GB`), `UD-IQ4_XS`, `UD-Q3_K_XL`, `UD-IQ3_*`, `UD-Q2_K_XL`, and `UD-IQ2_*` (`10.0 GB`).
+- **Zero-bloat load-time TP=2:** Pre-slices `attn_qkv_gate`, `attn_output`, `ffn_gate`/`ffn_up`/`ffn_down`, and `output.weight` **before** VRAM allocation and streams sliced rows/cols straight from GGUF in 16 MiB chunks, keeping peak VRAM at 1.0× sliced size so >18–28 GB quants (`UD-Q5_K_L/XL`, `UD-Q6_K_XL`, `Q8_0`) load cleanly onto 2× 20 GiB RX 7900 XT without OOMing. Includes exact vocab-split `vtopk` (`101,024` rows/rank) and `LLAMA_TP_SAME_GPU=1`.
+- **Native GPU DFlash2 (`N=6656` + `NVFP4`):** Extended native RDNA3/RDNA4 GPU DFlash2 kernels (`conv_rms_quant_kernel<K_CONV, MAX_J>`) to hidden dim `N <= 8192` and added NVFP4 `.scale` folding so **all 4 DFlash2 quants** (`Q4_K_M`, `NVFP4`, `Q8_0`, `BF16`) run natively on GPU (`84–137 tok/s` on 2× 7900 XT, **3.3× faster** than stock ggml DFlash).
+- **Muse Glimmer 1.5 Vision (`--mmproj`):** Supports `PROJECTOR_TYPE_MUSE_GLIMMER_1_5` (`mmproj-Muse-Glimmer-1.5-30B-{Q4_K_M,Q8_0,BF16}.gguf`) with BF16 accumulation, row-major `ij` position encoding, and exact `pt=2` split temporal Conv3d (`v.patch_embd.weight` + `v.patch_embd.weight.1`).
+- **Full Valinor feature parity:** `inkling2` pre-tokenizer + `<|eot|>` EOT/EOG, built-in reasoning effort (`low`/`medium`/`high`/`xhigh`) & ATEM tool-calling chat parser, `--cache-ram` conversation caching, `--parallel N --kv-unified` multi-sequence concurrency, and zero-flag Valinor Autopilot (`--valinor-auto`).
+
 ### NemoChonk-Nano-95B-A7B-Preview
 - End-to-end 1× and 2× GPU TP support for [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`IQ3_XXS` `36.5 GiB` and `MXFP4_MOE` `51.0 GiB`, 262k context).
 - **Ungated `moe-cache` + AVX2 CPU miss executor:** Supports 2-matrix (`up + down`) `relu2_clamped` experts with fused quantization, parallel AVX2 `MXFP4 × Q8_0` CPU miss execution, KV-tail lending, and `GGML_CUDA_MOE_CACHE_PRELOAD`.
@@ -108,6 +115,13 @@ GGML_CUDA_MOE_CACHE_RESERVE_MB=1024 LLAMA_DFLASH_NT=1 \
   --spec-type draft-dflash --spec-draft-n-max 5 --spec-draft-p-min 0.0 \
   -ubd 256 -ctkd q8_0 -ctvd q8_0 --moe-tail-skip 5 --cache-ram 10240
 ```
+
+### Muse-Glimmer-1.5-30B (Dense + Vision)
+- Full 1× and **zero-bloat load-time 2-GPU Tensor Parallel (`LLAMA_TP=1`)** support for [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) across **all quant families**: `BF16` (`51.9 GB`), `Q8_0` (`27.6 GB`), `UD-Q6_K_XL` (`24.4 GB`), `UD-Q5_K_XL/L/M` (`17.9–20.3 GB`), **`NVFP4`** (`15.2 GB`, with full `.scale` / `.input_scale` wiring), `UD-Q4_K_XL` (`14.6 GB`), `UD-IQ4_XS`, `UD-Q3_K_XL`, `UD-IQ3_*`, `UD-Q2_K_XL`, and `UD-IQ2_*` (`10.0 GB`).
+- **Zero-bloat load-time TP=2:** Pre-slices `attn_qkv_gate`, `attn_output`, `ffn_gate`/`ffn_up`/`ffn_down`, and `output.weight` **before** VRAM allocation and streams sliced rows/cols straight from GGUF in 16 MiB chunks, keeping peak VRAM at 1.0× sliced size so >18–28 GB quants (`UD-Q5_K_L/XL`, `UD-Q6_K_XL`, `Q8_0`) load cleanly onto 2× 20 GiB RX 7900 XT without OOMing. Includes exact vocab-split `vtopk` (`101,024` rows/rank) and `LLAMA_TP_SAME_GPU=1`.
+- **Native GPU DFlash2 (`N=6656` + `NVFP4`):** Extended native RDNA3/RDNA4 GPU DFlash2 kernels (`conv_rms_quant_kernel<K_CONV, MAX_J>`) to hidden dim `N <= 8192` and added NVFP4 `.scale` folding so **all 4 DFlash2 quants** (`Q4_K_M`, `NVFP4`, `Q8_0`, `BF16`) run natively on GPU (`84–137 tok/s` on 2× 7900 XT, **3.3× faster** than stock ggml DFlash).
+- **Muse Glimmer 1.5 Vision (`--mmproj`):** Supports `PROJECTOR_TYPE_MUSE_GLIMMER_1_5` (`mmproj-Muse-Glimmer-1.5-30B-{Q4_K_M,Q8_0,BF16}.gguf`) with BF16 accumulation, row-major `ij` position encoding, and exact `pt=2` split temporal Conv3d (`v.patch_embd.weight` + `v.patch_embd.weight.1`).
+- **Full Valinor feature parity:** `inkling2` pre-tokenizer + `<|eot|>` EOT/EOG, built-in reasoning effort (`low`/`medium`/`high`/`xhigh`) & ATEM tool-calling chat parser, `--cache-ram` conversation caching, `--parallel N --kv-unified` multi-sequence concurrency, and zero-flag Valinor Autopilot (`--valinor-auto`).
 
 ### NemoChonk-Nano-95B-A7B-Preview (2× RX 7900 XT, DFlash2)
 

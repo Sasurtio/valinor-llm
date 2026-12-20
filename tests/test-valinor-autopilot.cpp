@@ -945,6 +945,155 @@ static void test_user_override_reflection_and_partial_arena_margin() {
     }
 }
 
+static valinor_model_snapshot make_muse_glimmer(uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0, uint64_t mmproj_mib = 0) {
+    valinor_model_snapshot m;
+    m.probed       = true;
+    m.path         = "/models/Muse-Glimmer-1.5-30B.gguf";
+    m.arch         = "muse-glimmer";
+    m.block_count  = 52;
+    m.expert_count = 0;
+    m.split_count  = 1;
+    m.expert_bytes = 0;
+    m.dense_bytes  = dense_mib * 1024ull * 1024ull;
+    m.total_bytes  = m.dense_bytes;
+    m.draft_kind   = draft;
+    m.draft_bytes  = draft_mib * 1024ull * 1024ull;
+    m.mmproj_bytes = mmproj_mib * 1024ull * 1024ull;
+    if (draft != VALINOR_DRAFT_NONE) {
+        m.draft_path = "/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
+    }
+    if (mmproj_mib > 0) {
+        m.mmproj_path = "/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf";
+    }
+    return m;
+}
+
+static void test_muse_glimmer_quants_and_tp() {
+    // 1) Dual 7900 XT (20+20 GiB) + 128 GB RAM + UD-Q4_K_XL (14.6 GiB) + DFlash2 + mmproj Q8_0 (1.9 GiB)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 1955), {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(!plan.add_cpu_moe);
+        CHECK(plan.n_gpu_layers == 99);
+        CHECK(plan.host_tier_desc == "DENSE_VRAM");
+        CHECK(plan.n_ctx == 262144);
+        CHECK(plan.n_batch == 4096);
+        CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+        CHECK(plan.spec_n_max == 7);
+        CHECK(find_env(plan, "LLAMA_TP") == "1");
+        CHECK(find_env(plan, "GGML_TP_FP16") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
+        CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
+        CHECK(valinor_format_plan_summary(plan, false).find("TP=2 (dense)") != std::string::npos);
+    }
+    // 2) Dual 7900 XT (20+20 GiB) + Q8_0 (27.6 GiB) + DFlash2 -> fits in TP=2, auto enables Q4 draft weights+head
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(28240, VALINOR_DRAFT_DFLASH2, 1792), {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.n_gpu_layers == 99);
+        CHECK(plan.n_ctx >= 65536);
+        CHECK(find_env(plan, "LLAMA_TP") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_HEAD_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_WEIGHT_Q4") == "1");
+    }
+    // 3) Dual 7900 XT (20+20 GiB) + BF16 (51.9 GiB) -> exceeds per-card TP VRAM, disables auto-TP cleanly
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(53145), {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.n_gpu_layers == -1);
+        CHECK(plan.host_tier_desc == "DENSE_PARTIAL");
+        CHECK(plan.device_name.empty());
+        CHECK(!plan.warnings.empty());
+    }
+    // 4) Dual PRO W7800 (32+32 GiB) + BF16 (51.9 GiB) -> fits in TP=2!
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 32768, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 32768, 256));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(53145), {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.n_gpu_layers == 99);
+        CHECK(plan.host_tier_desc == "DENSE_VRAM");
+    }
+    // 5) Single 7900 XT (20 GiB) + NVFP4 (15.2 GiB) -> fits single-GPU full offload
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(15605), {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.n_gpu_layers == 99);
+        CHECK(plan.host_tier_desc == "DENSE_VRAM");
+        CHECK(plan.n_ctx == 262144);
+    }
+    // 6) Single 7900 XT (20 GiB) + Q8_0 (27.6 GiB) -> partial offload (-ngl auto) with note
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(28240), {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.n_gpu_layers == -1);
+        CHECK(plan.host_tier_desc == "DENSE_PARTIAL");
+        CHECK(!plan.warnings.empty());
+    }
+    // 7) Dual 7900 XT + --parallel 2 + DFlash2 -> auto-sets LLAMA_TP_VOCAB_SPLIT=0 for ggml DFlash fallback
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 256));
+
+        valinor_user_overrides ov;
+        ov.parallel_explicit = true;
+        ov.parallel_value    = 2;
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1790), ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(find_env(plan, "LLAMA_TP_VOCAB_SPLIT") == "0");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -965,6 +1114,7 @@ int main() {
     test_unusual_ram_capacities_linux_and_windows();
     test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp();
     test_user_override_reflection_and_partial_arena_margin();
+    test_muse_glimmer_quants_and_tp();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

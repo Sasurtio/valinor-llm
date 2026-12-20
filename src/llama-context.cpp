@@ -206,7 +206,7 @@ llama_context::llama_context(
     int32_t stage_b = 0;
     {
         static const bool stages_on = !getenv("LLAMA_STAGES") || atoi(getenv("LLAMA_STAGES")) != 0;
-        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK)) {
+        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER)) {
             LLAMA_LOG_WARN("%s: dual-GPU layout: mode=tensor-parallel(rank2), all layers on both GPUs\n", __func__);
         }
         if (stages_on && !tp_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -634,7 +634,7 @@ llama_context::llama_context(
         }
         const bool tp_is_mtp = (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && llama_tp_draft_on() &&
                                 llama_tp_draft_model_path() && llama_tp_draft_model_path()[0] != '\0');
-        if (tp_on && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
+        if (tp_on && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER) && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
                 (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT || tp_is_mtp)) {
             llama_context_params pr = params_orig;
             pr.tp_child     = 1;

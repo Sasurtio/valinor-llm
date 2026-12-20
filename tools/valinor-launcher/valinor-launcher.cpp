@@ -427,7 +427,14 @@ static std::string discover_default_draft_vocab(
         return "";
     }
     std::error_code ec;
-    const char * fname = (plan.model.arch == "nemochonk") ? "nemochonk-en65k.bin" : "en-fr.bin";
+    const char * fname = nullptr;
+    if (plan.model.arch == "nemochonk") {
+        fname = "nemochonk-en65k.bin";
+    } else if (plan.model.arch == "qwen4exp") {
+        fname = "en-fr.bin";
+    } else {
+        return "";
+    }
 
     std::vector<fs::path> search_dirs;
     search_dirs.push_back(fs::path(draft_path).parent_path());

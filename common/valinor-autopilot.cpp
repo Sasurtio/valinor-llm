@@ -88,7 +88,7 @@ static void set_env_if_unset(const std::string & name, const std::string & val) 
 }
 
 static bool is_supported_valinor_arch(const std::string & arch) {
-    return arch == "qwen4exp" || arch == "nemochonk";
+    return arch == "qwen4exp" || arch == "nemochonk" || arch == "muse-glimmer";
 }
 
 static bool parse_u64_file(const std::string & path, uint64_t & out) {
@@ -350,6 +350,10 @@ static double estimate_kv_per_rank_mib(const valinor_model_snapshot & model, int
     const double ctx_scale = std::max(0.0625, (double) n_ctx / 262144.0);
     if (model.arch == "nemochonk") {
         return (use_tp ? 1200.0 : 2200.0) * ctx_scale;
+    }
+    if (model.arch == "muse-glimmer") {
+        // 13 full-attn + 39 SWA(2048) layers, 2 KV heads (1/rank in TP=2), head_dim=128 at q8_0/q4_0
+        return (use_tp ? 768.0 : 1480.0) * ctx_scale + (use_tp ? 24.0 : 48.0);
     }
     return (use_tp ? 1850.0 : 3300.0) * ctx_scale;
 }
@@ -996,12 +1000,15 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
         ov.dry_run = true;
     }
 
-    // Model and draft paths (CLI > env)
+    // Model, draft, and mmproj paths (CLI > env)
     if (!flag_in_argv(argc, argv, { "-m", "--model" }, &ov.model_path)) {
         ov.model_path = common_get_env("LLAMA_ARG_MODEL");
     }
     if (!flag_in_argv(argc, argv, { "-md", "--model-draft", "--spec-draft-model" }, &ov.draft_path)) {
         ov.draft_path = common_get_env("LLAMA_ARG_SPEC_DRAFT_MODEL");
+    }
+    if (!flag_in_argv(argc, argv, { "-mm", "--mmproj" }, &ov.mmproj_path)) {
+        ov.mmproj_path = common_get_env("LLAMA_ARG_MMPROJ");
     }
 
     // Explicit TP env
@@ -1048,7 +1055,14 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
     ov.fa_explicit        = flag_in_argv(argc, argv, { "-fa", "--flash-attn" }) || env_is_set("LLAMA_ARG_FLASH_ATTN");
     ov.ctk_explicit       = flag_in_argv(argc, argv, { "-ctk", "--cache-type-k" }) || env_is_set("LLAMA_ARG_CACHE_TYPE_K");
     ov.ctv_explicit       = flag_in_argv(argc, argv, { "-ctv", "--cache-type-v" }) || env_is_set("LLAMA_ARG_CACHE_TYPE_V");
-    ov.parallel_explicit  = flag_in_argv(argc, argv, { "-np", "--parallel" }) || env_is_set("LLAMA_ARG_N_PARALLEL");
+    std::string par_str;
+    if (flag_in_argv(argc, argv, { "-np", "--parallel" }, &par_str)) {
+        ov.parallel_explicit = true;
+        ov.parallel_value    = std::atoi(par_str.c_str());
+    } else if (env_is_set("LLAMA_ARG_N_PARALLEL")) {
+        ov.parallel_explicit = true;
+        ov.parallel_value    = std::atoi(std::getenv("LLAMA_ARG_N_PARALLEL"));
+    }
     ov.jinja_explicit     = flag_in_argv(argc, argv, { "--jinja", "--no-jinja" }) || env_is_set("LLAMA_ARG_JINJA");
 
     std::string cram_str;
@@ -1101,6 +1115,8 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
     ov.hw_queues_env_explicit    = env_is_set("GPU_MAX_HW_QUEUES");
     ov.dflash_env_explicit       = env_is_set("LLAMA_DFLASH_NT") || env_is_set("LLAMA_DFLASH_HEAD_Q4") ||
                                    env_is_set("LLAMA_DFLASH_CONF") || env_is_set("LLAMA_DFLASH_FULL_WINDOW");
+    ov.dflash_native_off         = env_is_set("LLAMA_DFLASH_NATIVE") && std::atoi(std::getenv("LLAMA_DFLASH_NATIVE")) == 0;
+    ov.tp_vocab_split_env_explicit = env_is_set("LLAMA_TP_VOCAB_SPLIT");
 
     return ov;
 }
@@ -1267,10 +1283,34 @@ valinor_plan valinor_compute_plan(
         ? (gpu0.vram_free_mib / 2)
         : (has_gpu1 ? std::min(gpu0.vram_free_mib, gpu1.vram_free_mib) : gpu0.vram_free_mib);
 
-    // Dense-weight safety guard for tight 8 GiB-class GPUs (prevents guaranteed VRAM OOM on 5+ GiB dense models).
-    const double dense_mib_check = (double) model.dense_bytes / (double) VALINOR_MIB;
-    if (!plan.same_gpu_tp && min_free_vram_mib < 8192 && dense_mib_check > 0.0) {
-        const double dense_per_rank = dense_mib_check * (plan.use_tp ? 0.60 : 1.0);
+    const bool is_nemochonk    = (model.arch == "nemochonk");
+    const bool is_qwen4exp     = (model.arch == "qwen4exp");
+    const bool is_muse_glimmer = (model.arch == "muse-glimmer");
+    const bool is_qwen38       = is_qwen4exp && (model.expert_count == 0 || model.expert_count >= 512);
+
+    // Dense-model TP VRAM check (muse-glimmer): load-time TP requires all layers on GPU.
+    // If a huge quant (e.g. BF16 51.9 GiB on 2x 20 GiB) exceeds per-rank free VRAM, fall back
+    // cleanly to layer-split / partial offload unless the user explicitly forced LLAMA_TP=1.
+    const double dense_mib_total = (double) model.dense_bytes / (double) VALINOR_MIB;
+    if (is_muse_glimmer && plan.use_tp && !plan.same_gpu_tp && !(ov.tp_explicit && ov.tp_value)) {
+        const double dense_rank_est = dense_mib_total * 0.53 + 256.0;
+        if (dense_mib_total > 0.0 && dense_rank_est + 1536.0 > (double) min_free_vram_mib) {
+            plan.use_tp = false;
+            plan.device_name.clear();
+            plan.set_hip_visible = false;
+            plan.hip_visible_value.clear();
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                    "muse-glimmer dense weights (~%.1f GiB/rank) exceed per-GPU free VRAM (%.1f GiB); "
+                    "disabling auto-TP so llama-server can layer-split / partially offload",
+                    dense_rank_est / 1024.0, (double) min_free_vram_mib / 1024.0);
+            plan.warnings.push_back(buf);
+        }
+    }
+
+    // Dense-weight safety guard for tight 8 GiB-class GPUs on MoE models (prevents guaranteed VRAM OOM on 5+ GiB dense weights).
+    if (!is_muse_glimmer && !plan.same_gpu_tp && min_free_vram_mib < 8192 && dense_mib_total > 0.0) {
+        const double dense_per_rank = dense_mib_total * (plan.use_tp ? 0.60 : 1.0);
         if (dense_per_rank + 2560.0 > (double) min_free_vram_mib) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
@@ -1286,11 +1326,60 @@ valinor_plan valinor_compute_plan(
     // -------------------------------------------------------------------------
     // 2. Context size, VRAM reserve, and asymmetric TP expert split (pct0)
     // -------------------------------------------------------------------------
-    const bool is_nemochonk = (model.arch == "nemochonk");
-    const bool is_qwen4exp  = (model.arch == "qwen4exp");
-    const bool is_qwen38    = is_qwen4exp && (model.expert_count == 0 || model.expert_count >= 512);
+    bool muse_partial_offload = false;
+    bool muse_draft_head_q4   = false;
+    bool muse_draft_weight_q4 = false;
+    double muse_avail_kv_mib  = 0.0;
 
-    if (!ov.ctx_explicit) {
+    if (is_muse_glimmer) {
+        const double dense_rank_est = plan.use_tp
+            ? (dense_mib_total * 0.53 + 256.0)
+            : (dense_mib_total + 256.0);
+        const double mmproj_mib = (double) model.mmproj_bytes / (double) VALINOR_MIB;
+        double draft_vram_mib = 0.0;
+        if (model.draft_kind != VALINOR_DRAFT_NONE) {
+            const double post_w_free = (double) gpu0.vram_free_mib - dense_rank_est - mmproj_mib;
+            if (post_w_free < 8192.0) {
+                muse_draft_head_q4 = true;
+            }
+            if (post_w_free < 6144.0) {
+                muse_draft_weight_q4 = true;
+            }
+            // 2.8B DFlash2 drafter + 202k head: ~4.4 GiB in Q8_0, ~3.7 GiB w/ Q4 head, ~2.4 GiB w/ Q4 weights+head
+            draft_vram_mib = muse_draft_weight_q4 ? 2450.0 : (muse_draft_head_q4 ? 3700.0 : 4400.0);
+        }
+
+        if (!plan.use_tp && dense_mib_total > 0.0 && dense_mib_total + 1536.0 > (double) gpu0.vram_free_mib) {
+            muse_partial_offload = true;
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                    "muse-glimmer weights (%.1f GiB) exceed single-GPU free VRAM (%.1f GiB); leaving -ngl auto for partial offload",
+                    dense_mib_total / 1024.0, (double) gpu0.vram_free_mib / 1024.0);
+            plan.warnings.push_back(buf);
+        }
+
+        const double rank0_free = plan.same_gpu_tp ? (double) (gpu0.vram_free_mib / 2) : (double) gpu0.vram_free_mib;
+        muse_avail_kv_mib = muse_partial_offload
+            ? 2048.0
+            : (rank0_free - dense_rank_est - draft_vram_mib - mmproj_mib - 1024.0);
+
+        if (!ov.ctx_explicit) {
+            if (muse_avail_kv_mib >= 2560.0) {
+                plan.n_ctx = 262144;
+            } else if (muse_avail_kv_mib >= 1536.0) {
+                plan.n_ctx = 131072;
+            } else if (muse_avail_kv_mib >= 1024.0) {
+                plan.n_ctx = 65536;
+            } else if (muse_avail_kv_mib >= 512.0) {
+                plan.n_ctx = 32768;
+            } else {
+                plan.n_ctx = 16384;
+            }
+        } else {
+            plan.n_ctx         = ov.ctx_value > 0 ? ov.ctx_value : 262144;
+            plan.ctx_from_user = true;
+        }
+    } else if (!ov.ctx_explicit) {
         if (min_free_vram_mib >= 18432) {
             plan.n_ctx = 262144;
         } else if (min_free_vram_mib >= 14336) {
@@ -1328,7 +1417,7 @@ valinor_plan valinor_compute_plan(
         plan.cache_reserve_mib = is_nemochonk ? 768 : 1024;
     }
 
-    if (plan.use_tp && !plan.same_gpu_tp) {
+    if (plan.use_tp && !plan.same_gpu_tp && !is_muse_glimmer) {
         if (ov.pct0_env_explicit) {
             plan.tp_expert_pct0 = std::clamp(ov.pct0_env_value, 10, 90);
             plan.pct0_from_user = true;
@@ -1402,8 +1491,10 @@ valinor_plan valinor_compute_plan(
     const int64_t ram_room_mib = avail_mib > margin_mib ? (avail_mib - margin_mib) : 0;
     const int64_t headroom_mib = ram_room_mib - expert_mib;
 
-    plan.partial_arena_expected = (avail_mib > 0 && expert_mib > 0 && expert_mib > ram_room_mib);
-    if (hw.is_windows) {
+    plan.partial_arena_expected = (!is_muse_glimmer && avail_mib > 0 && expert_mib > 0 && expert_mib > ram_room_mib);
+    if (is_muse_glimmer) {
+        plan.host_tier_desc = muse_partial_offload ? "DENSE_PARTIAL" : "DENSE_VRAM";
+    } else if (hw.is_windows) {
         plan.host_tier_desc = plan.partial_arena_expected ? "WIN_PAGING" : "WIN_PAGE_CACHE";
     } else {
         plan.host_tier_desc = plan.partial_arena_expected ? "PARTIAL_ARENA" : "PIN_ALL";
@@ -1451,13 +1542,25 @@ valinor_plan valinor_compute_plan(
     // -------------------------------------------------------------------------
     // 4. Model-specific CLI defaults & env vars
     // -------------------------------------------------------------------------
-    plan.n_gpu_layers   = 99;
+    plan.n_gpu_layers   = (is_muse_glimmer && muse_partial_offload) ? -1 : 99;
     plan.set_flash_attn = true;
     plan.set_kv_q8_q4   = true;
     plan.set_jinja      = true;
     plan.set_parallel_1 = true;
 
-    if (is_nemochonk) {
+    if (is_muse_glimmer) {
+        plan.add_cpu_moe = false;
+        if (!plan.same_gpu_tp && muse_avail_kv_mib >= 3072.0) {
+            plan.n_batch  = 4096;
+            plan.n_ubatch = 4096;
+        } else if (muse_avail_kv_mib >= 1536.0) {
+            plan.n_batch  = 2048;
+            plan.n_ubatch = 2048;
+        } else {
+            plan.n_batch  = 1024;
+            plan.n_ubatch = 1024;
+        }
+    } else if (is_nemochonk) {
         plan.add_cpu_moe = true;
         if (!plan.same_gpu_tp && min_free_vram_mib >= 18432 && headroom_mib >= 16 * 1024 && expert_mib >= 40 * 1024) {
             plan.n_batch  = 4096;
@@ -1513,7 +1616,11 @@ valinor_plan valinor_compute_plan(
             plan.set_spec_type = true;
             plan.spec_type     = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
             plan.spec_p_min    = 0.0f;
-            if (is_nemochonk) {
+            if (is_muse_glimmer) {
+                plan.spec_n_max  = 7;
+                plan.spec_ubatch = 256;
+                plan.spec_kv_q8  = true;
+            } else if (is_nemochonk) {
                 plan.spec_n_max = 7;
                 plan.spec_n_min = 1;
                 if (!model.discovered_draft_vocab_path.empty()) {
@@ -1540,7 +1647,11 @@ valinor_plan valinor_compute_plan(
             plan.spec_type     = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
             plan.spec_ubatch   = 256;
             plan.spec_kv_q8    = true;
-            if (is_nemochonk) {
+            if (is_muse_glimmer) {
+                plan.spec_n_max  = 7;
+                plan.spec_ubatch = 256;
+                plan.spec_kv_q8  = true;
+            } else if (is_nemochonk) {
                 plan.spec_n_max = 2;
                 plan.spec_n_min = 1;
                 plan.spec_p_min = 0.0f;
@@ -1570,27 +1681,48 @@ valinor_plan valinor_compute_plan(
             add_env("LLAMA_TP_SAME_GPU", "1");
         }
         add_env("LLAMA_STAGES", "0");
-        add_env("GGML_MOE_CACHE_EXPERT_SPLIT", "0");
-        add_env("GGML_CUDA_MOE_SPLIT", "0");
+        if (!is_muse_glimmer) {
+            add_env("GGML_MOE_CACHE_EXPERT_SPLIT", "0");
+            add_env("GGML_CUDA_MOE_SPLIT", "0");
+        }
         add_env("GGML_TP_FP16", "1");
-        if (!ov.pct0_env_explicit) {
+        if (!is_muse_glimmer && !ov.pct0_env_explicit) {
             add_env("GGML_TP_EXPERT_PCT0", std::to_string(plan.tp_expert_pct0));
+        }
+        // Native GPU DFlash2 is single-slot (n_seq_max == 1); when ggml DFlash runs under TP=2
+        // (multi-slot --parallel > 1 or LLAMA_DFLASH_NATIVE=0) without a cut draft vocab, disable
+        // vocab-split so the ggml DFlash decoder can share the full target output projection.
+        const bool is_dflash_draft = (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE);
+        const bool ggml_dflash_fallback = is_dflash_draft &&
+                                          ((ov.parallel_explicit && ov.parallel_value > 1) || ov.dflash_native_off);
+        if (ggml_dflash_fallback && !ov.tp_vocab_split_env_explicit && !ov.spec_vocab_explicit && plan.spec_vocab_path.empty()) {
+            add_env("LLAMA_TP_VOCAB_SPLIT", "0");
         }
     }
 
-    if (!hw.is_windows && !ov.margin_env_explicit) {
+    if (!is_muse_glimmer && !hw.is_windows && !ov.margin_env_explicit) {
         add_env("GGML_CUDA_MOE_ARENA_MARGIN_MB", std::to_string(plan.arena_margin_mib));
     }
-    if (!ov.reserve_env_explicit) {
+    if (!is_muse_glimmer && !ov.reserve_env_explicit) {
         add_env("GGML_CUDA_MOE_CACHE_RESERVE_MB", std::to_string(plan.cache_reserve_mib));
     }
 
     add_env("GGML_CUDA_RDNA_HEAD", "1");
-    if (plan.use_tp && !plan.same_gpu_tp) {
+    if (!is_muse_glimmer && plan.use_tp && !plan.same_gpu_tp) {
         add_env("GGML_CUDA_MOE_GPU_FAST", "1");
     }
 
-    if (is_nemochonk) {
+    if (is_muse_glimmer) {
+        if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
+            add_env("LLAMA_DFLASH_NT", "1");
+            if (muse_draft_head_q4) {
+                add_env("LLAMA_DFLASH_HEAD_Q4", "1");
+            }
+            if (muse_draft_weight_q4) {
+                add_env("LLAMA_DFLASH_WEIGHT_Q4", "1");
+            }
+        }
+    } else if (is_nemochonk) {
         add_env("LLAMA_TP_EXPERT_VRAM", "0");
         if (!ov.shexp_stream_env_explicit) {
             add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
@@ -1686,17 +1818,25 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
     if (plan.same_gpu_tp) {
         oss << "TP=2 same-GPU diagnostic (" << (plan.device_name.empty() ? "default" : plan.device_name) << ")";
     } else if (plan.use_tp) {
-        oss << "TP=2 (expert split " << plan.tp_expert_pct0 << "/" << (100 - plan.tp_expert_pct0)
-            << (plan.pct0_from_user ? " [user]" : "") << ")";
+        if (plan.model.arch == "muse-glimmer") {
+            oss << "TP=2 (dense)";
+        } else {
+            oss << "TP=2 (expert split " << plan.tp_expert_pct0 << "/" << (100 - plan.tp_expert_pct0)
+                << (plan.pct0_from_user ? " [user]" : "") << ")";
+        }
     } else {
         oss << "single-GPU (" << (plan.device_name.empty() ? "default" : plan.device_name) << ")";
     }
-    oss << ", host=" << plan.host_tier_desc
-        << " (margin " << plan.arena_margin_mib << " MiB" << (plan.margin_from_user ? " [user]" : "") << ")"
-        << ", cache_ram=" << plan.cache_ram_mib << " MiB" << (plan.cache_ram_from_user ? " [user]" : "")
+    oss << ", host=" << plan.host_tier_desc;
+    if (plan.model.arch != "muse-glimmer") {
+        oss << " (margin " << plan.arena_margin_mib << " MiB" << (plan.margin_from_user ? " [user]" : "") << ")";
+    }
+    oss << ", cache_ram=" << plan.cache_ram_mib << " MiB" << (plan.cache_ram_from_user ? " [user]" : "")
         << ", ctx=" << plan.n_ctx << (plan.ctx_from_user ? " [user]" : "")
-        << ", batch=" << plan.n_batch << "/" << plan.n_ubatch << (plan.batch_from_user ? " [user]" : "")
-        << ", reserve=" << plan.cache_reserve_mib << " MiB" << (plan.reserve_from_user ? " [user]" : "");
+        << ", batch=" << plan.n_batch << "/" << plan.n_ubatch << (plan.batch_from_user ? " [user]" : "");
+    if (plan.model.arch != "muse-glimmer") {
+        oss << ", reserve=" << plan.cache_reserve_mib << " MiB" << (plan.reserve_from_user ? " [user]" : "");
+    }
     if (plan.moe_tail_skip >= 0) {
         oss << ", tail_skip=" << plan.moe_tail_skip << (plan.tail_skip_from_user ? " [user]" : "");
     }
@@ -1776,7 +1916,14 @@ valinor_plan valinor_autopilot_pre_init(
     }
 
     const valinor_hw_snapshot    hw    = valinor_probe_hw();
-    const valinor_model_snapshot model = valinor_probe_model(ov.model_path, ov.draft_path);
+    valinor_model_snapshot model = valinor_probe_model(ov.model_path, ov.draft_path);
+    if (!ov.mmproj_path.empty()) {
+        model.mmproj_path = ov.mmproj_path;
+        std::error_code ec;
+        if (fs::is_regular_file(ov.mmproj_path, ec)) {
+            model.mmproj_bytes = (uint64_t) fs::file_size(ov.mmproj_path, ec);
+        }
+    }
     const valinor_plan           plan  = valinor_compute_plan(hw, model, ov);
 
     if (ov.dry_run) {
@@ -1881,6 +2028,7 @@ void valinor_autopilot_apply_params(
         if (!ov.spec_type_explicit) {
             params.speculative.types = { plan.spec_type };
             if (params.speculative.has_dft() &&
+                plan.add_cpu_moe &&
                 params.moe_cache.mode != COMMON_MOE_CACHE_MODE_OFF &&
                 params.speculative.draft.tensor_buft_overrides.empty()) {
                 params.speculative.draft.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());

@@ -72,6 +72,9 @@ struct valinor_model_snapshot {
     valinor_draft_kind draft_kind   = VALINOR_DRAFT_NONE;
     uint64_t          draft_bytes  = 0;
 
+    std::string       mmproj_path;
+    uint64_t          mmproj_bytes = 0;
+
     std::string       discovered_ranking_path;
     std::string       discovered_draft_vocab_path;
 };
@@ -83,6 +86,7 @@ struct valinor_user_overrides {
 
     std::string model_path;
     std::string draft_path;
+    std::string mmproj_path;
 
     bool        tp_explicit             = false;
     bool        tp_value                = false;
@@ -102,6 +106,7 @@ struct valinor_user_overrides {
     bool        ctk_explicit            = false;
     bool        ctv_explicit            = false;
     bool        parallel_explicit       = false;
+    int32_t     parallel_value          = 1;
     bool        jinja_explicit          = false;
     bool        cache_ram_explicit      = false;
     int32_t     cache_ram_value         = 0;
@@ -129,6 +134,8 @@ struct valinor_user_overrides {
     bool        shexp_stream_env_explicit = false;
     bool        hw_queues_env_explicit  = false;
     bool        dflash_env_explicit     = false;
+    bool        dflash_native_off       = false;
+    bool        tp_vocab_split_env_explicit = false;
 };
 
 struct valinor_plan {

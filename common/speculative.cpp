@@ -3279,23 +3279,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             return;
         }
-        if (nat.d && !is_other) {
+        if (nat.d) {
             if (nat.pend_n > 0) {
                 nat.pend_n = std::min(nat.pend_n, (int) n_accepted + 1);
             }
-            static const char * sf = getenv("LLAMA_DFLASH_STATS");
-            if (sf && !nat.stat_f) {
-                nat.stat_f = fopen(sf, "a");
-            }
-            if (nat.stat_f && !nat.stat_p.empty()) {
-                fprintf(nat.stat_f, "%zu %u", nat.stat_p.size(), (unsigned) n_accepted);
-                for (float q : nat.stat_p) {
-                    fprintf(nat.stat_f, " %.4f", q);
+            if (!is_other) {
+                static const char * sf = getenv("LLAMA_DFLASH_STATS");
+                if (sf && !nat.stat_f) {
+                    nat.stat_f = fopen(sf, "a");
                 }
-                fprintf(nat.stat_f, "\n");
-                fflush(nat.stat_f);
+                if (nat.stat_f && !nat.stat_p.empty()) {
+                    fprintf(nat.stat_f, "%zu %u", nat.stat_p.size(), (unsigned) n_accepted);
+                    for (float q : nat.stat_p) {
+                        fprintf(nat.stat_f, " %.4f", q);
+                    }
+                    fprintf(nat.stat_f, "\n");
+                    fflush(nat.stat_f);
+                }
+                nat.stat_p.clear();
             }
-            nat.stat_p.clear();
         }
         if (citron_on) {
             if (!is_other && cw.t_start > 0 && !cw.pending0) {

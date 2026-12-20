@@ -7397,6 +7397,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
         };
         if (other && other->op == GGML_OP_MUL_MAT && other->src[1] == node->src[1] &&
+                other->src[0]->ne[1] == node->src[0]->ne[1] &&
                 (other->flags & GGML_TENSOR_FLAG_COMPUTE) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) &&
                 ggml_cuda_gdn_ab_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, other) &&
                 !overlaps(node, node->src[1]) && !overlaps(other, node->src[1]) && !overlaps(node, other)) {

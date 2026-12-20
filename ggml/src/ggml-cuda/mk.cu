@@ -572,9 +572,10 @@ static __global__ void k_mk_gdn_gates(const gdn_gates_args a) {
     gdn_gates_body(a, (int64_t) blockIdx.x * blockDim.x + threadIdx.x);
 }
 
+template <bool gdn_replay = false>
 static __global__ void k_mk_gdn1(const gated_delta_net_args a) {
-    gated_delta_net_body<128, false, false, gdn_cols_per_warp, false>(a, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.y,
-                                                                     blockDim.y, threadIdx.x);
+    gated_delta_net_body<128, false, false, gdn_cols_per_warp, gdn_replay>(a, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.y,
+                                                                          blockDim.y, threadIdx.x);
 }
 
 static __global__ void k_mk_sr_q8(const set_rows_q8_args a) {
@@ -604,7 +605,11 @@ static void mk_launch_single(const ggml_cuda_mk_task & t, cudaStream_t stream) {
     switch (t.kind) {
         case GGML_CUDA_MK_GDN: {
             const gated_delta_net_args & a = t.p.gdn;
-            k_mk_gdn1<<<dim3(a.H, a.n_seqs, a.gz), dim3(WARP_SIZE, a.nwarps, 1), 0, stream>>>(a);
+            if (a.rp.stash != nullptr) {
+                k_mk_gdn1<true><<<dim3(a.H, a.n_seqs, a.gz), dim3(WARP_SIZE, a.nwarps, 1), 0, stream>>>(a);
+            } else {
+                k_mk_gdn1<false><<<dim3(a.H, a.n_seqs, a.gz), dim3(WARP_SIZE, a.nwarps, 1), 0, stream>>>(a);
+            }
         } break;
         case GGML_CUDA_MK_NORM_GATE: {
             const rms_norm_gate_args & a = t.p.norm_gate;

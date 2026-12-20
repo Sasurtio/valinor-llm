@@ -17219,7 +17219,7 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
     bool want_direct = moe_direct_resident_on() && !is_guest && layer->d_exp_addr != nullptr &&
                        device.all_resident.load(std::memory_order_acquire) &&
                        !moe_cache_profile_save_path();
-    if (session.devices.size() != 1 && !want_direct) {
+    if ((session.devices.size() != 1 || moe_tp_expert_split()) && !want_direct) {
         return false;
     }
     bool need_sync = false;
@@ -17277,7 +17277,7 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
             }
         }
         if (!want_direct) {
-            if (session.devices.size() != 1) {
+            if (session.devices.size() != 1 || moe_tp_expert_split()) {
                 return false;
             }
             // SPLIT: the host moves experts of the CPU rows to the card (moe_hosted_split), k_moe4_split waits for their

@@ -59,20 +59,20 @@ static bool extract_int_after(const std::string & s, const char * needle, int & 
 
 } // namespace
 
-const char * avalon_phase_label(AvalonServerPhase phase) {
+const char * valinor_phase_label(ValinorServerPhase phase) {
     switch (phase) {
-        case AvalonServerPhase::STOPPED:     return "Stopped";
-        case AvalonServerPhase::LOADING:     return "Loading Model...";
-        case AvalonServerPhase::READY:       return "Ready (Idle)";
-        case AvalonServerPhase::PREFILLING:  return "Prefilling";
-        case AvalonServerPhase::DECODING:    return "Decoding";
-        case AvalonServerPhase::ERROR_STATE: return "Error";
+        case ValinorServerPhase::STOPPED:     return "Stopped";
+        case ValinorServerPhase::LOADING:     return "Loading Model...";
+        case ValinorServerPhase::READY:       return "Ready (Idle)";
+        case ValinorServerPhase::PREFILLING:  return "Prefilling";
+        case ValinorServerPhase::DECODING:    return "Decoding";
+        case ValinorServerPhase::ERROR_STATE: return "Error";
     }
     return "Unknown";
 }
 
-void AvalonLogState::reset_for_start() {
-    phase                = AvalonServerPhase::LOADING;
+void ValinorLogState::reset_for_start() {
+    phase                = ValinorServerPhase::LOADING;
     listening_url.clear();
     last_error.clear();
     current_pp_tps       = 0.0;
@@ -90,17 +90,17 @@ void AvalonLogState::reset_for_start() {
     moe_pool_used        = 0;
     moe_pool_cap         = 0;
     has_pending          = false;
-    pending              = AvalonRequestRecord{};
+    pending              = ValinorRequestRecord{};
 }
 
-void AvalonLogState::mark_stopped() {
+void ValinorLogState::mark_stopped() {
     flush_pending();
-    phase      = AvalonServerPhase::STOPPED;
+    phase      = ValinorServerPhase::STOPPED;
     is_live_pp = false;
     is_live_tg = false;
 }
 
-bool AvalonLogState::flush_pending() {
+bool ValinorLogState::flush_pending() {
     if (!has_pending) {
         return false;
     }
@@ -114,11 +114,11 @@ bool AvalonLogState::flush_pending() {
     while (recent_requests.size() > MAX_RECENT_REQUESTS) {
         recent_requests.pop_back();
     }
-    pending = AvalonRequestRecord{};
+    pending = ValinorRequestRecord{};
     return true;
 }
 
-bool AvalonLogState::feed_line(const std::string & line, const std::string & hhmmss_now) {
+bool ValinorLogState::feed_line(const std::string & line, const std::string & hhmmss_now) {
     bool changed = false;
 
     // 1. Server listening / model loaded
@@ -129,13 +129,13 @@ bool AvalonLogState::feed_line(const std::string & line, const std::string & hhm
             size_t url_end = line.find_first_of(" \r\n\t", url_start);
             listening_url = line.substr(url_start, url_end == std::string::npos ? std::string::npos : url_end - url_start);
         }
-        if (phase == AvalonServerPhase::LOADING || phase == AvalonServerPhase::STOPPED) {
-            phase = AvalonServerPhase::READY;
+        if (phase == ValinorServerPhase::LOADING || phase == ValinorServerPhase::STOPPED) {
+            phase = ValinorServerPhase::READY;
         }
         changed = true;
     } else if (line.find("llama_server: model loaded") != std::string::npos) {
-        if (phase == AvalonServerPhase::LOADING) {
-            phase = AvalonServerPhase::READY;
+        if (phase == ValinorServerPhase::LOADING) {
+            phase = ValinorServerPhase::READY;
             changed = true;
         }
     }
@@ -153,7 +153,7 @@ bool AvalonLogState::feed_line(const std::string & line, const std::string & hhm
         if (flush_pending()) {
             changed = true;
         }
-        phase                = AvalonServerPhase::PREFILLING;
+        phase                = ValinorServerPhase::PREFILLING;
         is_live_pp           = true;
         is_live_tg           = false;
         live_gen_tokens      = 0;
@@ -164,7 +164,7 @@ bool AvalonLogState::feed_line(const std::string & line, const std::string & hhm
 
     if (line.find("release:") != std::string::npos && line.find("stop processing") != std::string::npos) {
         flush_pending();
-        phase      = AvalonServerPhase::READY;
+        phase      = ValinorServerPhase::READY;
         is_live_pp = false;
         is_live_tg = false;
         return true;
@@ -179,7 +179,7 @@ bool AvalonLogState::feed_line(const std::string & line, const std::string & hhm
         extract_int_after(line, "n_gen =", n_gen);
         extract_double_after(line, "tg =", tg);
         const bool has_tg3 = extract_double_after(line, "tg_3s =", tg3);
-        phase           = AvalonServerPhase::DECODING;
+        phase           = ValinorServerPhase::DECODING;
         live_gen_tokens = n_gen;
         current_tg_tps  = (has_tg3 && tg3 > 0.0) ? tg3 : tg;
         is_live_tg      = true;
@@ -199,7 +199,7 @@ bool AvalonLogState::feed_line(const std::string & line, const std::string & hhm
         if (slash != std::string::npos) {
             extract_double_after(line.substr(slash), " s / ", tps);
         }
-        phase                = AvalonServerPhase::PREFILLING;
+        phase                = ValinorServerPhase::PREFILLING;
         live_prompt_tokens   = n_tok;
         live_prompt_progress = prog;
         if (tps > 0.0) {

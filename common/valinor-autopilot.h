@@ -7,38 +7,38 @@
 #include <utility>
 #include <vector>
 
-// Avalon Auto-Configuration ("Autopilot"):
+// Valinor Auto-Configuration ("Autopilot"):
 // Detects AMD RDNA4 / RDNA3 / RDNA3.5 / RDNA2 GPUs before HIP/ROCm initializes (Linux KFD + DRM sysfs;
 // Windows DXGI + D3DKMT WDDM local segment stats), reads usable host/cgroup RAM, and peeks
 // target + draft GGUF headers (no_alloc) to select safe, fast defaults for single GPU,
 // dual GPU TP=2 (including heterogeneous VRAM pairs), same-GPU TP diagnostic mode, and
 // arbitrary host RAM capacities (16 GB through 256+ GB, including non-power-of-two sizes like 24/48/80/96/192 GB).
 //
-// Precedence: explicit CLI arg > explicit env var > avalon-auto > C++ built-in default.
-// Escape hatches: --avalon-auto=off (or AVALON_AUTO=0), --avalon-auto-dry-run.
+// Precedence: explicit CLI arg > explicit env var > valinor-auto > C++ built-in default.
+// Escape hatches: --valinor-auto=off (or VALINOR_AUTO=0), --valinor-auto-dry-run.
 
-enum avalon_gpu_arch {
-    AVALON_GPU_OTHER = 0,
-    AVALON_GPU_RDNA2,   // gfx1030 - gfx1039
-    AVALON_GPU_RDNA3,   // gfx1100 - gfx1109 (primary: RX 7900 XT / XTX)
-    AVALON_GPU_RDNA4,   // gfx1200 - gfx1209
+enum valinor_gpu_arch {
+    VALINOR_GPU_OTHER = 0,
+    VALINOR_GPU_RDNA2,   // gfx1030 - gfx1039
+    VALINOR_GPU_RDNA3,   // gfx1100 - gfx1109 (primary: RX 7900 XT / XTX)
+    VALINOR_GPU_RDNA4,   // gfx1200 - gfx1209
 };
 
-enum avalon_draft_kind {
-    AVALON_DRAFT_NONE = 0,
-    AVALON_DRAFT_DFLASH2,   // general.architecture == "dflash", causal == false
-    AVALON_DRAFT_DSPINE,    // general.architecture == "dflash", causal == true (NemoChonk native DSpine)
-    AVALON_DRAFT_DSPINE2,   // general.architecture == "dspine2" (Qwen4-35B native DSpine2)
-    AVALON_DRAFT_MTP,       // <arch>.nextn_predict_layers > 0
-    AVALON_DRAFT_OTHER,
+enum valinor_draft_kind {
+    VALINOR_DRAFT_NONE = 0,
+    VALINOR_DRAFT_DFLASH2,   // general.architecture == "dflash", causal == false
+    VALINOR_DRAFT_DSPINE,    // general.architecture == "dflash", causal == true (NemoChonk native DSpine)
+    VALINOR_DRAFT_DSPINE2,   // general.architecture == "dspine2" (Qwen4-35B native DSpine2)
+    VALINOR_DRAFT_MTP,       // <arch>.nextn_predict_layers > 0
+    VALINOR_DRAFT_OTHER,
 };
 
-struct avalon_gpu_info {
+struct valinor_gpu_info {
     int             kfd_index          = -1; // 0-based accessible AMD KFD GPU index (matches HIP_VISIBLE_DEVICES)
     int             rocm_ordinal       = -1; // 0-based visible ROCm ordinal (ROCm<rocm_ordinal>)
     int             drm_render_minor   = -1; // e.g. 128 -> /dev/dri/renderD128
     uint32_t        gfx_target_version = 0;  // e.g. 110000 -> gfx1100
-    avalon_gpu_arch arch               = AVALON_GPU_OTHER;
+    valinor_gpu_arch arch               = VALINOR_GPU_OTHER;
     uint64_t        vram_total_mib     = 0;
     uint64_t        vram_used_mib      = 0;
     uint64_t        vram_free_mib      = 0;
@@ -48,16 +48,16 @@ struct avalon_gpu_info {
     bool            is_free            = false;
 };
 
-struct avalon_hw_snapshot {
+struct valinor_hw_snapshot {
     bool                         probed               = false;
     bool                         is_windows           = false;
-    std::vector<avalon_gpu_info> gpus;
+    std::vector<valinor_gpu_info> gpus;
     uint64_t                     ram_total_mib        = 0;
     uint64_t                     ram_avail_mib        = 0;
     bool                         hip_visible_explicit = false;
 };
 
-struct avalon_model_snapshot {
+struct valinor_model_snapshot {
     bool              probed       = false;
     std::string       path;
     std::string       arch;        // general.architecture ("qwen4exp", "nemochonk", ...)
@@ -69,14 +69,14 @@ struct avalon_model_snapshot {
     uint64_t          dense_bytes  = 0;
 
     std::string       draft_path;
-    avalon_draft_kind draft_kind   = AVALON_DRAFT_NONE;
+    valinor_draft_kind draft_kind   = VALINOR_DRAFT_NONE;
     uint64_t          draft_bytes  = 0;
 
     std::string       discovered_ranking_path;
     std::string       discovered_draft_vocab_path;
 };
 
-struct avalon_user_overrides {
+struct valinor_user_overrides {
     bool        auto_disabled           = false;
     bool        dry_run                 = false;
     bool        skip_for_meta_cmd       = false; // --help, --version, --list-devices
@@ -124,7 +124,7 @@ struct avalon_user_overrides {
     bool        dflash_env_explicit     = false;
 };
 
-struct avalon_plan {
+struct valinor_plan {
     bool        active                  = false;
     std::string skip_reason;
 
@@ -167,42 +167,42 @@ struct avalon_plan {
     std::vector<std::pair<std::string, std::string>> env_vars;
     std::vector<std::string>                         warnings;
 
-    avalon_hw_snapshot    hw;
-    avalon_model_snapshot model;
+    valinor_hw_snapshot    hw;
+    valinor_model_snapshot model;
 };
 
 // Pure helpers (unit-testable without GPU / Linux sysfs)
-const char * avalon_gpu_arch_name(avalon_gpu_arch arch);
-const char * avalon_draft_kind_name(avalon_draft_kind kind);
-avalon_gpu_arch avalon_classify_gfx_version(uint32_t gfx_target_version);
-uint32_t avalon_classify_amd_pci_device(uint32_t pci_device_id, const std::string & description);
-bool avalon_gpu_is_free_for_plan(const avalon_gpu_info & g);
+const char * valinor_gpu_arch_name(valinor_gpu_arch arch);
+const char * valinor_draft_kind_name(valinor_draft_kind kind);
+valinor_gpu_arch valinor_classify_gfx_version(uint32_t gfx_target_version);
+uint32_t valinor_classify_amd_pci_device(uint32_t pci_device_id, const std::string & description);
+bool valinor_gpu_is_free_for_plan(const valinor_gpu_info & g);
 
 // Runtime probes
-avalon_hw_snapshot    avalon_probe_hw();
-avalon_model_snapshot avalon_probe_model(const std::string & model_path, const std::string & draft_path);
-avalon_user_overrides avalon_parse_overrides(int argc, char ** argv);
+valinor_hw_snapshot    valinor_probe_hw();
+valinor_model_snapshot valinor_probe_model(const std::string & model_path, const std::string & draft_path);
+valinor_user_overrides valinor_parse_overrides(int argc, char ** argv);
 
 // Pure policy computation
-avalon_plan avalon_compute_plan(
-        const avalon_hw_snapshot    & hw,
-        const avalon_model_snapshot & model,
-        const avalon_user_overrides & ov);
+valinor_plan valinor_compute_plan(
+        const valinor_hw_snapshot    & hw,
+        const valinor_model_snapshot & model,
+        const valinor_user_overrides & ov);
 
 // Formatting
-std::string avalon_format_plan_summary(const avalon_plan & plan, bool verbose = false);
+std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose = false);
 
 // Two-phase server integration hooks:
 // Phase A: call BEFORE common_params_parse() & llama_backend_init() so GPU_MAX_HW_QUEUES /
 //          HIP_VISIBLE_DEVICES / LLAMA_TP / GGML_* env vars are set prior to ROCm/HIP init.
-avalon_plan avalon_autopilot_pre_init(
+valinor_plan valinor_autopilot_pre_init(
         int                     argc,
         char                 ** argv,
-        avalon_user_overrides * out_overrides    = nullptr,
+        valinor_user_overrides * out_overrides    = nullptr,
         bool                  * should_exit_zero = nullptr);
 
 // Phase B: call AFTER llama_backend_init() to apply unset CLI common_params fields and log summary.
-void avalon_autopilot_apply_params(
-        const avalon_plan           & plan,
+void valinor_autopilot_apply_params(
+        const valinor_plan           & plan,
         common_params               & params,
-        const avalon_user_overrides & ov);
+        const valinor_user_overrides & ov);

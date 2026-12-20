@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Standalone offline Qwen4-DSpine2 -> Avalon GGUF converter (pure Python + numpy).
+"""Standalone offline Qwen4-DSpine2 -> Valinor GGUF converter (pure Python + numpy).
 
 Converts `tencent/Qwen4-35B-A3B-DSpine2-b8` HF safetensors (`config.json` +
-`model.safetensors` + optional `export_manifest.json`) into Avalon GGUF format
+`model.safetensors` + optional `export_manifest.json`) into Valinor GGUF format
 with `general.architecture = "dspine2"` and `dspine2.*` metadata keys.
 
 Features:
@@ -53,8 +53,8 @@ def _ensure_gguf_importable(gguf_py_arg: str = "") -> None:
     here = Path(__file__).resolve().parent
     candidates = [
         here.parent / "gguf-py",
-        Path(r"C:\Users\Chris\Documents\GitHub\Avalon-dspine\gguf-py"),
-        Path(r"C:\Users\Chris\Documents\GitHub\Avalon\gguf-py"),
+        Path(r"C:\Users\Chris\Documents\GitHub\valinor-llm\gguf-py"),
+        Path(r"C:\Users\Chris\Documents\GitHub\Valinor\gguf-py"),
     ]
     for cand in candidates:
         if (cand / "gguf" / "__init__.py").is_file():
@@ -250,7 +250,7 @@ def write_safetensors(path: Path, tensors: dict[str, tuple[str, np.ndarray]], me
 
 
 # ---------------------------------------------------------------------------
-# Tensor policy & mapping (HF Qwen4DSpine2DraftModel -> Avalon GGUF)
+# Tensor policy & mapping (HF Qwen4DSpine2DraftModel -> Valinor GGUF)
 # ---------------------------------------------------------------------------
 
 # Policy classes control target GGML dtype under --outtype q8_0 vs bf16/f16/f32:

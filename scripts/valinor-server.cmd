@@ -1,10 +1,10 @@
 @echo off
-rem Avalon on Windows: Qwen3.8-Flash-Next with MTP, 256k context, OpenAI-compatible API on http://%HOST%:%PORT%
+rem Valinor on Windows: Qwen3.8-Flash-Next with MTP, 256k context, OpenAI-compatible API on http://%HOST%:%PORT%
 rem (default http://127.0.0.1:8080). Settings (environment): MODEL_DIR, HOST, PORT; LLAMA_API_KEY is read by
 rem llama-server. Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
 setlocal
 
-if not defined MODEL_DIR set "MODEL_DIR=%USERPROFILE%\Avalon-models\Qwen3.8-Flash-Next-Avalon-GGUF"
+if not defined MODEL_DIR set "MODEL_DIR=%USERPROFILE%\Valinor-models\Qwen3.8-Flash-Next-Avalon-GGUF"
 if not defined HOST set "HOST=127.0.0.1"
 if not defined PORT set "PORT=8080"
 set "SERVER=%~dp0..\build\bin\llama-server.exe"

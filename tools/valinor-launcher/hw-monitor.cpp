@@ -78,7 +78,7 @@ static std::wstring make_luid_tag_low(const LUID & luid) {
 
 } // namespace
 
-struct AvalonHwMonitor::Impl {
+struct ValinorHwMonitor::Impl {
     // CPU delta state
     bool     has_prev_cpu = false;
     uint64_t prev_idle    = 0;
@@ -371,27 +371,27 @@ struct AvalonHwMonitor::Impl {
     }
 };
 
-AvalonHwMonitor::AvalonHwMonitor()
+ValinorHwMonitor::ValinorHwMonitor()
     : impl_(new Impl()) {
 }
 
-AvalonHwMonitor::~AvalonHwMonitor() {
+ValinorHwMonitor::~ValinorHwMonitor() {
     delete impl_;
     impl_ = nullptr;
 }
 
-void AvalonHwMonitor::init() {
+void ValinorHwMonitor::init() {
     impl_->init_adapters();
     impl_->init_pdh();
     impl_->sample_cpu_pct(); // prime baseline
 }
 
-void AvalonHwMonitor::set_preferred_amd_index(int idx) {
+void ValinorHwMonitor::set_preferred_amd_index(int idx) {
     impl_->preferred_amd_index = idx;
 }
 
-AvalonHwTelemetry AvalonHwMonitor::sample() {
-    AvalonHwTelemetry out;
+ValinorHwTelemetry ValinorHwMonitor::sample() {
+    ValinorHwTelemetry out;
 
     // 1. CPU %
     out.cpu_pct = impl_->sample_cpu_pct();
@@ -418,7 +418,7 @@ AvalonHwTelemetry AvalonHwMonitor::sample() {
 
     for (size_t i = 0; i < impl_->adapters.size(); ++i) {
         const auto & adp = impl_->adapters[i];
-        AvalonGpuTelemetry gt;
+        ValinorGpuTelemetry gt;
         gt.name        = adp.name;
         gt.vendor_id   = adp.vendor_id;
         gt.device_id   = adp.device_id;

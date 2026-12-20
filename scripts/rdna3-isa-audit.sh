@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RDNA3 (gfx1100) ISA register / LDS / spill audit for Avalon-TP HIP kernels.
+# RDNA3 (gfx1100) ISA register / LDS / spill audit for Valinor HIP kernels.
 # Usage: scripts/rdna3-isa-audit.sh [path/to/libggml-hip.so | path/to/object.o] [optional kernel regex]
 # Exits non-zero if any matched kernel reports ScratchSize > 0 (VGPR spills).
 set -euo pipefail
@@ -14,7 +14,7 @@ if [[ -z "$OBJDUMP" || ! -x "$OBJDUMP" ]]; then
     exit 2
 fi
 
-TARGET="${1:-/root/avalon-tp/build/bin/libggml-hip.so}"
+TARGET="${1:-/root/valinor-llm/build/bin/libggml-hip.so}"
 FILTER="${2:-qsa_dec|gdn_|gated_delta_net|k_mk_chain128|k_moe4_|df2_|dspine2_}"
 
 if [[ ! -f "$TARGET" ]]; then

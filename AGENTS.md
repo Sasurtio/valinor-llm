@@ -1,6 +1,6 @@
-# Avalon-TP Agent Guide & Index
+# Valinor Agent Guide & Index
 
-Repo: `chaples55/Avalon-TP` (fork of `freriadoc/Avalon` / `llama.cpp`).
+Repo: `chaples55/valinor-llm` (fork of `freriadoc/Avalon` / `llama.cpp`).
 Primary target: 1x or 2x AMD RDNA3 (`gfx1100`: RX 7900 XT 20 GiB / 7900 XTX 24 GiB) on Linux ROCm 10.2 / 7.2.
 Binary: `build/bin/llama-server` (OpenAI-compatible API, default `:8080`).
 
@@ -11,11 +11,11 @@ Binary: `build/bin/llama-server` (OpenAI-compatible API, default `:8080`).
 | File | Contents |
 |---|---|
 | [README.md](README.md) | Overview, BetterBench cards, Linux & Windows Quick Start |
-| [docs/AVALON-AUTOPILOT.md](docs/AVALON-AUTOPILOT.md) | GPU/RAM fit matrix, mixed XT+XTX ordering, Linux host tuning, overrides |
-| [docs/AVALON-FLAGS-REFERENCE.md](docs/AVALON-FLAGS-REFERENCE.md) | All Avalon-TP CLI flags & env vars with C++ defaults vs Autopilot defaults |
-| [docs/AVALON-FEATURES.md](docs/AVALON-FEATURES.md) | TP, DFlash2/DSpine/DSpine2, NemoChonk, RAM cache, `IQ4_KS`, manual launch recipes, CUDA build |
-| [docs/AVALON-BENCHMARKS.md](docs/AVALON-BENCHMARKS.md) | BetterBench `--quick`, 1x vs 2x TP long-context tables, 24-task evals, `vtopk` |
-| [docs/AVALON-CHANGES.md](docs/AVALON-CHANGES.md) | Dated fork changelog (append an entry on every feature/default change) |
+| [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) | GPU/RAM fit matrix, mixed XT+XTX ordering, Linux host tuning, overrides |
+| [docs/VALINOR-FLAGS-REFERENCE.md](docs/VALINOR-FLAGS-REFERENCE.md) | All Valinor CLI flags & env vars with C++ defaults vs Autopilot defaults |
+| [docs/VALINOR-FEATURES.md](docs/VALINOR-FEATURES.md) | TP, DFlash2/DSpine/DSpine2, NemoChonk, RAM cache, `IQ4_KS`, manual launch recipes, CUDA build |
+| [docs/VALINOR-BENCHMARKS.md](docs/VALINOR-BENCHMARKS.md) | BetterBench `--quick`, 1x vs 2x TP long-context tables, 24-task evals, `vtopk` |
+| [docs/VALINOR-CHANGES.md](docs/VALINOR-CHANGES.md) | Dated fork changelog (append an entry on every feature/default change) |
 | [docs/vision.md](docs/vision.md) | Vision projector (`--mmproj`) usage |
 | [tools/server/README.md](tools/server/README.md) | Generic upstream `llama-server` HTTP API & flags |
 
@@ -46,17 +46,17 @@ cmake --build build -j$(nproc) --target llama-server
 Always test resolved config with dry-run (~20 ms, no GPU init) before starting a large model:
 
 ```bash
-./build/bin/llama-server --avalon-auto-dry-run -m <model.gguf> [-md <draft.gguf>]
+./build/bin/llama-server --valinor-auto-dry-run -m <model.gguf> [-md <draft.gguf>]
 ./build/bin/llama-server -m <model.gguf> [-md <draft.gguf>]
 ```
 
-- **Precedence:** `Explicit CLI flag` > `Explicit env var` > `Avalon-TP Autopilot` > `C++ default`.
+- **Precedence:** `Explicit CLI flag` > `Explicit env var` > `Valinor Autopilot` > `C++ default`.
 - **Scope:** Linux and Windows AMD GPUs; activates only for GGUF architectures `qwen4exp` and `nemochonk`. No-op on NVIDIA or other architectures.
 - **GPU detection:** Pre-HIP Linux KFD + DRM sysfs probe (`/dev/dri/renderD*` access checked, LXC-safe) or Windows `DXGI` + `D3DKMT` local-VRAM probe; supports RDNA2/RDNA3/RDNA3.5 (Strix Halo unified)/RDNA4 across 8–48 GiB tiers, skips small iGPUs and busy GPUs.
   - 2 free compatible GPUs -> auto `LLAMA_TP=1`, auto `GGML_TP_EXPERT_PCT0` (~47-48 symmetric w/ draft; auto-proportioned on mixed VRAM pairs with larger card auto-ordered to rank 0 when `HIP_VISIBLE_DEVICES` is unset).
   - 1 free GPU -> auto single-GPU (or opt-in `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` virtual-rank TP validation mode).
 - **Common overrides:**
-  - Disable Autopilot: `--avalon-auto off` or `AVALON_AUTO=0`
+  - Disable Autopilot: `--valinor-auto off` or `VALINOR_AUTO=0`
   - Force 1 GPU on 2-GPU host: `LLAMA_TP=0` or `HIP_VISIBLE_DEVICES=0`
   - Force layer split instead of TP=2: `-sm layer`
   - Pin GPU order: `HIP_VISIBLE_DEVICES=0,1`
@@ -90,13 +90,13 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 - `GGML_TYPE_IQ4_KS` uses GGUF type ID `48` (pre-Dec 7, 2026 type-45 packs read as `IQ4_K`).
 - `LLAMA_TP_EXPERT_VRAM` defaults to `0` on NemoChonk (`moe-cache` host-backed experts); set `1` only to opt into direct VRAM upload.
 - `GGML_TP_FP16` defaults to `1` (`0` disables FP16 peer exchange).
-- Do not commit or push without explicit human approval. Update `docs/AVALON-CHANGES.md` when changing features or defaults.
+- Do not commit or push without explicit human approval. Update `docs/VALINOR-CHANGES.md` when changing features or defaults.
 
 ---
 
 ## Key Source Map
 
-- Auto-config: `common/avalon-autopilot.{h,cpp}`, `tools/server/server.cpp`, `common/arg.cpp`
+- Auto-config: `common/valinor-autopilot.{h,cpp}`, `tools/server/server.cpp`, `common/arg.cpp`
 - Tensor Parallel: `src/llama-tp.cpp`, `src/llama-context.cpp`, `src/llama-model.cpp`, `ggml/src/ggml-cuda/tp-add-peer.cu`
 - MoE Cache & Arena: `ggml/src/ggml-cuda/moe-cache.{cu,cuh}`, `ggml/src/ggml-cuda/moe-cache-nemochonk.{cu,cuh}`, `ggml/src/ggml-cpu/nemochonk-moe-cpu.h`
 - Speculative Decoding: `common/speculative.cpp`, `ggml/src/ggml-cuda/dflash2*.{cu,cuh}`, `ggml/src/ggml-cuda/dspine2*.{cu,cuh}`

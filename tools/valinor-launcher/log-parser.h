@@ -4,7 +4,7 @@
 #include <deque>
 #include <string>
 
-enum class AvalonServerPhase {
+enum class ValinorServerPhase {
     STOPPED = 0,
     LOADING,
     READY,
@@ -13,7 +13,7 @@ enum class AvalonServerPhase {
     ERROR_STATE,
 };
 
-struct AvalonRequestRecord {
+struct ValinorRequestRecord {
     std::string timestamp;      // HH:MM:SS
     int         task_id        = -1;
     int         prompt_tokens  = 0;
@@ -28,8 +28,8 @@ struct AvalonRequestRecord {
     double      draft_mean_len = 0.0;
 };
 
-struct AvalonLogState {
-    AvalonServerPhase phase = AvalonServerPhase::STOPPED;
+struct ValinorLogState {
+    ValinorServerPhase phase = ValinorServerPhase::STOPPED;
 
     std::string listening_url;
     std::string last_error;
@@ -54,12 +54,12 @@ struct AvalonLogState {
     int    moe_pool_cap         = 0;
 
     // Recent completed requests (front = newest, max 12)
-    std::deque<AvalonRequestRecord> recent_requests;
+    std::deque<ValinorRequestRecord> recent_requests;
     static constexpr size_t MAX_RECENT_REQUESTS = 12;
 
     // Pending request accumulator (while slot print_timing lines arrive)
     bool                has_pending = false;
-    AvalonRequestRecord pending;
+    ValinorRequestRecord pending;
 
     // Reset runtime telemetry when starting a new server run
     void reset_for_start();
@@ -73,4 +73,4 @@ struct AvalonLogState {
     bool flush_pending();
 };
 
-const char * avalon_phase_label(AvalonServerPhase phase);
+const char * valinor_phase_label(ValinorServerPhase phase);

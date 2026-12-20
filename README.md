@@ -1,6 +1,6 @@
-# Avalon-TP
+# Valinor
 
-**Avalon-TP** (`chaples55/Avalon-TP`) is a fork of [freriadoc/Avalon](https://github.com/freriadoc/Avalon) and [llama.cpp](https://github.com/ggml-org/llama.cpp) built for fast single-GPU and **2-GPU Tensor Parallel** MoE inference on consumer AMD GPUs (primarily **RX 7900 XT / 7900 XTX**).
+**Valinor** (`chaples55/valinor-llm`) is a fork of [freriadoc/Avalon](https://github.com/freriadoc/Avalon) and [llama.cpp](https://github.com/ggml-org/llama.cpp) built for fast single-GPU and **2-GPU Tensor Parallel** MoE inference on consumer AMD GPUs (primarily **RX 7900 XT / 7900 XTX**).
 
 It adds native **2-GPU Tensor Parallel (`LLAMA_TP=1`)**, **automatic hardware & model configuration (Autopilot)**, **NemoChonk-Nano-95B** support, **native GPU DFlash2 / DSpine / DSpine2** speculative decoding, **RAM conversation caching**, and **`IQ4_KS`** quantization — while keeping the standard `llama-server` binary and API unchanged.
 
@@ -8,7 +8,7 @@ It adds native **2-GPU Tensor Parallel (`LLAMA_TP=1`)**, **automatic hardware & 
 <p align="center"><img src="media/flash-next-betterbench-card.png" alt="Qwen3.8-Flash-Next 125B (IQ3_KS &amp; Agnes IQ4_XS) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 <p align="center"><img src="media/qwen4-betterbench-card.png" alt="Qwen4-35B-A3B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 
-*Full BetterBench tables, long-context benchmarks, and 24-task evals live in [docs/AVALON-BENCHMARKS.md](docs/AVALON-BENCHMARKS.md).*
+*Full BetterBench tables, long-context benchmarks, and 24-task evals live in [docs/VALINOR-BENCHMARKS.md](docs/VALINOR-BENCHMARKS.md).*
 
 ---
 
@@ -27,8 +27,8 @@ curl -fL https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx110
   | tar -xz -C ~/rocm-10.2
 export ROCM_PATH=~/rocm-10.2   # or /opt/rocm if using a system ROCm 7.x install
 
-# Clone and build Avalon-TP
-git clone https://github.com/chaples55/Avalon-TP && cd Avalon-TP
+# Clone and build Valinor
+git clone https://github.com/chaples55/valinor-llm && cd valinor-llm
 cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1100 -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=$ROCM_PATH \
   -DCMAKE_C_COMPILER=$ROCM_PATH/bin/amdclang \
@@ -40,7 +40,7 @@ cmake --build build -j$(nproc) --target llama-server
 
 #### 2. Launch with Auto-Configuration (Autopilot)
 
-On Linux, Avalon-TP automatically detects your AMD GPUs, free VRAM, available system/cgroup RAM, and GGUF model/drafter headers before ROCm starts. In most cases you only need:
+On Linux, Valinor automatically detects your AMD GPUs, free VRAM, available system/cgroup RAM, and GGUF model/drafter headers before ROCm starts. In most cases you only need:
 
 ```bash
 # Start OpenAI-compatible server on http://127.0.0.1:8080 (auto-configures 1 GPU or 2-GPU TP)
@@ -50,7 +50,7 @@ On Linux, Avalon-TP automatically detects your AMD GPUs, free VRAM, available sy
 ./build/bin/llama-server -m /path/to/model.gguf -md /path/to/draft.gguf
 
 # Preview what Autopilot will pick for your machine without loading the model (~20 ms)
-./build/bin/llama-server --avalon-auto-dry-run -m /path/to/model.gguf [-md /path/to/draft.gguf]
+./build/bin/llama-server --valinor-auto-dry-run -m /path/to/model.gguf [-md /path/to/draft.gguf]
 ```
 
 **What Autopilot does for you:**
@@ -58,23 +58,23 @@ On Linux, Avalon-TP automatically detects your AMD GPUs, free VRAM, available sy
 - **Symmetric & mixed VRAM cards:** Works on 1× or 2× **RX 7900 XT**, **RX 7900 XTX**, or mixed **7900 XT + 7900 XTX** (places the larger-VRAM card on rank 0 and balances the expert cache split automatically).
 - **RAM-safe sizing (16 GB – 256+ GB, including 24 / 48 / 80 / 96 / 192 GB):** Continuously scales host expert arena margins and `--cache-ram` automatically so unusual or smaller RAM capacities never starve the expert cache or thrash SSD.
 - **Model & drafter detection:** Auto-configures `Qwen3.8-Flash-Next`, `Agnes`, `Qwen4-35B-A3B`, and `NemoChonk-Nano-95B`, detects DFlash2 / DSpine / DSpine2 / MTP drafters, and picks up companion `moe-cache-ranking*.bin` and `nemochonk-en65k.bin` files in the model folder.
-- **Easy overrides:** Any explicit CLI flag or environment variable takes precedence over Autopilot (`CLI > env > Autopilot > default`). Pass `--avalon-auto off` (or `AVALON_AUTO=0`) to disable it completely, or `LLAMA_TP=0` / `HIP_VISIBLE_DEVICES=0` to force single-GPU mode.
+- **Easy overrides:** Any explicit CLI flag or environment variable takes precedence over Autopilot (`CLI > env > Autopilot > default`). Pass `--valinor-auto off` (or `VALINOR_AUTO=0`) to disable it completely, or `LLAMA_TP=0` / `HIP_VISIBLE_DEVICES=0` to force single-GPU mode.
 
-See [docs/AVALON-AUTOPILOT.md](docs/AVALON-AUTOPILOT.md) for the full GPU/RAM matrix, Linux host tuning tips (`ulimit -l`, `vm.compact_unevictable_allowed=0`), and every override flag.
+See [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) for the full GPU/RAM matrix, Linux host tuning tips (`ulimit -l`, `vm.compact_unevictable_allowed=0`), and every override flag.
 
 ---
 
 ### Windows (ROCm / HIP — RDNA4 Optimized & Verified)
 
-> **Note:** Verified on Windows 11 with **RX 9070 XT (`gfx1201`, 16 GiB)** using ROCm 10.2 (TheRock wheels): full RDNA4 `gfx12` WMMA kernels + Pass 1/2 optimizations achieve **`146.4 t/s`** BetterBench combined decode median (`179.8 t/s` math, `162.0 t/s` JSON, `157.7 t/s` code; up to `4,300 t/s` warm PP8K / `3,293 t/s` end-to-end BetterBench 32K prefill) on `Qwen4-35B-A3B-UD-Q4_K_XL` + DFlash2 with Autopilot ON. **Avalon-TP Autopilot works on Windows** via pre-HIP `DXGI` + `D3DKMT` + `GlobalMemoryStatusEx` probing, and `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` enables single-GPU dual-rank TP validation. Windows uses the OS page cache rather than Linux's `O_DIRECT` expert arena; multi-GPU physical Windows TP remains untested.
+> **Note:** Verified on Windows 11 with **RX 9070 XT (`gfx1201`, 16 GiB)** using ROCm 10.2 (TheRock wheels): full RDNA4 `gfx12` WMMA kernels + Pass 1/2 optimizations achieve **`146.4 t/s`** BetterBench combined decode median (`179.8 t/s` math, `162.0 t/s` JSON, `157.7 t/s` code; up to `4,300 t/s` warm PP8K / `3,293 t/s` end-to-end BetterBench 32K prefill) on `Qwen4-35B-A3B-UD-Q4_K_XL` + DFlash2 with Autopilot ON. **Valinor Autopilot works on Windows** via pre-HIP `DXGI` + `D3DKMT` + `GlobalMemoryStatusEx` probing, and `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` enables single-GPU dual-rank TP validation. Windows uses the OS page cache rather than Linux's `O_DIRECT` expert arena; multi-GPU physical Windows TP remains untested.
 
 #### 1. Build `llama-server`
 
 From an **x64 Native Tools Command Prompt for Visual Studio** with **ROCm / HIP SDK** (or TheRock ROCm Python wheels) and **Ninja** installed:
 
 ```bat
-git clone https://github.com/chaples55/Avalon-TP
-cd Avalon-TP
+git clone https://github.com/chaples55/valinor-llm
+cd valinor-llm
 set ROCM_PATH=C:\path\to\rocm
 set PATH=%ROCM_PATH%\bin;%ROCM_PATH%\lib\llvm\bin;%PATH%
 cmake -S . -B build -G Ninja -DGGML_HIP=ON -DGPU_TARGETS=gfx1201 ^
@@ -88,17 +88,17 @@ cmake --build build --target llama-server
 #### 2. Launch with Autopilot
 
 ```bat
-build\bin\llama-server.exe --avalon-auto-dry-run -m C:\models\model.gguf
+build\bin\llama-server.exe --valinor-auto-dry-run -m C:\models\model.gguf
 build\bin\llama-server.exe -m C:\models\model.gguf [-md C:\models\draft.gguf]
 ```
 
-*(Explicit CLI flags or env vars always override Autopilot; pass `--avalon-auto off` to configure manually.)*
+*(Explicit CLI flags or env vars always override Autopilot; pass `--valinor-auto off` to configure manually.)*
 
 ---
 
 ## Supported Models
 
-Avalon-TP is tuned for three MoE model families (other models still run via standard `llama.cpp`):
+Valinor is tuned for three MoE model families (other models still run via standard `llama.cpp`):
 
 | Model | Recommended Quants | Context | Recommended Drafter |
 |---|---|---:|---|
@@ -108,10 +108,10 @@ Avalon-TP is tuned for three MoE model families (other models still run via stan
 
 ---
 
-## What Avalon-TP Adds
+## What Valinor Adds
 
 - **Full 2-GPU Tensor Parallel (`LLAMA_TP=1`):** Slices attention, GDN/GDP, shared experts, and the LM head across both GPUs from standard GGUF files, with disjoint per-GPU expert caches (~2× cached experts) and zero extra host RAM.
-- **Avalon-TP Autopilot:** Zero-config Linux hardware, VRAM, RAM, and GGUF auto-detection for 1× and 2× AMD GPUs.
+- **Valinor Autopilot:** Zero-config Linux hardware, VRAM, RAM, and GGUF auto-detection for 1× and 2× AMD GPUs.
 - **Native RDNA3 GPU DFlash2 / DSpine / DSpine2:** Loads standard DFlash2/DSpine GGUFs directly onto the GPU with Wave32 kernels for 1–2 ms draft steps, alongside stock MTP.
 - **Faster sampled generation (`vtopk`):** Exact GPU vocab-split top-k cuts sampler latency by 86% and speeds up OpenAI-API sampled generation (`top_p`, `min_p`, penalties) by +20–30%.
 - **RAM conversation caching (`--cache-ram`):** Parks inactive conversations (KV + recurrent + draft state) in bounded host RAM so switching chats does not re-prefill from scratch.
@@ -123,11 +123,11 @@ Avalon-TP is tuned for three MoE model families (other models still run via stan
 
 | Guide | What's Inside |
 |---|---|
-| [docs/AVALON-AUTOPILOT.md](docs/AVALON-AUTOPILOT.md) | Auto-configuration hardware/RAM matrix, dry-run usage, Linux host tuning, and all overrides |
-| [docs/AVALON-BENCHMARKS.md](docs/AVALON-BENCHMARKS.md) | Full BetterBench `--quick` tables, 1× vs 2× TP long-context numbers, 24-task evals, and `vtopk` results |
-| [docs/AVALON-FEATURES.md](docs/AVALON-FEATURES.md) | Architecture details, manual launch recipes, `IQ4_KS` notes, and CUDA build |
-| [docs/AVALON-FLAGS-REFERENCE.md](docs/AVALON-FLAGS-REFERENCE.md) | Complete table of Avalon-TP CLI flags & environment variables, C++/Autopilot defaults, and descriptions |
-| [docs/AVALON-CHANGES.md](docs/AVALON-CHANGES.md) | Dated changelog of Avalon-TP features, default changes, and bug fixes |
+| [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) | Auto-configuration hardware/RAM matrix, dry-run usage, Linux host tuning, and all overrides |
+| [docs/VALINOR-BENCHMARKS.md](docs/VALINOR-BENCHMARKS.md) | Full BetterBench `--quick` tables, 1× vs 2× TP long-context numbers, 24-task evals, and `vtopk` results |
+| [docs/VALINOR-FEATURES.md](docs/VALINOR-FEATURES.md) | Architecture details, manual launch recipes, `IQ4_KS` notes, and CUDA build |
+| [docs/VALINOR-FLAGS-REFERENCE.md](docs/VALINOR-FLAGS-REFERENCE.md) | Complete table of Valinor CLI flags & environment variables, C++/Autopilot defaults, and descriptions |
+| [docs/VALINOR-CHANGES.md](docs/VALINOR-CHANGES.md) | Dated changelog of Valinor features, default changes, and bug fixes |
 | [docs/vision.md](docs/vision.md) | Vision (`--mmproj`) usage |
 
 ---

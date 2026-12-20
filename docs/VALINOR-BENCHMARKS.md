@@ -1,6 +1,6 @@
-# Avalon-TP Benchmarks & Evaluation Results
+# Valinor Benchmarks & Evaluation Results
 
-All Avalon-TP measurements below were recorded on the same test host unless noted otherwise:
+All Valinor measurements below were recorded on the same test host unless noted otherwise:
 **1× and 2× AMD Radeon RX 7900 XT (20 GiB, `gfx1100`)**, AMD Ryzen Threadripper 2920X, 128 GiB DDR4-2933, ROCm 10.2.
 
 For the visual summary cards, see the top of the [README](../README.md).
@@ -44,13 +44,13 @@ Measured using `-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`, 65k-vo
 | Configuration | Pack & Drafter | Short Decode | 32k Filled (pp / tg) | 131k Filled (pp / tg) | 250k Filled (pp / tg) | Multi-Turn (mean / med) | RAM Cache Restore |
 |---|---|---:|---:|---:|---:|---:|---:|
 | **Base Avalon (`88ef84c`, 1 GPU)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP (tail-skip 7) | 108.9 t/s | 3,564 / 107.7 t/s | 3,475 / 105.8 t/s | 3,333 / 108.0 t/s | 117.1 / 124.6 t/s | — |
-| **Avalon-TP (1 GPU, default)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP (tail-skip 7) | **110.6 t/s** *(+1.6%)* | 3,552 / **112.2 t/s** *(+4.2%)* | 3,463 / **107.1 t/s** *(+1.2%)* | 3,320 / 102.6 t/s | 117.1 / 118.1 t/s | — |
-| **Avalon-TP — 2-GPU TP (MTP)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP (max 4 drafts) | **157.4 t/s** | **4,452 / 157.6 t/s** | **4,291 / 154.4 t/s** | **4,138 / 149.6 t/s** | 177.1 / 189.1 t/s | 164.2 t/s (`81.4%` acc) |
-| **Avalon-TP — 2-GPU TP (DFlash2)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), DFlash2 `Q8_0` (max 7 drafts) | 153.4 t/s | 4,395 / 152.8 t/s | 4,274 / 147.3 t/s | 4,136 / **150.7 t/s** | **184.9 / 207.2 t/s** *(+9.6% med)* | **185.2 t/s** *(+12.8%, `89.2%` acc)* |
-| **Avalon-TP — 2-GPU TP (Floor-Fix MTP)** | [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF) (97.4 GiB), MTP (max 4 drafts) | 143.5 t/s | 4,217 / 136.3 t/s | 4,083 / **135.4 t/s** | 3,819 / 136.6 t/s | 169.8 / 182.9 t/s | — |
-| **Avalon-TP — 2-GPU TP (Floor-Fix DFlash2)** | [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF), DFlash2 `Q8_0` (max 5 drafts, `NT=1`) | **147.0 t/s** *(+2.4%)* | **4,388 / 141.5 t/s** *(+3.8%)* | **4,245** / 134.4 t/s | **4,077 / 145.0 t/s** *(+6.1%)* | **175.2 / 194.2 t/s** *(+6.2% med)* | **178.6 t/s** (`84.3%` acc) |
-| **Avalon-TP — 2-GPU TP (Agnes MTP\*)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (101.8 GiB), adaptive MTP (max 5 drafts) | 142.6 t/s | 4,351 / 132.2 t/s | 4,217 / 132.9 t/s | 4,042 / 125.2 t/s | 156.6 / 151.3 t/s | 130.8 t/s (`71.1%` acc) |
-| **Avalon-TP — 2-GPU TP (Agnes DFlash2\*)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF), DFlash2 `Q8_0` (max 5 drafts, `NT=1`) | **143.8 t/s** | 4,317 / **142.7 t/s** *(+7.9%)* | 4,209 / **139.0 t/s** *(+4.6%)* | 3,995 / **135.9 t/s** *(+8.5%)* | **170.3 / 174.4 t/s** *(+15.3% med)* | **176.4 t/s** *(+34.9%, `85.9%` acc)* |
+| **Valinor (1 GPU, default)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP (tail-skip 7) | **110.6 t/s** *(+1.6%)* | 3,552 / **112.2 t/s** *(+4.2%)* | 3,463 / **107.1 t/s** *(+1.2%)* | 3,320 / 102.6 t/s | 117.1 / 118.1 t/s | — |
+| **Valinor — 2-GPU TP (MTP)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), MTP (max 4 drafts) | **157.4 t/s** | **4,452 / 157.6 t/s** | **4,291 / 154.4 t/s** | **4,138 / 149.6 t/s** | 177.1 / 189.1 t/s | 164.2 t/s (`81.4%` acc) |
+| **Valinor — 2-GPU TP (DFlash2)** | [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF), DFlash2 `Q8_0` (max 7 drafts) | 153.4 t/s | 4,395 / 152.8 t/s | 4,274 / 147.3 t/s | 4,136 / **150.7 t/s** | **184.9 / 207.2 t/s** *(+9.6% med)* | **185.2 t/s** *(+12.8%, `89.2%` acc)* |
+| **Valinor — 2-GPU TP (Floor-Fix MTP)** | [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF) (97.4 GiB), MTP (max 4 drafts) | 143.5 t/s | 4,217 / 136.3 t/s | 4,083 / **135.4 t/s** | 3,819 / 136.6 t/s | 169.8 / 182.9 t/s | — |
+| **Valinor — 2-GPU TP (Floor-Fix DFlash2)** | [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF), DFlash2 `Q8_0` (max 5 drafts, `NT=1`) | **147.0 t/s** *(+2.4%)* | **4,388 / 141.5 t/s** *(+3.8%)* | **4,245** / 134.4 t/s | **4,077 / 145.0 t/s** *(+6.1%)* | **175.2 / 194.2 t/s** *(+6.2% med)* | **178.6 t/s** (`84.3%` acc) |
+| **Valinor — 2-GPU TP (Agnes MTP\*)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (101.8 GiB), adaptive MTP (max 5 drafts) | 142.6 t/s | 4,351 / 132.2 t/s | 4,217 / 132.9 t/s | 4,042 / 125.2 t/s | 156.6 / 151.3 t/s | 130.8 t/s (`71.1%` acc) |
+| **Valinor — 2-GPU TP (Agnes DFlash2\*)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF), DFlash2 `Q8_0` (max 5 drafts, `NT=1`) | **143.8 t/s** | 4,317 / **142.7 t/s** *(+7.9%)* | 4,209 / **139.0 t/s** *(+4.6%)* | 3,995 / **135.9 t/s** *(+8.5%)* | **170.3 / 174.4 t/s** *(+15.3% med)* | **176.4 t/s** *(+34.9%, `85.9%` acc)* |
 
 *\*Agnes rows were measured back-to-back with 1 GiB reserved VRAM per GPU (`GGML_CUDA_MOE_CACHE_RESERVE_MB=1024`). Across a long-context workload mix (36% 16–48k, 40% 48–128k, 24% 128k+), Native GPU DFlash2 lifts Agnes from **130.5 → 144.4 t/s (+10.7%)** while cutting drafter time by **56%** (`4.45 → 1.95 ms/step`). Under Agnes's recommended sampling settings (`temperature=1.0, top_p=0.95, top_k=20, repeat_penalty=1.05`), calibrating `LLAMA_DFLASH_CAL_FILE` with `--spec-draft-n-max 6` lifts multi-seed sampled decode to **132.9 t/s** (+4.1% over default DFlash2, +10.2% over MTP).*
 
@@ -82,4 +82,4 @@ Measured with Native GPU DFlash2 (`dflash2-Qwen4-35B-A3B-Q8_0.gguf` + `--spec-dr
 ## Sampled API Throughput & Correctness
 
 - **Sampled OpenAI API (`top_p=0.95`, `min_p`, penalties):** Exact GPU vocab-split top-k (`vtopk`) eliminates 248k-float D2H logit copies across speculative verification steps, cutting sampler accept time by **86%** (`7.12 → 1.02 ms/step`) and lifting real-world sampled throughput by **+20% to +30%** (`top_p=0.95`: `90.7 → 108.6 t/s`; `top_p` + penalties: `67.4 → 87.3 t/s`, `+29.5%`; `top_k` + penalties: `+28.1%`) with `0` verified mismatches (`LLAMA_TP_VOCAB_TOPK_VERIFY=1`).
-- **Correctness:** `31/31 (1.0000)` argmax agreement vs single-GPU base Avalon (`mean_kl = 0.0196`, decode `0.0024`), 250k context verified clean, and both GPUs settle to **0% / 0%** idle utilization.
+- **Correctness:** `31/31 (1.0000)` argmax agreement vs single-GPU base Valinor (`mean_kl = 0.0196`, decode `0.0024`), 250k context verified clean, and both GPUs settle to **0% / 0%** idle utilization.

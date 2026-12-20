@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compute optimal speculative draft depths from Avalon-TP server logs or JSON telemetry.
+"""Compute optimal speculative draft depths from Valinor server logs or JSON telemetry.
 
 Reads lines emitted by LLAMA_SPEC_TIMING=1 / llama-server draft statistics and tabulates
 expected tok/s by draft depth d using measured verify cost T(d), draft cost t_d, and

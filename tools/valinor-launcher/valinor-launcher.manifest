@@ -3,10 +3,10 @@
   <assemblyIdentity
     version="1.0.0.0"
     processorArchitecture="amd64"
-    name="AvalonTP.Launcher"
+    name="ValinorTP.Launcher"
     type="win32"
   />
-  <description>Avalon-TP Configurator and Launcher</description>
+  <description>Valinor Configurator and Launcher</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

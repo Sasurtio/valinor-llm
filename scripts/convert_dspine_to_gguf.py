@@ -202,7 +202,7 @@ def read_fr65k_ids(path: Path, vocab_size: int) -> np.ndarray:
     raw = path.read_bytes()
     if len(raw) == 0:
         raise ValueError(f"FR65k vocab file is empty: {path}")
-    # Auto-detect int32 vs int64 (most Avalon *.bin files are int32; support int64 cleanly too)
+    # Auto-detect int32 vs int64 (most Valinor *.bin files are int32; support int64 cleanly too)
     if len(raw) % 4 != 0:
         raise ValueError(f"FR65k vocab file size ({len(raw)}) is not a multiple of 4 bytes")
     ids32 = np.frombuffer(raw, dtype="<i4")

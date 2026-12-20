@@ -1,4 +1,4 @@
-#include "avalon-autopilot.h"
+#include "valinor-autopilot.h"
 #include "hw-monitor.h"
 #include "log-parser.h"
 
@@ -134,12 +134,12 @@ static std::wstring get_exe_dir_w() {
 static std::wstring get_ini_path_w() {
     wchar_t appdata[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata))) {
-        fs::path dir = fs::path(appdata) / L"Avalon-TP";
+        fs::path dir = fs::path(appdata) / L"Valinor";
         std::error_code ec;
         fs::create_directories(dir, ec);
         return (dir / L"launcher.ini").wstring();
     }
-    return (fs::path(get_exe_dir_w()) / L"avalon-launcher.ini").wstring();
+    return (fs::path(get_exe_dir_w()) / L"valinor-launcher.ini").wstring();
 }
 
 static std::string current_hhmmss() {
@@ -275,9 +275,9 @@ static std::vector<std::wstring> setup_rocm_dll_paths(const std::wstring & manua
         }
 
         // 4. Build-time ROCm hint root (e.g. TheRock Python wheel SDK on dev machines)
-#ifdef AVALON_ROCM_HINT_ROOT
+#ifdef VALINOR_ROCM_HINT_ROOT
         {
-            const std::wstring hint = utf8_to_wide(AVALON_ROCM_HINT_ROOT);
+            const std::wstring hint = utf8_to_wide(VALINOR_ROCM_HINT_ROOT);
             if (!hint.empty()) {
                 add_rocm_root(fs::path(hint));
             }
@@ -390,7 +390,7 @@ static bool browse_folder(HWND owner, const wchar_t * title, std::wstring & out_
 
 // Try to locate a matching draft-vocab .bin file (e.g. data/draft-vocab/en-fr.bin for Qwen4 DFlash2)
 static std::string discover_default_draft_vocab(
-        const avalon_plan & plan,
+        const valinor_plan & plan,
         const std::string & model_path,
         const std::string & draft_path) {
     if (!plan.spec_vocab_path.empty()) {
@@ -399,8 +399,8 @@ static std::string discover_default_draft_vocab(
     if (draft_path.empty()) {
         return "";
     }
-    const bool is_dflash = (plan.model.draft_kind == AVALON_DRAFT_DFLASH2 ||
-                            plan.model.draft_kind == AVALON_DRAFT_DSPINE);
+    const bool is_dflash = (plan.model.draft_kind == VALINOR_DRAFT_DFLASH2 ||
+                            plan.model.draft_kind == VALINOR_DRAFT_DSPINE);
     if (!is_dflash) {
         return "";
     }
@@ -512,12 +512,12 @@ struct LauncherApp {
     int dpi = 96;
     bool updating_ui = false;
 
-    avalon_hw_snapshot hw_snap;
-    avalon_plan        current_plan;
+    valinor_hw_snapshot hw_snap;
+    valinor_plan        current_plan;
     LauncherConfig     cfg;
 
-    AvalonHwMonitor   hw_mon;
-    AvalonHwTelemetry hw_telem;
+    ValinorHwMonitor   hw_mon;
+    ValinorHwTelemetry hw_telem;
 
     // Child process & pipe reader
     HANDLE             h_job       = nullptr;
@@ -528,7 +528,7 @@ struct LauncherApp {
 
     // Shared log & telemetry state (guarded by mu)
     std::mutex               mu;
-    AvalonLogState           log_state;
+    ValinorLogState           log_state;
     std::deque<std::string>  pending_log_lines;
     bool                     telemetry_dirty = true;
     bool                     requests_dirty  = true;
@@ -614,7 +614,7 @@ static bool browse_file(HWND owner, const wchar_t * title, const wchar_t * filte
 }
 
 // ============================================================================
-// Safe Hardware Defaults Computation (Backed by avalon-autopilot!)
+// Safe Hardware Defaults Computation (Backed by valinor-autopilot!)
 // ============================================================================
 static std::string describe_hardware_banner(const LauncherApp & app) {
     const auto & hw    = app.hw_snap;
@@ -635,7 +635,7 @@ static std::string describe_hardware_banner(const LauncherApp & app) {
                     const uint32_t minor = (g.gfx_target_version / 100) % 100;
                     const uint32_t step  = g.gfx_target_version % 100;
                     std::snprintf(archbuf, sizeof(archbuf), " (%s gfx%u%u%x, %.1f GiB)",
-                        avalon_gpu_arch_name(g.arch), major, minor, step,
+                        valinor_gpu_arch_name(g.arch), major, minor, step,
                         (double) g.vram_total_mib / 1024.0);
                     oss << archbuf;
                 }
@@ -691,8 +691,8 @@ static void apply_vram_ram_baseline_defaults(LauncherConfig & cfg, uint64_t vram
 static void compute_safe_defaults_from_hw(LauncherApp & app, bool overwrite_fields) {
     if (!app.rocm_available) {
         // ROCm / llama-common.dll unavailable: never trigger delay-load; compute safe baselines from WDDM telemetry!
-        app.hw_snap      = avalon_hw_snapshot{};
-        app.current_plan = avalon_plan{};
+        app.hw_snap      = valinor_hw_snapshot{};
+        app.current_plan = valinor_plan{};
         if (overwrite_fields) {
             const uint64_t vtot  = app.hw_telem.has_gpu ? app.hw_telem.primary_gpu.vram_total_mib : 0;
             const uint64_t vused = app.hw_telem.has_gpu ? app.hw_telem.primary_gpu.vram_used_mib  : 0;
@@ -702,14 +702,14 @@ static void compute_safe_defaults_from_hw(LauncherApp & app, bool overwrite_fiel
         return;
     }
 
-    app.hw_snap = avalon_probe_hw();
+    app.hw_snap = valinor_probe_hw();
 
-    avalon_model_snapshot msnap;
+    valinor_model_snapshot msnap;
     if (!app.cfg.model_path.empty()) {
-        msnap = avalon_probe_model(app.cfg.model_path, app.cfg.draft_path);
+        msnap = valinor_probe_model(app.cfg.model_path, app.cfg.draft_path);
     }
 
-    avalon_user_overrides ov;
+    valinor_user_overrides ov;
     ov.model_path = app.cfg.model_path;
     ov.draft_path = app.cfg.draft_path;
     if (app.cfg.topology == 1) {
@@ -724,7 +724,7 @@ static void compute_safe_defaults_from_hw(LauncherApp & app, bool overwrite_fiel
         ov.tp_same_gpu_explicit = true;
     }
 
-    app.current_plan = avalon_compute_plan(app.hw_snap, msnap, ov);
+    app.current_plan = valinor_compute_plan(app.hw_snap, msnap, ov);
 
     if (overwrite_fields) {
         if (app.current_plan.active) {
@@ -777,8 +777,8 @@ static std::string format_plan_strip(const LauncherApp & app) {
             << " (exp " << (int) ((double) p.model.expert_bytes / (1024.0 * 1024.0 * 1024.0) + 0.5)
             << "G, dense " << (int) ((double) p.model.dense_bytes / (1024.0 * 1024.0 * 1024.0) + 0.5) << "G)";
         oss << "  |  " << p.host_tier_desc;
-        if (p.model.draft_kind != AVALON_DRAFT_NONE) {
-            oss << "  |  draft=" << avalon_draft_kind_name(p.model.draft_kind);
+        if (p.model.draft_kind != VALINOR_DRAFT_NONE) {
+            oss << "  |  draft=" << valinor_draft_kind_name(p.model.draft_kind);
         }
         if (!p.warnings.empty()) {
             oss << "  |  WARN: " << p.warnings[0];
@@ -848,7 +848,7 @@ static LaunchSpec build_launch_spec(const LauncherApp & app) {
     }
 
     if (!c.autopilot) {
-        spec.args.push_back("--avalon-auto");
+        spec.args.push_back("--valinor-auto");
         spec.args.push_back("off");
     }
 
@@ -924,7 +924,7 @@ static std::string format_launch_command_preview(const LaunchSpec & spec) {
 }
 
 // ============================================================================
-// Persistence (launcher.ini in %APPDATA%\Avalon-TP)
+// Persistence (launcher.ini in %APPDATA%\Valinor)
 // ============================================================================
 static void load_settings(LauncherApp & app) {
     const std::wstring ini = get_ini_path_w();
@@ -1108,19 +1108,19 @@ static bool start_server_process(LauncherApp & app) {
     }
     pull_ui_to_config(app);
     if (app.cfg.model_path.empty()) {
-        MessageBoxW(app.hwnd, L"Please select a Target Model (.gguf) file first.", L"Avalon-TP Launcher", MB_ICONWARNING | MB_OK);
+        MessageBoxW(app.hwnd, L"Please select a Target Model (.gguf) file first.", L"Valinor Launcher", MB_ICONWARNING | MB_OK);
         return false;
     }
     std::error_code ec;
     if (!fs::is_regular_file(utf8_to_wide(app.cfg.model_path), ec)) {
-        MessageBoxW(app.hwnd, L"The selected Target Model file does not exist.", L"Avalon-TP Launcher", MB_ICONERROR | MB_OK);
+        MessageBoxW(app.hwnd, L"The selected Target Model file does not exist.", L"Valinor Launcher", MB_ICONERROR | MB_OK);
         return false;
     }
 
     LaunchSpec spec = build_launch_spec(app);
     if (!fs::is_regular_file(utf8_to_wide(spec.server_exe), ec)) {
         std::wstring msg = L"Could not find llama-server.exe at:\n" + utf8_to_wide(spec.server_exe);
-        MessageBoxW(app.hwnd, msg.c_str(), L"Avalon-TP Launcher", MB_ICONERROR | MB_OK);
+        MessageBoxW(app.hwnd, msg.c_str(), L"Valinor Launcher", MB_ICONERROR | MB_OK);
         return false;
     }
     save_settings(app);
@@ -1141,7 +1141,7 @@ static bool start_server_process(LauncherApp & app) {
 
     HANDLE h_read = nullptr, h_write = nullptr;
     if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
-        MessageBoxW(app.hwnd, L"Failed to create stdout pipe.", L"Avalon-TP Launcher", MB_ICONERROR | MB_OK);
+        MessageBoxW(app.hwnd, L"Failed to create stdout pipe.", L"Valinor Launcher", MB_ICONERROR | MB_OK);
         return false;
     }
     SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
@@ -1186,7 +1186,7 @@ static bool start_server_process(LauncherApp & app) {
         CloseHandle(h_read);
         wchar_t msg[256];
         std::swprintf(msg, 256, L"Failed to start llama-server.exe (Win32 error %lu).", (unsigned long) err);
-        MessageBoxW(app.hwnd, msg, L"Avalon-TP Launcher", MB_ICONERROR | MB_OK);
+        MessageBoxW(app.hwnd, msg, L"Valinor Launcher", MB_ICONERROR | MB_OK);
         return false;
     }
 
@@ -1270,7 +1270,7 @@ static bool start_server_process(LauncherApp & app) {
 // ============================================================================
 // Recent Requests ListView & Log Flush
 // ============================================================================
-static void update_requests_listview(LauncherApp & app, const std::deque<AvalonRequestRecord> & reqs) {
+static void update_requests_listview(LauncherApp & app, const std::deque<ValinorRequestRecord> & reqs) {
     if (!app.list_requests) {
         return;
     }
@@ -1336,7 +1336,7 @@ static void flush_pending_ui_updates(LauncherApp & app) {
     std::vector<std::string> lines;
     bool need_telem = false;
     bool need_reqs  = false;
-    std::deque<AvalonRequestRecord> reqs_copy;
+    std::deque<ValinorRequestRecord> reqs_copy;
 
     {
         std::lock_guard<std::mutex> lk(app.mu);
@@ -1462,12 +1462,12 @@ static LRESULT CALLBACK telemetry_canvas_proc(HWND hwnd, UINT msg, WPARAM wp, LP
         DeleteObject(bg);
 
         // Snapshot telemetry state safely
-        AvalonLogState ls_snap;
+        ValinorLogState ls_snap;
         {
             std::lock_guard<std::mutex> lk(app.mu);
             ls_snap = app.log_state;
         }
-        const AvalonHwTelemetry & ht = app.hw_telem;
+        const ValinorHwTelemetry & ht = app.hw_telem;
 
         const int gap = app.s(10);
         const int kpi_h = app.s(92);
@@ -1503,7 +1503,7 @@ static LRESULT CALLBACK telemetry_canvas_proc(HWND hwnd, UINT msg, WPARAM wp, LP
             std::swprintf(sub_dec, 128, L"Draft acc: %.1f%% (mean %.2f tok)",
                           ls_snap.last_draft_acc_pct, ls_snap.last_draft_mean_len);
         } else {
-            std::swprintf(sub_dec, 128, L"Status: %hs", avalon_phase_label(ls_snap.phase));
+            std::swprintf(sub_dec, 128, L"Status: %hs", valinor_phase_label(ls_snap.phase));
         }
         RECT r_dec_s = { r_dec.left + app.s(12), r_dec.top + app.s(66), r_dec.right - app.s(12), r_dec.bottom - app.s(6) };
         DrawTextW(mem_dc, sub_dec, -1, &r_dec_s, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1808,7 +1808,7 @@ static void create_controls(LauncherApp & app, HWND hwnd) {
 
     // Config group
     app.grp_cfg       = make_ctrl(hwnd, hi, L"BUTTON", L"Configuration (Hardware-Safe Defaults)", BS_GROUPBOX, 0, 0, app.font_ui_bold);
-    app.chk_autopilot = make_ctrl(hwnd, hi, L"BUTTON", L"Enable Avalon Autopilot (hardware-tuned kernels && env defaults)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, IDC_CHK_AUTOPILOT, app.font_ui);
+    app.chk_autopilot = make_ctrl(hwnd, hi, L"BUTTON", L"Enable Valinor Autopilot (hardware-tuned kernels && env defaults)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, IDC_CHK_AUTOPILOT, app.font_ui);
 
     app.lbl_ctx       = make_ctrl(hwnd, hi, L"STATIC", L"Context (-c):", SS_LEFT, 0, 0, app.font_ui);
     app.cmb_ctx       = make_ctrl(hwnd, hi, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, IDC_CMB_CTX, app.font_ui);
@@ -1857,10 +1857,10 @@ static void create_controls(LauncherApp & app, HWND hwnd) {
     wc_t.lpfnWndProc   = telemetry_canvas_proc;
     wc_t.hInstance     = hi;
     wc_t.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
-    wc_t.lpszClassName = L"AvalonTelemetryCanvas";
+    wc_t.lpszClassName = L"ValinorTelemetryCanvas";
     RegisterClassW(&wc_t);
 
-    app.canvas_telem = CreateWindowExW(0, L"AvalonTelemetryCanvas", L"",
+    app.canvas_telem = CreateWindowExW(0, L"ValinorTelemetryCanvas", L"",
         WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, (HMENU) (intptr_t) IDC_TELEMETRY_CANVAS, hi, nullptr);
 
     // Recent Requests ListView
@@ -1900,10 +1900,10 @@ static void paint_header_banner(LauncherApp & app, HDC hdc, const RECT & client)
     SelectObject(hdc, app.font_title);
     SetTextColor(hdc, RGB(248, 250, 252));
     RECT r_title = { app.s(14), app.s(6), app.s(180), app.s(30) };
-    DrawTextW(hdc, L"Avalon-TP", -1, &r_title, DT_LEFT | DT_SINGLELINE);
+    DrawTextW(hdc, L"Valinor", -1, &r_title, DT_LEFT | DT_SINGLELINE);
 
     // Status pill right next to title
-    AvalonServerPhase phase = AvalonServerPhase::STOPPED;
+    ValinorServerPhase phase = ValinorServerPhase::STOPPED;
     {
         std::lock_guard<std::mutex> lk(app.mu);
         phase = app.log_state.phase;
@@ -1915,14 +1915,14 @@ static void paint_header_banner(LauncherApp & app, HDC hdc, const RECT & client)
         wphase  = L"ROCm Missing";
     } else {
         switch (phase) {
-            case AvalonServerPhase::STOPPED:     pill_bg = RGB(71, 85, 105);  break;
-            case AvalonServerPhase::LOADING:     pill_bg = RGB(194, 120, 12); break;
-            case AvalonServerPhase::READY:       pill_bg = RGB(22, 148, 92);  break;
-            case AvalonServerPhase::PREFILLING:  pill_bg = RGB(14, 124, 206); break;
-            case AvalonServerPhase::DECODING:    pill_bg = RGB(114, 62, 224); break;
-            case AvalonServerPhase::ERROR_STATE: pill_bg = RGB(208, 52, 44);  break;
+            case ValinorServerPhase::STOPPED:     pill_bg = RGB(71, 85, 105);  break;
+            case ValinorServerPhase::LOADING:     pill_bg = RGB(194, 120, 12); break;
+            case ValinorServerPhase::READY:       pill_bg = RGB(22, 148, 92);  break;
+            case ValinorServerPhase::PREFILLING:  pill_bg = RGB(14, 124, 206); break;
+            case ValinorServerPhase::DECODING:    pill_bg = RGB(114, 62, 224); break;
+            case ValinorServerPhase::ERROR_STATE: pill_bg = RGB(208, 52, 44);  break;
         }
-        wphase = utf8_to_wide(avalon_phase_label(phase));
+        wphase = utf8_to_wide(valinor_phase_label(phase));
     }
     RECT r_pill = { app.s(122), app.s(8), app.s(242), app.s(28) };
     fill_round_rect(hdc, r_pill, app.s(10), pill_bg, pill_bg);
@@ -2026,7 +2026,7 @@ static bool handle_recheck_rocm(LauncherApp & app) {
         L"ROCm runtime was still not detected.\n\n"
         L"If you just installed AMD ROCm / HIP SDK, you can select its folder manually with 'Select ROCm...' "
         L"(usually under C:\\Program Files\\AMD\\ROCm\\<version>\\bin).",
-        L"Avalon-TP Launcher", MB_ICONINFORMATION | MB_OK);
+        L"Valinor Launcher", MB_ICONINFORMATION | MB_OK);
     return false;
 }
 
@@ -2045,10 +2045,10 @@ static void show_rocm_missing_dialog(LauncherApp & app) {
     tdc.cbSize              = sizeof(tdc);
     tdc.hwndParent          = app.hwnd;
     tdc.dwFlags             = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
-    tdc.pszWindowTitle      = L"Avalon-TP Launcher - ROCm Runtime Required";
+    tdc.pszWindowTitle      = L"Valinor Launcher - ROCm Runtime Required";
     tdc.pszMainIcon         = TD_WARNING_ICON;
     tdc.pszMainInstruction  = L"AMD ROCm runtime was not found on this PC";
-    tdc.pszContent          = L"Avalon-TP needs the AMD ROCm (HIP SDK) runtime DLLs to run GPU inference and Autopilot. "
+    tdc.pszContent          = L"Valinor needs the AMD ROCm (HIP SDK) runtime DLLs to run GPU inference and Autopilot. "
                               L"Choose how you would like to proceed:";
     tdc.cButtons            = (UINT) (sizeof(buttons) / sizeof(buttons[0]));
     tdc.pButtons            = buttons;
@@ -2412,14 +2412,14 @@ static int run_self_test(bool rocm_ok, const std::string & model_path, const std
     std::ostringstream oss;
     bool all_ok = true;
 
-    oss << "=== avalon-launcher --self-test ===\n";
+    oss << "=== valinor-launcher --self-test ===\n";
     oss << "DefaultPort=" << DEFAULT_SERVER_PORT << " | ROCmAvailable=" << (rocm_ok ? 1 : 0) << "\n";
 
     // 1. Hardware monitor (2 samples separated by 350ms for live CPU & GPU PDH deltas)
-    AvalonHwMonitor mon;
+    ValinorHwMonitor mon;
     mon.init();
     Sleep(350);
-    AvalonHwTelemetry t = mon.sample();
+    ValinorHwTelemetry t = mon.sample();
     oss << "HW Monitor: CPU=" << t.cpu_pct << "% | RAM=" << t.ram_used_mib << "/" << t.ram_total_mib
         << " MiB (" << t.ram_pct << "%) | GPU=" << (t.has_gpu ? t.primary_gpu.name : "NONE");
     if (t.has_gpu) {
@@ -2434,21 +2434,21 @@ static int run_self_test(bool rocm_ok, const std::string & model_path, const std
 
     // 2. Autopilot probe + plan (only when ROCm / llama-common.dll is available)
     if (rocm_ok) {
-        avalon_hw_snapshot hw = avalon_probe_hw();
+        valinor_hw_snapshot hw = valinor_probe_hw();
         oss << "Autopilot HW: probed=" << hw.probed << " gpus=" << hw.gpus.size()
             << " ram_avail=" << hw.ram_avail_mib << " MiB\n";
         if (!hw.probed || hw.gpus.empty()) {
-            oss << "FAIL: avalon_probe_hw found no GPUs\n";
+            oss << "FAIL: valinor_probe_hw found no GPUs\n";
             all_ok = false;
         }
 
         if (!model_path.empty()) {
-            avalon_model_snapshot m = avalon_probe_model(model_path, draft_path);
-            avalon_user_overrides ov;
+            valinor_model_snapshot m = valinor_probe_model(model_path, draft_path);
+            valinor_user_overrides ov;
             ov.model_path = model_path;
             ov.draft_path = draft_path;
-            avalon_plan plan = avalon_compute_plan(hw, m, ov);
-            oss << avalon_format_plan_summary(plan, false) << "\n";
+            valinor_plan plan = valinor_compute_plan(hw, m, ov);
+            oss << valinor_format_plan_summary(plan, false) << "\n";
             if (!plan.active) {
                 oss << "FAIL: plan inactive for test model: " << plan.skip_reason << "\n";
                 all_ok = false;
@@ -2466,16 +2466,16 @@ static int run_self_test(bool rocm_ok, const std::string & model_path, const std
     }
 
     // 3. Log parser test on realistic llama-server timing lines
-    AvalonLogState ls;
+    ValinorLogState ls;
     ls.reset_for_start();
     ls.feed_line("0.04.828.062 I srv  llama_server: listening on http://127.0.0.1:18480", "12:00:00");
-    if (ls.phase != AvalonServerPhase::READY || ls.listening_url != "http://127.0.0.1:18480") {
+    if (ls.phase != ValinorServerPhase::READY || ls.listening_url != "http://127.0.0.1:18480") {
         oss << "FAIL: listening_url parse\n";
         all_ok = false;
     }
     ls.feed_line("0.15.289.626 I slot launch_slot_: id  0 | task 351 | processing task, is_child = 0", "12:00:01");
     ls.feed_line("0.18.525.670 I slot print_timing: id  0 | task 351 | n_gen =    365, tg = 120.75 t/s, tg_3s = 145.76 t/s", "12:00:04");
-    if (ls.phase != AvalonServerPhase::DECODING || ls.current_tg_tps < 145.0) {
+    if (ls.phase != ValinorServerPhase::DECODING || ls.current_tg_tps < 145.0) {
         oss << "FAIL: live tg_3s parse\n";
         all_ok = false;
     }
@@ -2502,7 +2502,7 @@ static int run_self_test(bool rocm_ok, const std::string & model_path, const std
     oss << "Co-located llama-server.exe: " << srv.string()
         << " (exists=" << fs::is_regular_file(srv, ec) << ")\n";
     if (!fs::is_regular_file(srv, ec)) {
-        oss << "FAIL: llama-server.exe not found next to avalon-launcher.exe\n";
+        oss << "FAIL: llama-server.exe not found next to valinor-launcher.exe\n";
         all_ok = false;
     }
 
@@ -2593,14 +2593,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     wc.hInstance     = hInstance;
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH) (COLOR_WINDOW + 1);
-    wc.lpszClassName = L"AvalonTPLauncherWnd";
+    wc.lpszClassName = L"ValinorTPLauncherWnd";
     RegisterClassExW(&wc);
 
     // Create window, then size accurately for its actual monitor DPI (clamped to work area)
     HWND hwnd = CreateWindowExW(
         0,
-        L"AvalonTPLauncherWnd",
-        L"Avalon-TP Configurator & Launcher",
+        L"ValinorTPLauncherWnd",
+        L"Valinor Configurator & Launcher",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1120, 780,
         nullptr, nullptr, hInstance, nullptr);

@@ -316,7 +316,7 @@ def convert(checkpoint: Path, target_gguf: Path, outfile: Path, outtype: str, ta
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Convert HF DFlash2 checkpoint to Avalon GGUF")
+    ap = argparse.ArgumentParser(description="Convert HF DFlash2 checkpoint to Valinor GGUF")
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--target-gguf", type=Path, required=True)
     ap.add_argument("--outfile", type=Path, required=True)

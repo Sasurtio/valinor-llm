@@ -1,4 +1,4 @@
-#include "avalon-autopilot.h"
+#include "valinor-autopilot.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "speculative.h"
@@ -22,25 +22,25 @@ int g_failed = 0;
     } \
 } while (0)
 
-static avalon_gpu_info make_gpu(int kfd_idx, int ord, uint32_t gfx, uint64_t total_mib, uint64_t used_mib) {
-    avalon_gpu_info g;
+static valinor_gpu_info make_gpu(int kfd_idx, int ord, uint32_t gfx, uint64_t total_mib, uint64_t used_mib) {
+    valinor_gpu_info g;
     g.kfd_index          = kfd_idx;
     g.rocm_ordinal       = ord;
     g.drm_render_minor   = 128 + kfd_idx;
     g.gfx_target_version = gfx;
-    g.arch               = avalon_classify_gfx_version(gfx);
+    g.arch               = valinor_classify_gfx_version(gfx);
     g.vram_total_mib     = total_mib;
     g.vram_used_mib      = used_mib;
     g.vram_free_mib      = total_mib > used_mib ? (total_mib - used_mib) : 0;
     g.render_accessible  = true;
     g.is_unified         = (gfx >= 110500 && gfx < 110600);
     g.is_discrete        = !g.is_unified && total_mib >= 7168;
-    g.is_free            = avalon_gpu_is_free_for_plan(g);
+    g.is_free            = valinor_gpu_is_free_for_plan(g);
     return g;
 }
 
-static avalon_model_snapshot make_nemochonk(uint64_t exp_mib, uint64_t dense_mib, avalon_draft_kind draft = AVALON_DRAFT_NONE, uint64_t draft_mib = 0) {
-    avalon_model_snapshot m;
+static valinor_model_snapshot make_nemochonk(uint64_t exp_mib, uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0) {
+    valinor_model_snapshot m;
     m.probed       = true;
     m.path         = "/models/NemoChonk-Nano.gguf";
     m.arch         = "nemochonk";
@@ -52,15 +52,15 @@ static avalon_model_snapshot make_nemochonk(uint64_t exp_mib, uint64_t dense_mib
     m.total_bytes  = m.expert_bytes + m.dense_bytes;
     m.draft_kind   = draft;
     m.draft_bytes  = draft_mib * 1024ull * 1024ull;
-    if (draft != AVALON_DRAFT_NONE) {
+    if (draft != VALINOR_DRAFT_NONE) {
         m.draft_path = "/models/draft.gguf";
         m.discovered_draft_vocab_path = "/models/nemochonk-en65k.bin";
     }
     return m;
 }
 
-static avalon_model_snapshot make_qwen38(uint64_t exp_mib, uint64_t dense_mib, avalon_draft_kind draft = AVALON_DRAFT_NONE, uint64_t draft_mib = 0) {
-    avalon_model_snapshot m;
+static valinor_model_snapshot make_qwen38(uint64_t exp_mib, uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0) {
+    valinor_model_snapshot m;
     m.probed       = true;
     m.path         = "/models/Qwen3.8-Flash-Next-00001-of-00033.gguf";
     m.arch         = "qwen4exp";
@@ -72,13 +72,13 @@ static avalon_model_snapshot make_qwen38(uint64_t exp_mib, uint64_t dense_mib, a
     m.total_bytes  = m.expert_bytes + m.dense_bytes;
     m.draft_kind   = draft;
     m.draft_bytes  = draft_mib * 1024ull * 1024ull;
-    if (draft != AVALON_DRAFT_NONE) {
+    if (draft != VALINOR_DRAFT_NONE) {
         m.draft_path = "/models/dflash2.gguf";
     }
     return m;
 }
 
-static std::string find_env(const avalon_plan & plan, const std::string & key) {
+static std::string find_env(const valinor_plan & plan, const std::string & key) {
     for (const auto & kv : plan.env_vars) {
         if (kv.first == key) {
             return kv.second;
@@ -88,14 +88,14 @@ static std::string find_env(const avalon_plan & plan, const std::string & key) {
 }
 
 static void test_single_7900xt_64gb_nemochonk_iq3() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 64 * 1024;
     hw.ram_avail_mib = 60 * 1024;
     hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 512));
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_nemochonk(32928, 4433, AVALON_DRAFT_DFLASH2, 737), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_nemochonk(32928, 4433, VALINOR_DRAFT_DFLASH2, 737), ov);
 
     CHECK(plan.active);
     CHECK(!plan.use_tp);
@@ -116,21 +116,21 @@ static void test_single_7900xt_64gb_nemochonk_iq3() {
 }
 
 static void test_dual_7900xt_128gb_qwen38_dflash2() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 128 * 1024;
     hw.ram_avail_mib = 120 * 1024;
     hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
     hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_qwen38(81000, 5500, AVALON_DRAFT_DFLASH2, 1100), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_qwen38(81000, 5500, VALINOR_DRAFT_DFLASH2, 1100), ov);
 
     CHECK(plan.active);
     CHECK(plan.use_tp);
     CHECK(plan.add_cpu_moe);
     CHECK(plan.device_name == "ROCm0");
-    CHECK(avalon_format_plan_summary(plan, false).find("gfx1100,") != std::string::npos);
+    CHECK(valinor_format_plan_summary(plan, false).find("gfx1100,") != std::string::npos);
     CHECK(!plan.set_hip_visible);
     CHECK(plan.tp_expert_pct0 >= 45 && plan.tp_expert_pct0 <= 49);
     CHECK(!plan.partial_arena_expected);
@@ -150,21 +150,21 @@ static void test_dual_7900xt_128gb_qwen38_dflash2() {
 }
 
 static void test_dual_7900xtx_64gb_nemochonk_mxfp4() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 64 * 1024;
     hw.ram_avail_mib = 46927; // matches user report (~42,831 MiB room after 4096 margin)
     hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
     hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_nemochonk(45864, 4500), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_nemochonk(45864, 4500), ov);
 
     CHECK(plan.active);
     CHECK(plan.use_tp);
     CHECK(plan.add_cpu_moe);
     CHECK(plan.device_name == "ROCm0");
-    CHECK(avalon_format_plan_summary(plan, false).find("gfx1100,") != std::string::npos);
+    CHECK(valinor_format_plan_summary(plan, false).find("gfx1100,") != std::string::npos);
     CHECK(plan.partial_arena_expected);
     CHECK(plan.host_tier_desc == "PARTIAL_ARENA");
     CHECK(plan.cache_ram_mib == 0); // must not compete with partial arena
@@ -175,7 +175,7 @@ static void test_dual_7900xtx_64gb_nemochonk_mxfp4() {
 }
 
 static void test_mixed_7900xt_and_7900xtx_auto_reorder() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 128 * 1024;
     hw.ram_avail_mib = 118 * 1024;
@@ -183,8 +183,8 @@ static void test_mixed_7900xt_and_7900xtx_auto_reorder() {
     hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
     hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 128));
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_nemochonk(32928, 4433, AVALON_DRAFT_DFLASH2, 737), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_nemochonk(32928, 4433, VALINOR_DRAFT_DFLASH2, 737), ov);
 
     CHECK(plan.active);
     CHECK(plan.use_tp);
@@ -196,7 +196,7 @@ static void test_mixed_7900xt_and_7900xtx_auto_reorder() {
 }
 
 static void test_mixed_7900xt_and_7900xtx_user_pinned_order() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed               = true;
     hw.hip_visible_explicit = true; // user explicitly set HIP_VISIBLE_DEVICES=0,1
     hw.ram_total_mib        = 128 * 1024;
@@ -204,8 +204,8 @@ static void test_mixed_7900xt_and_7900xtx_user_pinned_order() {
     hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
     hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 128));
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_nemochonk(32928, 4433, AVALON_DRAFT_DFLASH2, 737), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_nemochonk(32928, 4433, VALINOR_DRAFT_DFLASH2, 737), ov);
 
     CHECK(plan.active);
     CHECK(plan.use_tp);
@@ -215,15 +215,15 @@ static void test_mixed_7900xt_and_7900xtx_user_pinned_order() {
 }
 
 static void test_busy_second_gpu_falls_back_single() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 128 * 1024;
     hw.ram_avail_mib = 118 * 1024;
     hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 512));
     hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 20000)); // only ~4.5 GiB free
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_nemochonk(32928, 4433), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_nemochonk(32928, 4433), ov);
 
     CHECK(plan.active);
     CHECK(!plan.use_tp);
@@ -233,7 +233,7 @@ static void test_busy_second_gpu_falls_back_single() {
 }
 
 static void test_igpu_filtered_out_with_dual_dgpus() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 128 * 1024;
     hw.ram_avail_mib = 118 * 1024;
@@ -241,8 +241,8 @@ static void test_igpu_filtered_out_with_dual_dgpus() {
     hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));  // 7900 XT
     hw.gpus.push_back(make_gpu(2, 2, 110000, 20464, 128));  // 7900 XT
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_qwen38(81000, 5500), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_qwen38(81000, 5500), ov);
 
     CHECK(plan.active);
     CHECK(plan.use_tp);
@@ -252,15 +252,15 @@ static void test_igpu_filtered_out_with_dual_dgpus() {
 }
 
 static void test_dual_rdna2_safe_guards() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 64 * 1024;
     hw.ram_avail_mib = 60 * 1024;
     hw.gpus.push_back(make_gpu(0, 0, 100300, 16368, 256)); // RX 6800 XT (gfx1030)
     hw.gpus.push_back(make_gpu(1, 1, 100300, 16368, 256)); // RX 6800 XT (gfx1030)
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_qwen38(40000, 4000), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_qwen38(40000, 4000), ov);
 
     CHECK(plan.active);
     CHECK(plan.use_tp);
@@ -269,28 +269,28 @@ static void test_dual_rdna2_safe_guards() {
     CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty()); // never forced to 3 on RDNA2
 }
 
-static void test_non_avalon_arch_untouched() {
-    avalon_hw_snapshot hw;
+static void test_non_valinor_arch_untouched() {
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 128 * 1024;
     hw.ram_avail_mib = 118 * 1024;
     hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 128));
     hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 128));
 
-    avalon_model_snapshot m;
+    valinor_model_snapshot m;
     m.probed = true;
     m.arch   = "llama";
     m.total_bytes = 40ull * 1024ull * 1024ull * 1024ull;
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, m, ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, m, ov);
 
     CHECK(!plan.active);
     CHECK(plan.env_vars.empty());
 }
 
 static void test_borderline_64gb_margin_nudge() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 64 * 1024;
     hw.ram_avail_mib = 50 * 1024; // 51200 MiB
@@ -298,8 +298,8 @@ static void test_borderline_64gb_margin_nudge() {
     hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 128));
 
     // Experts = 47500 MiB: exceeds 51200-4096 (47104) but fits 51200-3072 (48128)
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_nemochonk(47500, 4400), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_nemochonk(47500, 4400), ov);
 
     CHECK(plan.active);
     CHECK(plan.arena_margin_mib == 3072);
@@ -324,7 +324,7 @@ static void test_overrides_and_apply_params_sentinels() {
     for (int i = 0; i < argc; ++i) {
         argv[i] = const_cast<char *>(raw_argv[i]);
     }
-    const avalon_user_overrides ov = avalon_parse_overrides(argc, argv.data());
+    const valinor_user_overrides ov = valinor_parse_overrides(argc, argv.data());
     CHECK(!ov.auto_disabled);
     CHECK(ov.model_path == "/tmp/model.gguf");
     CHECK(ov.draft_path == "/tmp/draft.gguf");
@@ -334,14 +334,14 @@ static void test_overrides_and_apply_params_sentinels() {
     CHECK(ov.split_mode_explicit);
     CHECK(!ov.ubatch_explicit);
 
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 128 * 1024;
     hw.ram_avail_mib = 120 * 1024;
     hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 128));
     hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 128));
 
-    const auto plan = avalon_compute_plan(hw, make_nemochonk(32928, 4433, AVALON_DRAFT_DFLASH2, 737), ov);
+    const auto plan = valinor_compute_plan(hw, make_nemochonk(32928, 4433, VALINOR_DRAFT_DFLASH2, 737), ov);
     CHECK(plan.active);
     CHECK(!plan.use_tp); // -sm layer blocked TP=2
 
@@ -353,7 +353,7 @@ static void test_overrides_and_apply_params_sentinels() {
     params.speculative.draft.mparams.path = "/tmp/draft.gguf";
     params.tensor_buft_overrides.assign(8, { nullptr, nullptr });
 
-    avalon_autopilot_apply_params(plan, params, ov);
+    valinor_autopilot_apply_params(plan, params, ov);
 
     // Explicit user values preserved
     CHECK(params.n_batch == 512);
@@ -381,13 +381,13 @@ static void test_overrides_and_apply_params_sentinels() {
     CHECK(params.speculative.draft.tensor_buft_overrides[0].pattern != nullptr);
     CHECK(params.speculative.draft.tensor_buft_overrides.back().pattern == nullptr);
 
-    // --avalon-auto=off disables autopilot completely
-    const char * off_argv[] = { "llama-server", "--avalon-auto=off", "-m", "/tmp/model.gguf" };
+    // --valinor-auto=off disables autopilot completely
+    const char * off_argv[] = { "llama-server", "--valinor-auto=off", "-m", "/tmp/model.gguf" };
     std::vector<char *> off_v(4);
     for (int i = 0; i < 4; ++i) off_v[i] = const_cast<char *>(off_argv[i]);
-    const auto ov_off = avalon_parse_overrides(4, off_v.data());
+    const auto ov_off = valinor_parse_overrides(4, off_v.data());
     CHECK(ov_off.auto_disabled);
-    const auto plan_off = avalon_compute_plan(hw, make_nemochonk(32928, 4433), ov_off);
+    const auto plan_off = valinor_compute_plan(hw, make_nemochonk(32928, 4433), ov_off);
     CHECK(!plan_off.active);
     CHECK(plan_off.env_vars.empty());
 }
@@ -444,7 +444,7 @@ static void write_strp_ranking(const std::string & path, uint32_t n_layers, uint
 
 static void test_gguf_probe_and_companion_discovery() {
     namespace fs = std::filesystem;
-    const fs::path tmp = fs::temp_directory_path() / "avalon_autopilot_test_dir";
+    const fs::path tmp = fs::temp_directory_path() / "valinor_autopilot_test_dir";
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -481,7 +481,7 @@ static void test_gguf_probe_and_companion_discovery() {
         }
     }
 
-    const auto m_df = avalon_probe_model(s1, d_dflash);
+    const auto m_df = valinor_probe_model(s1, d_dflash);
     CHECK(m_df.probed);
     CHECK(m_df.arch == "nemochonk");
     CHECK(m_df.block_count == 40);
@@ -489,27 +489,27 @@ static void test_gguf_probe_and_companion_discovery() {
     CHECK(m_df.split_count == 2);
     CHECK(m_df.dense_bytes == 4000);
     CHECK(m_df.expert_bytes == 20000);
-    CHECK(m_df.draft_kind == AVALON_DRAFT_DFLASH2);
+    CHECK(m_df.draft_kind == VALINOR_DRAFT_DFLASH2);
     CHECK(m_df.discovered_ranking_path == ranking);
     CHECK(m_df.discovered_draft_vocab_path == vocab);
 
-    CHECK(avalon_probe_model(s1, d_dspine).draft_kind  == AVALON_DRAFT_DSPINE);
-    CHECK(avalon_probe_model(s1, d_dspine2).draft_kind == AVALON_DRAFT_DSPINE2);
-    CHECK(avalon_probe_model(s1, d_mtp).draft_kind     == AVALON_DRAFT_MTP);
+    CHECK(valinor_probe_model(s1, d_dspine).draft_kind  == VALINOR_DRAFT_DSPINE);
+    CHECK(valinor_probe_model(s1, d_dspine2).draft_kind == VALINOR_DRAFT_DSPINE2);
+    CHECK(valinor_probe_model(s1, d_mtp).draft_kind     == VALINOR_DRAFT_MTP);
 
     // Ranking files that include the MTP layer (block_count + 1) must be accepted
     write_strp_ranking(ranking, 41, 512);
-    CHECK(avalon_probe_model(s1, "").discovered_ranking_path == ranking);
+    CHECK(valinor_probe_model(s1, "").discovered_ranking_path == ranking);
 
     // Mismatched expert count in ranking file must be rejected
     write_strp_ranking(ranking, 28, 256);
-    CHECK(avalon_probe_model(s1, "").discovered_ranking_path.empty());
+    CHECK(valinor_probe_model(s1, "").discovered_ranking_path.empty());
 
     fs::remove_all(tmp, ec);
 }
 
 static void test_windows_9070xt_with_igpu() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.is_windows    = true;
     hw.ram_total_mib = 64 * 1024;
@@ -518,8 +518,8 @@ static void test_windows_9070xt_with_igpu() {
     hw.gpus.push_back(make_gpu(0, 0, 100306, 2021, 1484));
     hw.gpus.push_back(make_gpu(1, 1, 120001, 16191, 415));
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_nemochonk(32928, 4433, AVALON_DRAFT_DFLASH2, 737), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_nemochonk(32928, 4433, VALINOR_DRAFT_DFLASH2, 737), ov);
 
     CHECK(plan.active);
     CHECK(!plan.use_tp);
@@ -531,25 +531,25 @@ static void test_windows_9070xt_with_igpu() {
     CHECK(plan.host_tier_desc == "WIN_PAGE_CACHE");
     CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
     CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
-    CHECK(avalon_format_plan_summary(plan, false).find("RDNA4(gfx1201,") != std::string::npos);
+    CHECK(valinor_format_plan_summary(plan, false).find("RDNA4(gfx1201,") != std::string::npos);
 
     // 16 GiB desktop card with 2.4 GiB WDDM/browser usage (~13.4 GiB free) must still qualify at 65k ctx
     hw.gpus[1] = make_gpu(1, 1, 120001, 16191, 2450);
-    const auto plan_desktop = avalon_compute_plan(hw, make_nemochonk(32928, 4433), ov);
+    const auto plan_desktop = valinor_compute_plan(hw, make_nemochonk(32928, 4433), ov);
     CHECK(plan_desktop.active);
     CHECK(plan_desktop.n_ctx == 65536);
 }
 
 static void test_dual_rdna4_tp_and_pci_classifier() {
-    avalon_hw_snapshot hw;
+    valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 128 * 1024;
     hw.ram_avail_mib = 118 * 1024;
     hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
     hw.gpus.push_back(make_gpu(1, 1, 120001, 16191, 400));
 
-    avalon_user_overrides ov;
-    const auto plan = avalon_compute_plan(hw, make_qwen38(40000, 4000, AVALON_DRAFT_DFLASH2, 1100), ov);
+    valinor_user_overrides ov;
+    const auto plan = valinor_compute_plan(hw, make_qwen38(40000, 4000, VALINOR_DRAFT_DFLASH2, 1100), ov);
 
     CHECK(plan.active);
     CHECK(plan.use_tp);
@@ -559,29 +559,29 @@ static void test_dual_rdna4_tp_and_pci_classifier() {
     CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
 
     // PCI Device ID & description classifier checks
-    CHECK(avalon_classify_amd_pci_device(0x7550, "AMD Radeon RX 9070 XT") == 120001);
-    CHECK(avalon_classify_amd_pci_device(0x7551, "AMD Radeon AI PRO R9700") == 120001);
-    CHECK(avalon_classify_amd_pci_device(0x7590, "AMD Radeon RX 9060 XT") == 120000);
-    CHECK(avalon_classify_amd_pci_device(0x744C, "AMD Radeon RX 7900 XTX") == 110000);
-    CHECK(avalon_classify_amd_pci_device(0x7448, "AMD Radeon PRO W7900") == 110000);
-    CHECK(avalon_classify_amd_pci_device(0x744A, "AMD Radeon PRO W7900 Dual Slot") == 110000);
-    CHECK(avalon_classify_amd_pci_device(0x747E, "AMD Radeon RX 7800 XT") == 110001);
-    CHECK(avalon_classify_amd_pci_device(0x7480, "AMD Radeon RX 7600 XT") == 110002);
-    CHECK(avalon_classify_amd_pci_device(0x1586, "AMD Radeon 8060S") == 110501);
-    CHECK(avalon_classify_amd_pci_device(0x73BF, "AMD Radeon RX 6800 XT") == 100300);
-    CHECK(avalon_classify_amd_pci_device(0x73A3, "AMD Radeon PRO W6800") == 100300);
-    CHECK(avalon_classify_amd_pci_device(0x73A1, "AMD Radeon PRO V620") == 100300);
-    CHECK(avalon_classify_amd_pci_device(0x73AF, "AMD Radeon RX 6900 XT LC") == 100300);
-    CHECK(avalon_classify_amd_pci_device(0x73DF, "AMD Radeon RX 6700 XT") == 100301);
-    CHECK(avalon_classify_amd_pci_device(0x73EF, "AMD Radeon RX 6650 XT") == 100302);
-    CHECK(avalon_classify_amd_pci_device(0x164E, "AMD Radeon(TM) 610M") == 100306);
-    CHECK(avalon_classify_amd_pci_device(0x0000, "AMD Radeon AI PRO R9700") == 120001);
-    CHECK(avalon_classify_gfx_version(120001) == AVALON_GPU_RDNA4);
-    CHECK(avalon_classify_gfx_version(110501) == AVALON_GPU_RDNA3);
+    CHECK(valinor_classify_amd_pci_device(0x7550, "AMD Radeon RX 9070 XT") == 120001);
+    CHECK(valinor_classify_amd_pci_device(0x7551, "AMD Radeon AI PRO R9700") == 120001);
+    CHECK(valinor_classify_amd_pci_device(0x7590, "AMD Radeon RX 9060 XT") == 120000);
+    CHECK(valinor_classify_amd_pci_device(0x744C, "AMD Radeon RX 7900 XTX") == 110000);
+    CHECK(valinor_classify_amd_pci_device(0x7448, "AMD Radeon PRO W7900") == 110000);
+    CHECK(valinor_classify_amd_pci_device(0x744A, "AMD Radeon PRO W7900 Dual Slot") == 110000);
+    CHECK(valinor_classify_amd_pci_device(0x747E, "AMD Radeon RX 7800 XT") == 110001);
+    CHECK(valinor_classify_amd_pci_device(0x7480, "AMD Radeon RX 7600 XT") == 110002);
+    CHECK(valinor_classify_amd_pci_device(0x1586, "AMD Radeon 8060S") == 110501);
+    CHECK(valinor_classify_amd_pci_device(0x73BF, "AMD Radeon RX 6800 XT") == 100300);
+    CHECK(valinor_classify_amd_pci_device(0x73A3, "AMD Radeon PRO W6800") == 100300);
+    CHECK(valinor_classify_amd_pci_device(0x73A1, "AMD Radeon PRO V620") == 100300);
+    CHECK(valinor_classify_amd_pci_device(0x73AF, "AMD Radeon RX 6900 XT LC") == 100300);
+    CHECK(valinor_classify_amd_pci_device(0x73DF, "AMD Radeon RX 6700 XT") == 100301);
+    CHECK(valinor_classify_amd_pci_device(0x73EF, "AMD Radeon RX 6650 XT") == 100302);
+    CHECK(valinor_classify_amd_pci_device(0x164E, "AMD Radeon(TM) 610M") == 100306);
+    CHECK(valinor_classify_amd_pci_device(0x0000, "AMD Radeon AI PRO R9700") == 120001);
+    CHECK(valinor_classify_gfx_version(120001) == VALINOR_GPU_RDNA4);
+    CHECK(valinor_classify_gfx_version(110501) == VALINOR_GPU_RDNA3);
 }
 
-static avalon_model_snapshot make_qwen4_35b(uint64_t exp_mib = 18500, uint64_t dense_mib = 2250, avalon_draft_kind draft = AVALON_DRAFT_NONE, uint64_t draft_mib = 0) {
-    avalon_model_snapshot m;
+static valinor_model_snapshot make_qwen4_35b(uint64_t exp_mib = 18500, uint64_t dense_mib = 2250, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0) {
+    valinor_model_snapshot m;
     m.probed       = true;
     m.path         = "/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
     m.arch         = "qwen4exp";
@@ -593,7 +593,7 @@ static avalon_model_snapshot make_qwen4_35b(uint64_t exp_mib = 18500, uint64_t d
     m.total_bytes  = m.expert_bytes + m.dense_bytes;
     m.draft_kind   = draft;
     m.draft_bytes  = draft_mib * 1024ull * 1024ull;
-    if (draft != AVALON_DRAFT_NONE) {
+    if (draft != VALINOR_DRAFT_NONE) {
         m.draft_path = "/models/dflash-Qwen4-35B-A3B-Q8_0.gguf";
     }
     return m;
@@ -606,15 +606,15 @@ static void test_unusual_ram_capacities_linux_and_windows() {
         int64_t prev_margin = 0;
         int32_t prev_cache  = -1;
         for (uint64_t gb : tiers_gb) {
-            avalon_hw_snapshot hw;
+            valinor_hw_snapshot hw;
             hw.probed        = true;
             hw.is_windows    = (win != 0);
             hw.ram_total_mib = gb * 1024;
             hw.ram_avail_mib = (gb * 90 / 100) * 1024; // ~90% available
             hw.gpus.push_back(make_gpu(0, 0, 120001, 16384, 512));
 
-            avalon_user_overrides ov;
-            const auto plan = avalon_compute_plan(hw, make_qwen4_35b(18500, 2250, AVALON_DRAFT_DFLASH2, 700), ov);
+            valinor_user_overrides ov;
+            const auto plan = valinor_compute_plan(hw, make_qwen4_35b(18500, 2250, VALINOR_DRAFT_DFLASH2, 700), ov);
 
             CHECK(plan.active);
             CHECK(plan.arena_margin_mib >= 1536 && plan.arena_margin_mib <= 10240);
@@ -636,12 +636,12 @@ static void test_unusual_ram_capacities_linux_and_windows() {
     // Specific unusual RAM checks:
     // 1) 48 GB Linux (44 GiB avail) + NemoChonk 33 GiB -> PIN_ALL, margin ~3.5 GiB, modest cache_ram (>0, <=2 GiB)
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.ram_total_mib = 48 * 1024;
         hw.ram_avail_mib = 44 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
-        const auto plan = avalon_compute_plan(hw, make_nemochonk(32928, 4433), {});
+        const auto plan = valinor_compute_plan(hw, make_nemochonk(32928, 4433), {});
         CHECK(plan.active);
         CHECK(!plan.partial_arena_expected);
         CHECK(plan.arena_margin_mib == 3584);
@@ -650,13 +650,13 @@ static void test_unusual_ram_capacities_linux_and_windows() {
     }
     // 2) 96 GB Linux (90 GiB avail) + Qwen3.8 81 GiB -> PIN_ALL (fits with 7 GiB margin!), cache_ram=0 to protect experts
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.ram_total_mib = 96 * 1024;
         hw.ram_avail_mib = 90 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
         hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
-        const auto plan = avalon_compute_plan(hw, make_qwen38(81000, 5500), {});
+        const auto plan = valinor_compute_plan(hw, make_qwen38(81000, 5500), {});
         CHECK(plan.active);
         CHECK(!plan.partial_arena_expected);
         CHECK(plan.arena_margin_mib == 7680);
@@ -664,12 +664,12 @@ static void test_unusual_ram_capacities_linux_and_windows() {
     }
     // 3) 192 GB Linux (180 GiB avail) + Qwen3.8 81 GiB -> capped at 32 GiB prompt cache
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.ram_total_mib = 192 * 1024;
         hw.ram_avail_mib = 180 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 120001, 32768, 256)); // R9700 32 GB
-        const auto plan = avalon_compute_plan(hw, make_qwen38(81000, 5500), {});
+        const auto plan = valinor_compute_plan(hw, make_qwen38(81000, 5500), {});
         CHECK(plan.active);
         CHECK(plan.arena_margin_mib == 10240);
         CHECK(plan.cache_ram_mib == 32768);
@@ -679,13 +679,13 @@ static void test_unusual_ram_capacities_linux_and_windows() {
     }
     // 4) 24 GB Windows (18 GiB avail) + Qwen4-35B 18.5 GiB -> WIN_PAGING, cache_ram=0, warning emitted
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.is_windows    = true;
         hw.ram_total_mib = 24 * 1024;
         hw.ram_avail_mib = 18 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 120001, 16384, 512));
-        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
         CHECK(plan.active);
         CHECK(plan.partial_arena_expected);
         CHECK(plan.host_tier_desc == "WIN_PAGING");
@@ -698,13 +698,13 @@ static void test_unusual_ram_capacities_linux_and_windows() {
 static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
     // 1) Windows RX 7900 XTX (Navi 31): must keep SHEXP_STREAM=0 on Windows WDDM!
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.is_windows    = true;
         hw.ram_total_mib = 64 * 1024;
         hw.ram_avail_mib = 54 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 1024));
-        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), {});
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b(), {});
         CHECK(plan.active);
         CHECK(plan.n_ctx == 262144);
         CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
@@ -712,12 +712,12 @@ static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
     }
     // 2) Linux RX 7800 XT (16 GB, Navi 32 gfx1101): untested die -> conservative SHEXP_STREAM=0, batch=8192, ctx=131072
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.ram_total_mib = 64 * 1024;
         hw.ram_avail_mib = 58 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 110001, 16368, 300));
-        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), {});
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b(), {});
         CHECK(plan.active);
         CHECK(plan.n_ctx == 131072);
         CHECK(plan.n_batch == 8192);
@@ -726,13 +726,13 @@ static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
     }
     // 3) 12 GB discrete cards (RX 7700 XT / RX 6700 XT / RX 9070 GRE 12G): ctx=32768, batch=4096
     for (uint32_t gfx : { 110001u, 100301u, 120001u }) {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.is_windows    = true;
         hw.ram_total_mib = 48 * 1024;
         hw.ram_avail_mib = 40 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, gfx, 12288, 1200)); // ~11 GiB free
-        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), {});
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b(), {});
         CHECK(plan.active);
         CHECK(plan.n_ctx == 32768);
         CHECK(plan.n_batch == 4096);
@@ -742,44 +742,44 @@ static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
     // 4) 8 GB discrete card (RX 9060 XT 8G / RX 7600 / RX 6600 XT):
     //    Qwen4-35B (2.25 GiB dense) fits safely at ctx=16384, batch=2048; NemoChonk (5.2 GiB dense) safely declines!
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.ram_total_mib = 32 * 1024;
         hw.ram_avail_mib = 28 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 120000, 8176, 600)); // ~7.4 GiB free
-        const auto plan_ok = avalon_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
+        const auto plan_ok = valinor_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
         CHECK(plan_ok.active);
         CHECK(plan_ok.n_ctx == 16384);
         CHECK(plan_ok.n_batch == 2048);
 
-        const auto plan_oom = avalon_compute_plan(hw, make_nemochonk(32928, 5200), {});
+        const auto plan_oom = valinor_compute_plan(hw, make_nemochonk(32928, 5200), {});
         CHECK(!plan_oom.active); // dense 5200 + 2560 > 7576 free -> safely skipped
     }
     // 5) Strix Halo (gfx1151, RDNA3.5 unified LPDDR5X): recognized via is_unified, conservative reserve=1536, cache<=8192
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.ram_total_mib = 128 * 1024;
         hw.ram_avail_mib = 96 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 110501, 65536, 1024)); // 64 GiB UMA pool
-        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
         CHECK(plan.active);
         CHECK(!plan.use_tp);
         CHECK(plan.cache_reserve_mib == 1536);
         CHECK(plan.cache_ram_mib <= 8192);
         CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
         CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
-        CHECK(avalon_format_plan_summary(plan, false).find("unified") != std::string::npos);
+        CHECK(valinor_format_plan_summary(plan, false).find("unified") != std::string::npos);
     }
     // 6) Workstation PRO W7900 (48 GB) + W7800 (32 GB) mixed RDNA3 Linux TP pair: auto-orders W7900 to rank 0
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.ram_total_mib = 128 * 1024;
         hw.ram_avail_mib = 120 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 110000, 32768, 256)); // W7800
         hw.gpus.push_back(make_gpu(1, 1, 110000, 49152, 256)); // W7900
-        const auto plan = avalon_compute_plan(hw, make_qwen38(81000, 5500, AVALON_DRAFT_DFLASH2, 1100), {});
+        const auto plan = valinor_compute_plan(hw, make_qwen38(81000, 5500, VALINOR_DRAFT_DFLASH2, 1100), {});
         CHECK(plan.active);
         CHECK(plan.use_tp);
         CHECK(plan.set_hip_visible && plan.hip_visible_value == "1,0");
@@ -789,12 +789,12 @@ static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
     }
     // 7) RDNA2 PRO W6800 (32 GB, gfx1030): ctx=262144, SHEXP_STREAM=0
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.ram_total_mib = 64 * 1024;
         hw.ram_avail_mib = 58 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 100300, 32768, 256));
-        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), {});
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b(), {});
         CHECK(plan.active);
         CHECK(plan.n_ctx == 262144);
         CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
@@ -802,18 +802,18 @@ static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
     }
     // 8) Opt-in LLAMA_TP=1 LLAMA_TP_SAME_GPU=1 on single RX 9070 XT (16 GB)
     {
-        avalon_hw_snapshot hw;
+        valinor_hw_snapshot hw;
         hw.probed        = true;
         hw.is_windows    = true;
         hw.ram_total_mib = 64 * 1024;
         hw.ram_avail_mib = 48 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 100306, 2021, 1484));
         hw.gpus.push_back(make_gpu(1, 1, 120001, 16191, 600));
-        avalon_user_overrides ov;
+        valinor_user_overrides ov;
         ov.tp_explicit          = true;
         ov.tp_value             = true;
         ov.tp_same_gpu_explicit = true;
-        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), ov);
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b(), ov);
         CHECK(plan.active);
         CHECK(plan.use_tp);
         CHECK(plan.same_gpu_tp);
@@ -839,7 +839,7 @@ int main() {
     test_busy_second_gpu_falls_back_single();
     test_igpu_filtered_out_with_dual_dgpus();
     test_dual_rdna2_safe_guards();
-    test_non_avalon_arch_untouched();
+    test_non_valinor_arch_untouched();
     test_borderline_64gb_margin_nudge();
     test_overrides_and_apply_params_sentinels();
     test_gguf_probe_and_companion_discovery();
@@ -849,9 +849,9 @@ int main() {
     test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp();
 
     if (g_failed != 0) {
-        std::fprintf(stderr, "test-avalon-autopilot: %d check(s) FAILED\n", g_failed);
+        std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);
         return 1;
     }
-    std::printf("test-avalon-autopilot: all checks PASSED\n");
+    std::printf("test-valinor-autopilot: all checks PASSED\n");
     return 0;
 }

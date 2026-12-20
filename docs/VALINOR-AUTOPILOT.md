@@ -1,6 +1,6 @@
-# Avalon-TP Autopilot: Hardware, RAM, and Default Configuration Guide
+# Valinor Autopilot: Hardware, RAM, and Default Configuration Guide
 
-Avalon-TP's `llama-server` includes a built-in auto-configuration pass (**Avalon-TP Autopilot**) that inspects your AMD GPUs, free VRAM, available system/cgroup RAM, and target/draft GGUF headers before ROCm initializes, then applies safe, fast defaults automatically.
+Valinor's `llama-server` includes a built-in auto-configuration pass (**Valinor Autopilot**) that inspects your AMD GPUs, free VRAM, available system/cgroup RAM, and target/draft GGUF headers before ROCm initializes, then applies safe, fast defaults automatically.
 
 In most cases you only need:
 
@@ -16,12 +16,12 @@ Or with a drafter (DFlash2, DSpine, DSpine2, or MTP — auto-detected from the d
 
 ---
 
-## Preview What Autopilot Will Pick (`--avalon-auto-dry-run`)
+## Preview What Autopilot Will Pick (`--valinor-auto-dry-run`)
 
 Before loading a multi-gigabyte model (or when filing a bug report), run:
 
 ```bash
-./build/bin/llama-server --avalon-auto-dry-run -m /path/to/model.gguf [-md /path/to/draft.gguf]
+./build/bin/llama-server --valinor-auto-dry-run -m /path/to/model.gguf [-md /path/to/draft.gguf]
 ```
 
 This prints your detected GPUs, free VRAM, available RAM, model expert size, and every resolved environment variable and CLI default in ~20 ms, then exits without touching the GPU.
@@ -62,7 +62,7 @@ This prints your detected GPUs, free VRAM, available RAM, model expert size, and
 
 ## Continuous RAM Sizing (Any Host RAM: 16 GB – 256+ GB)
 
-Avalon-TP keeps dense weights and the hot MoE expert cache in VRAM, and holds cold MoE experts (+ PLE tables) in host RAM. Rather than brittle 32/64/128 GB step cliffs, Autopilot uses smooth 512-MiB-aligned proportional formulas so non-power-of-two capacities (**24, 48, 80, 96, 192 GB**) are sized accurately without wasting RAM or risking OOM:
+Valinor keeps dense weights and the hot MoE expert cache in VRAM, and holds cold MoE experts (+ PLE tables) in host RAM. Rather than brittle 32/64/128 GB step cliffs, Autopilot uses smooth 512-MiB-aligned proportional formulas so non-power-of-two capacities (**24, 48, 80, 96, 192 GB**) are sized accurately without wasting RAM or risking OOM:
 
 - **OS/runtime safety margin (`GGML_CUDA_MOE_ARENA_MARGIN_MB`):** `clamp(floor_512(avail * 8.5%), min_m, 10240)` on Linux (`10%` on Windows), with a generalized `-1024 MiB` rescue nudge if experts barely miss fitting 100% in RAM (`PIN_ALL`).
 - **Prompt cache (`--cache-ram`):** `0` whenever `PARTIAL_ARENA` / `WIN_PAGING` is expected or post-expert headroom is `< 6 GiB`; otherwise `clamp(floor_512((headroom - 4096) * 45%), 1024, 32768)` on Linux (`40%` on Windows, capped at `8192` on Strix Halo unified memory).
@@ -84,7 +84,7 @@ Avalon-TP keeps dense weights and the hot MoE expert cache in VRAM, and holds co
 
 ## Model & Drafter Defaults Applied Automatically
 
-Autopilot only activates for Avalon-TP MoE architectures (`qwen4exp` and `nemochonk`). All other GGUF architectures (`llama`, `qwen2`, `qwen3`, `deepseek2`, etc.) are left completely untouched.
+Autopilot only activates for Valinor MoE architectures (`qwen4exp` and `nemochonk`). All other GGUF architectures (`llama`, `qwen2`, `qwen3`, `deepseek2`, etc.) are left completely untouched.
 
 | Setting | `qwen4exp` (Qwen3.8 / Agnes / Qwen4-35B) | `nemochonk` (NemoChonk-Nano) |
 |---|---|---|
@@ -106,12 +106,12 @@ Autopilot only activates for Avalon-TP MoE architectures (`qwen4exp` and `nemoch
 Precedence is strictly:
 
 ```
-Explicit CLI flag  >  Explicit environment variable  >  Avalon-TP Autopilot  >  C++ built-in default
+Explicit CLI flag  >  Explicit environment variable  >  Valinor Autopilot  >  C++ built-in default
 ```
 
 | Goal | How to Override |
 |---|---|
-| Disable Autopilot completely | `--avalon-auto off` (or `--no-avalon-auto`, or `AVALON_AUTO=0`) |
+| Disable Autopilot completely | `--valinor-auto off` (or `--no-valinor-auto`, or `VALINOR_AUTO=0`) |
 | Force single-GPU on a 2-GPU machine | `LLAMA_TP=0` or `HIP_VISIBLE_DEVICES=0` |
 | Force layer split instead of TP=2 | `-sm layer` (automatically blocks auto-TP) |
 | Pin exact GPU order (e.g., mixed XT+XTX) | `HIP_VISIBLE_DEVICES=0,1` |

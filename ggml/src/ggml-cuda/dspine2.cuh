@@ -56,7 +56,7 @@ struct ggml_cuda_dspine2_step_in {
     const uint8_t * d_gdn_bnd_valid;               // [3] uint8 on device (0 or 1)
 };
 
-// Initialize native DSpine2 GPU drafter from a converted Avalon DSpine2 GGUF.
+// Initialize native DSpine2 GPU drafter from a converted Valinor DSpine2 GGUF.
 // embd / lm_head can be either host or device pointers (if is_dev=true, zero-copy borrow unless head_q4 repacks).
 ggml_cuda_dspine2 * ggml_backend_cuda_dspine2_init_gguf(
         int device,

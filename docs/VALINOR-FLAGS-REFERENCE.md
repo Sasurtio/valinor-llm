@@ -1,11 +1,11 @@
-# Avalon-TP Flags & Environment Variables Reference
+# Valinor Flags & Environment Variables Reference
 
-Complete reference of Avalon-TP CLI flags and environment variables, their built-in C++ defaults, what **Avalon-TP Autopilot** sets automatically on Linux, and what each setting does.
+Complete reference of Valinor CLI flags and environment variables, their built-in C++ defaults, what **Valinor Autopilot** sets automatically on Linux, and what each setting does.
 
 > **Override precedence:**
-> `Explicit CLI flag` > `Explicit environment variable` > `Avalon-TP Autopilot` > `C++ built-in default`
+> `Explicit CLI flag` > `Explicit environment variable` > `Valinor Autopilot` > `C++ built-in default`
 >
-> Run `./build/bin/llama-server --avalon-auto-dry-run -m <model.gguf> [-md <draft.gguf>]` on Linux to see the exact resolved values for your hardware without loading the model.
+> Run `./build/bin/llama-server --valinor-auto-dry-run -m <model.gguf> [-md <draft.gguf>]` on Linux to see the exact resolved values for your hardware without loading the model.
 
 ---
 
@@ -15,9 +15,9 @@ Complete reference of Avalon-TP CLI flags and environment variables, their built
 
 | Flag | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
-| `--avalon-auto on\|off` | `on` | `on` (Linux AMD GPUs) | Enable or disable Avalon-TP Autopilot. |
-| `--no-avalon-auto` | off | — | Shorthand for `--avalon-auto off`. |
-| `--avalon-auto-dry-run` | off | — | Print detected GPUs, RAM tier, and resolved settings (~20 ms), then exit without loading the model. |
+| `--valinor-auto on\|off` | `on` | `on` (Linux AMD GPUs) | Enable or disable Valinor Autopilot. |
+| `--no-valinor-auto` | off | — | Shorthand for `--valinor-auto off`. |
+| `--valinor-auto-dry-run` | off | — | Print detected GPUs, RAM tier, and resolved settings (~20 ms), then exit without loading the model. |
 
 ### MoE Expert Cache & Routing
 
@@ -69,7 +69,7 @@ Complete reference of Avalon-TP CLI flags and environment variables, their built
 
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
-| `AVALON_AUTO` | `1` | `1` | Set to `0` to disable Avalon-TP Autopilot completely (same as `--avalon-auto off`). |
+| `VALINOR_AUTO` | `1` | `1` | Set to `0` to disable Valinor Autopilot completely (same as `--valinor-auto off`). |
 | `HIP_VISIBLE_DEVICES` | unset | Reorders larger-VRAM GPU to rank 0 on mixed XT+XTX when unset | Comma-separated AMD GPU indices visible to ROCm/HIP. Setting explicitly preserves your GPU order (e.g., `0` forces single-GPU). |
 | `ROCR_VISIBLE_DEVICES` | unset | untouched | Low-level ROCr device visibility filter (respected by Autopilot if set). |
 | `GPU_MAX_HW_QUEUES` | ROCm default (`4`) | `3` (RDNA3 Qwen3.8/Qwen4), untouched on RDNA2/NemoChonk | Limits ROCm hardware queues to avoid queue-slot contention when using `GGML_CUDA_MOE_SHEXP_STREAM=5`. |
@@ -129,7 +129,7 @@ Complete reference of Avalon-TP CLI flags and environment variables, their built
 
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
-| `LLAMA_DFLASH_NATIVE` | `1` | `1` | Use Avalon-TP's native RDNA3 GPU DFlash2 engine (`0` forces ggml fallback). |
+| `LLAMA_DFLASH_NATIVE` | `1` | `1` | Use Valinor's native RDNA3 GPU DFlash2 engine (`0` forces ggml fallback). |
 | `LLAMA_DFLASH_NT` | `0` | `1` (Qwen DFlash2) | Use non-temporal loads (`HIP_NT`) in RDNA3 `Q8_0` DFlash2 GEMMs. |
 | `LLAMA_DFLASH_HEAD_Q4` | `0` | `1` (NemoChonk DFlash2) | Quantize the DFlash2 draft LM head to `Q4_0` on load to save VRAM. |
 | `LLAMA_DFLASH_WEIGHT_Q4` | `0` | `0` | Quantize DFlash2 draft block weights to `Q4_0` on load to save VRAM. |

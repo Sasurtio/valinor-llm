@@ -1,11 +1,11 @@
 name: Bug Report
-description: Report a crash, hang, OOM, or performance issue in Avalon-TP
+description: Report a crash, hang, OOM, or performance issue in Valinor
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing Avalon-TP! Running `--avalon-auto-dry-run` gives us your exact GPU topology, VRAM, RAM tier, and resolved defaults in < 1 second.
+        Thanks for testing Valinor! Running `--valinor-auto-dry-run` gives us your exact GPU topology, VRAM, RAM tier, and resolved defaults in < 1 second.
 
   - type: textarea
     id: summary
@@ -43,7 +43,7 @@ body:
   - type: textarea
     id: dry_run
     attributes:
-      label: Output of `llama-server --avalon-auto-dry-run -m <model> [-md <draft>]`
+      label: Output of `llama-server --valinor-auto-dry-run -m <model> [-md <draft>]`
       description: Paste the full dry-run output (include any env vars/flags you normally pass).
       render: text
     validations:
@@ -52,7 +52,7 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Startup & failure logs (`[avalon-auto]` and `[moe-cache]` lines + crash/dmesg)
+      label: Startup & failure logs (`[valinor-auto]` and `[moe-cache]` lines + crash/dmesg)
       description: Include the startup lines showing GPU/RAM/arena sizing and the last ~50 lines before the failure.
       render: text
     validations:

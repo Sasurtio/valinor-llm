@@ -59,8 +59,8 @@ add_library(${TARGET}
     ${LLAMA_CHAT_PARSERS_SOURCES}
     arg.cpp
     arg.h
-    avalon-autopilot.cpp
-    avalon-autopilot.h
+    valinor-autopilot.cpp
+    valinor-autopilot.h
     base64.hpp
     chat-auto-parser-generator.cpp
     chat-auto-parser-helpers.cpp

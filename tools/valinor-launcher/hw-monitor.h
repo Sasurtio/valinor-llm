@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-struct AvalonGpuTelemetry {
+struct ValinorGpuTelemetry {
     std::string name;
     uint32_t    vendor_id      = 0;
     uint32_t    device_id      = 0;
@@ -18,7 +18,7 @@ struct AvalonGpuTelemetry {
     bool        is_amd         = false;
 };
 
-struct AvalonHwTelemetry {
+struct ValinorHwTelemetry {
     double   cpu_pct        = 0.0;
     uint64_t ram_used_mib   = 0;
     uint64_t ram_total_mib  = 0;
@@ -27,23 +27,23 @@ struct AvalonHwTelemetry {
 
     // Primary monitored GPU (first discrete AMD GPU, or largest free GPU)
     bool               has_gpu = false;
-    AvalonGpuTelemetry primary_gpu;
-    std::vector<AvalonGpuTelemetry> all_gpus;
+    ValinorGpuTelemetry primary_gpu;
+    std::vector<ValinorGpuTelemetry> all_gpus;
 };
 
-class AvalonHwMonitor {
+class ValinorHwMonitor {
 public:
-    AvalonHwMonitor();
-    ~AvalonHwMonitor();
+    ValinorHwMonitor();
+    ~ValinorHwMonitor();
 
-    AvalonHwMonitor(const AvalonHwMonitor &) = delete;
-    AvalonHwMonitor & operator=(const AvalonHwMonitor &) = delete;
+    ValinorHwMonitor(const ValinorHwMonitor &) = delete;
+    ValinorHwMonitor & operator=(const ValinorHwMonitor &) = delete;
 
     // Initialize DXGI/D3DKMT/PDH handles and take initial baseline sample.
     void init();
 
     // Collect a fresh sample (designed for 1 Hz polling).
-    AvalonHwTelemetry sample();
+    ValinorHwTelemetry sample();
 
     // Optionally prefer a specific AMD discrete GPU index (0-based among discrete AMD GPUs).
     void set_preferred_amd_index(int idx);

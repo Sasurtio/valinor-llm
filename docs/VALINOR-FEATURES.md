@@ -1,8 +1,8 @@
-# Avalon-TP Features, Architecture & Manual Launch Guide
+# Valinor Features, Architecture & Manual Launch Guide
 
-In most cases on Linux, **Avalon-TP Autopilot** configures everything automatically from a single `llama-server -m model.gguf [-md draft.gguf]` command (see [AVALON-AUTOPILOT.md](AVALON-AUTOPILOT.md)).
+In most cases on Linux, **Valinor Autopilot** configures everything automatically from a single `llama-server -m model.gguf [-md draft.gguf]` command (see [VALINOR-AUTOPILOT.md](VALINOR-AUTOPILOT.md)).
 
-This document covers the underlying Avalon-TP features, environment variables, and full manual launch recipes when you want to tune settings by hand or run with `--avalon-auto off`.
+This document covers the underlying Valinor features, environment variables, and full manual launch recipes when you want to tune settings by hand or run with `--valinor-auto off`.
 
 ---
 
@@ -30,7 +30,7 @@ Setting `LLAMA_TP=1` runs all model layers in lockstep across both GPUs for both
 
 ## 2. Native GPU DFlash2, DSpine & DSpine2 Speculative Decoding
 
-Avalon-TP includes a native RDNA3 GPU DFlash2/DSpine drafter (`ggml/src/ggml-cuda/dflash2*.{cu,cuh}`, `dspine2*.{cu,cuh}`) that loads standard DFlash2/DSpine GGUF files directly — no sidecar packing required — while keeping stock `--spec-type draft-mtp` intact:
+Valinor includes a native RDNA3 GPU DFlash2/DSpine drafter (`ggml/src/ggml-cuda/dflash2*.{cu,cuh}`, `dspine2*.{cu,cuh}`) that loads standard DFlash2/DSpine GGUF files directly — no sidecar packing required — while keeping stock `--spec-type draft-mtp` intact:
 
 - **RDNA3 kernel suite:** Wave32 `Q8_0` and `Q4_0` GEMMs, FP16 KV ring, dynamic split-K attention, native `Q8_0` selector codebooks, arbitrary draft vocabulary filtering (`--spec-draft-vocab`), in-graph GPU tap gather, and fused head+selector projection.
 - **Full TP & RAM cache support:** Reads target LM head rows directly from GGUF shards when vocab split is active, places the drafter on the GPU hosting tap layers, and serializes the active KV ring window for `--cache-ram` park/restore.
@@ -69,7 +69,7 @@ Avalon-TP includes a native RDNA3 GPU DFlash2/DSpine drafter (`ggml/src/ggml-cud
 ## 4. RAM Conversation Caching & Host Expert Arena
 
 ### Host Expert Arena
-Avalon-TP holds cold MoE experts in a dedicated, GPU-registered host RAM arena rather than relying on the OS page cache:
+Valinor holds cold MoE experts in a dedicated, GPU-registered host RAM arena rather than relying on the OS page cache:
 - When all experts fit in available RAM minus `GGML_CUDA_MOE_ARENA_MARGIN_MB`, they are loaded once with `O_DIRECT` and pinned in place (`PIN_ALL`).
 - On smaller-RAM machines (32–64 GB), a partial LRU arena (`PARTIAL_ARENA`) streams cold experts from NVMe via `O_DIRECT` without crashing the GPU driver.
 - Override with `GGML_CUDA_MOE_ARENA_MARGIN_MB=N` (free RAM margin), `GGML_CUDA_MOE_ARENA_MB=N` (fixed arena size), or `GGML_CUDA_MOE_ARENA_MB=0` (use OS page cache).
@@ -79,21 +79,21 @@ Allows `--parallel 1` servers to switch between long conversations without re-pr
 - `--cache-ram MiB`: Bounded RAM budget for parked KV + recurrent + MTP/DFlash2 draft states (auto-sized by Autopilot, automatically disabled under partial arenas).
 - `--cache-ram-park-checkpoints N` *(default `2`)*, `--cache-ram-min-tokens 4096`, `--cache-ram-park-gain 2048`: Controls checkpoint trimming and minimum parking thresholds.
 - `--cache-ram-headroom-mib 4096` / `--cache-ram-slots N`: Inspects `/proc/meminfo` and Linux cgroup limits before parking to prevent OOM.
-- Exposes `avalon:prompt_cache_*` counters and byte gauges on `/metrics`.
+- Exposes `valinor:prompt_cache_*` counters and byte gauges on `/metrics`.
 
 ---
 
 ## 5. `IQ4_KS` Quantization
 
-Avalon-TP includes full `IQ4_KS` support across GGML, CPU (scalar + AVX2), CUDA/HIP (`vec_dot`, `mmvq`, `mmq`, fused hosted-MoE `gu_down` decode, and RDNA3 `moe-f16` prefill), `gguf-py`, and `test-backend-ops`.
+Valinor includes full `IQ4_KS` support across GGML, CPU (scalar + AVX2), CUDA/HIP (`vec_dot`, `mmvq`, `mmq`, fused hosted-MoE `gu_down` decode, and RDNA3 `moe-f16` prefill), `gguf-py`, and `test-backend-ops`.
 
-> **GGUF type ID note:** `GGML_TYPE_IQ4_KS` uses type ID **`48`** on Avalon-TP (upstream assigned IDs `45`–`47` to `IQ4_K` / `IQ5_K` / `IQ6_K`). Packs written before Dec 7, 2026 with type ID `45` must be requantized or have their `IQ4_KS` tensor type rewritten from `45` to `48`.
+> **GGUF type ID note:** `GGML_TYPE_IQ4_KS` uses type ID **`48`** on Valinor (upstream assigned IDs `45`–`47` to `IQ4_K` / `IQ5_K` / `IQ6_K`). Packs written before Dec 7, 2026 with type ID `45` must be requantized or have their `IQ4_KS` tensor type rewritten from `45` to `48`.
 
 ---
 
 ## 6. Manual Launch Recipes (Without Autopilot)
 
-Use these as reference if running on Windows, disabling Autopilot (`--avalon-auto off`), or tuning every knob explicitly.
+Use these as reference if running on Windows, disabling Autopilot (`--valinor-auto off`), or tuning every knob explicitly.
 
 ### Qwen3.8-Flash-Next / Agnes (2× RX 7900 XT, DFlash2)
 
@@ -102,7 +102,7 @@ LLAMA_TP=1 GGML_TP_FP16=1 GGML_TP_EXPERT_PCT0=48 \
 GGML_CUDA_MOE_SHEXP_STREAM=5 GPU_MAX_HW_QUEUES=3 \
 GGML_CUDA_MOE_CACHE_RESERVE_MB=1024 LLAMA_DFLASH_NT=1 \
 ./build/bin/llama-server \
-  -m avalon-agnes-iq4xs-packed.gguf --device ROCm0 \
+  -m valinor-agnes-iq4xs-packed.gguf --device ROCm0 \
   -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
   -md Qwen3.8-Flash-Next-DFlash2-Q8_0-FR65k.gguf \
   --spec-type draft-dflash --spec-draft-n-max 5 --spec-draft-p-min 0.0 \
@@ -142,10 +142,10 @@ For **1× RX 7900 XT**, omit `LLAMA_TP*` / `GGML_TP*`, set `HIP_VISIBLE_DEVICES=
 
 ### Building with CUDA (Linux)
 
-Avalon-TP is primarily tuned for AMD RDNA3 (ROCm), but also builds with CUDA (set `CMAKE_CUDA_ARCHITECTURES` to your GPU):
+Valinor is primarily tuned for AMD RDNA3 (ROCm), but also builds with CUDA (set `CMAKE_CUDA_ARCHITECTURES` to your GPU):
 
 ```bash
-git clone https://github.com/chaples55/Avalon-TP && cd Avalon-TP
+git clone https://github.com/chaples55/valinor-llm && cd valinor-llm
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc) --target llama-server
 ```

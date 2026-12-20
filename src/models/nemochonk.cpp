@@ -21,7 +21,7 @@
 // Mistral NemoChonk (hybrid gated-delta-net / MQA, wide-residual hyper-connection streams, latent MoE)
 // ref: https://github.com/ggml-org/llama.cpp/pull/35028
 //
-// Port notes (Avalon):
+// Port notes (Valinor):
 //  - text only; the MTP head and the vision tower are not ported
 //  - DSA: each MQA layer scores the cached cells with a lightning indexer (llama_memory_hybrid_idx's per-token
 //    indexer key cache) and attends the top `indexer_top_k` (2048) of them. While the cache holds no more cells

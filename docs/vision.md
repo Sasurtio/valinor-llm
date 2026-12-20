@@ -1,6 +1,6 @@
 # Vision (`--mmproj`)
 
-All three Avalon-TP model families support image input by pairing the main GGUF with a vision projector (`--mmproj`):
+All three Valinor model families support image input by pairing the main GGUF with a vision projector (`--mmproj`):
 
 | Model | Vision Projector (`--mmproj`) | Source |
 |---|---|---|

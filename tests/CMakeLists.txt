@@ -382,4 +382,4 @@ if (TARGET gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
 
-llama_build_and_test(test-avalon-autopilot.cpp)
+llama_build_and_test(test-valinor-autopilot.cpp)

@@ -1,14 +1,21 @@
-# Avalon-TP Fork Changes & Default History
+# Valinor Fork Changes & Default History
 
-Living changelog of features, default changes, and stability fixes added on top of upstream `freriadoc/Avalon` in `chaples55/Avalon-TP`.
+Living changelog of features, default changes, and stability fixes added on top of upstream `freriadoc/Avalon` in `chaples55/valinor-llm`.
 
 > **Maintainer rule:** Every feature merge or default change into `main` appends a dated entry here noting affected hardware/models and any override flags.
 
 ---
 
+## 2026-12-20 — Rebrand Project to Valinor (`chaples55/valinor-llm`)
+
+- Rebranded the project from **Avalon-TP** to **Valinor** (`chaples55/valinor-llm`), while preserving full attribution to upstream `freriadoc/Avalon` and `ggml-org/llama.cpp` as well as GGUF binary compatibility (`avalon.experts_packed.blk.N` and existing published GGUF pack names).
+- Renamed Autopilot module, CLI flags, env var, log tag, and tests: `common/valinor-autopilot.{h,cpp}`, `--valinor-auto` / `--no-valinor-auto` / `--valinor-auto-dry-run`, `VALINOR_AUTO`, `[valinor-auto]`, and `tests/test-valinor-autopilot.cpp`.
+- Renamed Prometheus `/metrics` namespace from `avalon:*` to `valinor:*` in `tools/server/server-task.cpp`.
+- Renamed Windows GUI launcher to `tools/valinor-launcher/` (`valinor-launcher.exe`, `valinor-launcher.ini`), helper script to `scripts/valinor-server.cmd`, and documentation suite to `docs/VALINOR-*.md`.
+
 ## 2026-12-20 — RDNA4 (`gfx12`) WMMA Ports, Radiance-Inspired Pass 1/2 Optimizations, Same-GPU TP (`LLAMA_TP_SAME_GPU=1`), & Hardened Autopilot
 
-- **Ported Avalon's RDNA3 (`gfx11`) Wave32 WMMA kernels to RDNA4 (`gfx12`, `gfx1200`/`gfx1201`)** using the verified `gfx12` non-mirrored 8-element fragment layout (`A[c][8*hi + 0..7]`, `B[8*hi + 0..7][c]`, `C/D[8*hi + e][c]`):
+- **Ported Valinor's RDNA3 (`gfx11`) Wave32 WMMA kernels to RDNA4 (`gfx12`, `gfx1200`/`gfx1201`)** using the verified `gfx12` non-mirrored 8-element fragment layout (`A[c][8*hi + 0..7]`, `B[8*hi + 0..7][c]`, `C/D[8*hi + e][c]`):
   - `ggml/src/ggml-cuda/gdn-wmma.cu`: Both 64-token (`gdn_c64_prep`/`gdn_c64_scan`) and 16-token (`gdn_wmma_prep`/`gdn_wmma_scan`) chunked GDN WMMA paths (`GDN_WMMA_GFX12`), eliminating cross-lane `permlanex16` + `v_perm_b32` repacks because `C` and `A/B` share the `8*hi + e` layout.
   - `ggml/src/ggml-cuda/gdn-ab-kernel.cuh`, `ggml/src/ggml-cuda/gdn-ab.cu`: Fused GDN alpha/beta projection (`k_gdn_ab` + `k_gdn_ab_decode`) enabled on RDNA4.
   - `ggml/src/ggml-cuda/moe-f16.cu`: Both gated (`k_exp_f16`) and ungated (`k_exp_f16_up_relu2`) FP16 WMMA MoE expert kernels (`MOE_F16_GFX12`, `s_wait_dscnt 0`), using 8-row gate/up blocking to preserve the SwiGLU epilogue and contiguous down stores.
@@ -26,7 +33,7 @@ Living changelog of features, default changes, and stability fixes added on top 
     - Exposes 2 virtual HIP devices per physical GPU (`ggml_cuda_vtrack_on = true`, split virtual VRAM accounting), pairs virtual siblings by physical PCI bus ID prefix, disables HIP graph capture & GPU-spin exchange, and serializes physical-GPU submission via an exclusive turn lock releasing around peer host waits.
     - Fixed Q8 SDMA prefill `cudaEventSynchronize(g_tp_d2h_ev)` in `tp-add-peer.cu` to call `ggml_cuda_moe_hosted_wait` (prevents hosted-MoE deadlock when `n_tokens > 32` across all TP configs) and upgraded `k_moe_hosted_enter`/`k_moe_hosted_merge` host-flag reads to `__hip_atomic_load(..., __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)` on HIP.
     - Verified 100% token-for-token FP32 parity (`GGML_TP_FP16=0`) between `LLAMA_TP=0` and `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` on a single RX 9070 XT (short decode + 1,855-token prefill).
-- **Hardened `avalon-autopilot` across RDNA2 / RDNA3 / RDNA3.5 / RDNA4 (Linux & Windows) and arbitrary host RAM capacities (`common/avalon-autopilot.{h,cpp}`, `tests/test-avalon-autopilot.cpp`):**
+- **Hardened `valinor-autopilot` across RDNA2 / RDNA3 / RDNA3.5 / RDNA4 (Linux & Windows) and arbitrary host RAM capacities (`common/valinor-autopilot.{h,cpp}`, `tests/test-valinor-autopilot.cpp`):**
   - Added full AMD PCI ID coverage (`0x73A3` W6800, `0x73A1` V620, `0x73AF` 6900 XT LC, Navi 21–23, Navi 31–33, Strix Halo `0x1586` `gfx1151`, Navi 44/48).
   - Tiered VRAM support across **8 / 12 / 16 / 20 / 24 / 32 / 48 GB** discrete GPUs + **Strix Halo unified LPDDR5X** (`is_unified`), with an 8 GB dense-weight fit guard to prevent guaranteed OOMs and conservative `n_batch`/`n_ubatch` caps by VRAM tier (`8192` single 16 GB, `4096` 12 GB, `2048` 8 GB).
   - Restricted `GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3` strictly to **Linux ROCm KFD Navi 31 (`gfx1100`)**; forces `SHEXP_STREAM=0` on Windows, RDNA4, RDNA3 Navi 32/33, Strix Halo, RDNA2, and same-GPU TP.
@@ -38,7 +45,7 @@ Living changelog of features, default changes, and stability fixes added on top 
     - **PP24K (23,435 tok):** `3,544.0 → 4,130.3 →` **`4,170.6 t/s`** (peak **`4,178.3`**, **+17.7%**)
   - Decode: `101.9 t/s` median (peak `105.3 t/s`) pure target; **`175.9 t/s`** median (peak **`187.1 t/s`**) with DFlash2.
   - **BetterBench v26.12.2.2 (`--quick`, Autopilot ON, cold prefix cache):** **`146.4 t/s`** weighted single-stream decode median (`math 179.8`, `json 162.0`, `code 157.7 t/s`), **`3,293.0 t/s`** end-to-end 32K prefill (`23,567 tok`), 0 errors across all 72 requests.
-  - **RDNA3 (`gfx1100`, 2× RX 7900 XT Linux) zero-regression verified:** Clean `gfx1100` build (`amdclang++` / ROCm 10.2), `test-avalon-autopilot` 16/16 passed + live dual-7900-XT dry runs verified, `test-backend-ops` 100% passed (`5093/5093` core + FA ops, `800/800` `MUL_MAT`, `174/174` `MUL_MAT_ID`), and head-to-head `Qwen4-35B-A3B-Avalon-IQ4K` + DFlash2 TP=2 A/B showed zero regression (`2.8K PP: 3,047.3 vs 3,046.8 t/s`, `decode: 129.7 vs 124.2 t/s`, `post-2.8K decode: 145.9 vs 137.3 t/s`). All new `gfx12` paths retain their standard runtime env kill-switches (`GGML_CUDA_GDN_WMMA_MIN=0`, `GGML_CUDA_GDN_AB=0`, `GGML_CUDA_DENSE_F16=0`, `GGML_CUDA_HC_UPMIX=0`, `GGML_CUDA_INDEXER_F16=0`, `GGML_CUDA_INDEXER_TOPK=0`, `GGML_CUDA_QATTN_F16=0`, `GGML_CUDA_MOE_F16=0`, `STRATA_DFLASH_WMMA=0`, `LLAMA_DFLASH_WMMA_GEMM=0`, `GGML_CUDA_GDN_STORE_SLC=0`).
+  - **RDNA3 (`gfx1100`, 2× RX 7900 XT Linux) zero-regression verified:** Clean `gfx1100` build (`amdclang++` / ROCm 10.2), `test-valinor-autopilot` 16/16 passed + live dual-7900-XT dry runs verified, `test-backend-ops` 100% passed (`5093/5093` core + FA ops, `800/800` `MUL_MAT`, `174/174` `MUL_MAT_ID`), and head-to-head `Qwen4-35B-A3B-Avalon-IQ4K` + DFlash2 TP=2 A/B showed zero regression (`2.8K PP: 3,047.3 vs 3,046.8 t/s`, `decode: 129.7 vs 124.2 t/s`, `post-2.8K decode: 145.9 vs 137.3 t/s`). All new `gfx12` paths retain their standard runtime env kill-switches (`GGML_CUDA_GDN_WMMA_MIN=0`, `GGML_CUDA_GDN_AB=0`, `GGML_CUDA_DENSE_F16=0`, `GGML_CUDA_HC_UPMIX=0`, `GGML_CUDA_INDEXER_F16=0`, `GGML_CUDA_INDEXER_TOPK=0`, `GGML_CUDA_QATTN_F16=0`, `GGML_CUDA_MOE_F16=0`, `STRATA_DFLASH_WMMA=0`, `LLAMA_DFLASH_WMMA_GEMM=0`, `GGML_CUDA_GDN_STORE_SLC=0`).
 
 ---
 
@@ -49,24 +56,24 @@ Living changelog of features, default changes, and stability fixes added on top 
   - Guarded RDNA3 `s_waitcnt lgkmcnt(0)` inline asm in `moe-f16.cu` with `defined(MOE_F16_DEVICE)`.
   - Automatically forward `--rocm-path` and `--rocm-device-lib-path` on Windows `ggml-hip` builds when `${ROCM_PATH}/lib/llvm/amdgcn/bitcode` exists (enables TheRock ROCm Python wheel builds with zero extra CMake flags).
   - Verified on Windows 11 + RX 9070 XT (`gfx1201`, ROCm 10.2): `test-backend-ops` (`QSA_DECODE`, `GATED_DELTA_NET`, `DFLASH_CONV`, `TOP_K`) 687/687 passed with HIP graphs enabled, plus live `llama-server.exe` inference.
-- **Windows & RDNA4 Autopilot (`common/avalon-autopilot.{h,cpp}`, `tests/test-avalon-autopilot.cpp`):**
+- **Windows & RDNA4 Autopilot (`common/valinor-autopilot.{h,cpp}`, `tests/test-valinor-autopilot.cpp`):**
   - Added pre-HIP Windows hardware probing using `GlobalMemoryStatusEx` + dynamic `dxgi.dll` (`CreateDXGIFactory1`) + `gdi32.dll` (`D3DKMTQueryAdapterInfo` / `D3DKMTQueryStatistics`) — zero extra link dependencies and zero HIP initialization before `HIP_VISIBLE_DEVICES` is set.
   - Filters out software adapters, phantom indirect-display LUIDs (`RenderSupported==0 && ComputeOnly==0`), duplicate PCI BDF handles, and integrated GPUs (`HybridIntegrated` / `< 8 GiB` dedicated VRAM), automatically setting `HIP_VISIBLE_DEVICES` to hide iGPUs (e.g., Radeon 610M alongside RX 9070 XT).
-  - Added AMD PCI Device ID + description classifier (`avalon_classify_amd_pci_device`) covering RDNA4 (`gfx1200`/`gfx1201`), RDNA3/3.5 (`gfx1100`–`gfx1151`), and RDNA2 (`gfx1030`–`gfx1036`).
+  - Added AMD PCI Device ID + description classifier (`valinor_classify_amd_pci_device`) covering RDNA4 (`gfx1200`/`gfx1201`), RDNA3/3.5 (`gfx1100`–`gfx1151`), and RDNA2 (`gfx1030`–`gfx1036`).
   - Enabled RDNA4 (`gfx1200`–`gfx1201`) TP=2 pair matching (with `GGML_CUDA_MOE_SHEXP_STREAM=0`), allowed 16 GiB desktop cards with `>= 12 GiB` free VRAM (`<= 3 GiB` desktop usage, scaling `n_ctx` to `65536` below `14 GiB` free), and labeled Windows host tiers `WIN_PAGE_CACHE` / `WIN_PAGING` (omitting Linux-only `GGML_CUDA_MOE_ARENA_MARGIN_MB`).
 
 ---
 
-## 2026-12-20 — Native Avalon Autopilot & C++ Default Cleanup
+## 2026-12-20 — Native Valinor Autopilot & C++ Default Cleanup
 
-- **Engine-native auto-configuration (`common/avalon-autopilot.{h,cpp}`, `tools/server/server.cpp`, `common/arg.cpp`):**
+- **Engine-native auto-configuration (`common/valinor-autopilot.{h,cpp}`, `tools/server/server.cpp`, `common/arg.cpp`):**
   - Pre-HIP Linux KFD + DRM sysfs probe detects AMD RDNA3 (`gfx1100`–`gfx1102`), RDNA2 (`gfx1030`–`gfx1032`), and RDNA4 GPUs, checks `/dev/dri/renderD*` access (safe inside 1-GPU LXC containers), filters out iGPUs and busy cards (`< 14 GiB` free VRAM), and automatically enables **TP=2** when two compatible free discrete GPUs are present.
   - Supports symmetric **2× 7900 XT**, **2× 7900 XTX**, single **7900 XT / 7900 XTX**, and **mixed 7900 XT + 7900 XTX** (auto-reordering the larger-VRAM card to rank 0 when `HIP_VISIBLE_DEVICES` is unset and computing `GGML_TP_EXPERT_PCT0` from each card's free post-overhead VRAM slab).
   - RAM-aware sizing of `GGML_CUDA_MOE_ARENA_MARGIN_MB` (`10240` / `4096` / `2048` MiB) and `--cache-ram` (automatically set to `0` under partial host arenas so prompt cache never competes with expert RAM and triggers SSD thrashing on 32/64 GB machines).
   - Fast `no_alloc` GGUF header peeking auto-configures `qwen4exp` vs `nemochonk`, detects DFlash2 / DSpine / DSpine2 / MTP drafters (`-md`), and discovers validated `moe-cache-ranking*.bin` and `nemochonk-en65k.bin` files in the model directory.
-  - Added `--avalon-auto <on|off>` (`AVALON_AUTO=0`), `--no-avalon-auto`, and `--avalon-auto-dry-run`.
-  - See [docs/AVALON-AUTOPILOT.md](AVALON-AUTOPILOT.md) for the full hardware/RAM matrix and override table.
-- **C++ default cleanups (applies even with `--avalon-auto off`):**
+  - Added `--valinor-auto <on|off>` (`VALINOR_AUTO=0`), `--no-valinor-auto`, and `--valinor-auto-dry-run`.
+  - See [docs/VALINOR-AUTOPILOT.md](VALINOR-AUTOPILOT.md) for the full hardware/RAM matrix and override table.
+- **C++ default cleanups (applies even with `--valinor-auto off`):**
   - `GGML_TP_FP16` now defaults to `1` (`ggml/src/ggml-cuda/tp-add-peer.cu`; set `GGML_TP_FP16=0` to disable).
   - `LLAMA_TP_EXPERT_VRAM` for NemoChonk now defaults to `0` (`src/models/nemochonk.cpp`; lets `moe-cache` host experts safely on 20–24 GB cards; set `LLAMA_TP_EXPERT_VRAM=1` to opt in).
   - `LLAMA_STAGES` and `GGML_MOE_CACHE_EXPERT_SPLIT` are now automatically forced off in C++ whenever `LLAMA_TP != 0` (`src/llama-model.cpp`, `src/llama-context.cpp`, `ggml/src/ggml-cuda/moe-cache.cu`).

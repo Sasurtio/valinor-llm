@@ -1,4 +1,4 @@
-#include "avalon-autopilot.h"
+#include "valinor-autopilot.h"
 
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -37,30 +37,30 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr uint64_t AVALON_MIB = 1024ull * 1024ull;
+constexpr uint64_t VALINOR_MIB = 1024ull * 1024ull;
 
 // Minimum VRAM to distinguish a discrete GPU from a small desktop/laptop iGPU (e.g. 610M 2 GiB).
 // 8 GiB cards report ~8176 MiB; 7168 MiB floor catches 8 GiB discrete GPUs cleanly while excluding iGPUs.
-constexpr uint64_t AVALON_MIN_DISCRETE_VRAM_MIB  = 7168;
+constexpr uint64_t VALINOR_MIN_DISCRETE_VRAM_MIB  = 7168;
 // Minimum free VRAM by card capacity class:
 //   20+ GiB (7900 XT/XTX, R9700, W7800/W7900, W6800): >= 14 GiB free
 //   16  GiB (9070/XT, 9060 XT 16G, 7900 GRE, 7800 XT, 7600 XT 16G, 6800/6900/6950 XT): >= 11 GiB free
 //   10-12 GiB (9070 GRE 12G, 7700 XT, 6700/6750 XT): >= 8 GiB free
 //   8   GiB (9060/XT 8G, 7600, 6600/6650 XT, W7500/W7600/W6600): >= 6 GiB free (guarded by dense-fit check)
-constexpr uint64_t AVALON_MIN_FREE_VRAM_20G_MIB  = 14336;
-constexpr uint64_t AVALON_MIN_FREE_VRAM_16G_MIB  = 11264;
-constexpr uint64_t AVALON_MIN_FREE_VRAM_12G_MIB  = 8192;
-constexpr uint64_t AVALON_MIN_FREE_VRAM_8G_MIB   = 6144;
+constexpr uint64_t VALINOR_MIN_FREE_VRAM_20G_MIB  = 14336;
+constexpr uint64_t VALINOR_MIN_FREE_VRAM_16G_MIB  = 11264;
+constexpr uint64_t VALINOR_MIN_FREE_VRAM_12G_MIB  = 8192;
+constexpr uint64_t VALINOR_MIN_FREE_VRAM_8G_MIB   = 6144;
 // Maximum used VRAM tolerated on a "free" desktop card if free share is below the class ratio.
-constexpr uint64_t AVALON_MAX_DESKTOP_USED_MIB   = 3072;
-constexpr uint64_t AVALON_MAX_DESKTOP_USED_16G   = 3584;
+constexpr uint64_t VALINOR_MAX_DESKTOP_USED_MIB   = 3072;
+constexpr uint64_t VALINOR_MAX_DESKTOP_USED_16G   = 3584;
 
 static int64_t round_down_512(int64_t mib) {
     return mib > 0 ? (mib / 512) * 512 : 0;
 }
 
-static bool is_gpu_free_for_avalon(const avalon_gpu_info & g) {
-    return avalon_gpu_is_free_for_plan(g);
+static bool is_gpu_free_for_valinor(const valinor_gpu_info & g) {
+    return valinor_gpu_is_free_for_plan(g);
 }
 
 static bool env_is_set(const char * name) {
@@ -87,7 +87,7 @@ static void set_env_if_unset(const std::string & name, const std::string & val) 
     common_set_env(name, val);
 }
 
-static bool is_supported_avalon_arch(const std::string & arch) {
+static bool is_supported_valinor_arch(const std::string & arch) {
     return arch == "qwen4exp" || arch == "nemochonk";
 }
 
@@ -249,7 +249,7 @@ static std::string make_shard_path(const std::string & first_path, uint32_t shar
     return first_path.substr(0, dash) + buf + first_path.substr(ext);
 }
 
-// Validate a Strata/Avalon binary expert ranking header ("STRP", ver 1 or 2, n_layers, n_experts).
+// Validate a Strata/Valinor binary expert ranking header ("STRP", ver 1 or 2, n_layers, n_experts).
 static bool validate_ranking_file(const std::string & path, uint32_t block_count, uint32_t expert_count) {
     std::FILE * f = std::fopen(path.c_str(), "rb");
     if (!f) {
@@ -267,7 +267,7 @@ static bool validate_ranking_file(const std::string & path, uint32_t block_count
     }
     const uint32_t r_layers  = hdr[1];
     const uint32_t r_experts = hdr[2];
-    // Real Avalon/Strata ranking files include the MTP layer (block_count + 1).
+    // Real Valinor/Strata ranking files include the MTP layer (block_count + 1).
     if (r_layers == 0 || (block_count > 0 && r_layers > block_count + 1)) {
         return false;
     }
@@ -342,8 +342,8 @@ static std::string discover_nemochonk_vocab_path(const std::string & model_path,
     return "";
 }
 
-// Estimate KV cache size per GPU (MiB) at q8_0 K / q4_0 V for Avalon models.
-static double estimate_kv_per_rank_mib(const avalon_model_snapshot & model, int32_t n_ctx, bool use_tp) {
+// Estimate KV cache size per GPU (MiB) at q8_0 K / q4_0 V for Valinor models.
+static double estimate_kv_per_rank_mib(const valinor_model_snapshot & model, int32_t n_ctx, bool use_tp) {
     // Empirically measured on CT121 at 262k ctx, ctk=q8_0, ctv=q4_0:
     //   NemoChonk (8 MQA layers + GDN + indexer): ~1150 MiB/GPU under TP=2 (~2100 MiB single GPU)
     //   Qwen3.8   (12 GQA full-attn + 36 GDN + indexer): ~1800 MiB/GPU under TP=2 (~3200 MiB single GPU)
@@ -393,40 +393,40 @@ static bool flag_in_argv(int argc, char ** argv, std::initializer_list<const cha
 
 } // namespace
 
-const char * avalon_gpu_arch_name(avalon_gpu_arch arch) {
+const char * valinor_gpu_arch_name(valinor_gpu_arch arch) {
     switch (arch) {
-        case AVALON_GPU_RDNA2: return "RDNA2";
-        case AVALON_GPU_RDNA3: return "RDNA3";
-        case AVALON_GPU_RDNA4: return "RDNA4";
+        case VALINOR_GPU_RDNA2: return "RDNA2";
+        case VALINOR_GPU_RDNA3: return "RDNA3";
+        case VALINOR_GPU_RDNA4: return "RDNA4";
         default:               return "Other";
     }
 }
 
-const char * avalon_draft_kind_name(avalon_draft_kind kind) {
+const char * valinor_draft_kind_name(valinor_draft_kind kind) {
     switch (kind) {
-        case AVALON_DRAFT_DFLASH2: return "dflash2";
-        case AVALON_DRAFT_DSPINE:  return "dspine";
-        case AVALON_DRAFT_DSPINE2: return "dspine2";
-        case AVALON_DRAFT_MTP:     return "mtp";
-        case AVALON_DRAFT_OTHER:   return "draft";
+        case VALINOR_DRAFT_DFLASH2: return "dflash2";
+        case VALINOR_DRAFT_DSPINE:  return "dspine";
+        case VALINOR_DRAFT_DSPINE2: return "dspine2";
+        case VALINOR_DRAFT_MTP:     return "mtp";
+        case VALINOR_DRAFT_OTHER:   return "draft";
         default:                   return "none";
     }
 }
 
-avalon_gpu_arch avalon_classify_gfx_version(uint32_t gfx_target_version) {
+valinor_gpu_arch valinor_classify_gfx_version(uint32_t gfx_target_version) {
     if (gfx_target_version >= 110000 && gfx_target_version < 110600) {
-        return AVALON_GPU_RDNA3;
+        return VALINOR_GPU_RDNA3;
     }
     if (gfx_target_version >= 100300 && gfx_target_version < 100400) {
-        return AVALON_GPU_RDNA2;
+        return VALINOR_GPU_RDNA2;
     }
     if (gfx_target_version >= 120000 && gfx_target_version < 120100) {
-        return AVALON_GPU_RDNA4;
+        return VALINOR_GPU_RDNA4;
     }
-    return AVALON_GPU_OTHER;
+    return VALINOR_GPU_OTHER;
 }
 
-uint32_t avalon_classify_amd_pci_device(uint32_t pci_device_id, const std::string & description) {
+uint32_t valinor_classify_amd_pci_device(uint32_t pci_device_id, const std::string & description) {
     // Exact PCI Device IDs (AMD vendor 0x1002) -> KFD-style gfx_target_version (major*10000 + minor*100 + stepping)
     switch (pci_device_id) {
         // RDNA4: Navi 48 (RX 9070 XT / RX 9070 / Radeon AI PRO R9700) -> gfx1201
@@ -513,7 +513,7 @@ uint32_t avalon_classify_amd_pci_device(uint32_t pci_device_id, const std::strin
     return 0;
 }
 
-bool avalon_gpu_is_free_for_plan(const avalon_gpu_info & g) {
+bool valinor_gpu_is_free_for_plan(const valinor_gpu_info & g) {
     if (!g.render_accessible) {
         return false;
     }
@@ -525,27 +525,27 @@ bool avalon_gpu_is_free_for_plan(const avalon_gpu_info & g) {
         return false;
     }
     if (g.vram_total_mib >= 18432) {
-        return g.vram_free_mib >= AVALON_MIN_FREE_VRAM_20G_MIB &&
-               (g.vram_used_mib <= AVALON_MAX_DESKTOP_USED_MIB ||
+        return g.vram_free_mib >= VALINOR_MIN_FREE_VRAM_20G_MIB &&
+               (g.vram_used_mib <= VALINOR_MAX_DESKTOP_USED_MIB ||
                 g.vram_free_mib * 5 >= g.vram_total_mib * 4);
     }
     if (g.vram_total_mib >= 14336) {
-        return g.vram_free_mib >= AVALON_MIN_FREE_VRAM_16G_MIB &&
-               (g.vram_used_mib <= AVALON_MAX_DESKTOP_USED_16G ||
+        return g.vram_free_mib >= VALINOR_MIN_FREE_VRAM_16G_MIB &&
+               (g.vram_used_mib <= VALINOR_MAX_DESKTOP_USED_16G ||
                 g.vram_free_mib * 4 >= g.vram_total_mib * 3);
     }
     if (g.vram_total_mib >= 10240) {
-        return g.vram_free_mib >= AVALON_MIN_FREE_VRAM_12G_MIB &&
+        return g.vram_free_mib >= VALINOR_MIN_FREE_VRAM_12G_MIB &&
                (g.vram_used_mib <= 2560 ||
                 g.vram_free_mib * 4 >= g.vram_total_mib * 3);
     }
-    return g.vram_free_mib >= AVALON_MIN_FREE_VRAM_8G_MIB &&
+    return g.vram_free_mib >= VALINOR_MIN_FREE_VRAM_8G_MIB &&
            (g.vram_used_mib <= 1536 ||
             g.vram_free_mib * 4 >= g.vram_total_mib * 3);
 }
 
-avalon_hw_snapshot avalon_probe_hw() {
-    avalon_hw_snapshot hw;
+valinor_hw_snapshot valinor_probe_hw() {
+    valinor_hw_snapshot hw;
 
 #if defined(__linux__)
     hw.probed = true;
@@ -590,13 +590,13 @@ avalon_hw_snapshot avalon_probe_hw() {
         }
     }
     if (room_bytes != UINT64_MAX) {
-        hw.ram_avail_mib = room_bytes / AVALON_MIB;
+        hw.ram_avail_mib = room_bytes / VALINOR_MIB;
     }
 
     // 2. KFD topology -> accessible AMD GPUs -> DRM renderD<minor> VRAM stats (zero HIP init)
     struct raw_kfd_node {
         int node_id = 0;
-        avalon_gpu_info info;
+        valinor_gpu_info info;
     };
     std::vector<raw_kfd_node> nodes;
 
@@ -627,10 +627,10 @@ avalon_hw_snapshot avalon_probe_hw() {
                 continue;
             }
 
-            avalon_gpu_info g;
+            valinor_gpu_info g;
             g.drm_render_minor   = (int) render_min;
             g.gfx_target_version = (uint32_t) gfx_ver;
-            g.arch               = avalon_classify_gfx_version(g.gfx_target_version);
+            g.arch               = valinor_classify_gfx_version(g.gfx_target_version);
 
             // Container passthrough guard: KFD lists all host GPUs inside LXC even when only
             // one /dev/dri/renderD* node is bound into the container.
@@ -644,15 +644,15 @@ avalon_hw_snapshot avalon_probe_hw() {
             uint64_t vram_total = 0;
             uint64_t vram_used  = 0;
             if (parse_u64_file(sys_dev + "/mem_info_vram_total", vram_total)) {
-                g.vram_total_mib = vram_total / AVALON_MIB;
+                g.vram_total_mib = vram_total / VALINOR_MIB;
             }
             if (parse_u64_file(sys_dev + "/mem_info_vram_used", vram_used)) {
-                g.vram_used_mib = vram_used / AVALON_MIB;
+                g.vram_used_mib = vram_used / VALINOR_MIB;
             }
             g.vram_free_mib = g.vram_total_mib > g.vram_used_mib ? (g.vram_total_mib - g.vram_used_mib) : 0;
             g.is_unified    = (g.gfx_target_version >= 110500 && g.gfx_target_version < 110600);
-            g.is_discrete   = !g.is_unified && g.vram_total_mib >= AVALON_MIN_DISCRETE_VRAM_MIB;
-            g.is_free       = is_gpu_free_for_avalon(g);
+            g.is_discrete   = !g.is_unified && g.vram_total_mib >= VALINOR_MIN_DISCRETE_VRAM_MIB;
+            g.is_free       = is_gpu_free_for_valinor(g);
 
             nodes.push_back({ node_id, g });
         }
@@ -663,7 +663,7 @@ avalon_hw_snapshot avalon_probe_hw() {
         return a.node_id < b.node_id;
     });
 
-    std::vector<avalon_gpu_info> all_gpus;
+    std::vector<valinor_gpu_info> all_gpus;
     all_gpus.reserve(nodes.size());
     for (size_t i = 0; i < nodes.size(); ++i) {
         nodes[i].info.kfd_index = (int) i;
@@ -677,13 +677,13 @@ avalon_hw_snapshot avalon_probe_hw() {
     MEMORYSTATUSEX ms = {};
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
-        hw.ram_total_mib = (uint64_t) (ms.ullTotalPhys / AVALON_MIB);
-        hw.ram_avail_mib = (uint64_t) (ms.ullAvailPhys / AVALON_MIB);
+        hw.ram_total_mib = (uint64_t) (ms.ullTotalPhys / VALINOR_MIB);
+        hw.ram_avail_mib = (uint64_t) (ms.ullAvailPhys / VALINOR_MIB);
     }
 
     // 2. AMD GPUs via DXGI + D3DKMT WDDM local segment statistics (zero HIP init;
     //    matches PAL/HIP adapter enumeration order while filtering phantom display LUIDs).
-    std::vector<avalon_gpu_info> all_gpus;
+    std::vector<valinor_gpu_info> all_gpus;
     HMODULE h_dxgi = LoadLibraryA("dxgi.dll");
     HMODULE h_gdi  = LoadLibraryA("gdi32.dll");
     if (h_dxgi) {
@@ -819,18 +819,18 @@ avalon_hw_snapshot avalon_probe_hw() {
 
                 ad->Release();
 
-                avalon_gpu_info g;
+                valinor_gpu_info g;
                 g.kfd_index          = (int) all_gpus.size();
                 g.drm_render_minor   = -1;
-                g.gfx_target_version = avalon_classify_amd_pci_device(desc.DeviceId, desc_str);
-                g.arch               = avalon_classify_gfx_version(g.gfx_target_version);
-                g.vram_total_mib     = total_bytes / AVALON_MIB;
-                g.vram_used_mib      = used_bytes / AVALON_MIB;
+                g.gfx_target_version = valinor_classify_amd_pci_device(desc.DeviceId, desc_str);
+                g.arch               = valinor_classify_gfx_version(g.gfx_target_version);
+                g.vram_total_mib     = total_bytes / VALINOR_MIB;
+                g.vram_used_mib      = used_bytes / VALINOR_MIB;
                 g.vram_free_mib      = g.vram_total_mib > g.vram_used_mib ? (g.vram_total_mib - g.vram_used_mib) : 0;
                 g.render_accessible  = true;
                 g.is_unified         = (g.gfx_target_version >= 110500 && g.gfx_target_version < 110600);
-                g.is_discrete        = !g.is_unified && !is_hybrid_integrated && g.vram_total_mib >= AVALON_MIN_DISCRETE_VRAM_MIB;
-                g.is_free            = is_gpu_free_for_avalon(g);
+                g.is_discrete        = !g.is_unified && !is_hybrid_integrated && g.vram_total_mib >= VALINOR_MIN_DISCRETE_VRAM_MIB;
+                g.is_free            = is_gpu_free_for_valinor(g);
 
                 all_gpus.push_back(g);
             }
@@ -855,7 +855,7 @@ avalon_hw_snapshot avalon_probe_hw() {
         int ord = 0;
         for (int idx : list) {
             if (idx >= 0 && idx < (int) all_gpus.size()) {
-                avalon_gpu_info g = all_gpus[(size_t) idx];
+                valinor_gpu_info g = all_gpus[(size_t) idx];
                 g.rocm_ordinal = ord++;
                 hw.gpus.push_back(g);
             }
@@ -871,8 +871,8 @@ avalon_hw_snapshot avalon_probe_hw() {
     return hw;
 }
 
-avalon_model_snapshot avalon_probe_model(const std::string & model_path, const std::string & draft_path) {
-    avalon_model_snapshot m;
+valinor_model_snapshot valinor_probe_model(const std::string & model_path, const std::string & draft_path) {
+    valinor_model_snapshot m;
     m.path       = model_path;
     m.draft_path = draft_path;
 
@@ -932,7 +932,7 @@ avalon_model_snapshot avalon_probe_model(const std::string & model_path, const s
     }
 
     // Companion expert ranking auto-discovery
-    if (is_supported_avalon_arch(m.arch)) {
+    if (is_supported_valinor_arch(m.arch)) {
         m.discovered_ranking_path = discover_ranking_path(model_path, m.block_count, m.expert_count);
     }
 
@@ -947,23 +947,23 @@ avalon_model_snapshot avalon_probe_model(const std::string & model_path, const s
             std::string darch;
             gguf_read_str_key(dctx, "general.architecture", darch);
             if (darch == "dspine2" || gguf_find_key(dctx, "dspine2.block_count") >= 0) {
-                m.draft_kind = AVALON_DRAFT_DSPINE2;
+                m.draft_kind = VALINOR_DRAFT_DSPINE2;
             } else if (darch == "dflash") {
                 bool causal = false;
                 if (gguf_read_bool_key(dctx, "dflash.attention.causal", causal) && causal) {
-                    m.draft_kind = AVALON_DRAFT_DSPINE;
+                    m.draft_kind = VALINOR_DRAFT_DSPINE;
                 } else {
-                    m.draft_kind = AVALON_DRAFT_DFLASH2;
+                    m.draft_kind = VALINOR_DRAFT_DFLASH2;
                 }
             } else if (!darch.empty()) {
                 uint64_t nextn = 0;
                 if (gguf_read_uint_any(dctx, (darch + ".nextn_predict_layers").c_str(), nextn) && nextn > 0) {
-                    m.draft_kind = AVALON_DRAFT_MTP;
+                    m.draft_kind = VALINOR_DRAFT_MTP;
                 } else {
-                    m.draft_kind = AVALON_DRAFT_OTHER;
+                    m.draft_kind = VALINOR_DRAFT_OTHER;
                 }
             } else {
-                m.draft_kind = AVALON_DRAFT_OTHER;
+                m.draft_kind = VALINOR_DRAFT_OTHER;
             }
             gguf_free(dctx);
         }
@@ -975,24 +975,24 @@ avalon_model_snapshot avalon_probe_model(const std::string & model_path, const s
     return m;
 }
 
-avalon_user_overrides avalon_parse_overrides(int argc, char ** argv) {
-    avalon_user_overrides ov;
+valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
+    valinor_user_overrides ov;
 
     if (flag_in_argv(argc, argv, { "-h", "--help", "--version", "--list-devices" })) {
         ov.skip_for_meta_cmd = true;
     }
 
-    // --avalon-auto <on|off>, --no-avalon-auto, AVALON_AUTO=0
-    ov.auto_disabled = !env_truthy("AVALON_AUTO", true);
+    // --valinor-auto <on|off>, --no-valinor-auto, VALINOR_AUTO=0
+    ov.auto_disabled = !env_truthy("VALINOR_AUTO", true);
     std::string auto_val;
-    if (flag_in_argv(argc, argv, { "--avalon-auto" }, &auto_val)) {
+    if (flag_in_argv(argc, argv, { "--valinor-auto" }, &auto_val)) {
         const std::string low = to_lower_copy(auto_val);
         ov.auto_disabled = (low == "0" || low == "off" || low == "false" || low == "no");
     }
-    if (flag_in_argv(argc, argv, { "--no-avalon-auto" })) {
+    if (flag_in_argv(argc, argv, { "--no-valinor-auto" })) {
         ov.auto_disabled = true;
     }
-    if (flag_in_argv(argc, argv, { "--avalon-auto-dry-run" })) {
+    if (flag_in_argv(argc, argv, { "--valinor-auto-dry-run" })) {
         ov.dry_run = true;
     }
 
@@ -1060,11 +1060,11 @@ avalon_user_overrides avalon_parse_overrides(int argc, char ** argv) {
     return ov;
 }
 
-avalon_plan avalon_compute_plan(
-        const avalon_hw_snapshot    & hw,
-        const avalon_model_snapshot & model,
-        const avalon_user_overrides & ov) {
-    avalon_plan plan;
+valinor_plan valinor_compute_plan(
+        const valinor_hw_snapshot    & hw,
+        const valinor_model_snapshot & model,
+        const valinor_user_overrides & ov) {
+    valinor_plan plan;
     plan.hw    = hw;
     plan.model = model;
 
@@ -1073,7 +1073,7 @@ avalon_plan avalon_compute_plan(
         return plan;
     }
     if (ov.auto_disabled) {
-        plan.skip_reason = "disabled by user (--avalon-auto=off / AVALON_AUTO=0)";
+        plan.skip_reason = "disabled by user (--valinor-auto=off / VALINOR_AUTO=0)";
         return plan;
     }
     if (!hw.probed || hw.gpus.empty()) {
@@ -1082,17 +1082,17 @@ avalon_plan avalon_compute_plan(
             : "no accessible AMD ROCm GPUs detected via KFD/DRM sysfs";
         return plan;
     }
-    if (!model.probed || !is_supported_avalon_arch(model.arch)) {
+    if (!model.probed || !is_supported_valinor_arch(model.arch)) {
         plan.skip_reason = model.arch.empty()
             ? "no model specified or unreadable GGUF header"
-            : ("non-Avalon architecture (" + model.arch + ")");
+            : ("non-Valinor architecture (" + model.arch + ")");
         return plan;
     }
 
     // Collect free discrete AMD GPUs, plus any free unified-memory APU (e.g. Strix Halo gfx1151).
-    std::vector<avalon_gpu_info> free_dgpus;
-    std::vector<avalon_gpu_info> all_dgpus;
-    std::vector<avalon_gpu_info> free_unified;
+    std::vector<valinor_gpu_info> free_dgpus;
+    std::vector<valinor_gpu_info> all_dgpus;
+    std::vector<valinor_gpu_info> free_unified;
     bool has_igpu = false;
     for (const auto & g : hw.gpus) {
         if (g.is_unified) {
@@ -1136,9 +1136,9 @@ avalon_plan avalon_compute_plan(
     int pair_a = -1;
     int pair_b = -1;
     for (size_t i = 0; i < free_dgpus.size() && pair_a < 0; ++i) {
-        if (free_dgpus[i].arch != AVALON_GPU_RDNA3 &&
-            free_dgpus[i].arch != AVALON_GPU_RDNA4 &&
-            free_dgpus[i].arch != AVALON_GPU_RDNA2) {
+        if (free_dgpus[i].arch != VALINOR_GPU_RDNA3 &&
+            free_dgpus[i].arch != VALINOR_GPU_RDNA4 &&
+            free_dgpus[i].arch != VALINOR_GPU_RDNA2) {
             continue;
         }
         for (size_t j = i + 1; j < free_dgpus.size(); ++j) {
@@ -1157,8 +1157,8 @@ avalon_plan avalon_compute_plan(
     plan.use_tp      = (can_tp && !user_blocked_tp) || want_same_gpu_tp;
     plan.same_gpu_tp = want_same_gpu_tp;
 
-    avalon_gpu_info gpu0 = use_unified_apu ? free_unified[0] : free_dgpus[0];
-    avalon_gpu_info gpu1;
+    valinor_gpu_info gpu0 = use_unified_apu ? free_unified[0] : free_dgpus[0];
+    valinor_gpu_info gpu1;
     bool has_gpu1 = false;
 
     if (plan.use_tp && !plan.same_gpu_tp) {
@@ -1193,7 +1193,7 @@ avalon_plan avalon_compute_plan(
         const auto & pool = use_unified_apu ? free_unified : free_dgpus;
         if (!hw.hip_visible_explicit) {
             auto best = std::max_element(pool.begin(), pool.end(),
-                [](const avalon_gpu_info & a, const avalon_gpu_info & b) {
+                [](const valinor_gpu_info & a, const valinor_gpu_info & b) {
                     return a.vram_free_mib < b.vram_free_mib;
                 });
             gpu0 = *best;
@@ -1217,13 +1217,13 @@ avalon_plan avalon_compute_plan(
         }
     }
 
-    const avalon_gpu_arch active_arch = gpu0.arch;
+    const valinor_gpu_arch active_arch = gpu0.arch;
     const uint64_t min_free_vram_mib = plan.same_gpu_tp
         ? (gpu0.vram_free_mib / 2)
         : (has_gpu1 ? std::min(gpu0.vram_free_mib, gpu1.vram_free_mib) : gpu0.vram_free_mib);
 
     // Dense-weight safety guard for tight 8 GiB-class GPUs (prevents guaranteed VRAM OOM on 5+ GiB dense models).
-    const double dense_mib_check = (double) model.dense_bytes / (double) AVALON_MIB;
+    const double dense_mib_check = (double) model.dense_bytes / (double) VALINOR_MIB;
     if (!plan.same_gpu_tp && min_free_vram_mib < 8192 && dense_mib_check > 0.0) {
         const double dense_per_rank = dense_mib_check * (plan.use_tp ? 0.60 : 1.0);
         if (dense_per_rank + 2560.0 > (double) min_free_vram_mib) {
@@ -1258,7 +1258,7 @@ avalon_plan avalon_compute_plan(
             plan.n_ctx = 16384;
         }
         // Keep extra VRAM safety margin when a drafter shares a tight (< 10 GiB free) GPU.
-        if (model.draft_kind != AVALON_DRAFT_NONE) {
+        if (model.draft_kind != VALINOR_DRAFT_NONE) {
             if (min_free_vram_mib < 8192) {
                 plan.n_ctx = std::min(plan.n_ctx, 16384);
             } else if (min_free_vram_mib < 10240) {
@@ -1281,13 +1281,13 @@ avalon_plan avalon_compute_plan(
 
     if (plan.use_tp && !plan.same_gpu_tp) {
         // Estimate free VRAM slab per card after dense weights, KV cache, scratch, reserve, and rank-0 draft.
-        const double dense_mib       = (double) model.dense_bytes / (double) AVALON_MIB;
+        const double dense_mib       = (double) model.dense_bytes / (double) VALINOR_MIB;
         const double dense_rank_mib  = (dense_mib > 0.0 ? dense_mib : (is_nemochonk ? 4400.0 : 5200.0)) * 0.60;
         const double kv_rank_mib     = estimate_kv_per_rank_mib(model, plan.n_ctx, true);
         const double scratch_mib     = min_free_vram_mib >= 14336 ? 1536.0 : 1024.0;
         double draft_rank0_mib       = 0.0;
-        if (model.draft_kind != AVALON_DRAFT_NONE) {
-            const double df_file_mib = (double) model.draft_bytes / (double) AVALON_MIB;
+        if (model.draft_kind != VALINOR_DRAFT_NONE) {
+            const double df_file_mib = (double) model.draft_bytes / (double) VALINOR_MIB;
             draft_rank0_mib = std::max(1024.0, df_file_mib + 512.0);
         }
 
@@ -1300,7 +1300,7 @@ avalon_plan avalon_compute_plan(
     // 3. Continuous RAM-aware host tier sizing (handles any host RAM: 16..512 GB)
     // -------------------------------------------------------------------------
     const int64_t avail_mib  = (int64_t) hw.ram_avail_mib;
-    const int64_t expert_mib = (int64_t) (model.expert_bytes / AVALON_MIB);
+    const int64_t expert_mib = (int64_t) (model.expert_bytes / VALINOR_MIB);
 
     int64_t margin_mib = 4096;
     if (avail_mib > 0) {
@@ -1420,8 +1420,8 @@ avalon_plan avalon_compute_plan(
     }
 
     // Draft model auto-configuration (when -md is given and --spec-type was not explicitly set)
-    if (model.draft_kind != AVALON_DRAFT_NONE) {
-        if (model.draft_kind == AVALON_DRAFT_DFLASH2 || model.draft_kind == AVALON_DRAFT_DSPINE) {
+    if (model.draft_kind != VALINOR_DRAFT_NONE) {
+        if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             plan.set_spec_type = true;
             plan.spec_type     = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
             plan.spec_p_min    = 0.0f;
@@ -1431,7 +1431,7 @@ avalon_plan avalon_compute_plan(
                 if (!model.discovered_draft_vocab_path.empty()) {
                     plan.spec_vocab_path = model.discovered_draft_vocab_path;
                 }
-            } else if (model.draft_kind == AVALON_DRAFT_DSPINE) {
+            } else if (model.draft_kind == VALINOR_DRAFT_DSPINE) {
                 // Qwen4-35B native causal DFlash2 drafter (block_size=8 -> n_max=7)
                 plan.spec_n_max  = 7;
                 plan.spec_n_min  = 0;
@@ -1442,12 +1442,12 @@ avalon_plan avalon_compute_plan(
                 plan.spec_ubatch = 256;
                 plan.spec_kv_q8  = true;
             }
-        } else if (model.draft_kind == AVALON_DRAFT_DSPINE2) {
+        } else if (model.draft_kind == VALINOR_DRAFT_DSPINE2) {
             plan.set_spec_type = true;
             plan.spec_type     = COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2;
             plan.spec_p_min    = 0.0f;
             plan.spec_n_max    = 7;
-        } else if (model.draft_kind == AVALON_DRAFT_MTP) {
+        } else if (model.draft_kind == VALINOR_DRAFT_MTP) {
             plan.set_spec_type = true;
             plan.spec_type     = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
             plan.spec_ubatch   = 256;
@@ -1507,11 +1507,11 @@ avalon_plan avalon_compute_plan(
         if (!ov.shexp_stream_env_explicit) {
             add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
         }
-        if (model.draft_kind == AVALON_DRAFT_DFLASH2 || model.draft_kind == AVALON_DRAFT_DSPINE) {
+        if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_HEAD_Q4", "1");
             add_env("LLAMA_DFLASH_CONF", "0.20");
             add_env("LLAMA_DFLASH_FULL_WINDOW", "4096");
-        } else if (model.draft_kind == AVALON_DRAFT_MTP) {
+        } else if (model.draft_kind == VALINOR_DRAFT_MTP) {
             add_env("LLAMA_MTP_WINDOW", "4096");
         }
     } else if (is_qwen4exp) {
@@ -1522,7 +1522,7 @@ avalon_plan avalon_compute_plan(
         // On Windows WDDM, RDNA4 (gfx120x), RDNA3 Navi 32/33 (gfx1101/1102), RDNA3.5 Strix Halo (gfx1151),
         // RDNA2 (gfx103x), and same-GPU TP, keep the side stream disabled for queue safety and throughput.
         const bool safe_linux_navi31 = !hw.is_windows && !plan.same_gpu_tp && !gpu0.is_unified &&
-                                       active_arch == AVALON_GPU_RDNA3 && gpu0.gfx_target_version == 110000;
+                                       active_arch == VALINOR_GPU_RDNA3 && gpu0.gfx_target_version == 110000;
         if (safe_linux_navi31) {
             if (!ov.shexp_stream_env_explicit) {
                 add_env("GGML_CUDA_MOE_SHEXP_STREAM", "5");
@@ -1535,9 +1535,9 @@ avalon_plan avalon_compute_plan(
                 add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
             }
         }
-        if (model.draft_kind == AVALON_DRAFT_DFLASH2 || model.draft_kind == AVALON_DRAFT_DSPINE) {
+        if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_NT", "1");
-        } else if (model.draft_kind == AVALON_DRAFT_MTP) {
+        } else if (model.draft_kind == VALINOR_DRAFT_MTP) {
             add_env("LLAMA_MTP_WINDOW", "4096");
         }
     }
@@ -1549,16 +1549,16 @@ avalon_plan avalon_compute_plan(
     return plan;
 }
 
-std::string avalon_format_plan_summary(const avalon_plan & plan, bool verbose) {
+std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose) {
     std::ostringstream oss;
 
     if (!plan.active) {
-        oss << "[avalon-auto] inactive: " << (plan.skip_reason.empty() ? "not applicable" : plan.skip_reason) << "\n";
+        oss << "[valinor-auto] inactive: " << (plan.skip_reason.empty() ? "not applicable" : plan.skip_reason) << "\n";
         return oss.str();
     }
 
     // Line 1: detected hardware
-    oss << "[avalon-auto] hw: ";
+    oss << "[valinor-auto] hw: ";
     int shown = 0;
     for (const auto & g : plan.hw.gpus) {
         if (shown > 0) {
@@ -1571,7 +1571,7 @@ std::string avalon_format_plan_summary(const avalon_plan & plan, bool verbose) {
         } else {
             std::snprintf(gfx_buf, sizeof(gfx_buf), "gfx%u", gv);
         }
-        oss << "ROCm" << g.rocm_ordinal << "=" << avalon_gpu_arch_name(g.arch)
+        oss << "ROCm" << g.rocm_ordinal << "=" << valinor_gpu_arch_name(g.arch)
             << "(" << gfx_buf << ", "
             << g.vram_free_mib << "/" << g.vram_total_mib << " MiB free"
             << (g.is_unified ? ", unified" : "")
@@ -1582,19 +1582,19 @@ std::string avalon_format_plan_summary(const avalon_plan & plan, bool verbose) {
         << ((plan.hw.ram_avail_mib % 1024) * 10 / 1024) << " GiB\n";
 
     // Line 2: detected model & draft
-    const uint64_t exp_mib   = plan.model.expert_bytes / AVALON_MIB;
-    const uint64_t dense_mib = plan.model.dense_bytes / AVALON_MIB;
-    oss << "[avalon-auto] model: arch=" << plan.model.arch
+    const uint64_t exp_mib   = plan.model.expert_bytes / VALINOR_MIB;
+    const uint64_t dense_mib = plan.model.dense_bytes / VALINOR_MIB;
+    oss << "[valinor-auto] model: arch=" << plan.model.arch
         << " (experts " << (exp_mib / 1024) << "." << ((exp_mib % 1024) * 10 / 1024) << " GiB, "
         << "dense " << (dense_mib / 1024) << "." << ((dense_mib % 1024) * 10 / 1024) << " GiB, "
         << plan.model.split_count << " shard(s))";
-    if (plan.model.draft_kind != AVALON_DRAFT_NONE) {
-        oss << " | draft=" << avalon_draft_kind_name(plan.model.draft_kind);
+    if (plan.model.draft_kind != VALINOR_DRAFT_NONE) {
+        oss << " | draft=" << valinor_draft_kind_name(plan.model.draft_kind);
     }
     oss << "\n";
 
     // Line 3: resolved plan
-    oss << "[avalon-auto] plan: ";
+    oss << "[valinor-auto] plan: ";
     if (plan.same_gpu_tp) {
         oss << "TP=2 same-GPU diagnostic (" << (plan.device_name.empty() ? "default" : plan.device_name) << ")";
     } else if (plan.use_tp) {
@@ -1614,17 +1614,17 @@ std::string avalon_format_plan_summary(const avalon_plan & plan, bool verbose) {
     oss << "\n";
 
     for (const auto & w : plan.warnings) {
-        oss << "[avalon-auto] note: " << w << "\n";
+        oss << "[valinor-auto] note: " << w << "\n";
     }
 
     if (verbose) {
-        oss << "[avalon-auto] env defaults (user env always overrides):\n";
+        oss << "[valinor-auto] env defaults (user env always overrides):\n";
         for (const auto & kv : plan.env_vars) {
             const bool overridden = env_is_set(kv.first.c_str());
             oss << "  " << kv.first << "=" << kv.second
                 << (overridden ? "  [user env kept]" : "") << "\n";
         }
-        oss << "[avalon-auto] cli defaults (explicit flags always override):\n";
+        oss << "[valinor-auto] cli defaults (explicit flags always override):\n";
         if (!plan.device_name.empty()) {
             oss << "  --device " << plan.device_name << "\n";
         }
@@ -1657,32 +1657,32 @@ std::string avalon_format_plan_summary(const avalon_plan & plan, bool verbose) {
     return oss.str();
 }
 
-avalon_plan avalon_autopilot_pre_init(
+valinor_plan valinor_autopilot_pre_init(
         int                     argc,
         char                 ** argv,
-        avalon_user_overrides * out_overrides,
+        valinor_user_overrides * out_overrides,
         bool                  * should_exit_zero) {
     if (should_exit_zero) {
         *should_exit_zero = false;
     }
 
-    const avalon_user_overrides ov = avalon_parse_overrides(argc, argv);
+    const valinor_user_overrides ov = valinor_parse_overrides(argc, argv);
     if (out_overrides) {
         *out_overrides = ov;
     }
 
     if (ov.skip_for_meta_cmd || (ov.auto_disabled && !ov.dry_run)) {
-        avalon_plan skipped;
+        valinor_plan skipped;
         skipped.skip_reason = ov.skip_for_meta_cmd ? "meta command" : "disabled by user";
         return skipped;
     }
 
-    const avalon_hw_snapshot    hw    = avalon_probe_hw();
-    const avalon_model_snapshot model = avalon_probe_model(ov.model_path, ov.draft_path);
-    const avalon_plan           plan  = avalon_compute_plan(hw, model, ov);
+    const valinor_hw_snapshot    hw    = valinor_probe_hw();
+    const valinor_model_snapshot model = valinor_probe_model(ov.model_path, ov.draft_path);
+    const valinor_plan           plan  = valinor_compute_plan(hw, model, ov);
 
     if (ov.dry_run) {
-        std::fputs(avalon_format_plan_summary(plan, /*verbose=*/true).c_str(), stdout);
+        std::fputs(valinor_format_plan_summary(plan, /*verbose=*/true).c_str(), stdout);
         if (should_exit_zero) {
             *should_exit_zero = true;
         }
@@ -1698,10 +1698,10 @@ avalon_plan avalon_autopilot_pre_init(
     return plan;
 }
 
-void avalon_autopilot_apply_params(
-        const avalon_plan           & plan,
+void valinor_autopilot_apply_params(
+        const valinor_plan           & plan,
         common_params               & params,
-        const avalon_user_overrides & ov) {
+        const valinor_user_overrides & ov) {
     if (!plan.active) {
         return;
     }
@@ -1812,5 +1812,5 @@ void avalon_autopilot_apply_params(
         }
     }
 
-    LOG_INF("%s", avalon_format_plan_summary(plan, /*verbose=*/false).c_str());
+    LOG_INF("%s", valinor_format_plan_summary(plan, /*verbose=*/false).c_str());
 }

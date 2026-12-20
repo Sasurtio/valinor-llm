@@ -1547,7 +1547,7 @@ json server_task_result_metrics::to_json() {
 }
 
 // the expert cache's device index (the order ggml-cuda registers the GPUs) as a device name
-static std::string avalon_device_name(int logical) {
+static std::string valinor_device_name(int logical) {
     int n = 0;
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -1561,17 +1561,17 @@ static std::string avalon_device_name(int logical) {
     return "gpu" + std::to_string(logical);
 }
 
-static const char * avalon_tier(const char * name) {
+static const char * valinor_tier(const char * name) {
     ggml_backend_dev_t dev = ggml_backend_dev_by_name(name);
     return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ? "host" : "gpu";
 }
 
 // one sample, with the family's HELP and TYPE printed once (seen holds the families of this render)
-static void add_avalon(std::stringstream & ss, std::set<std::string> & seen, const char * type, const char * name,
+static void add_valinor(std::stringstream & ss, std::set<std::string> & seen, const char * type, const char * name,
                        const char * help, const std::string & labels, double value) {
     if (seen.insert(name).second) {
-        ss << "# HELP avalon:" << name << " " << help << "\n"
-           << "# TYPE avalon:" << name << " " << type << "\n";
+        ss << "# HELP valinor:" << name << " " << help << "\n"
+           << "# TYPE valinor:" << name << " " << type << "\n";
     }
     char val[32];
     if (std::isfinite(value) && value == std::floor(value) && std::fabs(value) < 1e15) {
@@ -1579,18 +1579,18 @@ static void add_avalon(std::stringstream & ss, std::set<std::string> & seen, con
     } else {
         snprintf(val, sizeof(val), "%g", value);
     }
-    ss << "avalon:" << name << labels << " " << val << "\n";
+    ss << "valinor:" << name << labels << " " << val << "\n";
 }
 
 // one device of a miss-latency histogram, in the cumulative form (skipped when nothing was measured)
-static void add_avalon_histogram(std::stringstream & ss, std::set<std::string> & seen, const char * name,
+static void add_valinor_histogram(std::stringstream & ss, std::set<std::string> & seen, const char * name,
                                  const char * help, const char * device, const struct ggml_moe_cache_latency & lat) {
     if (lat.n == 0) {
         return;
     }
     if (seen.insert(name).second) {
-        ss << "# HELP avalon:" << name << " " << help << "\n"
-           << "# TYPE avalon:" << name << " histogram\n";
+        ss << "# HELP valinor:" << name << " " << help << "\n"
+           << "# TYPE valinor:" << name << " histogram\n";
     }
     char le[32];
     const uint64_t * grid = lat.io ? ggml_moe_lat_bucket_us_io : ggml_moe_lat_bucket_us;
@@ -1598,12 +1598,12 @@ static void add_avalon_histogram(std::stringstream & ss, std::set<std::string> &
     for (int i = 0; i < GGML_MOE_LAT_BUCKETS; i++) {
         cum += lat.bucket[i];
         snprintf(le, sizeof(le), "%g", (double) grid[i] / 1e6);
-        ss << "avalon:" << name << "_bucket{device=\"" << device << "\",le=\"" << le << "\"} " << cum << "\n";
+        ss << "valinor:" << name << "_bucket{device=\"" << device << "\",le=\"" << le << "\"} " << cum << "\n";
     }
     cum += lat.bucket[GGML_MOE_LAT_BUCKETS];
-    ss << "avalon:" << name << "_bucket{device=\"" << device << "\",le=\"+Inf\"} " << cum << "\n"
-       << "avalon:" << name << "_sum{device=\""   << device << "\"} " << (double) lat.sum_us / 1e6 << "\n"
-       << "avalon:" << name << "_count{device=\"" << device << "\"} " << lat.n << "\n";
+    ss << "valinor:" << name << "_bucket{device=\"" << device << "\",le=\"+Inf\"} " << cum << "\n"
+       << "valinor:" << name << "_sum{device=\""   << device << "\"} " << (double) lat.sum_us / 1e6 << "\n"
+       << "valinor:" << name << "_count{device=\"" << device << "\"} " << lat.n << "\n";
 }
 
 
@@ -1709,64 +1709,64 @@ std::string server_task_result_metrics::to_metrics() {
 
         for (const auto & row : report.rows) {
             snprintf(labels, sizeof(labels), "{tier=\"%s\",device=\"%s\",kind=\"%s\"}", row.tier, row.device, row.kind);
-            add_avalon(ss, seen, "gauge", "memory_bytes",
+            add_valinor(ss, seen, "gauge", "memory_bytes",
                     "Memory held by each part of the model and the expert cache, in bytes", labels, (double) row.bytes);
         }
 
         for (const auto & cap : report.capacity) {
-            const std::string tier = avalon_tier(cap.device);
+            const std::string tier = valinor_tier(cap.device);
             if (tier == "host") {
                 continue;   // ggml-cpu reports free == total; host RAM is host_memory_available_bytes
             }
             snprintf(labels, sizeof(labels), "{tier=\"%s\",device=\"%s\",state=\"total\"}", tier.c_str(), cap.device);
-            add_avalon(ss, seen, "gauge", "device_memory_bytes",
+            add_valinor(ss, seen, "gauge", "device_memory_bytes",
                     "Total and free memory of a device, in bytes", labels, (double) cap.total);
             snprintf(labels, sizeof(labels), "{tier=\"%s\",device=\"%s\",state=\"free\"}", tier.c_str(), cap.device);
-            add_avalon(ss, seen, "gauge", "device_memory_bytes",
+            add_valinor(ss, seen, "gauge", "device_memory_bytes",
                     "Total and free memory of a device, in bytes", labels, (double) cap.free);
         }
 
-        add_avalon(ss, seen, "gauge", "host_memory_available_bytes",
+        add_valinor(ss, seen, "gauge", "host_memory_available_bytes",
                 "Host RAM available to the process (MemAvailable or the cgroup limit)", "", (double) report.host_available);
 
         const double n_prompt_all = (double) metrics.n_prompt_cached + (double) metrics.prompt.count;
-        add_avalon(ss, seen, "gauge", "prompt_cache_hit_ratio",
+        add_valinor(ss, seen, "gauge", "prompt_cache_hit_ratio",
                 "Prompt tokens reused from the cache, over all prompt tokens", "",
                 n_prompt_all > 0.0 ? (double) metrics.n_prompt_cached / n_prompt_all : 0.0);
 
         if (prompt_cache_stats.enabled) {
-            add_avalon(ss, seen, "gauge", "prompt_cache_parked",
+            add_valinor(ss, seen, "gauge", "prompt_cache_parked",
                     "Number of conversations currently parked in RAM prompt cache", "", (double) prompt_cache_stats.parked);
-            add_avalon(ss, seen, "gauge", "prompt_cache_bytes",
+            add_valinor(ss, seen, "gauge", "prompt_cache_bytes",
                     "RAM bytes held by parked conversations in prompt cache", "", (double) prompt_cache_stats.bytes);
-            add_avalon(ss, seen, "gauge", "prompt_cache_tokens",
+            add_valinor(ss, seen, "gauge", "prompt_cache_tokens",
                     "Total tokens held across parked conversations in prompt cache", "", (double) prompt_cache_stats.tokens);
-            add_avalon(ss, seen, "counter", "prompt_cache_parks_total",
+            add_valinor(ss, seen, "counter", "prompt_cache_parks_total",
                     "Total conversations parked into RAM prompt cache", "", (double) prompt_cache_stats.parks);
-            add_avalon(ss, seen, "counter", "prompt_cache_restores_total",
+            add_valinor(ss, seen, "counter", "prompt_cache_restores_total",
                     "Total conversations restored from RAM prompt cache", "", (double) prompt_cache_stats.restores);
-            add_avalon(ss, seen, "counter", "prompt_cache_skips_total",
+            add_valinor(ss, seen, "counter", "prompt_cache_skips_total",
                     "Total park attempts skipped by guard policies", "", (double) prompt_cache_stats.skips);
-            add_avalon(ss, seen, "counter", "prompt_cache_evictions_total",
+            add_valinor(ss, seen, "counter", "prompt_cache_evictions_total",
                     "Total parked conversations evicted by size/slot/token limits", "", (double) prompt_cache_stats.evictions);
         }
 
         for (int i = 0; i < report.moe.n_devices; i++) {
             const struct ggml_moe_cache_device_stats & ds  = report.moe.devices[i];
-            const std::string                          dev = avalon_device_name(ds.logical);
+            const std::string                          dev = valinor_device_name(ds.logical);
             const std::string                          dl  = "{device=\"" + dev + "\"}";
 
             const auto gauge = [&](const char * name, const char * help, double v) {
-                add_avalon(ss, seen, "gauge", name, help, dl, v);
+                add_valinor(ss, seen, "gauge", name, help, dl, v);
             };
             const auto counter = [&](const char * name, const char * help, uint64_t v) {
-                add_avalon(ss, seen, "counter", name, help, dl, (double) v);
+                add_valinor(ss, seen, "counter", name, help, dl, (double) v);
             };
             const auto labeled = [&](const char * name, const char * help, const char * key, const char * value, uint64_t v) {
-                add_avalon(ss, seen, "counter", name, help, "{device=\"" + dev + "\"," + key + "=\"" + value + "\"}", (double) v);
+                add_valinor(ss, seen, "counter", name, help, "{device=\"" + dev + "\"," + key + "=\"" + value + "\"}", (double) v);
             };
             const auto labeled_gauge = [&](const char * name, const char * help, const char * key, const char * value, uint64_t v) {
-                add_avalon(ss, seen, "gauge", name, help, "{device=\"" + dev + "\"," + key + "=\"" + value + "\"}", (double) v);
+                add_valinor(ss, seen, "gauge", name, help, "{device=\"" + dev + "\"," + key + "=\"" + value + "\"}", (double) v);
             };
 
             labeled_gauge("moe_pool_experts", "Expert slots of the GPU expert cache", "state", "used",  ds.pool_used_slots);
@@ -1802,11 +1802,11 @@ std::string server_task_result_metrics::to_metrics() {
             counter("arena_zone_full_total",     "Arena reads attempted while the prefill zone was full", ds.arena_zone_full);
             gauge("arena_usage_bytes", "Bytes of the expert arena holding an expert", (double) ds.arena_used_bytes);
 
-            add_avalon_histogram(ss, seen, "moe_miss_fill_seconds", "Time to copy a missed expert into the GPU expert cache",
+            add_valinor_histogram(ss, seen, "moe_miss_fill_seconds", "Time to copy a missed expert into the GPU expert cache",
                     dev.c_str(), ds.fill);
-            add_avalon_histogram(ss, seen, "moe_miss_wait_seconds", "Time a missed expert spent queued before its copy started",
+            add_valinor_histogram(ss, seen, "moe_miss_wait_seconds", "Time a missed expert spent queued before its copy started",
                     dev.c_str(), ds.wait);
-            add_avalon_histogram(ss, seen, "moe_disk_read_seconds", "Time to read one expert from the model file into the arena",
+            add_valinor_histogram(ss, seen, "moe_disk_read_seconds", "Time to read one expert from the model file into the arena",
                     dev.c_str(), ds.disk);
             counter("moe_miss_fill_bytes_total", "Bytes of experts copied into the GPU expert cache", ds.fill.bytes);
             counter("moe_disk_read_bytes_total", "Bytes of experts read from the model file",         ds.disk.bytes);

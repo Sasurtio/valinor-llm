@@ -161,7 +161,7 @@ def apply_partial_neox_rope(
 
 
 # ---------------------------------------------------------------------------
-# Weight loading from HF safetensors or Avalon GGUF
+# Weight loading from HF safetensors or Valinor GGUF
 # ---------------------------------------------------------------------------
 
 def load_weights_from_hf(hf_dir: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
@@ -1065,7 +1065,7 @@ def run_self_test() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--hf-dir", type=Path, default=None, help="HF directory with config.json + model.safetensors")
-    ap.add_argument("--gguf", type=Path, default=None, help="Converted Avalon GGUF file")
+    ap.add_argument("--gguf", type=Path, default=None, help="Converted Valinor GGUF file")
     ap.add_argument("--inputs-npz", type=Path, default=None, help="Optional NPZ containing runtime inputs (otherwise synthetic)")
     ap.add_argument("--dump", type=Path, default=None, help="Output NPZ path for reference activations/logits")
     ap.add_argument("--batch-size", type=int, default=1)

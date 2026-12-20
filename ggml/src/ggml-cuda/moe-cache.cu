@@ -524,8 +524,9 @@ static constexpr int moe_cache_lend_percent = 95;
 // ARENA: threads for the CPU path's O_DIRECT reads (an NVMe drive needs several reads in flight for its rate)
 struct moe_arena_readers {
     std::mutex mu;
-    std::condition_variable cv, done_cv;
+    std::condition_variable cv, done_cv, idle_cv;
     std::deque<std::function<void()>> q;
+    int in_flight = 0;
     bool stop = false;
     std::vector<std::thread> threads;
 
@@ -542,8 +543,16 @@ struct moe_arena_readers {
                         }
                         f = std::move(q.front());
                         q.pop_front();
+                        in_flight++;
                     }
                     f();
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        in_flight--;
+                        if (q.empty() && in_flight == 0) {
+                            idle_cv.notify_all();
+                        }
+                    }
                 }
             });
         }
@@ -557,6 +566,11 @@ struct moe_arena_readers {
         for (auto & t : threads) {
             t.join();
         }
+    }
+    // Wait until all queued and running tasks complete without stopping the pool.
+    void drain() {
+        std::unique_lock<std::mutex> lock(mu);
+        idle_cv.wait(lock, [this] { return q.empty() && in_flight == 0; });
     }
     // runs the tasks on the threads ahead of what post() queued (the CPU rows and the prefill wait for them), returns
     // when they are done
@@ -643,8 +657,52 @@ struct moe_cache_device {
     bool arena_off = false, pin_off = false;   // GGML_CUDA_MOE_ARENA_MB=auto's choice (moe_cache_build_pending)
     struct pin_file { uintptr_t start, end; std::string path; uint64_t offset; };
     std::vector<pin_file> pin_files;
+    struct arena_file { uintptr_t start, end; int fd; uint64_t offset; };
+    struct moe_arena_shared {
+        std::mutex mu;   // cross-session lock for shared moe_expert_arena mutations (lock order: session->mu -> arena_shared->mu)
+        char * base = nullptr;
+        size_t mapped = 0;                              // bytes mapped
+        std::vector<std::pair<char *, size_t>> pieces;  // the registered pieces
+        // the mappings of the model files behind the expert tensors: [start, end) is the file from offset, read with O_DIRECT
+        std::vector<arena_file> files;
+        std::map<std::string, int> fds;   // the files opened with O_DIRECT, by path
+        uint64_t gen = 0;                 // bumped by a prefill's lending: a restoration's reads still queued give up
+        bool zone_ring = false;           // the zone lent to this prefill served the ring: not restored after it
+        int zone_lenders = 0;             // how many sharing devices currently hold a prefill zone loan
+        std::atomic<bool> shared{false};  // true once shared across more than one session (e.g. LLAMA_TP=1)
+        std::atomic<int> active_devices{1};
+        std::unique_ptr<moe_arena_readers> readers;   // the CPU path's O_DIRECT reads, in parallel
+
+        ~moe_arena_shared() {
+            readers.reset();   // first: any queued restoration/reader tasks finish before unmapping or closing fds
+#if defined(__linux__)
+            for (const auto & f : fds) {
+                if (f.second >= 0) {
+                    close(f.second);
+                }
+            }
+#endif
+            fds.clear();
+            files.clear();
+            if (base) {
+                for (const auto & piece : pieces) {
+                    (void) cudaHostUnregister(piece.first);
+                }
+                pieces.clear();
+#if defined(__linux__)
+                (void) munmap(base, mapped);
+#endif
+                base = nullptr;
+                mapped = 0;
+            }
+        }
+    };
+    // Shared host-arena ownership (rank 0 and rank 1 share readers, files, fds, mapping, gen, and mutex in LLAMA_TP=1).
+    // Declared BEFORE `arenas` so `arenas` destroys before the backing mapping is unmapped.
+    std::shared_ptr<moe_arena_shared> arena_shared;
+    bool arena_zone_lent = false;   // whether THIS device currently holds a zone loan from arena_shared
     // the expert arena (moe-arena.h, GGML_CUDA_MOE_ARENA_MB): one per expert shape (index of shapes, null for a shape
-    // without one), its slots under the session lock; one mapping, registered in pieces of whole slots of each
+    // without one), its slots under the session lock (and arena_shared->mu when shared); one mapping, registered in pieces of whole slots of each
     std::vector<std::shared_ptr<moe_expert_arena>> arenas;
     // GGML_CUDA_MOE_RING_PREFILL: the prompt's expert ring in the zones the scheduler borrowed (moe_cache_ring_zone)
     struct moe_ring_state * ring = nullptr;
@@ -654,16 +712,6 @@ struct moe_cache_device {
     bool host_ready = false;
     bool host_shared = false;
     bool host_keep = false;   // trimmed (moe_cache_trim_session) while other cards share its host memory: kept until the end
-    char * arena_base = nullptr;
-    size_t arena_mapped = 0;                              // bytes mapped
-    std::vector<std::pair<char *, size_t>> arena_pieces;   // the registered pieces
-    // the mappings of the model files behind the expert tensors: [start, end) is the file from offset, read with O_DIRECT
-    struct arena_file { uintptr_t start, end; int fd; uint64_t offset; };
-    std::vector<arena_file> arena_files;
-    std::map<std::string, int> arena_fds;   // the files opened with O_DIRECT, by path
-    uint64_t arena_gen = 0;   // bumped by a prefill's lending: a restoration's reads still queued give up
-    bool arena_zone_ring = false;   // the zone lent to this prefill served the ring: not restored after it
-    std::unique_ptr<moe_arena_readers> arena_readers;   // the CPU path's O_DIRECT reads, in parallel
     std::unordered_map<moe_cache_key, moe_cache_demand, moe_cache_key_hash> demand_count;
     uint64_t freq_demands = 0;   // LFU: demands since the last aging
     uint64_t renewed_demands = 0;   // LFU: demands since the content was renewed (lfu_ramp)
@@ -3730,10 +3778,16 @@ void ggml_cuda_moe_count_rows(const int * expert_bounds, int * counts, int n_exp
 
 // ARENA: the mappings of the model files behind the expert tensors seen so far, each file opened with O_DIRECT once;
 // again for a layer shown later (the MTP draft's, from its own file), before its first graph (the readers do not run then)
+static bool moe_tp_on();
 static void moe_arena_open_files(moe_cache_device & device) {
 #if defined(__linux__)
     FILE * maps = fopen("/proc/self/maps", "r");
     char line[4096];
+    if (!device.arena_shared) {
+        device.arena_shared = std::make_shared<moe_cache_device::moe_arena_shared>();
+        device.arena_shared->shared.store(moe_tp_on() || moe_cache_expert_split(), std::memory_order_release);
+    }
+    auto & sh = *device.arena_shared;
     while (maps && fgets(line, sizeof(line), maps)) {
         unsigned long long start = 0, end = 0, offset = 0;
         char path[4096] = {};
@@ -3741,7 +3795,7 @@ static void moe_arena_open_files(moe_cache_device & device) {
             continue;
         }
         bool known = false;
-        for (const auto & f : device.arena_files) {
+        for (const auto & f : sh.files) {
             known = known || (f.start <= (uintptr_t) start && (uintptr_t) end <= f.end);   // merged ranges hold their pieces
         }
         bool experts = false;
@@ -3752,23 +3806,23 @@ static void moe_arena_open_files(moe_cache_device & device) {
         if (known || !experts) {
             continue;
         }
-        auto it = device.arena_fds.find(path);
-        if (it == device.arena_fds.end()) {
-            it = device.arena_fds.emplace(path, open(path, O_RDONLY | O_DIRECT)).first;
+        auto it = sh.fds.find(path);
+        if (it == sh.fds.end()) {
+            it = sh.fds.emplace(path, open(path, O_RDONLY | O_DIRECT)).first;
         }
         if (it->second >= 0) {
-            device.arena_files.push_back({(uintptr_t) start, (uintptr_t) end, it->second, (uint64_t) offset});
+            sh.files.push_back({(uintptr_t) start, (uintptr_t) end, it->second, (uint64_t) offset});
         }
     }
     if (maps) {
         fclose(maps);
     }
-    std::sort(device.arena_files.begin(), device.arena_files.end(),
+    std::sort(sh.files.begin(), sh.files.end(),
               [](const moe_cache_device::arena_file & a, const moe_cache_device::arena_file & b) { return a.start < b.start; });
     // one file shows as several consecutive mappings where a madvise split it (the lazy PLE table, the experts left out
     // of the prefetch): merged, or an expert across a split would be in none of them
     std::vector<moe_cache_device::arena_file> merged;
-    for (const auto & f : device.arena_files) {
+    for (const auto & f : sh.files) {
         if (!merged.empty() && merged.back().fd == f.fd && merged.back().end == f.start &&
                 merged.back().offset + (merged.back().end - merged.back().start) == f.offset) {
             merged.back().end = f.end;
@@ -3776,7 +3830,7 @@ static void moe_arena_open_files(moe_cache_device & device) {
             merged.push_back(f);
         }
     }
-    device.arena_files = std::move(merged);
+    sh.files = std::move(merged);
 #else
     GGML_UNUSED(device);
 #endif
@@ -3788,7 +3842,7 @@ static void moe_cache_arena_create(moe_cache_device & device) {
     if (device.arena_quota != SIZE_MAX) {
         want = std::min(want, device.arena_quota);
     }
-    if (want == 0 || device.arena_base) {
+    if (want == 0 || (device.arena_shared && device.arena_shared->base)) {
         return;
     }
     // a slot holds an expert read with O_DIRECT: each tensor (with its pad) in the page-aligned span around it, or a
@@ -3859,10 +3913,11 @@ static void moe_cache_arena_create(moe_cache_device & device) {
 #if defined(__linux__)
     const int64_t t0 = ggml_time_us();
     moe_arena_open_files(device);
-    if (device.arena_files.empty()) {
+    if (!device.arena_shared || device.arena_shared->files.empty()) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d arena: no model file opened with O_DIRECT, no arena\n", device.physical);
         return;
     }
+    auto & sh = *device.arena_shared;
     void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d arena: mmap of %zu MiB failed\n", device.physical, bytes >> 20);
@@ -3893,7 +3948,7 @@ static void moe_cache_arena_create(moe_cache_device & device) {
                 refused = true;
                 break;
             }
-            device.arena_pieces.push_back({x.base + x.done, n});
+            sh.pieces.push_back({x.base + x.done, n});
             x.done += n;
             more = more || x.done < x.bytes;
         }
@@ -3934,19 +3989,19 @@ static void moe_cache_arena_create(moe_cache_device & device) {
         shapes += b;
     }
     if (n_slots == 0) {
-        for (const auto & piece : device.arena_pieces) {
+        for (const auto & piece : sh.pieces) {
             (void) cudaHostUnregister(piece.first);
         }
-        device.arena_pieces.clear();
+        sh.pieces.clear();
         device.arenas.clear();
         (void) munmap(base, bytes);
         MOE_CACHE_LOG("[moe-cache] CUDA%d arena: nothing registered (KFD's system memory limit)\n", device.physical);
         return;
     }
-    device.arena_base = base;
-    device.arena_mapped = bytes;
+    sh.base = base;
+    sh.mapped = bytes;
     static const int n_readers = getenv("GGML_CUDA_MOE_ARENA_READERS") ? std::max(1, atoi(getenv("GGML_CUDA_MOE_ARENA_READERS"))) : 8;
-    device.arena_readers.reset(new moe_arena_readers(n_readers));
+    sh.readers.reset(new moe_arena_readers(n_readers));
     if (moe_arena_restore_prompt() && !g_prefill_counts.load() && !device.layers.empty()) {
         int rows = 0, n = 0;
         for (const auto & [number, layer] : device.layers) {
@@ -3973,48 +4028,49 @@ static void moe_cache_arena_create(moe_cache_device & device) {
 
 static void moe_cache_arena_free(moe_cache_device & device) {
     moe_ring_ahead_stop(device);   // it reads with the reader threads
-    device.arena_readers.reset();   // first: the restoration's reads still queued run (or give up) before the unmapping
-    if (int * d = g_prefill_counts.exchange(nullptr)) {
-        (void) cudaFree(d);
-    }
-#if defined(__linux__)   // the arena is Linux-only: no file is opened elsewhere, and close() is not declared on Windows (#33)
-    for (const auto & f : device.arena_fds) {
-        if (f.second >= 0) {
-            close(f.second);
+    if (auto sh = device.arena_shared) {
+        {
+            std::lock_guard<std::mutex> alk(sh->mu);
+            sh->gen++;
+            if (device.arena_zone_lent) {
+                device.arena_zone_lent = false;
+                if (sh->zone_lenders > 0) {
+                    sh->zone_lenders--;
+                }
+            }
+        }
+        if (sh->readers) {
+            sh->readers->drain();
+        }
+        if (sh->active_devices.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            sh->readers.reset();   // drain queued restoration/reader tasks before freeing stats/mapping
+            if (int * d = g_prefill_counts.exchange(nullptr)) {
+                (void) cudaFree(d);
+            }
+            if (sh->base) {
+                moe_expert_arena t;   // the counters, summed
+                for (const auto & a : device.arenas) {
+                    if (a) {
+                        t.writes += a->writes; t.cpu_loads += a->cpu_loads; t.prefill_loads += a->prefill_loads;
+                        t.load_failures += a->load_failures; t.hits += a->hits; t.cpu_hits += a->cpu_hits;
+                        t.evictions += a->evictions; t.busy += a->busy; t.refused += a->refused;
+                        t.zone_busy += a->zone_busy; t.restored += a->restored; t.zone_slots += a->zone_slots;
+                    }
+                }
+                MOE_CACHE_LOG("[moe-cache] CUDA%d arena: %llu reads with O_DIRECT (%llu for the CPU, %llu for prefills, %llu failed), "
+                        "%llu fills from it, %llu CPU experts from it, %llu evictions, %llu busy, %llu admissions refused (not in it); "
+                        "prefill zone %d slots, %llu reads with it full, %llu restored\n", device.physical,
+                        (unsigned long long) t.writes, (unsigned long long) t.cpu_loads, (unsigned long long) t.prefill_loads,
+                        (unsigned long long) t.load_failures, (unsigned long long) t.hits,
+                        (unsigned long long) t.cpu_hits, (unsigned long long) t.evictions, (unsigned long long) t.busy,
+                        (unsigned long long) t.refused, t.zone_slots, (unsigned long long) t.zone_busy, (unsigned long long) t.restored);
+            }
         }
     }
-#endif
-    device.arena_fds.clear();
-    device.arena_files.clear();
-    if (!device.arena_base) {
-        return;
-    }
-    moe_expert_arena t;   // the counters, summed
-    for (const auto & a : device.arenas) {
-        if (a) {
-            t.writes += a->writes; t.cpu_loads += a->cpu_loads; t.prefill_loads += a->prefill_loads;
-            t.load_failures += a->load_failures; t.hits += a->hits; t.cpu_hits += a->cpu_hits;
-            t.evictions += a->evictions; t.busy += a->busy; t.refused += a->refused;
-            t.zone_busy += a->zone_busy; t.restored += a->restored; t.zone_slots += a->zone_slots;
-        }
-    }
-    MOE_CACHE_LOG("[moe-cache] CUDA%d arena: %llu reads with O_DIRECT (%llu for the CPU, %llu for prefills, %llu failed), "
-            "%llu fills from it, %llu CPU experts from it, %llu evictions, %llu busy, %llu admissions refused (not in it); "
-            "prefill zone %d slots, %llu reads with it full, %llu restored\n", device.physical,
-            (unsigned long long) t.writes, (unsigned long long) t.cpu_loads, (unsigned long long) t.prefill_loads,
-            (unsigned long long) t.load_failures, (unsigned long long) t.hits,
-            (unsigned long long) t.cpu_hits, (unsigned long long) t.evictions, (unsigned long long) t.busy,
-            (unsigned long long) t.refused, t.zone_slots, (unsigned long long) t.zone_busy, (unsigned long long) t.restored);
-    for (const auto & piece : device.arena_pieces) {
-        (void) cudaHostUnregister(piece.first);
-    }
-    device.arena_pieces.clear();
-#if defined(__linux__)
-    (void) munmap(device.arena_base, device.arena_mapped);
-#endif
-    device.arena_base = nullptr;
+    // Clear arena metadata before dropping the last shared_ptr to the backing mapping/fds/readers.
     device.arenas.clear();
-    device.arena_readers.reset();
+    device.arena_shared.reset();
+    device.arena_zone_lent = false;
 }
 
 // ARENA: the arena of a layer's shape, null when none is in use
@@ -4078,15 +4134,19 @@ static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & a
             continue;
         }
         const uintptr_t a = (uintptr_t) src[r];
-        auto f = std::upper_bound(d.arena_files.begin(), d.arena_files.end(), a,
+        if (!d.arena_shared) {
+            return false;
+        }
+        const auto & files = d.arena_shared->files;
+        auto f = std::upper_bound(files.begin(), files.end(), a,
                                   [](uintptr_t x, const moe_cache_device::arena_file & y) { return x < y.start; });
-        if (f != d.arena_files.begin() && a >= (f - 1)->start && a < (f - 1)->end && a + n[r] > (f - 1)->end) {
+        if (f != files.begin() && a >= (f - 1)->start && a < (f - 1)->end && a + n[r] > (f - 1)->end) {
             // the last expert of a file: its entry's pad goes past the file's mapping (zeros there, as mapped)
             const size_t inside = (size_t) ((f - 1)->end - a);
             memset(cur + (a & 4095) + inside, 0, std::min(n[r] - inside, (size_t) (end - (cur + (a & 4095) + inside))));
             n[r] = inside;
         }
-        if (f == d.arena_files.begin() || a + n[r] > (--f)->end) {
+        if (f == files.begin() || a + n[r] > (--f)->end) {
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1) < 4) {
                 GGML_LOG_WARN("[moe-cache] arena: read of %p (%zu bytes) failed: in no model file opened with O_DIRECT\n",
@@ -4312,7 +4372,7 @@ static void moe_cache_build_pending(
             // never races moe_tp_device_rank() and swaps rank 0 / rank 1 ownership.
             (void) moe_tp_device_rank(device.logical);
         } else {
-            g_tp_host_cv.wait_for(lk, std::chrono::seconds(180), [] { return g_tp_host_done; });
+            g_tp_host_cv.wait_for(lk, std::chrono::seconds(600), [] { return g_tp_host_done; });
             (void) moe_tp_device_rank(device.logical);
             if (g_tp_host_owner && g_tp_host_owner != &device && g_tp_host_owner->host_ready) {
                 owner = g_tp_host_owner;
@@ -4331,11 +4391,16 @@ static void moe_cache_build_pending(
         }
     }
     if (share_host) {
-        // EXPERT SPLIT: the first card's pin and arena, registered Portable: this card's fills read them as they are
+        // EXPERT SPLIT / TP: share rank 0's pin, arena mapping, readers, O_DIRECT file map, and cross-session lock.
         device.pin_direct = owner->pin_direct;
         device.arena_off = owner->arena_off;
         device.pin_off = owner->pin_off;
         device.pinned = owner->pinned;
+        device.arena_shared = owner->arena_shared;
+        if (device.arena_shared) {
+            device.arena_shared->shared.store(true, std::memory_order_release);
+            device.arena_shared->active_devices.fetch_add(1, std::memory_order_acq_rel);
+        }
         device.arenas = owner->arenas;
         device.host_shared = true;
         MOE_CACHE_LOG("[moe-cache] CUDA%d (device %d) expert split: the experts' host memory of device %d shared (%zu "
@@ -4361,13 +4426,20 @@ static void moe_cache_build_pending(
             moe_cache_pin_experts(session, device);
         }
         device.host_ready = true;
-        if (tp_host_initializer) {
+    }
+    // Always notify rank 1 AFTER moe_cache_arena_seed(device) finishes (or on any early return) so rank 1 never
+    // races arena seeding with moe_cache_preload().
+    struct tp_host_pub_guard {
+        bool active;
+        moe_cache_device * dev;
+        ~tp_host_pub_guard() {
+            if (!active) return;
             std::lock_guard<std::mutex> lk(g_tp_host_mu);
-            g_tp_host_owner = &device;
+            g_tp_host_owner = dev;
             g_tp_host_done = true;
             g_tp_host_cv.notify_all();
         }
-    }
+    } tp_pub{ tp_host_initializer, &device };
 
 #if defined(GGML_USE_HIP)
     // what the driver took since the budget was read comes out of the slab, not out of the reserve: the GPU page tables
@@ -4461,6 +4533,13 @@ static void moe_cache_build_pending(
     moe_cache_attach_test_region(device);
     moe_cache_attach_kv(session, device);
     moe_cache_arena_seed(device);
+    if (tp_pub.active) {
+        std::lock_guard<std::mutex> lk(g_tp_host_mu);
+        g_tp_host_owner = &device;
+        g_tp_host_done = true;
+        tp_pub.active = false;
+        g_tp_host_cv.notify_all();
+    }
     moe_cache_preload(session, device);
 }
 
@@ -4650,7 +4729,7 @@ static bool moe_cache_stats(void * opaque, struct ggml_moe_cache_stats * out) {
         }
 
         if (!device.host_shared) {   // another card took the host memory: its ranges must not be counted twice
-            ds->arena_bytes = device.arena_mapped;
+            ds->arena_bytes = device.arena_shared ? device.arena_shared->mapped : 0;
         }
         for (const auto & a : device.arenas) {
             if (!a) {
@@ -4939,11 +5018,12 @@ static void moe_cache_cancel_queue_locked(
 
 static void moe_cache_free_device(moe_cache_device & device) {
     ggml_cuda_set_device(device.logical);
-    if (device.host_shared) {   // the first card's: it unregisters and unmaps them
+    if (device.host_shared) {   // the first card's pin: it unregisters it; shared arena drains/decrements refcount
         device.pinned.clear();
-        device.arenas.clear();
+        moe_cache_arena_free(device);
     } else if (device.host_keep) {
-        // the other cards still read it: released with the session (moe_cache_session_free clears host_keep)
+        // the other cards still read the pin: release this device's arena ref safely (readers drained first)
+        moe_cache_arena_free(device);
     } else {
         for (const auto & r : device.pinned) {
             (void) cudaHostUnregister((void *) r.first);
@@ -5309,8 +5389,16 @@ static bool moe_arena_absent_locked(moe_cache_device & device, const moe_cache_p
     if (!moe_arena_wanted(device, ar, probe, pool)) {
         return false;
     }
-    const auto it = ar->map.find(key);
-    return it == ar->map.end() || !ar->slots[it->second].valid;
+    const auto it = [&] {
+        if (device.arena_shared) {
+            std::lock_guard<std::mutex> alk(device.arena_shared->mu);
+            const auto f = ar->map.find(key);
+            return f == ar->map.end() || !ar->slots[f->second].valid;
+        }
+        const auto f = ar->map.find(key);
+        return f == ar->map.end() || !ar->slots[f->second].valid;
+    }();
+    return it;
 }
 
 static bool moe_cache_enqueue_locked(
@@ -5341,10 +5429,19 @@ static bool moe_cache_enqueue_locked(
         moe_cache_job probe;
         moe_cache_job_sources(*layer, pool, expert, probe);
         if (moe_arena_wanted(device, ar, probe, pool)) {
-            hold = ar->acquire(key);
-            if (hold < 0) {
-                ar->refused++;
-                return false;
+            if (device.arena_shared) {
+                std::lock_guard<std::mutex> alk(device.arena_shared->mu);
+                hold = ar->acquire(key);
+                if (hold < 0) {
+                    ar->refused++;
+                    return false;
+                }
+            } else {
+                hold = ar->acquire(key);
+                if (hold < 0) {
+                    ar->refused++;
+                    return false;
+                }
             }
         } else {
             ar = nullptr;
@@ -6795,9 +6892,10 @@ static void moe_cache_profile_save_heat(moe_cache_session & session) {
 // (GGML_CUDA_MOE_CACHE_PRELOAD), then every other expert layer by layer, until each shape's arena is full (no eviction).
 // Read with O_DIRECT by the reader threads, in batches; the session lock is held (the pools are being built)
 static void moe_cache_arena_seed(moe_cache_device & device) {
-    if (device.arenas.empty() || !device.arena_readers) {
+    if (device.arenas.empty() || !device.arena_shared || !device.arena_shared->readers) {
         return;
     }
+    auto sh = device.arena_shared;
     const int64_t t0 = ggml_time_us();
     std::vector<std::pair<int, int>> order;   // (layer number, expert)
     if (const char * path = getenv("GGML_CUDA_MOE_CACHE_PRELOAD"); path && *path) {
@@ -6823,8 +6921,9 @@ static void moe_cache_arena_seed(moe_cache_device & device) {
         for (size_t i = 0; i < loads.size(); i++) {
             tasks.push_back([&, i] { ok[i] = moe_arena_load(device, *loads[i].ar, loads[i].slot, loads[i].job, *loads[i].pool); });
         }
-        device.arena_readers->run(tasks);
+        sh->readers->run(tasks);
         for (size_t i = 0; i < loads.size(); i++) {
+            std::lock_guard<std::mutex> alk(sh->mu);
             if (ok[i]) {
                 loads[i].ar->commit(loads[i].slot);
                 n_read++;
@@ -6845,7 +6944,7 @@ static void moe_cache_arena_seed(moe_cache_device & device) {
         const moe_cache_layer & cl = l->second;
         moe_expert_arena * ar = moe_arena_of(device, &cl);
         const int pi = device.shapes[cl.shape].pool;
-        if (!ar || ar->free_list.empty() || pi < 0 || pi >= (int) device.pools.size()) {
+        if (!ar || pi < 0 || pi >= (int) device.pools.size()) {
             continue;
         }
         const moe_cache_pool & pool = *device.pools[pi];
@@ -6854,7 +6953,14 @@ static void moe_cache_arena_seed(moe_cache_device & device) {
         if (!moe_arena_wanted(device, ar, jb, pool)) {
             continue;
         }
-        const int t = ar->take(moe_cache_key{moe_layer_key(cl), expert}, pi);
+        int t = -1;
+        {
+            std::lock_guard<std::mutex> alk(sh->mu);
+            if (ar->free_list.empty()) {
+                continue;
+            }
+            t = ar->take(moe_cache_key{moe_layer_key(cl), expert}, pi);
+        }
         if (t >= 0) {
             loads.push_back({ar, t, jb, &pool});
             if (loads.size() >= 256) {
@@ -7077,7 +7183,15 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         char * dst = moe_cache_slot_ptr(pool, s);
         // ARENA: from the expert's slot (read at start), held until the copies are done
         moe_expert_arena * ar = moe_arena_of(device, &layer);
-        const int a = ar ? ar->acquire(key) : -1;
+        int a = -1;
+        if (ar) {
+            if (device.arena_shared) {
+                std::lock_guard<std::mutex> alk(device.arena_shared->mu);
+                a = ar->acquire(key);
+            } else {
+                a = ar->acquire(key);
+            }
+        }
         if (a >= 0) {
             arena_held.push_back({ar, a});
         }
@@ -7581,6 +7695,7 @@ static int moe_cache_prefill_sources(void * opaque, void * backend, const ggml_t
     std::vector<load> loads;
     const moe_cache_pool * pp = nullptr;
     moe_expert_arena * ar = nullptr;
+    auto sh = device->arena_shared;
     const void * key = nullptr;
     int role = -1;
     int n = 0;
@@ -7592,7 +7707,7 @@ static int moe_cache_prefill_sources(void * opaque, void * backend, const ggml_t
             pin.first->release(pin.second);
         }
         pins.clear();
-        if (session->stopping || session->dormant || device->dead.load() || !device->budget_ready) {
+        if (session->stopping || session->dormant || device->dead.load() || !device->budget_ready || !sh || !sh->readers) {
             return 0;
         }
         const moe_cache_layer * cl = moe_cache_layer_of(*device, w->data);
@@ -7606,6 +7721,7 @@ static int moe_cache_prefill_sources(void * opaque, void * backend, const ggml_t
         pp = device->pools[pi].get();
         key = moe_layer_key(*cl);
         *pad = pp->role_pad[role];
+        std::lock_guard<std::mutex> alk(sh->mu);
         for (int64_t e = 0; e < n_expert; e++) {
             if (resident && resident[e]) {
                 continue;
@@ -7624,9 +7740,13 @@ static int moe_cache_prefill_sources(void * opaque, void * backend, const ggml_t
             }
             // read into the zone the prefill borrows (lent at its first read, given back when generation starts):
             // copied from there, never admitted; the zone full, the expert is copied from the mapping
-            if (!ar->zone_active) {
-                ar->lend();
-                device->arena_gen++;   // a restoration still under way gives up
+            if (!device->arena_zone_lent) {
+                if (!ar->zone_active) {
+                    ar->lend();
+                    sh->gen++;   // a restoration still under way gives up
+                }
+                sh->zone_lenders++;
+                device->arena_zone_lent = true;
             }
             const int t = ar->transit_take(moe_cache_key{key, (int32_t) e}, pi);
             if (t >= 0) {
@@ -7642,8 +7762,9 @@ static int moe_cache_prefill_sources(void * opaque, void * backend, const ggml_t
     for (size_t i = 0; i < loads.size(); i++) {
         tasks.push_back([&, i] { ok[i] = moe_arena_load(*device, *ar, loads[i].slot, loads[i].job, *pp); });
     }
-    device->arena_readers->run(tasks);
+    sh->readers->run(tasks);
     std::lock_guard<std::mutex> lock(session->mu);
+    std::lock_guard<std::mutex> alk(sh->mu);
     auto & pins = session->prefill_arena_pins[pslot];
     for (size_t i = 0; i < loads.size(); i++) {
         if (ok[i]) {
@@ -10758,23 +10879,34 @@ static void moe_arena_restore_one_locked(moe_cache_session & sess, moe_cache_dev
     if (!cl) {
         return;
     }
+    auto sh = device.arena_shared;
+    if (!sh || !sh->readers) {
+        return;
+    }
     const moe_cache_pool * pp = device.pools[pi].get();
     moe_cache_job jb;
     moe_cache_job_sources(*cl, *pp, key.expert, jb);
-    const int t = ar->take(key, pi);
+    int t = -1;
+    {
+        std::lock_guard<std::mutex> alk(sh->mu);
+        t = ar->take(key, pi);
+    }
     if (t < 0) {
         return;   // there already (read by the CPU rows meanwhile)
     }
     moe_cache_device * d = &device;
     moe_cache_session * session = &sess;
-    device.arena_readers->post([d, session, ar, t, jb, pp, gen] {
+    moe_cache_device::moe_arena_shared * shp = sh.get();
+    sh->readers->post([d, session, shp, ar, t, jb, pp, gen] {
         bool ok = false;
         {
             std::lock_guard<std::mutex> lock(session->mu);
-            ok = d->arena_gen == gen;
+            std::lock_guard<std::mutex> alk(shp->mu);
+            ok = shp->gen == gen;
         }
         ok = ok && moe_arena_load(*d, *ar, t, jb, *pp);
         std::lock_guard<std::mutex> lock(session->mu);
+        std::lock_guard<std::mutex> alk(shp->mu);
         if (ok) {
             ar->commit(t);
             ar->restored++;
@@ -10788,25 +10920,40 @@ static void moe_arena_restore_one_locked(moe_cache_session & sess, moe_cache_dev
 // prompt's counts are copied from the device on a reader thread, not here: this thread answers the hosted layer the GPU
 // waits for, and a copy queued behind that wait would never run
 static void moe_arena_restore_start_locked(moe_cache_session & sess, moe_cache_device & device) {
-    if (device.arenas.empty() || !device.arena_readers) {
+    auto sh = device.arena_shared;
+    if (device.arenas.empty() || !sh || !sh->readers) {
         return;
     }
     moe_ring_ahead_cancel_locked(device);   // the ring's reads ahead hold slots of the zone
-    const uint64_t gen = device.arena_gen;
+    uint64_t gen = 0;
+    bool ring_zone = false;
     std::vector<std::pair<moe_expert_arena *, std::vector<std::pair<moe_cache_key, int>>>> evicted;
-    for (auto & a : device.arenas) {
-        if (a && a->zone_active) {
-            evicted.push_back({a.get(), a->give_back()});
+    {
+        std::lock_guard<std::mutex> alk(sh->mu);
+        if (device.arena_zone_lent) {
+            device.arena_zone_lent = false;
+            if (sh->zone_lenders > 0) {
+                sh->zone_lenders--;
+            }
         }
-    }
-    if (evicted.empty()) {
-        return;
+        if (sh->zone_lenders > 0) {
+            return;   // another sharing rank (LLAMA_TP=1) still holds a prefill zone loan
+        }
+        gen = sh->gen;
+        for (auto & a : device.arenas) {
+            if (a && a->zone_active) {
+                evicted.push_back({a.get(), a->give_back()});
+            }
+        }
+        if (evicted.empty()) {
+            return;
+        }
+        ring_zone = sh->zone_ring;
+        sh->zone_ring = false;
     }
     // GGML_CUDA_MOE_RING_PREFILL: after a prefill whose zone served the ring, nothing is read back: the slots return
     // free and the CPU path fills them with what the answer needs (GGML_CUDA_MOE_RING_ARENA_RESTORE=1: as before)
     static const bool ring_restore = getenv("GGML_CUDA_MOE_RING_ARENA_RESTORE") && atoi(getenv("GGML_CUDA_MOE_RING_ARENA_RESTORE")) != 0;
-    const bool ring_zone = device.arena_zone_ring;
-    device.arena_zone_ring = false;
     if (ring_zone && !ring_restore) {
         return;
     }
@@ -10820,7 +10967,8 @@ static void moe_arena_restore_start_locked(moe_cache_session & sess, moe_cache_d
     }
     moe_cache_device * d = &device;
     moe_cache_session * session = &sess;
-    device.arena_readers->post([d, session, gen] {
+    moe_cache_device::moe_arena_shared * shp = sh.get();
+    sh->readers->post([d, session, shp, gen] {
         const int rows = g_prefill_counts_rows, n = g_prefill_counts_n;
         int * dev = g_prefill_counts.load();
         if (!dev) {
@@ -10840,23 +10988,26 @@ static void moe_arena_restore_start_locked(moe_cache_session & sess, moe_cache_d
             return;
         }
         std::lock_guard<std::mutex> lock(session->mu);
-        if (d->arena_gen != gen) {
-            return;
-        }
         // the experts the prompt routed rows to that the arena does not hold, most rows first
         struct cand { int rows; moe_expert_arena * ar; moe_cache_key key; int pi; };
         std::vector<cand> c;
-        for (const auto & [number, layer] : d->layers) {
-            moe_expert_arena * ar = moe_arena_of(*d, &layer);
-            if (!ar || number >= rows || layer.shape < 0) {
-                continue;
+        {
+            std::lock_guard<std::mutex> alk(shp->mu);
+            if (shp->gen != gen) {
+                return;
             }
-            const int pi = d->shapes[layer.shape].pool;
-            for (int e = 0; e < n && e < layer.n_expert; e++) {
-                const int r = counts[(size_t) number * n + e];
-                const moe_cache_key key{moe_layer_key(layer), e};
-                if (r > 0 && !ar->map.count(key)) {
-                    c.push_back({r, ar, key, pi});
+            for (const auto & [number, layer] : d->layers) {
+                moe_expert_arena * ar = moe_arena_of(*d, &layer);
+                if (!ar || number >= rows || layer.shape < 0) {
+                    continue;
+                }
+                const int pi = d->shapes[layer.shape].pool;
+                for (int e = 0; e < n && e < layer.n_expert; e++) {
+                    const int r = counts[(size_t) number * n + e];
+                    const moe_cache_key key{moe_layer_key(layer), e};
+                    if (r > 0 && !ar->map.count(key)) {
+                        c.push_back({r, ar, key, pi});
+                    }
                 }
             }
         }
@@ -11464,9 +11615,18 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                     } else if (aar) {
                         moe_cache_job probe;
                         moe_cache_job_sources(*acl, *pool, e, probe);
-                        const auto a = aar->map.find(moe_cache_key{key, e});
-                        if (moe_arena_wanted(device, aar, probe, *pool) &&
-                                (a == aar->map.end() || !aar->slots[a->second].valid)) {
+                        bool missing = false;
+                        if (device.arena_shared) {
+                            std::lock_guard<std::mutex> alk(device.arena_shared->mu);
+                            const auto a = aar->map.find(moe_cache_key{key, e});
+                            missing = moe_arena_wanted(device, aar, probe, *pool) &&
+                                      (a == aar->map.end() || !aar->slots[a->second].valid);
+                        } else {
+                            const auto a = aar->map.find(moe_cache_key{key, e});
+                            missing = moe_arena_wanted(device, aar, probe, *pool) &&
+                                      (a == aar->map.end() || !aar->slots[a->second].valid);
+                        }
+                        if (missing) {
                             unheld.push_back(e);
                             continue;
                         }
@@ -12244,13 +12404,15 @@ static void moe_hosted_run_cpu_rows(moe_hosted_state * st, moe_hosted_layer * la
         std::vector<load> loads;
         std::vector<std::pair<int32_t, int>> slot_of;
         const moe_cache_pool * pp = nullptr;
+        auto sh = dev.arena_shared;
         {
             std::lock_guard<std::mutex> lock(st->session->mu);
             const moe_cache_layer * cl = moe_cache_layer_of(dev, key);
             const int pi = cl && cl->shape >= 0 ? dev.shapes[cl->shape].pool : -1;
             har = moe_arena_of(dev, cl);
-            if (har && pi >= 0 && pi < (int) dev.pools.size()) {
+            if (har && sh && sh->readers && pi >= 0 && pi < (int) dev.pools.size()) {
                 pp = dev.pools[pi].get();
+                std::lock_guard<std::mutex> alk(sh->mu);
                 for (int j = 0; j < n_cpu; j++) {
                     const int32_t e = ids[j];
                     bool seen = false;
@@ -12279,18 +12441,19 @@ static void moe_hosted_run_cpu_rows(moe_hosted_state * st, moe_hosted_layer * la
                 }
             }
         }
-        if (!loads.empty()) {
+        if (!loads.empty() && sh && sh->readers) {
             std::vector<char> ok(loads.size(), 0);
             std::vector<std::function<void()>> tasks;
             for (size_t i = 0; i < loads.size(); i++) {
                 tasks.push_back([&, i] { ok[i] = moe_arena_load(dev, *har, loads[i].slot, loads[i].job, *pp); });
             }
             const int64_t t_read = t_cal > 0 ? ggml_time_us() : 0;
-            dev.arena_readers->run(tasks);
+            sh->readers->run(tasks);
             if (t_cal > 0) {
                 t_reads += ggml_time_us() - t_read;
             }
             std::lock_guard<std::mutex> lock(st->session->mu);
+            std::lock_guard<std::mutex> alk(sh->mu);
             for (size_t i = 0; i < loads.size(); i++) {
                 if (ok[i]) {
                     har->commit(loads[i].slot);
@@ -15117,8 +15280,11 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     // the host reads this layer's experts the GPU computes the previous block. The mapping is kept for an expert whose
     // tensors are registered in place, and as a last resort (zone full, read failed), counted.
     std::vector<const char *> src_row(n_expert, nullptr);
+    auto sh_ring = device->arena_shared;
     static const bool ring_ahead = !getenv("GGML_CUDA_MOE_RING_AHEAD") || atoi(getenv("GGML_CUDA_MOE_RING_AHEAD")) != 0;
-    if (ring_ahead && !device->arenas.empty() && device->arena_readers) {
+    // Note: disable ring_ahead when arena_shared is shared across TP sessions (its internal thread holds only one
+    // session.mu, not arena_shared->mu); the synchronous ring arena path below holds arena_shared->mu safely.
+    if (ring_ahead && !device->arenas.empty() && sh_ring && sh_ring->readers && !sh_ring->shared.load(std::memory_order_acquire)) {
         // the reads ahead: this layer's place in the plan (a new graph: the plan of its layers from this one on), the
         // wait for the thread to be done with it, then its slots taken over
         auto & A = r.ahead;
@@ -15161,7 +15327,8 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     moe_cache_session * sp = &session;
                     moe_cache_device * dp = device;
                     A.usable = [sp, dp] {
-                        return !sp->stopping && !sp->dormant && !dp->dead.load() && dp->budget_ready && dp->arena_readers != nullptr;
+                        return !sp->stopping && !sp->dormant && !dp->dead.load() && dp->budget_ready &&
+                               dp->arena_shared && dp->arena_shared->readers != nullptr && !dp->arena_shared->shared.load(std::memory_order_acquire);
                     };
                     // not in the cache, not registered in place (the arena's map is the thread's check)
                     A.wanted = [dp](const ahead_t::layer & L, int32_t e, moe_cache_job & jb) {
@@ -15182,21 +15349,30 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                         return moe_cache_key{((const moe_cache_layer *) L.id)->tensor[MOE_ROLE_GATE], e};
                     };
                     A.lend = [dp](moe_expert_arena & a) {
-                        if (!a.zone_active) {
-                            a.lend();
-                            dp->arena_gen++;   // a restoration still under way gives up
+                        auto sh = dp->arena_shared;
+                        if (!sh) return;
+                        std::lock_guard<std::mutex> alk(sh->mu);
+                        if (!dp->arena_zone_lent) {
+                            if (!a.zone_active) {
+                                a.lend();
+                                sh->gen++;   // a restoration still under way gives up
+                            }
+                            sh->zone_lenders++;
+                            dp->arena_zone_lent = true;
                         }
-                        dp->arena_zone_ring = true;
+                        sh->zone_ring = true;
                     };
                     // the reader threads, the lock not held; the pool is the device's as long as the plan is current
                     A.load = [dp](const ahead_t::layer & L, const std::vector<ahead_t::read> & batch, std::vector<char> & ok) {
+                        auto sh = dp->arena_shared;
+                        if (!sh || !sh->readers) return;
                         const moe_cache_pool * pp = dp->pools[L.pool].get();
                         moe_expert_arena * a = L.ar;
                         std::vector<std::function<void()>> tasks;
                         for (size_t b = 0; b < batch.size(); b++) {
                             tasks.push_back([&, b] { ok[b] = moe_arena_load(*dp, *a, batch[b].slot, batch[b].job, *pp); });
                         }
-                        dp->arena_readers->run(tasks);
+                        sh->readers->run(tasks);
                     };
                 }
                 A.set_plan_locked(std::move(plan));
@@ -15231,7 +15407,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             }
         }
     }
-    if (!device->arenas.empty() && device->arena_readers) {
+    if (!device->arenas.empty() && sh_ring && sh_ring->readers) {
         struct load { int slot; int32_t e; moe_cache_job job; };
         std::vector<load> loads;
         std::vector<std::pair<int32_t, moe_cache_job>> full;   // absent experts the zone had no free slot for
@@ -15251,6 +15427,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                 pp = device->pools[pi].get();
                 pool_i = pi;
                 key = cl->tensor[MOE_ROLE_GATE];
+                std::lock_guard<std::mutex> alk(sh_ring->mu);
                 for (int64_t e = 0; e < n_expert; e++) {
                     if (xe[0][e] || src_row[e]) {
                         continue;
@@ -15267,11 +15444,15 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     if (!jb.whole || !moe_arena_wanted(*device, ar, jb, *pp)) {
                         continue;   // registered in place: the mapping's address is that memory
                     }
-                    if (!ar->zone_active) {
-                        ar->lend();
-                        device->arena_gen++;   // a restoration still under way gives up
+                    if (!device->arena_zone_lent) {
+                        if (!ar->zone_active) {
+                            ar->lend();
+                            sh_ring->gen++;   // a restoration still under way gives up
+                        }
+                        sh_ring->zone_lenders++;
+                        device->arena_zone_lent = true;
                     }
-                    device->arena_zone_ring = true;
+                    sh_ring->zone_ring = true;
                     const int t = ar->transit_take(moe_cache_key{key, (int32_t) e}, pi);
                     if (t >= 0) {
                         loads.push_back({t, (int32_t) e, jb});
@@ -15290,6 +15471,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             }
             moe_ring_arena_unpin(r.arena_pins_prev);
             std::lock_guard<std::mutex> lock(session.mu);
+            std::lock_guard<std::mutex> alk(sh_ring->mu);
             for (const auto & f : full) {
                 const int t = ar->transit_take(moe_cache_key{key, f.first}, pool_i);
                 if (t >= 0) {
@@ -15303,8 +15485,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             for (size_t k = 0; k < loads.size(); k++) {
                 tasks.push_back([&, k] { ok[k] = moe_arena_load(*device, *ar, loads[k].slot, loads[k].job, *pp); });
             }
-            device->arena_readers->run(tasks);
+            sh_ring->readers->run(tasks);
             std::lock_guard<std::mutex> lock(session.mu);
+            std::lock_guard<std::mutex> alk(sh_ring->mu);
             for (size_t k = 0; k < loads.size(); k++) {
                 if (ok[k]) {
                     ar->commit(loads[k].slot);
@@ -15339,9 +15522,11 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         if (!src_row[e] || !src_row[e - 1] || src_row[e] != src_row[e - 1] + stride) {
             return false;
         }
-        for (const auto & piece : device->arena_pieces) {
-            if (src_row[e - 1] >= piece.first && src_row[e] + stride <= piece.first + piece.second) {
-                return true;
+        if (sh_ring) {
+            for (const auto & piece : sh_ring->pieces) {
+                if (src_row[e - 1] >= piece.first && src_row[e] + stride <= piece.first + piece.second) {
+                    return true;
+                }
             }
         }
         return false;

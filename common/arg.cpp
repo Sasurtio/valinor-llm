@@ -2886,7 +2886,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_TAIL_SKIP"));
     add_opt(common_arg(
         {"--avalon-auto"}, "on|off",
-        "Avalon autopilot: auto-detect AMD RDNA3/RDNA2 GPUs, free VRAM, available RAM, and model/draft GGUF headers\n"
+        "Avalon autopilot: auto-detect AMD RDNA4/RDNA3/RDNA2 GPUs, free VRAM, available RAM, and model/draft GGUF headers\n"
         "to pick safe, fast single-GPU or TP=2 defaults (default: on; explicit CLI flags and env vars always override)",
         [](common_params &, const std::string & value) {
             if (value == "on" || value == "1" || value == "true") {

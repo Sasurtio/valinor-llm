@@ -123,10 +123,17 @@ endif()
 
 if (CXX_IS_HIPCC)
     set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE CXX)
-    if (WIN32 AND CMAKE_BUILD_TYPE STREQUAL "Debug")
-        # CMake on Windows doesn't support the HIP language yet.
-        # Therefore we workaround debug build's failure on HIP backend this way.
-        set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES COMPILE_FLAGS "-O2 -g")
+    if (WIN32)
+        if (EXISTS "${ROCM_PATH}/lib/llvm/amdgcn/bitcode")
+            file(TO_CMAKE_PATH "${ROCM_PATH}" ROCM_PATH_CMAKE)
+            set_property(SOURCE ${GGML_SOURCES_ROCM} APPEND_STRING PROPERTY COMPILE_FLAGS
+                " --rocm-path=\"${ROCM_PATH_CMAKE}\" --rocm-device-lib-path=\"${ROCM_PATH_CMAKE}/lib/llvm/amdgcn/bitcode\"")
+        endif()
+        if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+            # CMake on Windows doesn't support the HIP language yet.
+            # Therefore we workaround debug build's failure on HIP backend this way.
+            set_property(SOURCE ${GGML_SOURCES_ROCM} APPEND_STRING PROPERTY COMPILE_FLAGS " -O2 -g")
+        endif()
     endif()
     target_link_libraries(ggml-hip PRIVATE hip::device)
 else()

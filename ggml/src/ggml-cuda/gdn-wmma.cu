@@ -20,8 +20,11 @@
 // block per value head and a wave per 16 value columns, the state in the waves' WMMA accumulators (FP32). k, q, T, P,
 // D and the state as an operand are rounded to FP16.
 
-#if defined(GGML_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-                              defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(GGML_USE_HIP) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define GDN_WMMA_GFX12 1
+#define GDN_WMMA_DEVICE 1
+#elif defined(GGML_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+                                defined(__gfx1150__) || defined(__gfx1151__))
 #define GDN_WMMA_DEVICE 1
 #endif
 
@@ -42,25 +45,48 @@ typedef _Float16 gw_h8  __attribute__((ext_vector_type(8)));
 typedef _Float16 gw_h2  __attribute__((ext_vector_type(2)));
 typedef float    gw_f8  __attribute__((ext_vector_type(8)));
 typedef float    gw_f4  __attribute__((ext_vector_type(4)));
+#ifdef GDN_WMMA_GFX12
+typedef gw_h8  gw_frag;
+#else
+typedef gw_h16 gw_frag;
+#endif
 
-static __device__ __forceinline__ gw_f8 gw_mma(gw_h16 a, gw_h16 b, gw_f8 c) {
-#ifdef GDN_WMMA_DEVICE
+static __device__ __forceinline__ int gw_row(int e, int hi) {
+#ifdef GDN_WMMA_GFX12
+    return 8 * hi + e;
+#else
+    return 2 * e + hi;
+#endif
+}
+
+static __device__ __forceinline__ gw_f8 gw_mma(gw_frag a, gw_frag b, gw_f8 c) {
+#ifdef GDN_WMMA_GFX12
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif defined(GDN_WMMA_DEVICE)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     (void) a; (void) b;
-    __builtin_trap();   // not an RDNA3 device pass: the host gate never launches it
+    __builtin_trap();   // not an RDNA3/4 device pass: the host gate never launches it
     return c;
 #endif
 }
 
-// An accumulator tile (lane l: rows 2v + (l >> 4) for v = 0..7, column l & 15) as a B operand (lane l: column l & 15,
-// rows 0..15): pairs of rows rounded to FP16 and packed, the other half's pairs fetched across (permlanex16), then
-// interleaved by a byte permute whose selector depends on the lane's half.
+// An accumulator tile (gfx11: rows 2v + hi; gfx12: rows 8*hi + v; col l & 15) as a B operand.
+// On gfx12, accumulator and B fragment layouts match directly (zero cross-lane shuffles).
 struct gw_sel_t { unsigned even, odd; };
 static __device__ __forceinline__ gw_sel_t gw_sel(int hi) {
     return hi ? gw_sel_t{0x01000504u, 0x03020706u} : gw_sel_t{0x05040100u, 0x07060302u};
 }
-static __device__ __forceinline__ gw_h16 gw_acc_to_b(gw_f8 x, gw_sel_t ps) {
+static __device__ __forceinline__ gw_frag gw_acc_to_b(gw_f8 x, gw_sel_t ps) {
+#ifdef GDN_WMMA_GFX12
+    (void) ps;
+    gw_h8 r;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        r[e] = (_Float16) x[e];
+    }
+    return r;
+#else
     unsigned wd[8];
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
@@ -75,21 +101,32 @@ static __device__ __forceinline__ gw_h16 gw_acc_to_b(gw_f8 x, gw_sel_t ps) {
         wd[2 * m + 1] = __builtin_amdgcn_perm(other, own, ps.odd);
     }
     return __builtin_bit_cast(gw_h16, wd);
+#endif
 }
-static __device__ __forceinline__ gw_h16 gw_ld(const _Float16 * p) {   // 32 bytes of LDS, 16-byte aligned
+static __device__ __forceinline__ gw_frag gw_ld(const _Float16 * p) {   // LDS fragment load, 16-byte aligned
+#ifdef GDN_WMMA_GFX12
+    const int hi = (threadIdx.x & 31) >> 4;
+    const uint4 a = *reinterpret_cast<const uint4 *>(p + 8 * hi);
+    return __builtin_bit_cast(gw_h8, a);
+#else
     const uint4 a = *reinterpret_cast<const uint4 *>(p), b = *reinterpret_cast<const uint4 *>(p + 8);
     const uint4 ab[2] = {a, b};
     return __builtin_bit_cast(gw_h16, ab);
+#endif
 }
 // the wave's own LDS writes complete (read back across its lanes)
 static __device__ __forceinline__ void gw_lds_wait() {
-#ifdef GDN_WMMA_DEVICE
+#ifdef GDN_WMMA_GFX12
+    __asm__ volatile("s_wait_dscnt 0" ::: "memory");
+#elif defined(GDN_WMMA_DEVICE)
     __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #endif
 }
 // a barrier over LDS only: __syncthreads() would also wait for the next chunk's global loads in flight
 static __device__ __forceinline__ void gw_lds_barrier() {
-#ifdef GDN_WMMA_DEVICE
+#ifdef GDN_WMMA_GFX12
+    __asm__ volatile("s_wait_dscnt 0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(GDN_WMMA_DEVICE)
     __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
     __syncthreads();
@@ -112,7 +149,19 @@ __global__ void __launch_bounds__(32 * (HV / GW_HK)) gdn_wmma_prep(const ggml_cu
         const float * qt = a.q + tt * a.sq2 + qh * a.sq1;
 #pragma unroll
         for (int j = 0; j < GW_S / 16; ++j) {
-            gw_h16 ka, qa;
+            gw_frag ka, qa;
+#ifdef GDN_WMMA_GFX12
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const gw_f4 k4 = *reinterpret_cast<const gw_f4 *>(kt + 16 * j + 8 * hi + 4 * i);
+                const gw_f4 q4 = *reinterpret_cast<const gw_f4 *>(qt + 16 * j + 8 * hi + 4 * i);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    ka[4 * i + e] = (_Float16) (ok ? k4[e] : 0.0f);
+                    qa[4 * i + e] = (_Float16) (ok ? q4[e] : 0.0f);
+                }
+            }
+#else
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const gw_f4 k4 = *reinterpret_cast<const gw_f4 *>(kt + 16 * j + 4 * i);
@@ -123,6 +172,7 @@ __global__ void __launch_bounds__(32 * (HV / GW_HK)) gdn_wmma_prep(const ggml_cu
                     qa[4 * i + e] = (_Float16) (ok ? q4[e] : 0.0f);
                 }
             }
+#endif
             kk = gw_mma(ka, ka, kk);   // B = K^T: lane i holds column i of K^T, row i of K - the A operand itself
             qk = gw_mma(qa, ka, qk);
         }
@@ -144,7 +194,7 @@ __global__ void __launch_bounds__(32 * (HV / GW_HK)) gdn_wmma_prep(const ggml_cu
     _Float16 * out = tp + ((int64_t) ch * HV + vh) * (2 * GW_CK * GW_CK);
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
-        const int t = 2 * v + hi;
+        const int t = gw_row(v, hi);
         sa[w][t * GW_CK + c] = c < t ? sb[w][t] * __expf(sg[w][t] - sg[w][c]) * kk[v] : 0.0f;
         out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) (c <= t ? __expf(sg[w][t] - sg[w][c]) * qk[v] : 0.0f);
     }
@@ -236,7 +286,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan(const ggml_cuda_gdn_
     for (int j = 0; j < GW_S / 16; ++j) {
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            s[j][v] = s_in[16 * j + 2 * v + hi];
+            s[j][v] = s_in[16 * j + gw_row(v, hi)];
         }
     }
     const float out_scale = rsqrtf((float) GW_S);
@@ -281,26 +331,26 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan(const ggml_cuda_gdn_
         gw_f8 x = {}, qs = {};   // K S0 and Q S0, this wave's columns
 #pragma unroll
         for (int j = 0; j < GW_S / 16; ++j) {
-            const gw_h16 b = gw_acc_to_b(s[j], ps);
+            const gw_frag b = gw_acc_to_b(s[j], ps);
             x  = gw_mma(gw_ld(sk + c * GW_KP + 16 * j), b, x);
             qs = gw_mma(gw_ld(sq + c * GW_KP + 16 * j), b, qs);
         }
         gw_f8 y;
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            const int t = 2 * v + hi;
+            const int t = gw_row(v, hi);
             y[v] = sb[t] * (sv[t * GW_S + col] - __expf(sg[t]) * x[v]);
         }
         const gw_f8 d = gw_mma(gw_ld(st_ + c * GW_CK), gw_acc_to_b(y, ps), gw_f8{});
         gw_f8 o;
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            o[v] = __expf(sg[2 * v + hi]) * qs[v];
+            o[v] = __expf(sg[gw_row(v, hi)]) * qs[v];
         }
         o = gw_mma(gw_ld(sp_ + c * GW_CK), gw_acc_to_b(d, ps), o);
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            const int64_t t = t0 + 2 * v + hi;
+            const int64_t t = t0 + gw_row(v, hi);
             if (t < T) {
                 a.dst[(t * HV + vh) * GW_S + col] = o[v] * out_scale;
             }
@@ -309,9 +359,9 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan(const ggml_cuda_gdn_
         gw_f8 dd;
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            dd[v] = __expf(gl - sg[2 * v + hi]) * d[v];
+            dd[v] = __expf(gl - sg[gw_row(v, hi)]) * d[v];
         }
-        const gw_h16 db = gw_acc_to_b(dd, ps);
+        const gw_frag db = gw_acc_to_b(dd, ps);
         const float eg = __expf(gl);
 #pragma unroll
         for (int j = 0; j < GW_S / 16; ++j) {
@@ -325,7 +375,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan(const ggml_cuda_gdn_
     for (int j = 0; j < GW_S / 16; ++j) {
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            s_out[16 * j + 2 * v + hi] = s[j][v];
+            s_out[16 * j + gw_row(v, hi)] = s[j][v];
         }
     }
 }
@@ -355,6 +405,11 @@ static __host__ __device__ inline size_t g6_a_bytes(int64_t nch, int hv) { retur
 // two rows: this lane's pairs, and its partner's (lane l ^ 16) fetched across by permlanex16 (the value each lane sends
 // is the one its partner needs).
 static __device__ __forceinline__ uint4 g6_pack(const gw_f8 v, const gw_sel_t ps, const int hi) {
+#ifdef GDN_WMMA_GFX12
+    (void) ps; (void) hi;
+    return make_uint4(ggml_cuda_pack_f16x2_rtz(v[0], v[1]), ggml_cuda_pack_f16x2_rtz(v[2], v[3]),
+                      ggml_cuda_pack_f16x2_rtz(v[4], v[5]), ggml_cuda_pack_f16x2_rtz(v[6], v[7]));
+#else
     unsigned p[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -369,9 +424,17 @@ static __device__ __forceinline__ uint4 g6_pack(const gw_f8 v, const gw_sel_t ps
 #endif
     return make_uint4(__builtin_amdgcn_perm(s0, k0, ps.even), __builtin_amdgcn_perm(s0, k0, ps.odd),
                       __builtin_amdgcn_perm(s1, k1, ps.even), __builtin_amdgcn_perm(s1, k1, ps.odd));
+#endif
 }
 // the same exchange in FP32: rows 8 hi .. 8 hi + 7 of column lo
 static __device__ __forceinline__ void g6_pack32(const gw_f8 v, const int hi, float out[8]) {
+#ifdef GDN_WMMA_GFX12
+    (void) hi;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        out[e] = v[e];
+    }
+#else
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const float keep = hi ? v[i + 4] : v[i];
@@ -383,14 +446,23 @@ static __device__ __forceinline__ void g6_pack32(const gw_f8 v, const int hi, fl
         out[2 * i]     = hi ? got : keep;
         out[2 * i + 1] = hi ? keep : got;
     }
+#endif
 }
-// a B operand read from a transposed source: lane lo takes column base + lo, rows kbase .. kbase + 15
-static __device__ __forceinline__ gw_h16 g6_ldT(const _Float16 * src, int pitch, int base, int kbase, int lo) {
-    gw_h16 r;
+// a B operand read from a transposed source: lane lo takes column base + lo, rows kbase .. kbase + 15 (gfx12: 8*hi .. +7)
+static __device__ __forceinline__ gw_frag g6_ldT(const _Float16 * src, int pitch, int base, int kbase, int lo) {
+    gw_frag r;
+#ifdef GDN_WMMA_GFX12
+    const int k0 = kbase + 8 * ((threadIdx.x & 31) >> 4);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        r[e] = src[(k0 + e) * pitch + base + lo];
+    }
+#else
 #pragma unroll
     for (int e = 0; e < 16; ++e) {
         r[e] = src[(kbase + e) * pitch + base + lo];
     }
+#endif
     return r;
 }
 static __device__ __forceinline__ void g6_st(_Float16 * dst, const uint4 x) { *reinterpret_cast<uint4 *>(dst) = x; }
@@ -559,7 +631,7 @@ __global__ void __launch_bounds__(128) gdn_c64_prep(const ggml_cuda_gdn_wmma_arg
                 gw_f8 vv;
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    const int j = mt * 16 + 2 * e + hi;
+                    const int j = mt * 16 + gw_row(e, hi);
                     const float d = (live && i > j && j < rows) ? gi - sg[j] : -INFINITY;
                     vv[e] = bi * __expf(d) * P[t][e];
                 }
@@ -724,6 +796,14 @@ static __device__ __forceinline__ unsigned g6_touch(const ggml_cuda_gdn_wmma_arg
     return r;
 }
 static __device__ __forceinline__ gw_h8 g6_h8(const gw_f4 x0, const gw_f4 x1, bool ok) {
+#ifdef GDN_WMMA_GFX12
+    if (!ok) {
+        return __builtin_bit_cast(gw_h8, make_uint4(0u, 0u, 0u, 0u));
+    }
+    const uint4 p = make_uint4(ggml_cuda_pack_f16x2_rtz(x0[0], x0[1]), ggml_cuda_pack_f16x2_rtz(x0[2], x0[3]),
+                               ggml_cuda_pack_f16x2_rtz(x1[0], x1[1]), ggml_cuda_pack_f16x2_rtz(x1[2], x1[3]));
+    return __builtin_bit_cast(gw_h8, p);
+#else
     gw_h8 h;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -731,6 +811,7 @@ static __device__ __forceinline__ gw_h8 g6_h8(const gw_f4 x0, const gw_f4 x1, bo
         h[i + 4] = (_Float16) (ok ? x1[i] : 0.0f);
     }
     return h;
+#endif
 }
 static __device__ __forceinline__ uint4 g6_u4(const g6_in_t<false> & in, int which, int u, bool ok) {
     const gw_f4 * x = which == 0 ? in.k : which == 1 ? in.q : in.v;
@@ -771,10 +852,10 @@ static __device__ __forceinline__ void g6_main(const g6_smem & s, int mt, int nt
     const _Float16 * pn = s.k + (ntb * 16 + lo) * G6_KP;
 #pragma unroll
     for (int sk = 0; sk < GW_S / 16; ++sk) {
-        const gw_h16 ak = gw_ld(pk + 16 * sk), aq = gw_ld(pq + 16 * sk);
+        const gw_frag ak = gw_ld(pk + 16 * sk), aq = gw_ld(pq + 16 * sk);
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const gw_h16 b = gw_ld(pS + i * 16 * G6_KP + 16 * sk);
+            const gw_frag b = gw_ld(pS + i * 16 * G6_KP + 16 * sk);
             u[i] = gw_mma(ak, b, u[i]);
             O[i] = gw_mma(b, aq, O[i]);
             if (i < NP) {
@@ -818,7 +899,7 @@ __global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_arg
     for (int t = 0; t < 4; ++t) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            St[t][e] = F[(vt0 + t % 2) * 16 + lo][(kt0 + t / 2) * 16 + 2 * e + hi];
+            St[t][e] = F[(vt0 + t % 2) * 16 + lo][(kt0 + t / 2) * 16 + gw_row(e, hi)];
         }
     }
     gw_lds_barrier();
@@ -849,9 +930,9 @@ __global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_arg
         if (tid < G6_BT) {   // a padding row: g_last (its scores stay finite), gs 0, beta 0
             const bool ok = tid < rows;
             s.bt[tid] = btr;
-            s.ge[tid] = __expf(ggr);
+            s.ge[tid] = ggml_cuda_fast_expf(ggr);
             s.gg[tid] = ok ? ggr : gl;
-            s.gv[tid] = ok ? __expf(gl - ggr) : 0.0f;
+            s.gv[tid] = ok ? ggml_cuda_fast_expf(gl - ggr) : 0.0f;
         }
         gw_lds_barrier();   // (1)
         if constexpr (PF == 0) {   // the next chunk's lines into the cache, the value consumed a chunk later
@@ -877,20 +958,25 @@ __global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_arg
                 O[i] *= f;
             }
         }
-        gw_h16 af[4];   // A's rows mt 16 + lo, from the prep (issued here, consumed after barrier (2))
+        gw_frag af[4];   // A's rows mt 16 + lo, from the prep (issued here, consumed after barrier (2))
         {
             const _Float16 * ap = Ag + (ch * HV + vh) * (G6_BT * G6_BT) + (mt * 16 + lo) * G6_BT;
 #pragma unroll
             for (int sk = 0; sk < 4; ++sk) {
+#ifdef GDN_WMMA_GFX12
+                const uint4 x0 = *reinterpret_cast<const uint4 *>(ap + 16 * sk + 8 * hi);
+                af[sk] = __builtin_bit_cast(gw_h8, x0);
+#else
                 const uint4 x0 = *reinterpret_cast<const uint4 *>(ap + 16 * sk), x1 = *reinterpret_cast<const uint4 *>(ap + 16 * sk + 8);
                 const uint4 xx[2] = {x0, x1};
                 af[sk] = __builtin_bit_cast(gw_h16, xx);
+#endif
             }
         }
         gw_f8 wa[2], sa[2];
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {   // W = beta (V - e^g U): u's rows are tokens mt 16 + 2e + hi
-            const int tk = mt * 16 + 2 * e + hi;
+        for (int e = 0; e < 8; ++e) {   // W = beta (V - e^g U): u's rows are tokens mt 16 + gw_row(e, hi)
+            const int tk = mt * 16 + gw_row(e, hi);
             const float f = s.bt[tk], g = s.ge[tk];
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -904,8 +990,8 @@ __global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_arg
             for (int i = 0; i < 2; ++i) {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    const int j = (ntb + i) * 16 + 2 * e + hi;
-                    const float x = p[i][e] * __expf(gis - s.gg[j]);
+                    const int j = (ntb + i) * 16 + gw_row(e, hi);
+                    const float x = p[i][e] * ggml_cuda_fast_expf(gis - s.gg[j]);
                     sa[i][e] = j <= ii ? x : 0.0f;
                 }
             }
@@ -948,8 +1034,12 @@ __global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_arg
                 const gw_h8 y = *reinterpret_cast<const gw_h8 *>(&s.k[(ta + 1) * G6_KP + c]);
 #pragma unroll
                 for (int h = 0; h < 8; ++h) {
+#ifdef GDN_WMMA_GFX12
+                    *reinterpret_cast<uint32_t *>(&s.u2.KT[(c + h) * G6_AP + ta]) = ggml_cuda_pack_f16x2_rtz((float) x[h] * f0, (float) y[h] * f1);
+#else
                     const gw_h2 pr = {(_Float16) ((float) x[h] * f0), (_Float16) ((float) y[h] * f1)};
                     *reinterpret_cast<gw_h2 *>(&s.u2.KT[(c + h) * G6_AP + ta]) = pr;
+#endif
                 }
             }
         }
@@ -957,7 +1047,7 @@ __global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_arg
 #pragma unroll
         for (int sk = 0; sk < 4; ++sk) {   // O^T += V'^T sA^T (sA masked to j <= i)
             if (sk <= mt) {
-                const gw_h16 b = gw_ld(s.u1.aw.A + (mt * 16 + lo) * G6_AP + 16 * sk);
+                const gw_frag b = gw_ld(s.u1.aw.A + (mt * 16 + lo) * G6_AP + 16 * sk);
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     O[i] = gw_mma(gw_ld(s.D + ((ntb + i) * 16 + lo) * G6_AP + 16 * sk), b, O[i]);
@@ -975,12 +1065,18 @@ __global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_arg
                 _Float16 * op = reinterpret_cast<_Float16 *>(a.dst) + ((c0 + tok) * HV + vh) * GW_S + v0;   // compact
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
+#ifdef GDN_WMMA_GFX12
+                    *reinterpret_cast<uint4 *>(op + (ntb + i) * 16 + 8 * hi) = make_uint4(
+                        ggml_cuda_pack_f16x2_rtz(ov[i][0], ov[i][1]), ggml_cuda_pack_f16x2_rtz(ov[i][2], ov[i][3]),
+                        ggml_cuda_pack_f16x2_rtz(ov[i][4], ov[i][5]), ggml_cuda_pack_f16x2_rtz(ov[i][6], ov[i][7]));
+#else
                     gw_h8 h;
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
                         h[e] = (_Float16) ov[i][e];
                     }
                     *reinterpret_cast<uint4 *>(op + (ntb + i) * 16 + 8 * hi) = __builtin_bit_cast(uint4, h);
+#endif
                 }
             } else if (tok < rows) {
                 float * op = a.dst + ((c0 + tok) * HV + vh) * GW_S + v0;
@@ -992,21 +1088,21 @@ __global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_arg
             }
         }
         {   // S = e^{g_last} S + KT V'
-            const float ec = __expf(gl);
+            const float ec = ggml_cuda_fast_expf(gl);
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
                 St[t] *= ec;
             }
 #pragma unroll 2
             for (int sk = 0; sk < 4; ++sk) {
-                gw_h16 bv[2];
+                gw_frag bv[2];
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     bv[j] = gw_ld(s.D + ((vt0 + j) * 16 + lo) * G6_AP + 16 * sk);
                 }
 #pragma unroll
                 for (int ki = 0; ki < 2; ++ki) {
-                    const gw_h16 ak = gw_ld(s.u2.KT + ((kt0 + ki) * 16 + lo) * G6_AP + 16 * sk);
+                    const gw_frag ak = gw_ld(s.u2.KT + ((kt0 + ki) * 16 + lo) * G6_AP + 16 * sk);
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         St[ki * 2 + j] = gw_mma(ak, bv[j], St[ki * 2 + j]);
@@ -1021,7 +1117,7 @@ __global__ void __launch_bounds__(256) gdn_c64_scan(const ggml_cuda_gdn_wmma_arg
     for (int t = 0; t < 4; ++t) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            F[(vt0 + t % 2) * 16 + lo][(kt0 + t / 2) * 16 + 2 * e + hi] = St[t][e];
+            F[(vt0 + t % 2) * 16 + lo][(kt0 + t / 2) * 16 + gw_row(e, hi)] = St[t][e];
         }
     }
     gw_lds_barrier();
@@ -2009,7 +2105,7 @@ bool ggml_cuda_gdn_wmma_usable(const ggml_tensor * dst) {
         return true;
     }();
 #ifdef GGML_USE_HIP
-    const bool arch_ok = GGML_CUDA_CC_IS_RDNA3(cc);
+    const bool arch_ok = GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 #else
     // CUDA: the tensor cores' FP16 wmma (sm_70 and later); GGML_CUDA_GDN_TC=0 keeps the recurrence
     static const bool tc_on = !getenv("GGML_CUDA_GDN_TC") || atoi(getenv("GGML_CUDA_GDN_TC")) != 0;

@@ -129,7 +129,7 @@ static __global__ void k_qsa_dec_score_q8(const qsa_dec_args a) {
             const int t = i / nq, h = (i % nq) / 128, d = i % 128;
             s_q[i] = *(const float *) ((const char *) a.idx_q + h*a.s_idx_q1 + t*a.s_idx_q2 + d*sizeof(float));
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
     const int p = p0 + threadIdx.x / 8;
     const int l = threadIdx.x % 8;   // values 16*l .. 16*l + 15
@@ -161,9 +161,15 @@ static __global__ void k_qsa_dec_score_q8(const qsa_dec_args a) {
                 for (int j = 0; j < 16; ++j) {
                     dp += qh[j]*kv[j];
                 }
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+                dp += ggml_cuda_hip_dpp_xor_f32<1>(dp);
+                dp += ggml_cuda_hip_dpp_xor_f32<2>(dp);
+                dp += ggml_cuda_hip_dpp_xor_f32<4>(dp);
+#else
                 dp += __shfl_xor_sync(0xffffffff, dp, 1, 8);
                 dp += __shfl_xor_sync(0xffffffff, dp, 2, 8);
                 dp += __shfl_xor_sync(0xffffffff, dp, 4, 8);
+#endif
                 sc += a.idx_scale*fmaxf(dp, 0.0f);
             }
         }
@@ -220,6 +226,12 @@ static __global__ void __launch_bounds__(256) k_qsa_dec_score_q8_rows(const qsa_
                 }
             }
         }
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            s[h] = warp_reduce_sum<16>(s[h]);
+        }
+#else
 #pragma unroll
         for (int o = 8; o > 0; o >>= 1) {
 #pragma unroll
@@ -227,6 +239,7 @@ static __global__ void __launch_bounds__(256) k_qsa_dec_score_q8_rows(const qsa_
                 s[h] += __shfl_xor_sync(0xffffffff, s[h], o, 16);
             }
         }
+#endif
         if (t == 0 && p < n_cols) {
             float sc = 0.0f;
 #pragma unroll
@@ -599,7 +612,7 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE, 3) k_qsa_dec_
             s_s[warp][g][lane] = acc;
         }
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
 
     // the chunk's softmax, a warp per head
     for (int g = warp; g < G; g += QSA_ATTN_WARPS) {
@@ -610,14 +623,14 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE, 3) k_qsa_dec_
         }
         sc = s_cell[lane] >= 0 ? sc*b.scale : -INFINITY;
         const float mx = warp_reduce_max(sc);   // finite: a cell at least is visible
-        const float p = __expf(sc - mx);
+        const float p = ggml_cuda_fast_expf(sc - mx);
         const float sum = warp_reduce_sum(p);
         s_p[g][lane] = p;
         if (lane == 0) {
             b.ml[mo + (size_t) g*b.n_chunks] = make_float2(mx, sum);
         }
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
 
     // P.V, a thread per dimension
     float o[G];
@@ -658,7 +671,7 @@ static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_
     if (threadIdx.x % WARP_SIZE == 0) {
         s_mx[threadIdx.x / WARP_SIZE] = mx;
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     mx = -INFINITY;
 #pragma unroll
     for (int w = 0; w < QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D / WARP_SIZE; ++w) {
@@ -671,7 +684,7 @@ static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_
         const float2 ml = b.ml[mo + c];
         const float po = b.po[(mo + c)*QSA_ATTN_D + d];
         const bool live = ml.x != -INFINITY;
-        const float f = live ? __expf(ml.x - mx) : 0.0f;
+        const float f = live ? ggml_cuda_fast_expf(ml.x - mx) : 0.0f;
         sum += live ? ml.y*f : 0.0f;
         acc += live ? po*f : 0.0f;
     }
@@ -679,7 +692,7 @@ static __global__ void __launch_bounds__(QSA_ATTN_MERGE_SPLIT*QSA_ATTN_D) k_qsa_
     if (d == 0) {
         s_sum[grp] = sum;
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     if (grp == 0) {
 #pragma unroll
         for (int q = 1; q < QSA_ATTN_MERGE_SPLIT; ++q) {
@@ -726,7 +739,9 @@ template<int VT> struct qsa_a3_raw { int k[4]; int v[4]; uint32_t kd, vd; };   /
 // a barrier for shared memory only: __syncthreads() also waits for the global loads in flight (its fence), which would
 // drain the next step's K and V loaded ahead
 static __device__ __forceinline__ void qsa_a3_barrier() {
-#if defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+    ggml_cuda_lds_barrier();
+#elif defined(GGML_USE_HIP)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
@@ -797,7 +812,7 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE) k_qsa_dec_att
     for (int i = tid; i < spl; i += blockDim.x) {
         s_cell[i] = i < n_here ? qsa_dec_cell_direct<identity>(a, t, j0 + i, n_real, n_p) : -1;
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     // Q in registers: the lane's 16 dimensions of the G heads, in FP16 (Q.K by v_dot2 with K's int8 values exact in FP16)
     half2 qh[G][8];
 #pragma unroll
@@ -806,7 +821,11 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE) k_qsa_dec_att
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const float2 f = qr[i];
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+            qh[g][i] = __builtin_bit_cast(half2, ggml_cuda_pack_f16x2_rtz(f.x, f.y));
+#else
             qh[g][i] = __floats2half2_rn(f.x, f.y);
+#endif
         }
     }
 
@@ -842,11 +861,21 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE) k_qsa_dec_att
             for (int i = 0; i < 4; ++i) {
                 const int w = cur.v[i];
                 if constexpr (VT == GGML_TYPE_Q4_0) {
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+                    h[2*i + 0] = __builtin_bit_cast(half2, ggml_cuda_pack_f16x2_rtz(d*(float) ((w & 0xFF) - 8), d*(float) (((w >> 8) & 0xFF) - 8)));
+                    h[2*i + 1] = __builtin_bit_cast(half2, ggml_cuda_pack_f16x2_rtz(d*(float) (((w >> 16) & 0xFF) - 8), d*(float) (((w >> 24) & 0xFF) - 8)));
+#else
                     h[2*i + 0] = __floats2half2_rn(d*(float) ((w & 0xFF) - 8), d*(float) (((w >> 8) & 0xFF) - 8));
                     h[2*i + 1] = __floats2half2_rn(d*(float) (((w >> 16) & 0xFF) - 8), d*(float) (((w >> 24) & 0xFF) - 8));
+#endif
                 } else {
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+                    h[2*i + 0] = __builtin_bit_cast(half2, ggml_cuda_pack_f16x2_rtz(d*(float) (int8_t) (w & 0xFF), d*(float) (int8_t) ((w >> 8) & 0xFF)));
+                    h[2*i + 1] = __builtin_bit_cast(half2, ggml_cuda_pack_f16x2_rtz(d*(float) (int8_t) ((w >> 16) & 0xFF), d*(float) (int8_t) (w >> 24)));
+#else
                     h[2*i + 0] = __floats2half2_rn(d*(float) (int8_t) (w & 0xFF), d*(float) (int8_t) ((w >> 8) & 0xFF));
                     h[2*i + 1] = __floats2half2_rn(d*(float) (int8_t) ((w >> 16) & 0xFF), d*(float) (int8_t) (w >> 24));
+#endif
                 }
             }
             float4 * dstv = (float4 *) (s_v[buf][pc] + 16*l);
@@ -880,26 +909,43 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE) k_qsa_dec_att
                 float r4[4];
 #pragma unroll
                 for (int h = 0; h < 4; ++h) {
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+                    r4[h] = (b3 ? acc[h + 4] : acc[h]) + ggml_cuda_hip_dpp_xor_f32<8>(b3 ? acc[h] : acc[h + 4]);
+#else
                     r4[h] = (b3 ? acc[h + 4] : acc[h]) + __shfl_xor_sync(0xffffffff, b3 ? acc[h] : acc[h + 4], 8, 16);
+#endif
                 }
                 float r2[2];
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+                    r2[h] = (b2 ? r4[h + 2] : r4[h]) + ggml_cuda_hip_dpp_xor_f32<4>(b2 ? r4[h] : r4[h + 2]);
+#else
                     r2[h] = (b2 ? r4[h + 2] : r4[h]) + __shfl_xor_sync(0xffffffff, b2 ? r4[h] : r4[h + 2], 4, 16);
+#endif
                 }
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+                float r1 = (b1 ? r2[1] : r2[0]) + ggml_cuda_hip_dpp_xor_f32<2>(b1 ? r2[0] : r2[1]);
+                r1 += ggml_cuda_hip_dpp_xor_f32<1>(r1);
+#else
                 float r1 = (b1 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffff, b1 ? r2[0] : r2[1], 2, 16);
                 r1 += __shfl_xor_sync(0xffffffff, r1, 1, 16);
+#endif
                 if (!(l & 1)) {
                     s_s[buf][(b3 ? 4 : 0) + (b2 ? 2 : 0) + (b1 ? 1 : 0)][pc] = valid ? r1 : -INFINITY;
                 }
             } else {
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+                    const float x = warp_reduce_sum<16>(acc[g]);
+#else
                     float x = acc[g];
 #pragma unroll
                     for (int off = 8; off > 0; off >>= 1) {
                         x += __shfl_xor_sync(0xffffffff, x, off, 16);
                     }
+#endif
                     if (l == 0) {
                         s_s[buf][g][pc] = valid ? x : -INFINITY;
                     }
@@ -915,8 +961,8 @@ static __global__ void __launch_bounds__(QSA_ATTN_WARPS*WARP_SIZE) k_qsa_dec_att
                 const float sc = lane < QSA_A3_P ? s_s[buf][g][lane] : -INFINITY;
                 const float mx = warp_reduce_max(sc);
                 const float m_new = fmaxf(m_run[k], mx);
-                const float p = m_new == -INFINITY || lane >= QSA_A3_P ? 0.0f : __expf(sc - m_new);
-                const float r = m_new == -INFINITY ? 1.0f : __expf(m_run[k] - m_new);
+                const float p = m_new == -INFINITY || lane >= QSA_A3_P ? 0.0f : ggml_cuda_fast_expf(sc - m_new);
+                const float r = m_new == -INFINITY ? 1.0f : ggml_cuda_fast_expf(m_run[k] - m_new);
                 l_run[k] = l_run[k]*r + warp_reduce_sum(p);
                 m_run[k] = m_new;
                 if (lane < QSA_A3_P) {
@@ -1113,7 +1159,7 @@ static __global__ void k_qsa_dec_export_sel(
         if (lane >= off) w_scan += v;
     }
     if (lane == 31) s_warp[warp] = w_scan;
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     if (warp == 0) {
         int t_scan = (lane < 8) ? s_warp[lane] : 0;
 #pragma unroll
@@ -1123,7 +1169,7 @@ static __global__ void k_qsa_dec_export_sel(
         }
         if (lane < 8) s_warp[lane] = t_scan;
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     const int w_base = warp > 0 ? s_warp[warp - 1] : 0;
     int o = w_base + w_scan - n;
     const int total = min(s_warp[7], k_sel_cap);

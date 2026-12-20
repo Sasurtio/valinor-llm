@@ -36,7 +36,7 @@ cmake --build build -j$(nproc) --target llama-server
 ```
 
 - `-isystem $ROCM_PATH/include` is required when distro headers exist in `/usr/include/hip` (avoids `__ocml_exp10_f32` errors).
-- Windows HIP: untested on Avalon-TP; Autopilot is Linux-only (pass flags manually).
+- Windows HIP (ROCm 10.2 TheRock wheels or HIP SDK): builds & runs on `gfx1201` (RX 9070 XT) with Autopilot enabled (pre-HIP `DXGI` + `D3DKMT` + `GlobalMemoryStatusEx`). Linux `O_DIRECT` arena is disabled on Windows (`WIN_PAGE_CACHE` / `WIN_PAGING`).
 - CUDA: `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<sm>` (builds, not primary-tuned).
 
 ---
@@ -51,10 +51,10 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 ```
 
 - **Precedence:** `Explicit CLI flag` > `Explicit env var` > `Avalon-TP Autopilot` > `C++ default`.
-- **Scope:** Linux AMD GPUs only; activates only for GGUF architectures `qwen4exp` and `nemochonk`. No-op on Windows, NVIDIA, or other architectures.
-- **GPU detection:** Pre-HIP KFD + DRM sysfs probe; checks `/dev/dri/renderD*` access (LXC-safe); skips iGPUs (`<8 GiB`) and busy GPUs (`<14 GiB` free).
-  - 2 free compatible GPUs -> auto `LLAMA_TP=1`, auto `GGML_TP_EXPERT_PCT0` (~47-48 symmetric w/ draft; ~54 mixed XTX+XT with XTX auto-ordered to rank 0 when `HIP_VISIBLE_DEVICES` is unset).
-  - 1 free GPU -> auto single-GPU.
+- **Scope:** Linux and Windows AMD GPUs; activates only for GGUF architectures `qwen4exp` and `nemochonk`. No-op on NVIDIA or other architectures.
+- **GPU detection:** Pre-HIP Linux KFD + DRM sysfs probe (`/dev/dri/renderD*` access checked, LXC-safe) or Windows `DXGI` + `D3DKMT` local-VRAM probe; supports RDNA2/RDNA3/RDNA3.5 (Strix Halo unified)/RDNA4 across 8–48 GiB tiers, skips small iGPUs and busy GPUs.
+  - 2 free compatible GPUs -> auto `LLAMA_TP=1`, auto `GGML_TP_EXPERT_PCT0` (~47-48 symmetric w/ draft; auto-proportioned on mixed VRAM pairs with larger card auto-ordered to rank 0 when `HIP_VISIBLE_DEVICES` is unset).
+  - 1 free GPU -> auto single-GPU (or opt-in `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` virtual-rank TP validation mode).
 - **Common overrides:**
   - Disable Autopilot: `--avalon-auto off` or `AVALON_AUTO=0`
   - Force 1 GPU on 2-GPU host: `LLAMA_TP=0` or `HIP_VISIBLE_DEVICES=0`
@@ -73,11 +73,9 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 
 ---
 
-## RAM Tiers & Linux Host Tuning
+## Continuous RAM Sizing & Linux Host Tuning
 
-- **128 GB:** `PIN_ALL` (all experts locked in RAM), `GGML_CUDA_MOE_ARENA_MARGIN_MB=10240`, `--cache-ram 10240` (Qwen3.8) / `16384` (NemoChonk/Qwen4).
-- **64 GB:** `GGML_CUDA_MOE_ARENA_MARGIN_MB=4096`. NemoChonk `IQ3_XXS` & Qwen4 fit `PIN_ALL` (`--cache-ram 4096`); NemoChonk `MXFP4` & Qwen3.8 run `PARTIAL_ARENA` with `--cache-ram 0` (streams cold experts from NVMe via `O_DIRECT`).
-- **32 GB:** `GGML_CUDA_MOE_ARENA_MARGIN_MB=2048`, `PARTIAL_ARENA`, `--cache-ram 0`.
+- **Smooth proportional RAM sizing (16 GB – 256+ GB, incl. 24/48/80/96/192 GB):** `margin = clamp(avail * 8.5% Linux / 10% Win, min_m, 10240)` with generalized `-1024 MiB` `PIN_ALL` rescue nudge; `--cache-ram` scales continuously at 45% (Linux) / 40% (Win) of excess headroom above 4 GiB up to `32768 MiB` (`0` whenever `PARTIAL_ARENA` / `WIN_PAGING` or headroom `< 6 GiB`).
 - **Host sysctl/limits (recommended):**
   - `ulimit -l unlimited` (or `LimitMEMLOCK=infinity` in systemd)
   - `sysctl -w vm.compact_unevictable_allowed=0`
@@ -88,7 +86,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 ## Critical Invariants & Gotchas
 
 - `LLAMA_TP=1` forces `LLAMA_STAGES=0` and `GGML_MOE_CACHE_EXPERT_SPLIT=0` in C++.
-- `GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3` is for RDNA3 `qwen4exp` only; keep `0` on RDNA2, RDNA4, and `nemochonk`.
+- `GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3` is for **Linux Navi 31 (`gfx1100`)** `qwen4exp` only; keep `0` on Windows, RDNA2, RDNA3 Navi 32/33, RDNA3.5 Strix Halo, RDNA4, `nemochonk`, and `LLAMA_TP_SAME_GPU=1`.
 - `GGML_TYPE_IQ4_KS` uses GGUF type ID `48` (pre-Dec 7, 2026 type-45 packs read as `IQ4_K`).
 - `LLAMA_TP_EXPERT_VRAM` defaults to `0` on NemoChonk (`moe-cache` host-backed experts); set `1` only to opt into direct VRAM upload.
 - `GGML_TP_FP16` defaults to `1` (`0` disables FP16 peer exchange).

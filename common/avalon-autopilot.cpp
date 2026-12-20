@@ -18,6 +18,19 @@
 #if defined(__linux__)
 #include <dirent.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
+#include <dxgi1_4.h>
+#include <set>
+#include <tuple>
 #endif
 
 namespace fs = std::filesystem;
@@ -26,12 +39,29 @@ namespace {
 
 constexpr uint64_t AVALON_MIB = 1024ull * 1024ull;
 
-// Minimum VRAM to distinguish a discrete GPU from an APU/iGPU.
-constexpr uint64_t AVALON_MIN_DISCRETE_VRAM_MIB = 8192;
-// Minimum free VRAM on a card to participate in Avalon TP/serving.
-constexpr uint64_t AVALON_MIN_FREE_VRAM_MIB     = 14336;
-// Maximum used VRAM tolerated on a "free" desktop card if free share is < 80%.
-constexpr uint64_t AVALON_MAX_DESKTOP_USED_MIB  = 3072;
+// Minimum VRAM to distinguish a discrete GPU from a small desktop/laptop iGPU (e.g. 610M 2 GiB).
+// 8 GiB cards report ~8176 MiB; 7168 MiB floor catches 8 GiB discrete GPUs cleanly while excluding iGPUs.
+constexpr uint64_t AVALON_MIN_DISCRETE_VRAM_MIB  = 7168;
+// Minimum free VRAM by card capacity class:
+//   20+ GiB (7900 XT/XTX, R9700, W7800/W7900, W6800): >= 14 GiB free
+//   16  GiB (9070/XT, 9060 XT 16G, 7900 GRE, 7800 XT, 7600 XT 16G, 6800/6900/6950 XT): >= 11 GiB free
+//   10-12 GiB (9070 GRE 12G, 7700 XT, 6700/6750 XT): >= 8 GiB free
+//   8   GiB (9060/XT 8G, 7600, 6600/6650 XT, W7500/W7600/W6600): >= 6 GiB free (guarded by dense-fit check)
+constexpr uint64_t AVALON_MIN_FREE_VRAM_20G_MIB  = 14336;
+constexpr uint64_t AVALON_MIN_FREE_VRAM_16G_MIB  = 11264;
+constexpr uint64_t AVALON_MIN_FREE_VRAM_12G_MIB  = 8192;
+constexpr uint64_t AVALON_MIN_FREE_VRAM_8G_MIB   = 6144;
+// Maximum used VRAM tolerated on a "free" desktop card if free share is below the class ratio.
+constexpr uint64_t AVALON_MAX_DESKTOP_USED_MIB   = 3072;
+constexpr uint64_t AVALON_MAX_DESKTOP_USED_16G   = 3584;
+
+static int64_t round_down_512(int64_t mib) {
+    return mib > 0 ? (mib / 512) * 512 : 0;
+}
+
+static bool is_gpu_free_for_avalon(const avalon_gpu_info & g) {
+    return avalon_gpu_is_free_for_plan(g);
+}
 
 static bool env_is_set(const char * name) {
     const char * v = std::getenv(name);
@@ -177,11 +207,13 @@ static bool gguf_read_str_key(const gguf_context * ctx, const char * key, std::s
     return true;
 }
 
-static bool is_expert_tensor_name(const char * name) {
+static bool is_host_only_tensor_name(const char * name) {
     if (!name) {
         return false;
     }
-    return std::strstr(name, "_exps") != nullptr || std::strstr(name, "ffn_exps_packed") != nullptr;
+    return std::strstr(name, "_exps") != nullptr ||
+           std::strstr(name, "ffn_exps_packed") != nullptr ||
+           std::strstr(name, "per_layer_token_embd") != nullptr;
 }
 
 static void accumulate_shard_tensors(const gguf_context * ctx, uint64_t & expert_bytes, uint64_t & dense_bytes) {
@@ -189,7 +221,7 @@ static void accumulate_shard_tensors(const gguf_context * ctx, uint64_t & expert
     for (int64_t i = 0; i < nt; ++i) {
         const char * name = gguf_get_tensor_name(ctx, i);
         const uint64_t sz = (uint64_t) gguf_get_tensor_size(ctx, i);
-        if (is_expert_tensor_name(name)) {
+        if (is_host_only_tensor_name(name)) {
             expert_bytes += sz;
         } else {
             dense_bytes += sz;
@@ -382,7 +414,7 @@ const char * avalon_draft_kind_name(avalon_draft_kind kind) {
 }
 
 avalon_gpu_arch avalon_classify_gfx_version(uint32_t gfx_target_version) {
-    if (gfx_target_version >= 110000 && gfx_target_version < 110100) {
+    if (gfx_target_version >= 110000 && gfx_target_version < 110600) {
         return AVALON_GPU_RDNA3;
     }
     if (gfx_target_version >= 100300 && gfx_target_version < 100400) {
@@ -392,6 +424,124 @@ avalon_gpu_arch avalon_classify_gfx_version(uint32_t gfx_target_version) {
         return AVALON_GPU_RDNA4;
     }
     return AVALON_GPU_OTHER;
+}
+
+uint32_t avalon_classify_amd_pci_device(uint32_t pci_device_id, const std::string & description) {
+    // Exact PCI Device IDs (AMD vendor 0x1002) -> KFD-style gfx_target_version (major*10000 + minor*100 + stepping)
+    switch (pci_device_id) {
+        // RDNA4: Navi 48 (RX 9070 XT / RX 9070 / Radeon AI PRO R9700) -> gfx1201
+        case 0x7550:
+        case 0x7551:
+            return 120001;
+        // RDNA4: Navi 44 (RX 9060 XT / RX 9060) -> gfx1200
+        case 0x7590:
+            return 120000;
+        // RDNA3: Navi 31 (RX 7900 XTX / XT / GRE, PRO W7900 / W7800) -> gfx1100
+        case 0x744C:
+        case 0x7448:
+        case 0x744A:
+            return 110000;
+        // RDNA3: Navi 32 (RX 7800 XT / 7700 XT, PRO W7700) -> gfx1101
+        case 0x747E:
+        case 0x7470:
+        case 0x7479:
+            return 110001;
+        // RDNA3: Navi 33 (RX 7600 / XT, PRO W7600 / W7500) -> gfx1102
+        case 0x7480:
+        case 0x7483:
+        case 0x7489:
+            return 110002;
+        // RDNA3.5: Strix Halo (Radeon 8060S / 8050S) -> gfx1151
+        case 0x1586:
+            return 110501;
+        // RDNA2: Navi 21 (RX 6950 XT / 6900 XT / 6900 XT LC / 6800 XT / 6800, PRO W6800 / V620) -> gfx1030
+        case 0x73BF:
+        case 0x73A5:
+        case 0x73AB:
+        case 0x73AE:
+        case 0x73AF:
+        case 0x73A3:
+        case 0x73A1:
+            return 100300;
+        // RDNA2: Navi 22 (RX 6750 XT / 6700 XT, PRO W6600) -> gfx1031
+        case 0x73DF:
+        case 0x73E3:
+            return 100301;
+        // RDNA2: Navi 23 (RX 6650 XT / 6600 XT / 6600) -> gfx1032
+        case 0x73EF:
+        case 0x73FF:
+            return 100302;
+        // RDNA2 iGPU: Raphael (Radeon 610M) -> gfx1036
+        case 0x164E:
+            return 100306;
+        default:
+            break;
+    }
+
+    // Fallback: match AMD marketing name in DXGI adapter description
+    const std::string low = to_lower_copy(description);
+    if (low.find("9070") != std::string::npos || low.find("r9700") != std::string::npos) {
+        return 120001;
+    }
+    if (low.find("9060") != std::string::npos) {
+        return 120000;
+    }
+    if (low.find("7900") != std::string::npos || low.find("w7900") != std::string::npos || low.find("w7800") != std::string::npos) {
+        return 110000;
+    }
+    if (low.find("7800") != std::string::npos || low.find("7700") != std::string::npos || low.find("w7700") != std::string::npos) {
+        return 110001;
+    }
+    if (low.find("7600") != std::string::npos || low.find("w7600") != std::string::npos || low.find("w7500") != std::string::npos) {
+        return 110002;
+    }
+    if (low.find("8060s") != std::string::npos || low.find("8050s") != std::string::npos) {
+        return 110501;
+    }
+    if (low.find("6950") != std::string::npos || low.find("6900") != std::string::npos ||
+        low.find("6800") != std::string::npos || low.find("w6800") != std::string::npos ||
+        low.find("v620") != std::string::npos) {
+        return 100300;
+    }
+    if (low.find("6750") != std::string::npos || low.find("6700") != std::string::npos ||
+        low.find("w6600") != std::string::npos) {
+        return 100301;
+    }
+    if (low.find("6650") != std::string::npos || low.find("6600") != std::string::npos) {
+        return 100302;
+    }
+    return 0;
+}
+
+bool avalon_gpu_is_free_for_plan(const avalon_gpu_info & g) {
+    if (!g.render_accessible) {
+        return false;
+    }
+    if (g.is_unified) {
+        // Unified LPDDR5X APUs (e.g. Strix Halo gfx1151): require >= 16 GiB configured pool and >= 12 GiB free.
+        return g.vram_total_mib >= 16384 && g.vram_free_mib >= 12288;
+    }
+    if (!g.is_discrete) {
+        return false;
+    }
+    if (g.vram_total_mib >= 18432) {
+        return g.vram_free_mib >= AVALON_MIN_FREE_VRAM_20G_MIB &&
+               (g.vram_used_mib <= AVALON_MAX_DESKTOP_USED_MIB ||
+                g.vram_free_mib * 5 >= g.vram_total_mib * 4);
+    }
+    if (g.vram_total_mib >= 14336) {
+        return g.vram_free_mib >= AVALON_MIN_FREE_VRAM_16G_MIB &&
+               (g.vram_used_mib <= AVALON_MAX_DESKTOP_USED_16G ||
+                g.vram_free_mib * 4 >= g.vram_total_mib * 3);
+    }
+    if (g.vram_total_mib >= 10240) {
+        return g.vram_free_mib >= AVALON_MIN_FREE_VRAM_12G_MIB &&
+               (g.vram_used_mib <= 2560 ||
+                g.vram_free_mib * 4 >= g.vram_total_mib * 3);
+    }
+    return g.vram_free_mib >= AVALON_MIN_FREE_VRAM_8G_MIB &&
+           (g.vram_used_mib <= 1536 ||
+            g.vram_free_mib * 4 >= g.vram_total_mib * 3);
 }
 
 avalon_hw_snapshot avalon_probe_hw() {
@@ -500,11 +650,9 @@ avalon_hw_snapshot avalon_probe_hw() {
                 g.vram_used_mib = vram_used / AVALON_MIB;
             }
             g.vram_free_mib = g.vram_total_mib > g.vram_used_mib ? (g.vram_total_mib - g.vram_used_mib) : 0;
-            g.is_discrete   = g.vram_total_mib >= AVALON_MIN_DISCRETE_VRAM_MIB;
-            g.is_free       = g.is_discrete && g.render_accessible &&
-                              g.vram_free_mib >= AVALON_MIN_FREE_VRAM_MIB &&
-                              (g.vram_used_mib <= AVALON_MAX_DESKTOP_USED_MIB ||
-                               g.vram_free_mib * 5 >= g.vram_total_mib * 4);
+            g.is_unified    = (g.gfx_target_version >= 110500 && g.gfx_target_version < 110600);
+            g.is_discrete   = !g.is_unified && g.vram_total_mib >= AVALON_MIN_DISCRETE_VRAM_MIB;
+            g.is_free       = is_gpu_free_for_avalon(g);
 
             nodes.push_back({ node_id, g });
         }
@@ -521,7 +669,177 @@ avalon_hw_snapshot avalon_probe_hw() {
         nodes[i].info.kfd_index = (int) i;
         all_gpus.push_back(nodes[i].info);
     }
+#elif defined(_WIN32)
+    hw.probed     = true;
+    hw.is_windows = true;
 
+    // 1. Host RAM via Win32 GlobalMemoryStatusEx (zero HIP init)
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        hw.ram_total_mib = (uint64_t) (ms.ullTotalPhys / AVALON_MIB);
+        hw.ram_avail_mib = (uint64_t) (ms.ullAvailPhys / AVALON_MIB);
+    }
+
+    // 2. AMD GPUs via DXGI + D3DKMT WDDM local segment statistics (zero HIP init;
+    //    matches PAL/HIP adapter enumeration order while filtering phantom display LUIDs).
+    std::vector<avalon_gpu_info> all_gpus;
+    HMODULE h_dxgi = LoadLibraryA("dxgi.dll");
+    HMODULE h_gdi  = LoadLibraryA("gdi32.dll");
+    if (h_dxgi) {
+        using create_dxgi_fn = HRESULT (WINAPI *)(REFIID, void **);
+        using kmt_open_fn    = NTSTATUS (APIENTRY *)(D3DKMT_OPENADAPTERFROMLUID *);
+        using kmt_close_fn   = NTSTATUS (APIENTRY *)(const D3DKMT_CLOSEADAPTER *);
+        using kmt_qinfo_fn   = NTSTATUS (APIENTRY *)(const D3DKMT_QUERYADAPTERINFO *);
+        using kmt_qstats_fn  = NTSTATUS (APIENTRY *)(const D3DKMT_QUERYSTATISTICS *);
+
+        auto p_create = (create_dxgi_fn) GetProcAddress(h_dxgi, "CreateDXGIFactory1");
+        auto p_open   = h_gdi ? (kmt_open_fn)   GetProcAddress(h_gdi, "D3DKMTOpenAdapterFromLuid") : nullptr;
+        auto p_close  = h_gdi ? (kmt_close_fn)  GetProcAddress(h_gdi, "D3DKMTCloseAdapter")        : nullptr;
+        auto p_qinfo  = h_gdi ? (kmt_qinfo_fn)  GetProcAddress(h_gdi, "D3DKMTQueryAdapterInfo")    : nullptr;
+        auto p_qstats = h_gdi ? (kmt_qstats_fn) GetProcAddress(h_gdi, "D3DKMTQueryStatistics")     : nullptr;
+
+        IDXGIFactory1 * fac = nullptr;
+        if (p_create && SUCCEEDED(p_create(__uuidof(IDXGIFactory1), (void **) &fac)) && fac) {
+            std::set<std::tuple<UINT, UINT, UINT>> seen_bdf;
+            IDXGIAdapter1 * ad = nullptr;
+            for (UINT i = 0; fac->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; ++i) {
+                if (!ad) {
+                    continue;
+                }
+                DXGI_ADAPTER_DESC1 desc = {};
+                const bool got_desc = SUCCEEDED(ad->GetDesc1(&desc));
+
+                if (!got_desc || desc.VendorId != 0x1002 || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                    ad->Release();
+                    continue;
+                }
+
+                // Filter out phantom/indirect display LUIDs that do not support render/compute
+                // and deduplicate any secondary adapter handle sharing the same PCI BDF.
+                bool has_render_or_compute = true;
+                bool is_sw                 = false;
+                bool is_hybrid_integrated  = false;
+                bool has_bdf               = false;
+                UINT bus = 0, dev = 0, fn = 0;
+
+                if (p_open && p_close && p_qinfo) {
+                    D3DKMT_OPENADAPTERFROMLUID oa = {};
+                    oa.AdapterLuid = desc.AdapterLuid;
+                    if (p_open(&oa) == 0) {
+                        D3DKMT_ADAPTERTYPE atype = {};
+                        D3DKMT_QUERYADAPTERINFO qt = {};
+                        qt.hAdapter              = oa.hAdapter;
+                        qt.Type                  = KMTQAITYPE_ADAPTERTYPE;
+                        qt.pPrivateDriverData    = &atype;
+                        qt.PrivateDriverDataSize = sizeof(atype);
+                        if (p_qinfo(&qt) == 0) {
+                            has_render_or_compute = (atype.RenderSupported != 0 || atype.ComputeOnly != 0);
+                            is_sw                 = (atype.SoftwareDevice != 0);
+                            is_hybrid_integrated  = (atype.HybridIntegrated != 0);
+                        }
+
+                        D3DKMT_ADAPTERADDRESS addr = {};
+                        D3DKMT_QUERYADAPTERINFO qa = {};
+                        qa.hAdapter              = oa.hAdapter;
+                        qa.Type                  = KMTQAITYPE_ADAPTERADDRESS;
+                        qa.pPrivateDriverData    = &addr;
+                        qa.PrivateDriverDataSize = sizeof(addr);
+                        if (p_qinfo(&qa) == 0 && addr.BusNumber != 0xFFFFFFFFu) {
+                            has_bdf = true;
+                            bus     = addr.BusNumber;
+                            dev     = addr.DeviceNumber;
+                            fn      = addr.FunctionNumber;
+                        }
+
+                        D3DKMT_CLOSEADAPTER ca = { oa.hAdapter };
+                        p_close(&ca);
+                    }
+                }
+
+                if (!has_render_or_compute || is_sw) {
+                    ad->Release();
+                    continue;
+                }
+                if (has_bdf && !seen_bdf.insert(std::make_tuple(bus, dev, fn)).second) {
+                    ad->Release();
+                    continue;
+                }
+
+                // Convert wide adapter description to UTF-8/ASCII
+                std::string desc_str;
+                for (size_t c = 0; c < 128 && desc.Description[c] != L'\0'; ++c) {
+                    const wchar_t wc = desc.Description[c];
+                    desc_str.push_back((wc >= 32 && wc < 127) ? (char) wc : ' ');
+                }
+
+                // Query exact system-wide WDDM local VRAM (all processes), matching moe-cache.cu.
+                uint64_t total_bytes = (uint64_t) desc.DedicatedVideoMemory;
+                uint64_t used_bytes  = 0;
+                bool got_kmt_vram    = false;
+
+                if (p_qstats) {
+                    D3DKMT_QUERYSTATISTICS q = {};
+                    q.Type        = D3DKMT_QUERYSTATISTICS_ADAPTER;
+                    q.AdapterLuid = desc.AdapterLuid;
+                    if (p_qstats(&q) == 0) {
+                        uint64_t seg_limit    = 0;
+                        uint64_t seg_resident = 0;
+                        const ULONG nseg = q.QueryResult.AdapterInformation.NbSegments;
+                        for (ULONG s = 0; s < nseg; ++s) {
+                            D3DKMT_QUERYSTATISTICS qs = {};
+                            qs.Type                   = D3DKMT_QUERYSTATISTICS_SEGMENT;
+                            qs.AdapterLuid            = desc.AdapterLuid;
+                            qs.QuerySegment.SegmentId = s;
+                            if (p_qstats(&qs) == 0 && !qs.QueryResult.SegmentInformation.Aperture) {
+                                seg_limit    += (uint64_t) qs.QueryResult.SegmentInformation.CommitLimit;
+                                seg_resident += (uint64_t) qs.QueryResult.SegmentInformation.BytesResident;
+                            }
+                        }
+                        if (seg_limit > 0) {
+                            total_bytes  = seg_limit;
+                            used_bytes   = seg_resident;
+                            got_kmt_vram = true;
+                        }
+                    }
+                }
+
+                // Fallback to IDXGIAdapter3::QueryVideoMemoryInfo if D3DKMT stats were unavailable.
+                if (!got_kmt_vram) {
+                    IDXGIAdapter3 * ad3 = nullptr;
+                    if (SUCCEEDED(ad->QueryInterface(__uuidof(IDXGIAdapter3), (void **) &ad3)) && ad3) {
+                        DXGI_QUERY_VIDEO_MEMORY_INFO vmi = {};
+                        if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)) &&
+                            vmi.Budget > 0 && total_bytes > vmi.Budget) {
+                            used_bytes = total_bytes - vmi.Budget + vmi.CurrentUsage;
+                        }
+                        ad3->Release();
+                    }
+                }
+
+                ad->Release();
+
+                avalon_gpu_info g;
+                g.kfd_index          = (int) all_gpus.size();
+                g.drm_render_minor   = -1;
+                g.gfx_target_version = avalon_classify_amd_pci_device(desc.DeviceId, desc_str);
+                g.arch               = avalon_classify_gfx_version(g.gfx_target_version);
+                g.vram_total_mib     = total_bytes / AVALON_MIB;
+                g.vram_used_mib      = used_bytes / AVALON_MIB;
+                g.vram_free_mib      = g.vram_total_mib > g.vram_used_mib ? (g.vram_total_mib - g.vram_used_mib) : 0;
+                g.render_accessible  = true;
+                g.is_unified         = (g.gfx_target_version >= 110500 && g.gfx_target_version < 110600);
+                g.is_discrete        = !g.is_unified && !is_hybrid_integrated && g.vram_total_mib >= AVALON_MIN_DISCRETE_VRAM_MIB;
+                g.is_free            = is_gpu_free_for_avalon(g);
+
+                all_gpus.push_back(g);
+            }
+            fac->Release();
+        }
+    }
+#endif
+
+#if defined(__linux__) || defined(_WIN32)
     // Respect HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES if explicitly set.
     const char * vis_env = std::getenv("HIP_VISIBLE_DEVICES");
     if (!vis_env || !vis_env[0]) {
@@ -691,6 +1009,7 @@ avalon_user_overrides avalon_parse_overrides(int argc, char ** argv) {
         ov.tp_explicit = true;
         ov.tp_value    = (std::atoi(std::getenv("LLAMA_TP")) != 0);
     }
+    ov.tp_same_gpu_explicit = env_truthy("LLAMA_TP_SAME_GPU", false);
 
     ov.device_explicit     = flag_in_argv(argc, argv, { "-dev", "--device" }) || env_is_set("LLAMA_ARG_DEVICE");
     ov.split_mode_explicit = flag_in_argv(argc, argv, { "-sm", "--split-mode" }) || env_is_set("LLAMA_ARG_SPLIT_MODE");
@@ -758,7 +1077,9 @@ avalon_plan avalon_compute_plan(
         return plan;
     }
     if (!hw.probed || hw.gpus.empty()) {
-        plan.skip_reason = "no accessible AMD ROCm GPUs detected via KFD/DRM sysfs";
+        plan.skip_reason = hw.is_windows
+            ? "no accessible AMD GPUs detected via DXGI/D3DKMT"
+            : "no accessible AMD ROCm GPUs detected via KFD/DRM sysfs";
         return plan;
     }
     if (!model.probed || !is_supported_avalon_arch(model.arch)) {
@@ -768,11 +1089,20 @@ avalon_plan avalon_compute_plan(
         return plan;
     }
 
-    // Collect free discrete AMD GPUs (and track busy discrete GPUs for diagnostics).
+    // Collect free discrete AMD GPUs, plus any free unified-memory APU (e.g. Strix Halo gfx1151).
     std::vector<avalon_gpu_info> free_dgpus;
     std::vector<avalon_gpu_info> all_dgpus;
+    std::vector<avalon_gpu_info> free_unified;
     bool has_igpu = false;
     for (const auto & g : hw.gpus) {
+        if (g.is_unified) {
+            if (g.is_free) {
+                free_unified.push_back(g);
+            } else {
+                has_igpu = true;
+            }
+            continue;
+        }
         if (!g.is_discrete) {
             has_igpu = true;
             continue;
@@ -783,16 +1113,16 @@ avalon_plan avalon_compute_plan(
         }
     }
 
-    if (free_dgpus.empty()) {
+    // Prefer discrete GPUs whenever available; fall back to a qualifying unified-memory APU (Strix Halo).
+    const bool use_unified_apu = free_dgpus.empty() && !free_unified.empty();
+    if (free_dgpus.empty() && free_unified.empty()) {
         if (!all_dgpus.empty()) {
-            plan.skip_reason = "discrete AMD GPU(s) detected, but none have >= 14 GiB free VRAM";
+            plan.skip_reason = "discrete AMD GPU(s) detected, but none have sufficient free VRAM (>= 6 GiB on 8 GiB, >= 8 GiB on 12 GiB, >= 11 GiB on 16 GiB, >= 14 GiB on 20+ GiB cards)";
         } else {
-            plan.skip_reason = "no discrete AMD GPU (>= 8 GiB VRAM) detected";
+            plan.skip_reason = "no discrete AMD GPU (>= 8 GiB VRAM) or qualifying Strix Halo unified APU (>= 16 GiB) detected";
         }
         return plan;
     }
-
-    plan.active = true;
 
     // -------------------------------------------------------------------------
     // 1. GPU selection & TP=2 vs single-GPU topology
@@ -802,11 +1132,13 @@ avalon_plan avalon_compute_plan(
                                  ov.main_gpu_explicit ||
                                  ov.device_explicit;
 
-    // Find a compatible pair of free discrete GPUs (matching RDNA generation: RDNA3+RDNA3 or RDNA2+RDNA2).
+    // Find a compatible pair of free discrete GPUs (matching RDNA generation: RDNA4, RDNA3, or RDNA2).
     int pair_a = -1;
     int pair_b = -1;
     for (size_t i = 0; i < free_dgpus.size() && pair_a < 0; ++i) {
-        if (free_dgpus[i].arch != AVALON_GPU_RDNA3 && free_dgpus[i].arch != AVALON_GPU_RDNA2) {
+        if (free_dgpus[i].arch != AVALON_GPU_RDNA3 &&
+            free_dgpus[i].arch != AVALON_GPU_RDNA4 &&
+            free_dgpus[i].arch != AVALON_GPU_RDNA2) {
             continue;
         }
         for (size_t j = i + 1; j < free_dgpus.size(); ++j) {
@@ -818,20 +1150,24 @@ avalon_plan avalon_compute_plan(
         }
     }
 
-    const bool can_tp = (pair_a >= 0 && pair_b >= 0);
-    plan.use_tp = can_tp && !user_blocked_tp;
+    const bool can_tp = (!use_unified_apu && pair_a >= 0 && pair_b >= 0);
+    const bool want_same_gpu_tp = (!use_unified_apu && !can_tp && !user_blocked_tp &&
+                                   ov.tp_explicit && ov.tp_value && ov.tp_same_gpu_explicit &&
+                                   !free_dgpus.empty());
+    plan.use_tp      = (can_tp && !user_blocked_tp) || want_same_gpu_tp;
+    plan.same_gpu_tp = want_same_gpu_tp;
 
-    avalon_gpu_info gpu0 = free_dgpus[0];
+    avalon_gpu_info gpu0 = use_unified_apu ? free_unified[0] : free_dgpus[0];
     avalon_gpu_info gpu1;
     bool has_gpu1 = false;
 
-    if (plan.use_tp) {
+    if (plan.use_tp && !plan.same_gpu_tp) {
         gpu0 = free_dgpus[(size_t) pair_a];
         gpu1 = free_dgpus[(size_t) pair_b];
         has_gpu1 = true;
 
-        // Mixed-VRAM pair (e.g. 7900 XT 20 GiB + 7900 XTX 24 GiB): when the user did NOT pin
-        // HIP_VISIBLE_DEVICES, place the card with more free VRAM on rank 0 (hosts draft + head).
+        // Mixed-VRAM pair (e.g. 7900 XT 20 GiB + 7900 XTX 24 GiB, or W7800 32 GiB + W7900 48 GiB):
+        // when the user did NOT pin HIP_VISIBLE_DEVICES, place the card with more free VRAM on rank 0.
         if (!hw.hip_visible_explicit && gpu1.vram_free_mib > gpu0.vram_free_mib + 1024) {
             std::swap(gpu0, gpu1);
         }
@@ -853,34 +1189,54 @@ avalon_plan avalon_compute_plan(
             plan.device_name = "ROCm0";
         }
     } else {
-        // Single GPU: pick the free discrete GPU with the largest free VRAM (or first if user pinned HIP_VISIBLE_DEVICES).
+        // Single GPU (or opt-in same-GPU TP diagnostic mode): pick the free GPU with the largest free VRAM.
+        const auto & pool = use_unified_apu ? free_unified : free_dgpus;
         if (!hw.hip_visible_explicit) {
-            auto best = std::max_element(free_dgpus.begin(), free_dgpus.end(),
+            auto best = std::max_element(pool.begin(), pool.end(),
                 [](const avalon_gpu_info & a, const avalon_gpu_info & b) {
                     return a.vram_free_mib < b.vram_free_mib;
                 });
             gpu0 = *best;
-            if (has_igpu || all_dgpus.size() > 1) {
+            if (has_igpu || all_dgpus.size() > 1 || (!use_unified_apu && !free_unified.empty())) {
                 plan.set_hip_visible   = true;
                 plan.hip_visible_value = std::to_string(gpu0.kfd_index);
             }
         } else {
-            gpu0 = free_dgpus[0];
+            gpu0 = pool[0];
         }
         plan.selected_kfd_indices = { gpu0.kfd_index };
         if (!ov.device_explicit && !ov.split_mode_explicit && !ov.main_gpu_explicit) {
             plan.device_name = "ROCm" + std::to_string(plan.set_hip_visible ? 0 : std::max(0, gpu0.rocm_ordinal));
         }
 
-        if (all_dgpus.size() >= 2 && free_dgpus.size() == 1 && !user_blocked_tp) {
-            plan.warnings.push_back("second discrete GPU is busy (< 14 GiB free VRAM); falling back to single-GPU mode");
+        if (plan.same_gpu_tp) {
+            plan.tp_expert_pct0 = 50;
+            plan.warnings.push_back("same-GPU TP diagnostic mode enabled (2 virtual ranks sharing 1 physical GPU)");
+        } else if (all_dgpus.size() >= 2 && free_dgpus.size() == 1 && !user_blocked_tp) {
+            plan.warnings.push_back("second discrete GPU is busy (insufficient free VRAM); falling back to single-GPU mode");
         }
     }
 
     const avalon_gpu_arch active_arch = gpu0.arch;
-    const uint64_t min_free_vram_mib = has_gpu1
-        ? std::min(gpu0.vram_free_mib, gpu1.vram_free_mib)
-        : gpu0.vram_free_mib;
+    const uint64_t min_free_vram_mib = plan.same_gpu_tp
+        ? (gpu0.vram_free_mib / 2)
+        : (has_gpu1 ? std::min(gpu0.vram_free_mib, gpu1.vram_free_mib) : gpu0.vram_free_mib);
+
+    // Dense-weight safety guard for tight 8 GiB-class GPUs (prevents guaranteed VRAM OOM on 5+ GiB dense models).
+    const double dense_mib_check = (double) model.dense_bytes / (double) AVALON_MIB;
+    if (!plan.same_gpu_tp && min_free_vram_mib < 8192 && dense_mib_check > 0.0) {
+        const double dense_per_rank = dense_mib_check * (plan.use_tp ? 0.60 : 1.0);
+        if (dense_per_rank + 2560.0 > (double) min_free_vram_mib) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                    "free VRAM (%llu MiB) is too tight for model dense weights (~%.0f MiB/rank) + KV/scratch; use a 12+ GiB GPU or smaller model",
+                    (unsigned long long) min_free_vram_mib, dense_per_rank);
+            plan.skip_reason = buf;
+            return plan;
+        }
+    }
+
+    plan.active = true;
 
     // -------------------------------------------------------------------------
     // 2. Context size, VRAM reserve, and asymmetric TP expert split (pct0)
@@ -894,21 +1250,41 @@ avalon_plan avalon_compute_plan(
             plan.n_ctx = 262144;
         } else if (min_free_vram_mib >= 14336) {
             plan.n_ctx = 131072;
-        } else {
+        } else if (min_free_vram_mib >= 11264) {
             plan.n_ctx = 65536;
+        } else if (min_free_vram_mib >= 8192) {
+            plan.n_ctx = 32768;
+        } else {
+            plan.n_ctx = 16384;
+        }
+        // Keep extra VRAM safety margin when a drafter shares a tight (< 10 GiB free) GPU.
+        if (model.draft_kind != AVALON_DRAFT_NONE) {
+            if (min_free_vram_mib < 8192) {
+                plan.n_ctx = std::min(plan.n_ctx, 16384);
+            } else if (min_free_vram_mib < 10240) {
+                plan.n_ctx = std::min(plan.n_ctx, 32768);
+            }
         }
     } else {
         plan.n_ctx = ov.ctx_value > 0 ? ov.ctx_value : 262144;
     }
 
-    plan.cache_reserve_mib = is_nemochonk ? 768 : 1024;
+    if (gpu0.is_unified) {
+        plan.cache_reserve_mib = 1536;
+    } else if (plan.same_gpu_tp) {
+        plan.cache_reserve_mib = 768;
+    } else if (hw.is_windows && min_free_vram_mib < 11264) {
+        plan.cache_reserve_mib = 1280;
+    } else {
+        plan.cache_reserve_mib = is_nemochonk ? 768 : 1024;
+    }
 
-    if (plan.use_tp) {
+    if (plan.use_tp && !plan.same_gpu_tp) {
         // Estimate free VRAM slab per card after dense weights, KV cache, scratch, reserve, and rank-0 draft.
         const double dense_mib       = (double) model.dense_bytes / (double) AVALON_MIB;
         const double dense_rank_mib  = (dense_mib > 0.0 ? dense_mib : (is_nemochonk ? 4400.0 : 5200.0)) * 0.60;
         const double kv_rank_mib     = estimate_kv_per_rank_mib(model, plan.n_ctx, true);
-        const double scratch_mib     = 1536.0;
+        const double scratch_mib     = min_free_vram_mib >= 14336 ? 1536.0 : 1024.0;
         double draft_rank0_mib       = 0.0;
         if (model.draft_kind != AVALON_DRAFT_NONE) {
             const double df_file_mib = (double) model.draft_bytes / (double) AVALON_MIB;
@@ -921,23 +1297,34 @@ avalon_plan avalon_compute_plan(
     }
 
     // -------------------------------------------------------------------------
-    // 3. RAM-aware host tier sizing (arena margin + prompt cache)
+    // 3. Continuous RAM-aware host tier sizing (handles any host RAM: 16..512 GB)
     // -------------------------------------------------------------------------
     const int64_t avail_mib  = (int64_t) hw.ram_avail_mib;
     const int64_t expert_mib = (int64_t) (model.expert_bytes / AVALON_MIB);
 
     int64_t margin_mib = 4096;
-    if (avail_mib >= 96 * 1024) {
-        margin_mib = 10240;
-    } else if (avail_mib >= 48 * 1024) {
-        margin_mib = 4096;
-        // If experts barely miss PIN_ALL at 4096 MiB margin on a 64 GB host but fit at 3072 MiB,
-        // nudge margin to 3072 to avoid spilling into partial arena SSD streaming.
-        if (expert_mib > 0 && expert_mib > avail_mib - 4096 && expert_mib <= avail_mib - 3072) {
-            margin_mib = 3072;
+    if (avail_mib > 0) {
+        // Proportional OS/runtime safety margin (8.5% Linux, 10% Windows) rounded to 512 MiB,
+        // avoiding brittle 32/64/128 GB step cliffs on 24, 48, 80, 96, 192, or 256 GB systems.
+        const int64_t pct   = hw.is_windows ? 100 : 85; // per-mille
+        const int64_t min_m = hw.is_windows
+            ? (avail_mib < 24576 ? 2048 : 3072)
+            : (avail_mib < 20480 ? 1536 : 2048);
+        const int64_t max_m = 10240;
+        margin_mib = std::clamp<int64_t>(round_down_512((avail_mib * pct) / 1000), min_m, max_m);
+
+        // Unified-memory APUs share LPDDR5X with the GPU; keep extra host margin to avoid double-pressure.
+        if (gpu0.is_unified && avail_mib >= 32768) {
+            margin_mib = std::max<int64_t>(margin_mib, 6144);
         }
-    } else {
-        margin_mib = 2048;
+
+        // Gentle PIN_ALL rescue nudge (up to -1024 MiB, floored at min_m) if experts barely miss fitting in RAM.
+        if (!gpu0.is_unified && expert_mib > 0) {
+            const int64_t nudge_margin = std::max<int64_t>(min_m, margin_mib - 1024);
+            if (expert_mib > avail_mib - margin_mib && expert_mib <= avail_mib - nudge_margin) {
+                margin_mib = nudge_margin;
+            }
+        }
     }
     plan.arena_margin_mib = margin_mib;
 
@@ -945,28 +1332,45 @@ avalon_plan avalon_compute_plan(
     const int64_t headroom_mib = ram_room_mib - expert_mib;
 
     plan.partial_arena_expected = (avail_mib > 0 && expert_mib > 0 && expert_mib > ram_room_mib);
-    plan.host_tier_desc         = plan.partial_arena_expected ? "PARTIAL_ARENA" : "PIN_ALL";
+    if (hw.is_windows) {
+        plan.host_tier_desc = plan.partial_arena_expected ? "WIN_PAGING" : "WIN_PAGE_CACHE";
+    } else {
+        plan.host_tier_desc = plan.partial_arena_expected ? "PARTIAL_ARENA" : "PIN_ALL";
+    }
 
     if (avail_mib > 0) {
-        if (headroom_mib >= 40 * 1024) {
-            plan.cache_ram_mib = 16384;
-        } else if (headroom_mib >= 24 * 1024) {
-            plan.cache_ram_mib = 10240;
-        } else if (headroom_mib >= 8 * 1024) {
-            plan.cache_ram_mib = (int32_t) std::min<int64_t>(4096, headroom_mib / 2);
+        if (plan.partial_arena_expected || headroom_mib < 6144) {
+            plan.cache_ram_mib = 0; // protect host expert arena / page cache from prompt-cache RAM pressure
         } else {
-            plan.cache_ram_mib = 0; // protect partial host arena from prompt-cache RAM pressure
+            // Smoothly allocate 45% (Linux) or 40% (Windows) of excess headroom above a 4 GiB safety buffer.
+            const int64_t excess_mib = headroom_mib - 4096;
+            const int64_t share_pct  = hw.is_windows ? 40 : 45;
+            const int64_t cache_cap  = gpu0.is_unified ? 8192 : 32768;
+            plan.cache_ram_mib = (int32_t) std::clamp<int64_t>(
+                    round_down_512((excess_mib * share_pct) / 100), 1024, cache_cap);
         }
     } else {
         plan.cache_ram_mib = 4096;
     }
 
+    if (plan.cache_ram_mib > 0 && plan.cache_ram_mib <= 2048) {
+        plan.ctx_checkpoints  = 4;
+        plan.park_checkpoints = 1;
+    }
+
     if (plan.partial_arena_expected) {
         char buf[256];
-        std::snprintf(buf, sizeof(buf),
-                "experts (%.1f GiB) exceed available RAM room (%.1f GiB after %lld MiB margin): "
-                "using partial host arena with --cache-ram 0 (cold experts stream from SSD)",
-                (double) expert_mib / 1024.0, (double) ram_room_mib / 1024.0, (long long) margin_mib);
+        if (hw.is_windows) {
+            std::snprintf(buf, sizeof(buf),
+                    "experts (%.1f GiB) exceed available RAM room (%.1f GiB after %lld MiB margin): "
+                    "setting --cache-ram 0 (cold experts page via Windows file cache / SSD)",
+                    (double) expert_mib / 1024.0, (double) ram_room_mib / 1024.0, (long long) margin_mib);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                    "experts (%.1f GiB) exceed available RAM room (%.1f GiB after %lld MiB margin): "
+                    "using partial host arena with --cache-ram 0 (cold experts stream from SSD)",
+                    (double) expert_mib / 1024.0, (double) ram_room_mib / 1024.0, (long long) margin_mib);
+        }
         plan.warnings.push_back(buf);
     }
 
@@ -981,7 +1385,7 @@ avalon_plan avalon_compute_plan(
 
     if (is_nemochonk) {
         plan.add_cpu_moe = true;
-        if (headroom_mib >= 16 * 1024 && expert_mib >= 40 * 1024) {
+        if (!plan.same_gpu_tp && min_free_vram_mib >= 18432 && headroom_mib >= 16 * 1024 && expert_mib >= 40 * 1024) {
             plan.n_batch  = 4096;
             plan.n_ubatch = 4096;
         } else {
@@ -990,7 +1394,20 @@ avalon_plan avalon_compute_plan(
         }
     } else if (is_qwen4exp) {
         plan.add_cpu_moe = true;
-        if (plan.partial_arena_expected || (avail_mib > 0 && avail_mib < 48 * 1024)) {
+        if (plan.same_gpu_tp || min_free_vram_mib < 8192) {
+            plan.n_batch  = 2048;
+            plan.n_ubatch = 2048;
+        } else if (min_free_vram_mib < 11264) {
+            plan.n_batch  = 4096;
+            plan.n_ubatch = 4096;
+        } else if (min_free_vram_mib < 18432) {
+            // 16 GiB class (9070 XT, 9060 XT 16G, 7800 XT, 7900 GRE, 6800/6900/6950 XT):
+            // 8192 single-GPU avoids large scratch spikes while keeping peak prefill; 16384 for TP=2.
+            const int32_t b = (plan.use_tp && !plan.partial_arena_expected && (avail_mib == 0 || avail_mib >= 48 * 1024))
+                ? 16384 : 8192;
+            plan.n_batch  = b;
+            plan.n_ubatch = b;
+        } else if (plan.partial_arena_expected || (avail_mib > 0 && avail_mib < 48 * 1024)) {
             plan.n_batch  = 8192;
             plan.n_ubatch = 8192;
         } else {
@@ -1014,6 +1431,12 @@ avalon_plan avalon_compute_plan(
                 if (!model.discovered_draft_vocab_path.empty()) {
                     plan.spec_vocab_path = model.discovered_draft_vocab_path;
                 }
+            } else if (model.draft_kind == AVALON_DRAFT_DSPINE) {
+                // Qwen4-35B native causal DFlash2 drafter (block_size=8 -> n_max=7)
+                plan.spec_n_max  = 7;
+                plan.spec_n_min  = 0;
+                plan.spec_ubatch = 256;
+                plan.spec_kv_q8  = true;
             } else {
                 plan.spec_n_max  = 6;
                 plan.spec_ubatch = 256;
@@ -1055,6 +1478,9 @@ avalon_plan avalon_compute_plan(
 
     if (plan.use_tp) {
         add_env("LLAMA_TP", "1");
+        if (plan.same_gpu_tp) {
+            add_env("LLAMA_TP_SAME_GPU", "1");
+        }
         add_env("LLAMA_STAGES", "0");
         add_env("GGML_MOE_CACHE_EXPERT_SPLIT", "0");
         add_env("GGML_CUDA_MOE_SPLIT", "0");
@@ -1064,7 +1490,7 @@ avalon_plan avalon_compute_plan(
         }
     }
 
-    if (!ov.margin_env_explicit) {
+    if (!hw.is_windows && !ov.margin_env_explicit) {
         add_env("GGML_CUDA_MOE_ARENA_MARGIN_MB", std::to_string(plan.arena_margin_mib));
     }
     if (!ov.reserve_env_explicit) {
@@ -1072,7 +1498,7 @@ avalon_plan avalon_compute_plan(
     }
 
     add_env("GGML_CUDA_RDNA_HEAD", "1");
-    if (plan.use_tp) {
+    if (plan.use_tp && !plan.same_gpu_tp) {
         add_env("GGML_CUDA_MOE_GPU_FAST", "1");
     }
 
@@ -1092,7 +1518,12 @@ avalon_plan avalon_compute_plan(
         add_env("GGML_CUDA_QWEN4_HC_DP4A", "1");
         add_env("GGML_CUDA_QWEN4_HC_REPACK", "3");
         add_env("GGML_CUDA_MMQ_J_MAX", "64");
-        if (active_arch == AVALON_GPU_RDNA3) {
+        // Shared-expert side-stream overlap + 3 HW queues is proven only on Linux ROCm KFD Navi 31 (gfx1100).
+        // On Windows WDDM, RDNA4 (gfx120x), RDNA3 Navi 32/33 (gfx1101/1102), RDNA3.5 Strix Halo (gfx1151),
+        // RDNA2 (gfx103x), and same-GPU TP, keep the side stream disabled for queue safety and throughput.
+        const bool safe_linux_navi31 = !hw.is_windows && !plan.same_gpu_tp && !gpu0.is_unified &&
+                                       active_arch == AVALON_GPU_RDNA3 && gpu0.gfx_target_version == 110000;
+        if (safe_linux_navi31) {
             if (!ov.shexp_stream_env_explicit) {
                 add_env("GGML_CUDA_MOE_SHEXP_STREAM", "5");
             }
@@ -1100,12 +1531,11 @@ avalon_plan avalon_compute_plan(
                 add_env("GPU_MAX_HW_QUEUES", "3");
             }
         } else {
-            // RDNA2 (gfx103x) / RDNA4: keep shared-expert side stream off for queue safety
             if (!ov.shexp_stream_env_explicit) {
                 add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
             }
         }
-        if (model.draft_kind == AVALON_DRAFT_DFLASH2) {
+        if (model.draft_kind == AVALON_DRAFT_DFLASH2 || model.draft_kind == AVALON_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_NT", "1");
         } else if (model.draft_kind == AVALON_DRAFT_MTP) {
             add_env("LLAMA_MTP_WINDOW", "4096");
@@ -1144,6 +1574,7 @@ std::string avalon_format_plan_summary(const avalon_plan & plan, bool verbose) {
         oss << "ROCm" << g.rocm_ordinal << "=" << avalon_gpu_arch_name(g.arch)
             << "(" << gfx_buf << ", "
             << g.vram_free_mib << "/" << g.vram_total_mib << " MiB free"
+            << (g.is_unified ? ", unified" : "")
             << (g.is_free ? "" : ", busy/iGPU") << ")";
         ++shown;
     }
@@ -1164,7 +1595,9 @@ std::string avalon_format_plan_summary(const avalon_plan & plan, bool verbose) {
 
     // Line 3: resolved plan
     oss << "[avalon-auto] plan: ";
-    if (plan.use_tp) {
+    if (plan.same_gpu_tp) {
+        oss << "TP=2 same-GPU diagnostic (" << (plan.device_name.empty() ? "default" : plan.device_name) << ")";
+    } else if (plan.use_tp) {
         oss << "TP=2 (expert split " << plan.tp_expert_pct0 << "/" << (100 - plan.tp_expert_pct0) << ")";
     } else {
         oss << "single-GPU (" << (plan.device_name.empty() ? "default" : plan.device_name) << ")";

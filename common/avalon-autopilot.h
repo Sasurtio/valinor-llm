@@ -8,10 +8,11 @@
 #include <vector>
 
 // Avalon Auto-Configuration ("Autopilot"):
-// Detects AMD RDNA3 / RDNA2 / RDNA4 GPUs via Linux KFD + DRM sysfs (before HIP/ROCm initializes),
-// reads usable host/cgroup RAM, and peeks target + draft GGUF headers (no_alloc) to select safe,
-// fast defaults for single GPU, dual GPU TP=2 (including heterogeneous 7900 XT + 7900 XTX), and
-// 32 / 64 / 128 GB+ RAM tiers.
+// Detects AMD RDNA4 / RDNA3 / RDNA3.5 / RDNA2 GPUs before HIP/ROCm initializes (Linux KFD + DRM sysfs;
+// Windows DXGI + D3DKMT WDDM local segment stats), reads usable host/cgroup RAM, and peeks
+// target + draft GGUF headers (no_alloc) to select safe, fast defaults for single GPU,
+// dual GPU TP=2 (including heterogeneous VRAM pairs), same-GPU TP diagnostic mode, and
+// arbitrary host RAM capacities (16 GB through 256+ GB, including non-power-of-two sizes like 24/48/80/96/192 GB).
 //
 // Precedence: explicit CLI arg > explicit env var > avalon-auto > C++ built-in default.
 // Escape hatches: --avalon-auto=off (or AVALON_AUTO=0), --avalon-auto-dry-run.
@@ -43,11 +44,13 @@ struct avalon_gpu_info {
     uint64_t        vram_free_mib      = 0;
     bool            render_accessible  = false;
     bool            is_discrete        = false;
+    bool            is_unified         = false; // e.g. RDNA3.5 Strix Halo unified LPDDR5X APU
     bool            is_free            = false;
 };
 
 struct avalon_hw_snapshot {
     bool                         probed               = false;
+    bool                         is_windows           = false;
     std::vector<avalon_gpu_info> gpus;
     uint64_t                     ram_total_mib        = 0;
     uint64_t                     ram_avail_mib        = 0;
@@ -83,6 +86,7 @@ struct avalon_user_overrides {
 
     bool        tp_explicit             = false;
     bool        tp_value                = false;
+    bool        tp_same_gpu_explicit    = false;
     bool        device_explicit         = false;
     bool        split_mode_explicit     = false;
     bool        main_gpu_explicit       = false;
@@ -125,6 +129,7 @@ struct avalon_plan {
     std::string skip_reason;
 
     bool        use_tp                  = false;
+    bool        same_gpu_tp             = false;
     int         tp_expert_pct0          = 50;
     std::string device_name;            // e.g. "ROCm0" when TP=2 or single discrete GPU selected
     std::vector<int> selected_kfd_indices;
@@ -170,6 +175,8 @@ struct avalon_plan {
 const char * avalon_gpu_arch_name(avalon_gpu_arch arch);
 const char * avalon_draft_kind_name(avalon_draft_kind kind);
 avalon_gpu_arch avalon_classify_gfx_version(uint32_t gfx_target_version);
+uint32_t avalon_classify_amd_pci_device(uint32_t pci_device_id, const std::string & description);
+bool avalon_gpu_is_free_for_plan(const avalon_gpu_info & g);
 
 // Runtime probes
 avalon_hw_snapshot    avalon_probe_hw();

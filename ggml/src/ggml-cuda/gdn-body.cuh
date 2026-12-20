@@ -42,6 +42,11 @@ static __device__ __forceinline__ void gdn_store_state(float * p, const float x,
         asm volatile("global_store_b32 %0, %1, off slc dlc" :: "v"(p), "v"(x) : "memory");
         return;
     }
+#elif defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+    if (slc) {
+        __builtin_nontemporal_store(x, p);
+        return;
+    }
 #endif
     GGML_UNUSED(slc);
     *p = x;
@@ -53,6 +58,13 @@ static __device__ __forceinline__ void gdn_store_state4(float4 * p, const float4
         typedef float v4f __attribute__((ext_vector_type(4)));
         const v4f vv = { v.x, v.y, v.z, v.w };
         asm volatile("global_store_b128 %0, %1, off slc dlc" :: "v"(p), "v"(vv) : "memory");
+        return;
+    }
+#elif defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+    if (slc) {
+        typedef float v4f __attribute__((ext_vector_type(4)));
+        const v4f vv = { v.x, v.y, v.z, v.w };
+        __builtin_nontemporal_store(vv, reinterpret_cast<v4f *>(p));
         return;
     }
 #endif

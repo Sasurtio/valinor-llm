@@ -21,20 +21,31 @@
 
 #if defined(GGML_USE_HIP)
 #define HC_MIX_HIP 1
-#if defined(RDNA3)
+#if defined(RDNA4)
+#define HC_MIX_GFX12 1
+#define HC_MIX_DEVICE 1
+#elif defined(RDNA3)
 #define HC_MIX_DEVICE 1
 #endif
 
 namespace {
 
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
+typedef _Float16 v8h  __attribute__((ext_vector_type(8)));
 typedef float    v8f  __attribute__((ext_vector_type(8)));
 typedef _Float16 h2   __attribute__((ext_vector_type(2)));
+#if defined(HC_MIX_GFX12)
+typedef v8h  vfrag;
+#else
+typedef v16h vfrag;
+#endif
 struct u4 { uint32_t x, y, z, w; };
 constexpr int HLD = 72;   // halves per LDS row: 64 values + 8
 
-__device__ __forceinline__ v8f wmma(const v16h a, const v16h b, const v8f c) {
-#if defined(HC_MIX_DEVICE)
+__device__ __forceinline__ v8f wmma(const vfrag a, const vfrag b, const v8f c) {
+#if defined(HC_MIX_GFX12)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif defined(HC_MIX_DEVICE)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     GGML_UNUSED_VARS(a, b);
@@ -43,10 +54,16 @@ __device__ __forceinline__ v8f wmma(const v16h a, const v16h b, const v8f c) {
 }
 __device__ __forceinline__ uint32_t ld16(const uint8_t * p) { return *(const uint16_t *) p; }
 __device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return ld16(p) | (ld16(p + 2) << 16); }
-__device__ __forceinline__ v16h ldf(const _Float16 * p) {   // 16 halves, 32-byte aligned
+__device__ __forceinline__ vfrag ldf(const _Float16 * p) {   // 16 halves (gfx11) or 8 halves (gfx12)
+#if defined(HC_MIX_GFX12)
+    const int hi = (threadIdx.x & 31) >> 4;
+    const u4 q0 = *(const u4 *) (p + 8*hi);
+    return __builtin_bit_cast(v8h, q0);
+#else
     const u4 * q = (const u4 *) p;
     struct { u4 a, b; } t{q[0], q[1]};
     return __builtin_bit_cast(v16h, t);
+#endif
 }
 // 4 int8 times a scale as 4 FP16 (two words): a code c as the half 1024 + (c ^ 128), minus 1152, times the scale
 __device__ __forceinline__ void conv4(const uint32_t q, const h2 sc, uint32_t & w0, uint32_t & w1) {
@@ -59,8 +76,12 @@ __device__ __forceinline__ void conv4(const uint32_t q, const h2 sc, uint32_t & 
 // 2 BF16 (a word) as 2 FP16 (a word), saturated
 __device__ __forceinline__ uint32_t bf2h(const uint32_t q) {
     const float x = __uint_as_float(q << 16), y = __uint_as_float(q & 0xffff0000u);
+#if defined(HC_MIX_GFX12)
+    return ggml_cuda_pack_f16x2_rtz(fminf(fmaxf(x, -65504.0f), 65504.0f), fminf(fmaxf(y, -65504.0f), 65504.0f));
+#else
     const h2 h = {(_Float16) fminf(fmaxf(x, -65504.0f), 65504.0f), (_Float16) fminf(fmaxf(y, -65504.0f), 65504.0f)};
     return __builtin_bit_cast(uint32_t, h);
+#endif
 }
 
 struct mix_args {
@@ -86,16 +107,29 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
     __shared__ __attribute__((aligned(32))) _Float16 smem[(128 + 128)*HLD];
     _Float16 (* wt)[HLD] = (_Float16 (*)[HLD]) smem;
     _Float16 (* bt)[HLD] = (_Float16 (*)[HLD]) (smem + 128*HLD);
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int tid = threadIdx.x, lane = tid & 31;
+#if defined(HC_MIX_GFX12)
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+#else
+    const int wave = tid >> 5;
+#endif
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
     const int ur = tid >> 1, uj = tid & 1;
     const int n_tiles = (a.T + 127)/128, nwork = n_tiles*NFB;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int tile = w / NFB, fb = w % NFB, tok0 = tile*128, nrows = min(128, a.T - tok0);
         const int d0 = fb*32;
-        // weight row ur of the item: value d0 + ur / 4 of stream ur % 4
+        // weight row ur of the item: gfx11 interleaves streams (ur & 3) and val (ur >> 2);
+        // gfx12 groups hi=0 (streams 0,2) in rows 0..7 and hi=1 (streams 1,3) in rows 8..15 so epilogue is identical.
+#if defined(HC_MIX_GFX12)
+        const int ur_c = ((ur & 8) >> 3) + 2*(ur & 1);
+        const int ur_d = ((ur >> 4) << 2) | ((ur & 7) >> 1);
+#else
+        const int ur_c = ur & 3;
+        const int ur_d = ur >> 2;
+#endif
         // a Q8_0 block of 32 values (34 bytes), or 32 BF16 values (64 bytes)
-        const uint8_t * wrow = a.W + (int64_t) ((ur & 3)*NE + d0 + (ur >> 2))*a.row_bytes + uj*(BF16 ? 64 : 34);
+        const uint8_t * wrow = a.W + (int64_t) (ur_c*NE + d0 + ur_d)*a.row_bytes + uj*(BF16 ? 64 : 34);
         u4 * bdst = (u4 *) &bt[ur][32*uj];
         u4 * wdst = (u4 *) &wt[ur][32*uj];
         uint32_t raw[BF16 ? 16 : 9];
@@ -110,8 +144,8 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
             } else {
                 if (a.repacked) {
                     const int nb = K / 32;
-                    const int c = ur & 3;
-                    const int e = d0 + (ur >> 2);
+                    const int c = ur_c;
+                    const int e = d0 + ur_d;
                     const size_t blk = ((size_t) (e >> 5) * 4 + c) * nb + (2*s + uj);
                     const int elane = e & 31;
                     const u4 * qs_base = (const u4 *) a.W;
@@ -143,7 +177,7 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
 #pragma unroll
             for (int k = 0; k < 4; k++) wdst[k] = u4{hw[4*k], hw[4*k + 1], hw[4*k + 2], hw[4*k + 3]};
         };
-        __syncthreads();   // the previous item is done with the buffers
+        ggml_cuda_lds_barrier();   // the previous item is done with the buffers
         load(0);
         // the 32 values of lo this thread stages, as FP16
         const float4 * bsrc = (const float4 *) (a.lo + (int64_t) (tok0 + min(ur, nrows - 1))*a.lo_tok + 32*uj);
@@ -153,9 +187,14 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
 #pragma unroll
             for (int q = 0; q < 8; q++) {
                 const float4 v = bsrc[16*s + q];
+#if defined(HC_MIX_GFX12)
+                hw[2*q]     = ggml_cuda_pack_f16x2_rtz(fminf(fmaxf(v.x, -65504.0f), 65504.0f), fminf(fmaxf(v.y, -65504.0f), 65504.0f));
+                hw[2*q + 1] = ggml_cuda_pack_f16x2_rtz(fminf(fmaxf(v.z, -65504.0f), 65504.0f), fminf(fmaxf(v.w, -65504.0f), 65504.0f));
+#else
                 const h2 x = {(_Float16) fminf(fmaxf(v.x, -65504.0f), 65504.0f), (_Float16) fminf(fmaxf(v.y, -65504.0f), 65504.0f)};
                 const h2 y = {(_Float16) fminf(fmaxf(v.z, -65504.0f), 65504.0f), (_Float16) fminf(fmaxf(v.w, -65504.0f), 65504.0f)};
                 hw[2*q] = __builtin_bit_cast(uint32_t, x); hw[2*q + 1] = __builtin_bit_cast(uint32_t, y);
+#endif
             }
             b0 = u4{hw[0], hw[1], hw[2], hw[3]};   b1 = u4{hw[4], hw[5], hw[6], hw[7]};
             b2 = u4{hw[8], hw[9], hw[10], hw[11]}; b3 = u4{hw[12], hw[13], hw[14], hw[15]};
@@ -175,13 +214,13 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
             for (int nt = 0; nt < 4; nt++) acc[mt][nt] = (v8f) 0.0f;
 #pragma unroll 1
         for (int s = 0; s < NS; s++) {
-            __syncthreads();   // stage s is in LDS
+            ggml_cuda_lds_barrier();   // stage s is in LDS
             if (on) {
 #pragma unroll
                 for (int q = 0; q < 4; q++) {
-                    const v16h B0 = ldf(&bt[64*wn + l16][16*q]), B1 = ldf(&bt[64*wn + 16 + l16][16*q]);
-                    const v16h B2 = ldf(&bt[64*wn + 32 + l16][16*q]), B3 = ldf(&bt[64*wn + 48 + l16][16*q]);
-                    const v16h A0 = ldf(&wt[32*wm + l16][16*q]), A1 = ldf(&wt[32*wm + 16 + l16][16*q]);
+                    const vfrag B0 = ldf(&bt[64*wn + l16][16*q]), B1 = ldf(&bt[64*wn + 16 + l16][16*q]);
+                    const vfrag B2 = ldf(&bt[64*wn + 32 + l16][16*q]), B3 = ldf(&bt[64*wn + 48 + l16][16*q]);
+                    const vfrag A0 = ldf(&wt[32*wm + l16][16*q]), A1 = ldf(&wt[32*wm + 16 + l16][16*q]);
                     acc[0][0] = wmma(A0, B0, acc[0][0]);
                     acc[0][1] = wmma(A0, B1, acc[0][1]);
                     acc[0][2] = wmma(A0, B2, acc[0][2]);
@@ -190,10 +229,17 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
                     acc[1][1] = wmma(A1, B1, acc[1][1]);
                     acc[1][2] = wmma(A1, B2, acc[1][2]);
                     acc[1][3] = wmma(A1, B3, acc[1][3]);
+#if defined(HC_MIX_GFX12)
+                    __builtin_amdgcn_sched_group_barrier(0x100, 6, 0);
+                    __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+#endif
                 }
+#if defined(HC_MIX_GFX12)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
             }
             if (s + 1 < NS) {
-                __syncthreads();   // every wave is done with stage s
+                ggml_cuda_lds_barrier();   // every wave is done with stage s
                 put();
                 bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
                 if (s + 2 < NS) {
@@ -239,10 +285,21 @@ __global__ void __launch_bounds__(256) k_hc_upmix(const mix_args a) {
 #pragma unroll
                 for (int j = 0; j < 4; j++) {
                     const float g0 = acc[mt][nt][2*j], g1 = acc[mt][nt][2*j + 1];
+#if defined(HC_MIX_GFX12)
+                    m[j] = xa[j]/(1.0f + __builtin_amdgcn_exp2f(-g0 * 1.4426950408889634f)) +
+                           xb[j]/(1.0f + __builtin_amdgcn_exp2f(-g1 * 1.4426950408889634f));
+#else
                     m[j] = xa[j]/(1.0f + __expf(-g0)) + xb[j]/(1.0f + __expf(-g1));
+#endif
                 }
 #pragma unroll
-                for (int j = 0; j < 4; j++) m[j] += __shfl_xor(m[j], 16);
+                for (int j = 0; j < 4; j++) {
+#if defined(HC_MIX_GFX12)
+                    m[j] += ggml_cuda_hip_dpp_xor_f32<16>(m[j]);
+#else
+                    m[j] += __shfl_xor(m[j], 16);
+#endif
+                }
                 if (hi == 0 && r < nrows) {
                     *(float4 *) (a.out + (int64_t) (tok0 + r)*a.out_tok + d0 + 8*wm + 4*mt) =
                         make_float4(a.scale*m[0], a.scale*m[1], a.scale*m[2], a.scale*m[3]);
@@ -257,8 +314,12 @@ __global__ void k_hc_lo_f16(const float * __restrict__ lo, const int64_t lo_tok,
     _Float16 * dst = lo16 + (int64_t) blockIdx.x*K;
     for (int i = threadIdx.x; i < K/2; i += blockDim.x) {
         const float2 v = ((const float2 *) row)[i];
+#if defined(HC_MIX_GFX12)
+        ((uint32_t *) dst)[i] = ggml_cuda_pack_f16x2_rtz(fminf(fmaxf(v.x, -65504.0f), 65504.0f), fminf(fmaxf(v.y, -65504.0f), 65504.0f));
+#else
         const h2 h = {(_Float16) fminf(fmaxf(v.x, -65504.0f), 65504.0f), (_Float16) fminf(fmaxf(v.y, -65504.0f), 65504.0f)};
         ((uint32_t *) dst)[i] = __builtin_bit_cast(uint32_t, h);
+#endif
     }
 }
 
@@ -270,7 +331,13 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
     constexpr int ULD = K + 8;   // halves per LDS row of W_up
     const int NE = a.n_embd;
     __shared__ __attribute__((aligned(32))) _Float16 sW[64][ULD];
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int tid = threadIdx.x, lane = tid & 31;
+#if defined(HC_MIX_GFX12)
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+#else
+    const int wave = tid >> 5;
+#endif
+    const int l16 = lane & 15, hi = lane >> 4;
     // the column tiles fastest: the blocks in flight share their tokens, whose streams the epilogue reads
     const int t0 = blockIdx.y*(NT/2) + 16*wave, d0 = blockIdx.x*16;
     for (int i = tid; i < 64*(K/32); i += NT) {
@@ -308,7 +375,7 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
 #pragma unroll
         for (int k = 0; k < 4; k++) dst[k] = u4{hw[4*k], hw[4*k + 1], hw[4*k + 2], hw[4*k + 3]};
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     if (t0 >= a.T) {
         return;
     }
@@ -317,13 +384,41 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
     v8f acc[4];
 #pragma unroll
     for (int c = 0; c < 4; c++) acc[c] = (v8f) 0.0f;
+#if defined(HC_MIX_GFX12)
+    vfrag A_cur = ldf(arow);
 #pragma unroll
     for (int ks = 0; ks < K; ks += 16) {
-        const v16h A = ldf(arow + ks);
+        vfrag A_nxt;
+        if (ks + 16 < K) {
+            A_nxt = ldf(arow + ks + 16);
+        }
+        const vfrag b0 = ldf(&sW[0*16 + l16][ks]);
+        const vfrag b1 = ldf(&sW[1*16 + l16][ks]);
+        const vfrag b2 = ldf(&sW[2*16 + l16][ks]);
+        const vfrag b3 = ldf(&sW[3*16 + l16][ks]);
+        acc[0] = wmma(A_cur, b0, acc[0]);
+        acc[1] = wmma(A_cur, b1, acc[1]);
+        acc[2] = wmma(A_cur, b2, acc[2]);
+        acc[3] = wmma(A_cur, b3, acc[3]);
+        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+        if (ks + 16 < K) {
+            __builtin_amdgcn_sched_group_barrier(0x020, 1, 0);
+        }
+        __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
+        if (ks + 16 < K) {
+            A_cur = A_nxt;
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+#else
+#pragma unroll
+    for (int ks = 0; ks < K; ks += 16) {
+        const vfrag A = ldf(arow + ks);
 #pragma unroll
         for (int c = 0; c < 4; c++) acc[c] = wmma(A, ldf(&sW[c*16 + l16][ks]), acc[c]);
     }
-    // element i of a lane: token t0 + 2 i + hi, value d0 + l16, of stream c in acc[c]
+#endif
+    // element i of a lane: token t0 + (gfx12: 8*hi + i, gfx11: 2*i + hi), value d0 + l16, of stream c in acc[c]
     const int d = d0 + l16;
     float wn[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if constexpr (MODE != 0) {
@@ -332,7 +427,11 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
     }
 #pragma unroll
     for (int i = 0; i < 8; i++) {
+#if defined(HC_MIX_GFX12)
+        const int t = t0 + 8*hi + i;
+#else
         const int t = t0 + 2*i + hi;
+#endif
         if (t >= a.T) {
             continue;
         }
@@ -347,7 +446,11 @@ __global__ void __launch_bounds__(NT) k_hc_upmix2(const mix_args a) {
             } else {
                 x = a.xn[(int64_t) t*a.xn_tok + c*NE + d];
             }
+#if defined(HC_MIX_GFX12)
+            s += x/(1.0f + __builtin_amdgcn_exp2f(-acc[c][i] * 1.4426950408889634f));
+#else
             s += x/(1.0f + __expf(-acc[c][i]));
+#endif
         }
         a.out[(int64_t) t*a.out_tok + d] = a.scale*s;
     }
@@ -495,7 +598,7 @@ bool ggml_cuda_hc_upmix_supported(const int cc, const ggml_tensor * mm, const gg
     // W_up Q8_0, or BF16 (Qwen4-35B-A3B's hc_ffn_up), contiguous rows
     const bool w_ok = w->type == GGML_TYPE_Q8_0 ? w->nb[1] == (size_t) (K/32*34) && (uintptr_t) w->data % 2 == 0 :
                       w->type == GGML_TYPE_BF16 && w->nb[0] == 2 && w->nb[1] == (size_t) K*2 && (uintptr_t) w->data % 16 == 0;
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && w_ok && lo->type == GGML_TYPE_F32 && xn->type == GGML_TYPE_F32 &&
+    return on && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && w_ok && lo->type == GGML_TYPE_F32 && xn->type == GGML_TYPE_F32 &&
         pre->type == GGML_TYPE_F32 && ggml_get_op_params_i32(pre, 1) != 0 && ggml_get_op_params_i32(mm, 3) == GGML_PREC_DEFAULT &&
         K % 64 == 0 && n_embd % 32 == 0 && xn->ne[1] == 4 && w->ne[1] == 4*n_embd && w->ne[2] == 1 && w->ne[3] == 1 &&
         lo->ne[0] == K && lo->ne[2] == 1 && T >= 256 && xn->ne[2] == T && xn->ne[3] == 1 && pre->ne[0] == n_embd && pre->ne[1] == T &&

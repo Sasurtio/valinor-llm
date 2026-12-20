@@ -40,30 +40,43 @@ This prints your detected GPUs, free VRAM, available RAM, model expert size, and
 | **2× RX 7900 XTX** (`gfx1100`) | 24 + 24 GiB | **TP=2** | Auto (~48% with draft, 50% without) | 262,144 |
 | **Mixed 7900 XT + 7900 XTX** (`gfx1100`) | 20 + 24 GiB | **TP=2** | Auto-proportioned by free post-overhead VRAM slab (~54% XTX / 46% XT, or ~42% / 58% if XT is pinned to rank 0) | 262,144 |
 
-- **Mixed XT + XTX slot ordering:** When `HIP_VISIBLE_DEVICES` is unset, Autopilot automatically assigns the card with more free VRAM (e.g., the 24 GiB 7900 XTX) to rank 0, where the drafter and output head overhead live. If you explicitly set `HIP_VISIBLE_DEVICES`, your card order is preserved and `GGML_TP_EXPERT_PCT0` is computed proportionally for that order.
-- **iGPUs & busy GPUs:** Integrated GPUs (`< 8 GiB` VRAM) and GPUs occupied by another workload (`< 14 GiB` free VRAM) are automatically skipped. If only one discrete GPU is free, Autopilot falls back cleanly to single-GPU mode.
+- **Mixed VRAM slot ordering:** When `HIP_VISIBLE_DEVICES` is unset, Autopilot automatically assigns the card with more free VRAM (e.g., 7900 XTX 24 GiB over 7900 XT 20 GiB, or PRO W7900 48 GiB over PRO W7800 32 GiB) to rank 0, where the drafter and output head overhead live. If you explicitly set `HIP_VISIBLE_DEVICES`, your card order is preserved and `GGML_TP_EXPERT_PCT0` is computed proportionally for that order.
+- **iGPUs & busy GPUs:** Small integrated GPUs (`< 7 GiB` dedicated VRAM or WDDM `HybridIntegrated`, excluding qualifying Strix Halo unified APUs) and GPUs occupied by another workload (`< 14 GiB` free on 20+ GiB cards, `< 11 GiB` free on 16 GiB cards, `< 8 GiB` free on 12 GiB cards, `< 6 GiB` free on 8 GiB cards) are automatically skipped. If only one discrete GPU is free, Autopilot falls back cleanly to single-GPU mode.
 - **LXC / containers:** Autopilot checks `/dev/dri/renderD*` permissions in addition to KFD topology, so a 1-GPU container never falsely tries TP=2 on unbound host GPUs.
 
-### Secondary / Best-Effort Targets
+### Full Supported AMD GPU Matrix (Linux & Windows)
 
-| GPU Family | Detection | Safe Guards Applied |
+| GPU Family & SKUs | VRAM Class | Safe Defaults & Guards Applied |
 |---|---|---|
-| **Other RDNA3** (`gfx1101` / `gfx1102`, e.g., RX 7800 XT 16 GiB) | Auto (1× or 2× TP=2) | `n_ctx` capped to 131,072 for 14–18 GiB free VRAM |
-| **RDNA2** (`gfx1030`–`gfx1032`, e.g., RX 6800 XT / 6900 XT 16 GiB) | Auto (1× or 2× TP=2) | `GGML_CUDA_MOE_SHEXP_STREAM=0` (avoids gfx1030 hardware queue pressure), `GPU_MAX_HW_QUEUES` untouched, `n_ctx` capped to 131,072 |
-| **RDNA4** (`gfx1200`–`gfx1201`) | Auto | Conservative `GGML_CUDA_MOE_SHEXP_STREAM=0` until measured |
-| **Non-AMD / Windows / CPU-only** | No-op | Autopilot stays inactive; standard `llama-server` behavior |
+| **RDNA4 (`gfx1201` / `gfx1200`)** — RX 9070 XT / 9070 / 9070 GRE, Radeon AI PRO R9700 (32G), RX 9060 / XT (8/16G) | 8 / 12 / 16 / 32 GiB | Full `gfx12` WMMA + LDS barrier + NT GDN paths; `GGML_CUDA_MOE_SHEXP_STREAM=0`, `GPU_MAX_HW_QUEUES` untouched; `n_ctx` 262k (32G) / 131k (16G ≥14G free) / 65k (16G desktop) / 32k (12G) / 16k (8G); `qwen4exp` `-b/-ub` 32768 (32G) / 8192 (16G 1×, 16384 2×) / 4096 (12G) / 2048 (8G) |
+| **RDNA3 Navi 31 (`gfx1100`)** — RX 7900 XTX (24G) / XT (20G) / GRE (16G), PRO W7900 (48G) / W7800 (32G) | 16–48 GiB | Linux KFD: `GGML_CUDA_MOE_SHEXP_STREAM=5`, `GPU_MAX_HW_QUEUES=3` for `qwen4exp`. **Windows WDDM:** `SHEXP_STREAM=0`, `GPU_MAX_HW_QUEUES` untouched |
+| **RDNA3 Navi 32/33 (`gfx1101` / `gfx1102`)** — RX 7800 XT (16G), RX 7700 XT (12G), PRO W7700 (16G), RX 7600 / XT (8/16G), PRO W7600 / W7500 | 8 / 12 / 16 GiB | Conservative `GGML_CUDA_MOE_SHEXP_STREAM=0`, `GPU_MAX_HW_QUEUES` untouched; VRAM-tiered `n_ctx` and `n_batch` |
+| **RDNA3.5 Strix Halo (`gfx1151`)** — Radeon 8060S / 8050S (unified LPDDR5X) | ≥ 16 GiB UMA | Detected as `unified`; single-GPU only, `reserve=1536`, host `margin ≥ 6144`, `cache_ram ≤ 8192`, `SHEXP_STREAM=0` |
+| **RDNA2 (`gfx1030`–`gfx1032`)** — PRO W6800 / V620 (32G), RX 6950/6900/6800 XT (16G), RX 6750/6700 XT (12G), RX 6650/6600 XT / W6600 (8G) | 8 / 12 / 16 / 32 GiB | `GGML_CUDA_MOE_SHEXP_STREAM=0`, `GPU_MAX_HW_QUEUES` untouched, VRAM-tiered `n_ctx` and `n_batch` |
+| **8 GiB Dense-Weight Guard** | 8 GiB | Checks `dense_per_rank + 2.5 GiB ≤ free VRAM` so 5+ GiB dense models (NemoChonk / Qwen3.8 single-GPU) safely decline instead of OOMing, while Qwen4-35B (`~2.5 GiB` dense) runs safely at `ctx=16384, batch=2048` |
+| **Same-GPU TP (`LLAMA_TP=1 LLAMA_TP_SAME_GPU=1`)** | Opt-in 1× dGPU | Splits VRAM across 2 virtual ranks, halves VRAM tier (`ctx=16384, batch=2048` on 16 GiB), keeps `SHEXP_STREAM=0` |
+| **Windows (AMD HIP)** | Any above | Pre-HIP `GlobalMemoryStatusEx` + `DXGI` + `D3DKMT` local-VRAM probe; auto-hides iGPUs via `HIP_VISIBLE_DEVICES`; uses `WIN_PAGE_CACHE` / `WIN_PAGING` |
+| **Non-AMD / CPU-only** | No-op | Autopilot stays inactive; standard `llama-server` behavior |
 
 ---
 
-## RAM Tiers & Quant Fit Matrix
+## Continuous RAM Sizing (Any Host RAM: 16 GB – 256+ GB)
 
-Avalon-TP keeps dense weights and the hot MoE expert cache in VRAM, and holds cold MoE experts in host RAM. Whether experts fit 100% in RAM (`PIN_ALL`) or spill into a partial host arena (`PARTIAL_ARENA`, streaming cold experts from SSD via `O_DIRECT`) depends on usable RAM minus `GGML_CUDA_MOE_ARENA_MARGIN_MB`.
+Avalon-TP keeps dense weights and the hot MoE expert cache in VRAM, and holds cold MoE experts (+ PLE tables) in host RAM. Rather than brittle 32/64/128 GB step cliffs, Autopilot uses smooth 512-MiB-aligned proportional formulas so non-power-of-two capacities (**24, 48, 80, 96, 192 GB**) are sized accurately without wasting RAM or risking OOM:
 
-| Usable Host RAM | Auto `ARENA_MARGIN_MB` | NemoChonk IQ3_XXS (`32.9 GiB` exp) | NemoChonk MXFP4 (`45.9 GiB` exp) | Qwen3.8 IQ3_KS (`~81 GiB` exp) | Qwen4-35B (`~35 GiB` exp) |
+- **OS/runtime safety margin (`GGML_CUDA_MOE_ARENA_MARGIN_MB`):** `clamp(floor_512(avail * 8.5%), min_m, 10240)` on Linux (`10%` on Windows), with a generalized `-1024 MiB` rescue nudge if experts barely miss fitting 100% in RAM (`PIN_ALL`).
+- **Prompt cache (`--cache-ram`):** `0` whenever `PARTIAL_ARENA` / `WIN_PAGING` is expected or post-expert headroom is `< 6 GiB`; otherwise `clamp(floor_512((headroom - 4096) * 45%), 1024, 32768)` on Linux (`40%` on Windows, capped at `8192` on Strix Halo unified memory).
+
+| Host RAM (Typical Avail) | Auto Margin (Linux / Win) | Qwen4-35B (`~31 GiB` host) | NemoChonk IQ3 (`32.9 GiB` exp) | NemoChonk MXFP4 (`45.9 GiB` exp) | Qwen3.8 IQ3 (`~81 GiB` exp) |
 |---|---|---|---|---|---|
-| **128 GB** (~120 GiB) | `10240` | `PIN_ALL`, `--cache-ram 16384` | `PIN_ALL`, `--cache-ram 16384` | `PIN_ALL`, `--cache-ram 10240` | `PIN_ALL`, `--cache-ram 16384` |
-| **64 GB** (~60 GiB) | `4096` (nudge `3072` if borderline) | `PIN_ALL`, `--cache-ram 4096` | `PARTIAL_ARENA`, `--cache-ram 0` | `PARTIAL_ARENA`, `--cache-ram 0` | `PIN_ALL`, `--cache-ram 4096` |
-| **32 GB** (~30 GiB) | `2048` | `PARTIAL_ARENA`, `--cache-ram 0` | `PARTIAL_ARENA`, `--cache-ram 0` | `PARTIAL_ARENA`, `--cache-ram 0` | `PARTIAL_ARENA`, `--cache-ram 0` |
+| **24 GB** (~22 GiB) | `2048` / `2048` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` |
+| **32 GB** (~29 GiB) | `2048` / `3072` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` |
+| **48 GB** (~44 GiB) | `3584` / `4096` | `PIN_ALL`, `cram=2048` | `PIN_ALL`, `cram=1536` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` |
+| **64 GB** (~60 GiB) | `5120` / `5632` | `PIN_ALL`, `cram=8704` | `PIN_ALL`, `cram=8192` | `PIN_ALL`/`PARTIAL` (`cram=0`) | `PARTIAL`, `cram=0` |
+| **80 GB** (~74 GiB) | `6144` / `7168` | `PIN_ALL`, `cram=14848` | `PIN_ALL`, `cram=13824` | `PIN_ALL`, `cram=8192` | `PARTIAL`, `cram=0` |
+| **96 GB** (~90 GiB) | `7680` / `9216` | `PIN_ALL`, `cram=21504` | `PIN_ALL`, `cram=20480` | `PIN_ALL`, `cram=14848` | `PIN_ALL`, `cram=0` |
+| **128 GB** (~120 GiB) | `10240` / `10240` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=26624` | `PIN_ALL`, `cram=12288` |
+| **192–256 GB** | `10240` / `10240` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` |
 
 > **64 GB RAM recommendation:** For NemoChonk-Nano on 64 GB DDR5, **IQ3_XXS (`32.9 GiB` experts)** is 100% RAM-resident (`PIN_ALL`) with zero SSD reads after load. **MXFP4 (`45.9 GiB` experts)** runs via the partial host arena (`--cache-ram 0` automatically set to prevent prompt-cache RAM pressure) and streams cold experts from your NVMe during prefill.
 
@@ -77,11 +90,11 @@ Autopilot only activates for Avalon-TP MoE architectures (`qwen4exp` and `nemoch
 |---|---|---|
 | Offload & MoE | `-ngl 99` | `-ngl 99 -cmoe`, `LLAMA_TP_EXPERT_VRAM=0` |
 | Attention & KV | `-fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1` | `-fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1` |
-| Batch (`-b / -ub`) | `32768 / 32768` (`8192 / 8192` if partial arena) | `2048 / 2048` (`4096 / 4096` on MXFP4 with ≥ 16 GiB RAM headroom) |
-| VRAM Reserve | `GGML_CUDA_MOE_CACHE_RESERVE_MB=1024` | `GGML_CUDA_MOE_CACHE_RESERVE_MB=768` |
+| Batch (`-b / -ub`) | `32768` (20+ GiB, ≥48 GB RAM) / `16384` (16 GiB TP=2) / `8192` (16 GiB 1× or partial) / `4096` (12 GiB) / `2048` (8 GiB) | `2048 / 2048` (`4096 / 4096` on 20+ GiB with MXFP4 & ≥ 16 GiB RAM headroom) |
+| VRAM Reserve | `GGML_CUDA_MOE_CACHE_RESERVE_MB=1024` (`1280` Win ≤12 GiB, `1536` Strix Halo) | `GGML_CUDA_MOE_CACHE_RESERVE_MB=768` (`1280` Win ≤12 GiB, `1536` Strix Halo) |
 | Tail Skip | `--moe-tail-skip 5` (512-expert Qwen3.8 only) | Default (`7`) |
-| RDNA3 Kernels | `GGML_CUDA_MOE_SHEXP_STREAM=5`, `GPU_MAX_HW_QUEUES=3`, `GGML_CUDA_QWEN4_HC_DP4A=1`, `GGML_CUDA_QWEN4_HC_REPACK=3`, `GGML_CUDA_MMQ_J_MAX=64`, `GGML_CUDA_RDNA_HEAD=1` | `GGML_CUDA_MOE_SHEXP_STREAM=0`, `GGML_CUDA_RDNA_HEAD=1` |
-| **DFlash2 / DSpine** (`-md`) | `--spec-type draft-dflash --spec-draft-n-max 6 --spec-draft-p-min 0.0 -ubd 256 -ctkd q8_0 -ctvd q8_0`, `LLAMA_DFLASH_NT=1` | `--spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-n-min 1 --spec-draft-p-min 0.0`, `LLAMA_DFLASH_HEAD_Q4=1`, `LLAMA_DFLASH_CONF=0.20`, `LLAMA_DFLASH_FULL_WINDOW=4096` + auto `nemochonk-en65k.bin` |
+| RDNA Kernels | Linux Navi 31 (`gfx1100`): `GGML_CUDA_MOE_SHEXP_STREAM=5`, `GPU_MAX_HW_QUEUES=3`; all other GPUs & Windows: `SHEXP_STREAM=0`. Always: `GGML_CUDA_QWEN4_HC_DP4A=1`, `GGML_CUDA_QWEN4_HC_REPACK=3`, `GGML_CUDA_MMQ_J_MAX=64`, `GGML_CUDA_RDNA_HEAD=1` | `GGML_CUDA_MOE_SHEXP_STREAM=0`, `GGML_CUDA_RDNA_HEAD=1` |
+| **DFlash2 / DSpine** (`-md`) | `--spec-type draft-dflash --spec-draft-n-max 7` (causal Qwen4-35B) or `6` (non-causal) `--spec-draft-p-min 0.0 -ubd 256 -ctkd q8_0 -ctvd q8_0`, `LLAMA_DFLASH_NT=1` | `--spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-n-min 1 --spec-draft-p-min 0.0`, `LLAMA_DFLASH_HEAD_Q4=1`, `LLAMA_DFLASH_CONF=0.20`, `LLAMA_DFLASH_FULL_WINDOW=4096` + auto `nemochonk-en65k.bin` |
 | **DSpine2** (`-md`) | `--spec-type draft-dspine2 --spec-draft-n-max 7 --spec-draft-p-min 0.0` | Same |
 | **MTP** (`-md`) | `--spec-type draft-mtp --spec-draft-n-max 4 -ubd 256 -ctkd q8_0 -ctvd q8_0`, `LLAMA_MTP_WINDOW=4096` | `--spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-n-min 1 --spec-draft-p-min 0.0 -ubd 256`, `LLAMA_MTP_WINDOW=4096` + auto `nemochonk-en65k.bin` |
 | Companion files | Auto-detects `moe-cache-ranking*.bin` in the model directory (validated against `n_layers` & `n_experts`) | Same + auto-detects `nemochonk-en65k.bin` beside draft/model |

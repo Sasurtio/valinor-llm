@@ -56,7 +56,7 @@ bool ggml_cuda_gdn_ab_applies(const int cc, const ggml_tensor * mm) {
     // GGML_CUDA_GDN_AB=0: the two products as before (hipBLASLt)
     static const bool on = !getenv("GGML_CUDA_GDN_AB") || atoi(getenv("GGML_CUDA_GDN_AB")) != 0;
     static const bool dec_on = !getenv("GGML_CUDA_GDN_AB_DECODE") || atoi(getenv("GGML_CUDA_GDN_AB_DECODE")) != 0;
-    if (!on || !GGML_CUDA_CC_IS_RDNA3(cc) || mm->op != GGML_OP_MUL_MAT) {
+    if (!on || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) || mm->op != GGML_OP_MUL_MAT) {
         return false;
     }
     const ggml_tensor * w = mm->src[0];

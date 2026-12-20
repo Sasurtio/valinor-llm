@@ -1110,9 +1110,12 @@ static size_t moe_cache_budget_claim(
     const int remaining_participants = std::max(
             state.participants - state.prepared, 1);
     size_t claim = unclaimed / (size_t)remaining_participants;
-    // DIAGNOSTIC (GGML_MOE_CACHE_VIRTUAL_DEVICES=1): free_memory is already this virtual device's own
-    // (ggml_cuda_virtual_memory), not the physical GPU's to split between its caches
-    if (getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES") && atoi(getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES")) != 0) {
+    // DIAGNOSTIC (GGML_MOE_CACHE_VIRTUAL_DEVICES=1 or LLAMA_TP_SAME_GPU=1): free_memory is already this virtual
+    // device's own (ggml_cuda_virtual_memory), not the physical GPU's to split between its caches
+    const bool per_virtual = (getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES") && atoi(getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES")) != 0) ||
+                             (getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0 &&
+                              getenv("LLAMA_TP_SAME_GPU") && atoi(getenv("LLAMA_TP_SAME_GPU")) != 0);
+    if (per_virtual) {
         claim = available_after_reserve;
     }
     if (session.config.budget_mb > 0) {
@@ -2821,8 +2824,10 @@ static bool moe_cache_prepare_budget(
     }
 #endif
 
-    // DIAGNOSTIC (GGML_MOE_CACHE_VIRTUAL_DEVICES=1, one cache per virtual device): the memory of a card of its own
-    if (getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES") && atoi(getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES")) != 0) {
+    // DIAGNOSTIC (GGML_MOE_CACHE_VIRTUAL_DEVICES=1 or LLAMA_TP_SAME_GPU=1, one cache per virtual device): the memory of a card of its own
+    if ((getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES") && atoi(getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES")) != 0) ||
+        (getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0 &&
+         getenv("LLAMA_TP_SAME_GPU") && atoi(getenv("LLAMA_TP_SAME_GPU")) != 0)) {
         size_t vfree = free_memory, vtotal = total_memory;
         ggml_cuda_virtual_memory(device.logical, &vfree, &vtotal);
         if (vtotal != total_memory) {
@@ -4916,9 +4921,11 @@ static void * moe_cache_session_create(
                 return;
             }
             const int physical = info.devices[logical].physical_device;
-            // one cache per physical GPU; DIAGNOSTIC (GGML_MOE_CACHE_VIRTUAL_DEVICES=1, with GGML_CUDA_DEVICES and a
-            // --moe-cache budget): one per virtual device, to run the multi-GPU paths on a single GPU
-            static const bool per_virtual = getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES") && atoi(getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES")) != 0;
+            // one cache per physical GPU; DIAGNOSTIC (GGML_MOE_CACHE_VIRTUAL_DEVICES=1 or LLAMA_TP_SAME_GPU=1):
+            // one per virtual device, to run multi-GPU / TP=2 paths on a single GPU
+            static const bool per_virtual =
+                (getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES") && atoi(getenv("GGML_MOE_CACHE_VIRTUAL_DEVICES")) != 0) ||
+                (moe_tp_on() && getenv("LLAMA_TP_SAME_GPU") && atoi(getenv("LLAMA_TP_SAME_GPU")) != 0);
             if (!seen_devices.insert(per_virtual ? logical : physical).second) {
                 return;
             }
@@ -9073,6 +9080,14 @@ static __device__ __forceinline__ void moe_plan_pause() {
 #endif
 }
 
+static __device__ __forceinline__ uint32_t moe_load_host_u32(const volatile uint32_t * p) {
+#if defined(GGML_USE_HIP)
+    return __hip_atomic_load((const uint32_t *) p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *p;
+#endif
+}
+
 static __device__ __forceinline__ void moe_hosted_pause() {
 #if defined(GGML_USE_HIP)
     __builtin_amdgcn_s_sleep(127);
@@ -9279,15 +9294,12 @@ static __global__ void k_pregate_logits(const wt * w, const float * act, float *
     }
 #pragma unroll
     for (int t = 0; t < max_tokens; t++) {
-        float v = sum[t];
-        for (int off = warpSize / 2; off > 0; off >>= 1) {
-            v += __shfl_xor_sync(0xffffffff, v, off, warpSize);
-        }
+        float v = warp_reduce_sum(sum[t]);
         if (lane == 0) {
             part[threadIdx.x / 128][warp_in_expert][t] = v;
         }
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     if (e < n_expert && tid < n_tokens) {
         const int g = threadIdx.x / 128;
         logits[tid * n_expert + e] = part[g][0][tid] + part[g][1][tid] + part[g][2][tid] + part[g][3][tid];
@@ -10241,7 +10253,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         __threadfence_system();
         mail->seq = value;
         __threadfence_system();
-        while (!partial && (int32_t) (*flag - value) < 0) {
+        while (!partial && (int32_t) (moe_load_host_u32(flag) - value) < 0) {
             moe_plan_pause();
         }
         __threadfence_system();
@@ -10720,7 +10732,7 @@ static __global__ void k_moe_hosted_merge(const uint32_t * d_expect, const volat
         if (threadIdx.x == 0) {
             pexpect = *d_expect;
             const unsigned long long t0 = tl ? moe_tl_clock() : 0;
-            while ((int32_t) (*flag - pexpect) < 0) {
+            while ((int32_t) (moe_load_host_u32(flag) - pexpect) < 0) {
                 moe_hosted_pause();
             }
             __threadfence_system();
@@ -10753,7 +10765,7 @@ static __global__ void k_moe_hosted_merge(const uint32_t * d_expect, const volat
         zero = 0;
         expect = *d_expect;
         const unsigned long long t0 = tl ? moe_tl_clock() : 0;
-        while ((int32_t) (*flag - expect) < 0) {
+        while ((int32_t) (moe_load_host_u32(flag) - expect) < 0) {
             moe_hosted_pause();
         }
         if (warm.nblocks) {
@@ -10762,17 +10774,17 @@ static __global__ void k_moe_hosted_merge(const uint32_t * d_expect, const volat
         __threadfence_system();
         // EXPERT SPLIT: a row of another card waits for that card's flag too; its producer is read after the CPU's flag,
         // which the host raises after the dispatcher wrote the rows it moved to a card
-        const int src = m_src ? m_src[row] : 0;
+        const int src = m_src ? moe_load_src(m_src, row) : 0;
         // PSUM: a card's row after its first one in the token: in that first row's weighted sum, here 0
         if (src > 0 && psum) {
             for (int r = (row / n_used) * n_used; r < row && !zero; r++) {
-                zero = m_src[r] == src;
+                zero = moe_load_src(m_src, r) == src;
             }
         }
         if (src > 0 && !zero) {
             const volatile uint32_t * kflag = flags + 32 + 8 * src;
             const unsigned long long tw = moe_tl_clock();
-            while ((int32_t) (*kflag - expect) < 0) {
+            while ((int32_t) (moe_load_host_u32(kflag) - expect) < 0) {
                 if (diag && moe_tl_clock() - tw > MOE_SPLIT_WAIT_BUDGET) {
                     if (diag[0] == 0) {
                         diag[1] = src; diag[2] = row; diag[3] = expect; diag[4] = *kflag;
@@ -14239,7 +14251,7 @@ static moe_hosted_state * moe_hosted_state_for(moe_cache_session & session, moe_
     if (getenv("GGML_CUDA_MOE_TIMELINE") && atoi(getenv("GGML_CUDA_MOE_TIMELINE")) > 0) {
         int rate_khz = 0;
 #if defined(GGML_USE_HIP)
-        (void) hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, device.logical);
+        (void) hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, device.physical);
 #elif !defined(GGML_USE_MUSA)
         rate_khz = 1000000;   // %globaltimer counts nanoseconds
 #endif
@@ -16457,7 +16469,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         if (tick_us == 0.0) {
             int rate_khz = 1000000;   // CUDA: the global timer, in nanoseconds
 #if defined(GGML_USE_HIP)
-            (void) hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, device->logical);
+            (void) hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, device->physical);
 #endif
             tick_us = rate_khz > 0 ? 1000.0 / rate_khz : 0.0;
         }
@@ -16814,12 +16826,21 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     if (!layer) {
         return -1;
     }
+    static const bool same_gpu_tp =
+        getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0 &&
+        getenv("LLAMA_TP_SAME_GPU") && atoi(getenv("LLAMA_TP_SAME_GPU")) != 0;
     if (!st->gpu_benched) {
-        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(ctx.stream(), &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
-            moe_split_gpu_bench(st, *device, layer, gate->src[0]->type, down->src[0]->type, ctx.stream());
+        // Under LLAMA_TP_SAME_GPU=1, two virtual ranks share one physical GPU: skip the blocking
+        // mid-graph calibration microbenchmark.
+        if (same_gpu_tp) {
+            st->gpu_benched = true;
+        } else {
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(ctx.stream(), &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
+                moe_split_gpu_bench(st, *device, layer, gate->src[0]->type, down->src[0]->type, ctx.stream());
+            }
+            (void) cudaGetLastError();
         }
-        (void) cudaGetLastError();
     }
 
     cudaStream_t stream = ctx.stream();

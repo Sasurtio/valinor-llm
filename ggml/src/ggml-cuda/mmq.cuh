@@ -1049,11 +1049,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             }
         }
 
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
         vec_dot(tile_x, tile_y, sum, 0);
 
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
         {
             const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
@@ -1065,11 +1065,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             }
         }
 
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
         vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
 
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
 
     if (fixup) {
@@ -1160,7 +1160,7 @@ static __global__ void mul_mat_q(
 
         ids_dst_shared[j] = j;
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
 
     if constexpr (!ggml_cuda_mmq_get_stream_k(type, J, fallback, prec_src1)) {
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
@@ -1220,7 +1220,7 @@ static __global__ void mul_mat_q(
                     ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
                 }
             }
-            __syncthreads();
+            ggml_cuda_lds_barrier();
         }
 
         offset_y   += (col_low + jt*J)*(sizeof(block_q8_1_mmq)/sizeof(int));
@@ -1317,7 +1317,7 @@ static __global__ void mul_mat_q(
                 continue;
             }
 
-            __syncthreads();
+            ggml_cuda_lds_barrier();
 #pragma unroll
             for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
                 const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
@@ -1335,7 +1335,7 @@ static __global__ void mul_mat_q(
                     ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
                 }
             }
-            __syncthreads();
+            ggml_cuda_lds_barrier();
         }
 
         offset_y += (col_low + jt * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
@@ -1421,7 +1421,7 @@ static __global__ void mul_mat_q(
         }
 
         // The memory layout for the fixup buffer is always contiguous, therefore reset ids:
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
             const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
@@ -1432,7 +1432,7 @@ static __global__ void mul_mat_q(
 
             ids_dst_shared[j] = j;
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
 
     offset_y += (col_low + jt * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
@@ -1573,7 +1573,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     for (int j = threadIdx.y*warp_size + threadIdx.x; j < J; j += nwarps*warp_size) {
         ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
 
     const int offset_dst = it*I;
     dst += offset_dst;

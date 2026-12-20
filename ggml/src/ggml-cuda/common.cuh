@@ -531,6 +531,54 @@ static __device__ __forceinline__ float ggml_cuda_hip_dpp_xor_f32(float v) {
 }
 #endif
 
+// LDS-only workgroup barrier: on RDNA4 (gfx12), __syncthreads() emits global_inv scope:SCOPE_SE on both sides,
+// invalidating L0/L1 cache lines on every K-tile iteration. Scoping the fence to the local address space with an
+// explicit s_wait_dscnt 0 orders LDS traffic cleanly without flushing global L0/L1 caches (per Radiance libr4d).
+static __device__ __forceinline__ void ggml_cuda_lds_barrier() {
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+// Pack two FP32 values into packed FP16x2 using hardware v_cvt_pkrtz_f16_f32 on RDNA4 (1 VALU instead of 2x cvt + pack).
+static __device__ __forceinline__ uint32_t ggml_cuda_pack_f16x2_rtz(const float a, const float b) {
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+    typedef __fp16 ggml_v2hf __attribute__((ext_vector_type(2)));
+    const ggml_v2hf h = __builtin_amdgcn_cvt_pkrtz(a, b);
+    return __builtin_bit_cast(uint32_t, h);
+#elif defined(GGML_USE_HIP)
+    typedef _Float16 ggml_v2hf __attribute__((ext_vector_type(2)));
+    const ggml_v2hf h = {(_Float16) a, (_Float16) b};
+    return __builtin_bit_cast(uint32_t, h);
+#else
+    return __builtin_bit_cast(uint32_t, __floats2half2_rn(a, b));
+#endif
+}
+
+// Fast hardware exp / sigmoid on RDNA4 (gfx12): v_exp_f32 + v_rcp_f32 + 1 Newton FMA (NaN-safe for x << 0, per Radiance).
+static __device__ __forceinline__ float ggml_cuda_fast_expf(const float x) {
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_exp2f(x * 1.4426950408889634074f);
+#else
+    return __expf(x);
+#endif
+}
+
+static __device__ __forceinline__ float ggml_cuda_fast_sigmoid_f32(const float x) {
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+    const float d = 1.0f + __builtin_amdgcn_exp2f(x * -1.4426950408889634074f);
+    const float r = __builtin_amdgcn_rcpf(d);
+    return r == 0.0f ? 0.0f : r * __builtin_fmaf(-d, r, 2.0f);
+#else
+    return 1.0f / (1.0f + expf(-x));
+#endif
+}
+
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
@@ -782,7 +830,7 @@ static __device__ T block_reduce(T val, [[maybe_unused]] T * shared_vals) {
         if (lane_id == 0) {
             shared_vals[warp_id] = val;
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         val = block_reduce_policy<reduce_method_t, T>::sentinel();
         if (lane_id < (static_cast<int>(block_size) / WARP_SIZE)) {
             val = shared_vals[lane_id];

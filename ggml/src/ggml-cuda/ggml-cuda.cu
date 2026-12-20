@@ -568,6 +568,12 @@ __attribute__((constructor)) static void ggml_cuda_set_module_loading() {
 }
 #endif
 
+static bool ggml_cuda_tp_same_gpu() {
+    static const bool on = getenv("LLAMA_TP") && atoi(getenv("LLAMA_TP")) != 0 &&
+                           getenv("LLAMA_TP_SAME_GPU") && atoi(getenv("LLAMA_TP_SAME_GPU")) != 0;
+    return on;
+}
+
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
@@ -591,6 +597,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
         } else {
             GGML_LOG_WARN("%s: ignoring invalid GGML_CUDA_DEVICES=\"%s\"\n", __func__, devices_env);
         }
+    } else if (ggml_cuda_tp_same_gpu() && info.physical_device_count > 0) {
+        // Expose 2 virtual devices per physical GPU so both TP ranks get distinct logical devices,
+        // independent streams, vtopk buffers, and halved virtual VRAM budgets on the same GPU.
+        info.device_count = info.physical_device_count * 2;
+        GGML_LOG_INFO("%s: LLAMA_TP_SAME_GPU=1: exposing %d virtual device(s) on %d physical device(s)\n",
+                      __func__, info.device_count, info.physical_device_count);
     }
 
     if (info.device_count > GGML_CUDA_MAX_DEVICES) {
@@ -10461,9 +10473,10 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (graph->graph == nullptr) {
-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
+        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA || ggml_cuda_tp_same_gpu()) {
             if (!graph->disable_due_to_gpu_arch) {
-                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+                GGML_LOG_DEBUG("%s: disabling CUDA graphs (%s)\n", __func__,
+                               ggml_cuda_tp_same_gpu() ? "LLAMA_TP_SAME_GPU=1" : "GPU architecture");
             }
             graph->disable_due_to_gpu_arch = true;
         }
@@ -10476,6 +10489,11 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    const bool same_gpu_turn = ggml_cuda_tp_same_gpu();
+    if (same_gpu_turn) {
+        ggml_cuda_tp_same_gpu_lock();
+    }
 
     ggml_cuda_set_device(cuda_ctx->device);
     // the inputs' scatter (GGML_CUDA_H2D_ASYNC), before anything of this graph is queued or captured
@@ -10558,6 +10576,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+
+    if (same_gpu_turn) {
+        if (!ggml_cuda_moe_hosted_wait((void *) cuda_ctx->stream(), nullptr, cuda_ctx->device)) {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        }
+        ggml_cuda_tp_same_gpu_unlock();
+    }
 
     return GGML_STATUS_SUCCESS;
 }

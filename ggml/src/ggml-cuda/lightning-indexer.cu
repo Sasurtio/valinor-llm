@@ -586,21 +586,32 @@ static __global__ void lightning_indexer_kernel_tile(
 #if defined(GGML_USE_HIP)
 #if defined(RDNA3)
 #define LIGHTNING_INDEXER_F16_DEVICE 1
+#elif defined(RDNA4)
+#define LIGHTNING_INDEXER_F16_DEVICE 1
+#define LIGHTNING_INDEXER_F16_GFX12 1
 #endif
 typedef _Float16 li_h16 __attribute__((ext_vector_type(16)));
+typedef _Float16 li_h8  __attribute__((ext_vector_type(8)));
 typedef _Float16 li_h2  __attribute__((ext_vector_type(2)));
 typedef float    li_f8  __attribute__((ext_vector_type(8)));
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+using li_frag = li_h8;
+#else
+using li_frag = li_h16;
+#endif
 struct li_u4 { uint32_t x, y, z, w; };
 #define LIGHTNING_INDEXER_F16_TOK  32     // tokens and keys a block of lightning_indexer_kernel_f16
 #define LIGHTNING_INDEXER_F16_KEYS 1024
 
-static __device__ __forceinline__ li_f8 li_wmma(const li_h16 a, const li_h16 b, const li_f8 c) {
-#if defined(LIGHTNING_INDEXER_F16_DEVICE)
+static __device__ __forceinline__ li_f8 li_wmma(const li_frag a, const li_frag b, const li_f8 c) {
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif defined(LIGHTNING_INDEXER_F16_DEVICE)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     GGML_UNUSED_VARS(a, b);
     return c;
-#endif // defined(LIGHTNING_INDEXER_F16_DEVICE)
+#endif // defined(LIGHTNING_INDEXER_F16_GFX12)
 }
 
 // a block scores 32 tokens against up to 1024 keys, 128 keys a pass: a wave holds the 8 fragments of 16 keys and runs
@@ -608,7 +619,6 @@ static __device__ __forceinline__ li_f8 li_wmma(const li_h16 a, const li_h16 b, 
 // pass whose keys no token of the block sees, the future of a prompt batch, only writes it), keeps it in registers
 // while the waves leave the scores in shared memory, then writes its 16 scores with the mask, 16 bytes at a time.
 struct __attribute__((packed, aligned(2))) li_u4m { uint32_t x, y, z, w; };   // 8 halves of a mask row (2-byte aligned)
-typedef _Float16 li_h8 __attribute__((ext_vector_type(8)));
 typedef float    li_f4 __attribute__((ext_vector_type(4)));
 
 // K_KIND: 0 = F32, 1 = F16, 2 = Q8_0
@@ -644,8 +654,12 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
             if (start_batch + r < n_batch) {
                 v = *(const float4 *) ((const char *) Q + h*nbq1 + (start_batch + r)*nbq2 + i_stream*nbq3 + (qd + 4*q)*sizeof(float));
             }
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+            hw[2*q] = ggml_cuda_pack_f16x2_rtz(v.x, v.y); hw[2*q + 1] = ggml_cuda_pack_f16x2_rtz(v.z, v.w);
+#else
             const li_h2 a = {(_Float16) v.x, (_Float16) v.y}, b = {(_Float16) v.z, (_Float16) v.w};
             hw[2*q] = __builtin_bit_cast(uint32_t, a); hw[2*q + 1] = __builtin_bit_cast(uint32_t, b);
+#endif
         }
         li_u4 * d = (li_u4 *) (qs + row*QLD + qd);
 #pragma unroll
@@ -661,9 +675,9 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
     if (tid == 0) {
         vis = 0;
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
 
-    // the heads' weights of the lane's tokens: element i of group g is token 16 g + 2 i + hi
+    // the heads' weights of the lane's tokens: element i of group g is token 16 g + 2 i + hi (gfx12: 16 g + 8 hi + i)
     li_f8 wr[TOK/16][NH];
 #pragma unroll
     for (int g = 0; g < TOK/16; g++) {
@@ -671,7 +685,11 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
         for (int h = 0; h < NH; h++) {
 #pragma unroll
             for (int i = 0; i < 8; i++) {
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+                wr[g][h][i] = ws[h][16*g + 8*hi + i];
+#else
                 wr[g][h][i] = ws[h][16*g + 2*i + hi];
+#endif
             }
         }
     }
@@ -731,16 +749,46 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
                 vis = kp + 1;
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         const bool scored = vis == kp + 1;
         if (scored) {
             const int64_t i_kv = base + 16*wave + l16;
             const bool live = i_kv < n_kv;
             // the key's 8 fragments of 16 values
-            li_h16 kf[8];
+            li_frag kf[8];
             const char * k_row = K + (live ? (k_idx ? (int64_t) k_idx[i_kv] : i_kv) : 0)*nbk2 + i_stream*nbk3;
 #pragma unroll
             for (int kk = 0; kk < 8; kk++) {
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+                li_u4 t;
+                if constexpr (K_KIND == 1) {
+                    t = ((const li_u4 *) k_row)[2*kk + hi];
+                } else if constexpr (K_KIND == 2) {
+                    const block_q8_0 * blk = (const block_q8_0 *) k_row + (kk >> 1);
+                    const _Float16 d = live ? __builtin_bit_cast(_Float16, *(const uint16_t *) &blk->d) : (_Float16) 0.0f;
+                    const li_h2 sc = {d, d};
+                    const int8_t * qs_k = blk->qs + 16 * (kk & 1) + 8 * hi;
+                    uint32_t hw[4];
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const li_h2 v = {(_Float16) (float) qs_k[2*q], (_Float16) (float) qs_k[2*q + 1]};
+                        hw[q] = __builtin_bit_cast(uint32_t, v * sc);
+                    }
+                    t = li_u4{hw[0], hw[1], hw[2], hw[3]};
+                } else {
+                    uint32_t hw[4];
+#pragma unroll
+                    for (int q = 0; q < 2; q++) {
+                        const float4 v = ((const float4 *) k_row)[4*kk + 2*hi + q];
+                        hw[2*q] = ggml_cuda_pack_f16x2_rtz(v.x, v.y); hw[2*q + 1] = ggml_cuda_pack_f16x2_rtz(v.z, v.w);
+                    }
+                    t = li_u4{hw[0], hw[1], hw[2], hw[3]};
+                }
+                if (!live) {
+                    t = li_u4{0, 0, 0, 0};
+                }
+                kf[kk] = __builtin_bit_cast(li_h8, t);
+#else
                 struct { li_u4 a, b; } t;
                 if constexpr (K_KIND == 1) {
                     t.a = ((const li_u4 *) k_row)[2*kk];
@@ -773,6 +821,7 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
                     t.a = t.b = li_u4{0, 0, 0, 0};
                 }
                 kf[kk] = __builtin_bit_cast(li_h16, t);
+#endif
             }
 #pragma unroll
             for (int g = 0; g < TOK/16; g++) {
@@ -786,11 +835,15 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
 #pragma unroll
                     for (int h = 0; h < NH; h++) {
                         const li_u4 * q = (const li_u4 *) (qs + (h*TOK + 16*g + l16)*QLD + 16*kk);
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+                        acc[h] = li_wmma(__builtin_bit_cast(li_h8, q[hi]), kf[kk], acc[h]);
+#else
                         struct { li_u4 a, b; } t{q[0], q[1]};
                         acc[h] = li_wmma(__builtin_bit_cast(li_h16, t), kf[kk], acc[h]);
+#endif
                     }
                 }
-                // element i of a lane: token 2 i + hi of the group, the lane's key
+                // element i of a lane: token 2 i + hi (gfx12: 8 hi + i) of the group, the lane's key
 #pragma unroll
                 for (int i = 0; i < 8; i++) {
                     float score = 0.0f;
@@ -798,11 +851,15 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
                     for (int h = 0; h < NH; h++) {
                         score += fmaxf(acc[h][i], 0.0f)*wr[g][h][i];
                     }
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+                    sc[16*g + 8*hi + i][16*wave + l16] = score;
+#else
                     sc[16*g + 2*i + hi][16*wave + l16] = score;
+#endif
                 }
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         if (whole) {
             li_u4 * dp = (li_u4 *) (d_row + base + o_c);
 #pragma unroll
@@ -821,13 +878,13 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
                 }
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
 }
 
 static bool lightning_indexer_f16_on(const int cc) {
     static const bool on = !getenv("GGML_CUDA_INDEXER_F16") || atoi(getenv("GGML_CUDA_INDEXER_F16")) != 0;
-    return on && GGML_CUDA_CC_IS_RDNA3(cc);
+    return on && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
 }
 
 // The indexer with the top-k fused (ggml_lightning_indexer_pos_topk): no [n_kv, n_batch] scores. A block scores its 32
@@ -1009,7 +1066,11 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
         for (int h = 0; h < NH; h++) {
 #pragma unroll
             for (int i = 0; i < 8; i++) {
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+                wr[g][h][i] = ws[h][16*g + 8*hi + i];
+#else
                 wr[g][h][i] = ws[h][16*g + 2*i + hi];
+#endif
             }
         }
     }
@@ -1055,15 +1116,33 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
                 vis = kp + 1;
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         const bool scored = vis == kp + 1;
         if (scored) {
             const int64_t i_kv = base + 16*wave + l16;
             const bool live = i_kv < n_kv;
-            li_h16 kf[8];
+            li_frag kf[8];
             const char * k_row = K + (live ? (k_idx ? (int64_t) k_idx[i_kv] : i_kv) : 0)*nbk2;
 #pragma unroll
             for (int kk = 0; kk < 8; kk++) {
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+                li_u4 t;
+                if constexpr (K16) {
+                    t = ((const li_u4 *) k_row)[2*kk + hi];
+                } else {
+                    uint32_t hw[4];
+#pragma unroll
+                    for (int q = 0; q < 2; q++) {
+                        const float4 v = ((const float4 *) k_row)[4*kk + 2*hi + q];
+                        hw[2*q] = ggml_cuda_pack_f16x2_rtz(v.x, v.y); hw[2*q + 1] = ggml_cuda_pack_f16x2_rtz(v.z, v.w);
+                    }
+                    t = li_u4{hw[0], hw[1], hw[2], hw[3]};
+                }
+                if (!live) {
+                    t = li_u4{0, 0, 0, 0};
+                }
+                kf[kk] = __builtin_bit_cast(li_h8, t);
+#else
                 struct { li_u4 a, b; } t;
                 if constexpr (K16) {
                     t.a = ((const li_u4 *) k_row)[2*kk];
@@ -1083,6 +1162,7 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
                     t.a = t.b = li_u4{0, 0, 0, 0};
                 }
                 kf[kk] = __builtin_bit_cast(li_h16, t);
+#endif
             }
 #pragma unroll
             for (int g = 0; g < TOK/16; g++) {
@@ -1096,8 +1176,12 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
 #pragma unroll
                     for (int h = 0; h < NH; h++) {
                         const li_u4 * q = (const li_u4 *) (qs + (h*TOK + 16*g + l16)*QLD + 16*kk);
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+                        acc[h] = li_wmma(__builtin_bit_cast(li_h8, q[hi]), kf[kk], acc[h]);
+#else
                         struct { li_u4 a, b; } t{q[0], q[1]};
                         acc[h] = li_wmma(__builtin_bit_cast(li_h16, t), kf[kk], acc[h]);
+#endif
                     }
                 }
 #pragma unroll
@@ -1107,11 +1191,15 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
                     for (int h = 0; h < NH; h++) {
                         score += fmaxf(acc[h][i], 0.0f)*wr[g][h][i];
                     }
+#if defined(LIGHTNING_INDEXER_F16_GFX12)
+                    sc[16*g + 8*hi + i][16*wave + l16] = score;
+#else
                     sc[16*g + 2*i + hi][16*wave + l16] = score;
+#endif
                 }
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         // the thread's 16 keys above the token's threshold, appended in key order (the 8 threads of a token in lane order)
         {
             const int64_t thr = s_thr[o_r];

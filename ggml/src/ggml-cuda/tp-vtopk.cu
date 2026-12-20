@@ -304,7 +304,8 @@ struct vtk_device_guard {
         if (cudaGetDevice(&prev) != cudaSuccess) {
             prev = -1;
         }
-        CUDA_CHECK(cudaSetDevice(dev));
+        const int phys = (dev >= 0 && dev < ggml_cuda_info().device_count) ? ggml_cuda_info().devices[dev].physical_device : dev;
+        CUDA_CHECK(cudaSetDevice(phys));
     }
     ~vtk_device_guard() {
         if (prev >= 0) {

@@ -364,22 +364,33 @@ static __global__ void k_qattn_i8(const qattn_args a) {
 // scaled by a power of two. V's codes are staged as int8, p times V's scales is the FP16 row of the output's products.
 #if defined(GGML_USE_HIP) && defined(RDNA3)
 #define QATTN_F16_DEVICE 1
+#elif defined(GGML_USE_HIP) && defined(RDNA4)
+#define QATTN_F16_DEVICE 1
+#define QATTN_F16_GFX12 1
 #endif
 
 // HIP only (the kernels below are empty elsewhere): nvcc of CUDA 13 refuses _Float16 in a device function's signature
 // ("C++23 extended floating-point, not supported in device code")
 #if defined(GGML_USE_HIP)
 typedef _Float16 qattn_h16 __attribute__((ext_vector_type(16)));
+typedef _Float16 qattn_h8  __attribute__((ext_vector_type(8)));
 typedef _Float16 qattn_h2  __attribute__((ext_vector_type(2)));
 typedef float    qattn_f8  __attribute__((ext_vector_type(8)));
+#if defined(QATTN_F16_GFX12)
+using qattn_frag = qattn_h8;
+#else
+using qattn_frag = qattn_h16;
+#endif
 
-static __device__ __forceinline__ qattn_f8 qattn_wmma(const qattn_h16 a, const qattn_h16 b, const qattn_f8 c) {
-#if defined(QATTN_F16_DEVICE)
+static __device__ __forceinline__ qattn_f8 qattn_wmma(const qattn_frag a, const qattn_frag b, const qattn_f8 c) {
+#if defined(QATTN_F16_GFX12)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif defined(QATTN_F16_DEVICE)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     GGML_UNUSED_VARS(a, b);
     return c;
-#endif // defined(QATTN_F16_DEVICE)
+#endif // defined(QATTN_F16_GFX12)
 }
 #endif // defined(GGML_USE_HIP)
 
@@ -448,10 +459,14 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
             qm = fmaxf(qm, fabsf(qr[i & 255]));
         }
     }
+#if defined(QATTN_F16_GFX12)
+    qm = warp_reduce_max<32>(qm);
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         qm = fmaxf(qm, __shfl_xor_sync(0xFFFFFFFFu, qm, o, 32));
     }
+#endif
     if (lane == 0) {
         S.qmax[warp] = qm;
     }
@@ -459,21 +474,34 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
         S.mrow[t] = -INFINITY;
         S.lsum[t] = 0.0f;
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
     if (qm > 0.0f) {
         frexpf(qm, &qe);
     }
-    const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(a.scale, qe - 14);
-    qattn_h16 qh[4];
+    const float qup = ldexpf(1.0f, 14 - qe);
+#if defined(QATTN_F16_GFX12)
+    constexpr float kLog2E = 1.4426950408889634f;
+    const float qdown = ldexpf(a.scale, qe - 14) * kLog2E;
+#else
+    const float qdown = ldexpf(a.scale, qe - 14);
+#endif
+    qattn_frag qh[4];
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
         const float * qr = q_row(col);
+#if defined(QATTN_F16_GFX12)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            qh[kk][i] = (_Float16) (qr ? qr[dim0 + kk*16 + 8*half_ + i]*qup : 0.0f);
+        }
+#else
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
             qh[kk][i] = (_Float16) (qr ? qr[dim0 + kk*16 + i]*qup : 0.0f);
         }
+#endif
     }
 
     qattn_f8 acc[4];
@@ -512,7 +540,11 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
                 memcpy(vr[b], vp + 2, 16);
             }
         }
+#if defined(QATTN_F16_GFX12)
+        uint32_t kx[2][4][2];
+#else
         uint32_t kx[2][4][4];
+#endif
         half ksc[2][2];
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
@@ -530,6 +562,15 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
                 d[16] = kp[16];
                 ksc[nt][0] = __builtin_bit_cast(half, (uint16_t) (d[0] & 0xFFFFu));
                 ksc[nt][1] = __builtin_bit_cast(half, (uint16_t) (d[8] >> 16));
+#if defined(QATTN_F16_GFX12)
+#pragma unroll
+                for (int w = 0; w < 2; ++w) {
+                    kx[nt][0][w] = half_ ? __builtin_amdgcn_alignbyte(d[w + 3], d[w + 2], 2) : __builtin_amdgcn_alignbyte(d[w + 1], d[w], 2);
+                    kx[nt][1][w] = half_ ? __builtin_amdgcn_alignbyte(d[w + 7], d[w + 6], 2) : __builtin_amdgcn_alignbyte(d[w + 5], d[w + 4], 2);
+                    kx[nt][2][w] = half_ ? d[11 + w] : d[9 + w];
+                    kx[nt][3][w] = half_ ? d[15 + w] : d[13 + w];
+                }
+#else
 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
                     kx[nt][0][w] = __builtin_amdgcn_alignbyte(d[w + 1], d[w], 2);
@@ -537,13 +578,18 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
                     kx[nt][2][w] = d[9 + w];
                     kx[nt][3][w] = d[13 + w];
                 }
+#endif
             } else {
                 const char * kp = Kg + (int64_t) (ix ^ (ix >> 31))*a.sK1 + (2*warp)*34;
                 ksc[nt][0] = *(const half *) kp;
                 ksc[nt][1] = *(const half *) (kp + 34);
 #pragma unroll
                 for (int kk = 0; kk < 4; ++kk) {
+#if defined(QATTN_F16_GFX12)
+                    memcpy(kx[nt][kk], kp + (kk >> 1)*34 + 2 + (kk & 1)*16 + half_*8, 8);
+#else
                     memcpy(kx[nt][kk], kp + (kk >> 1)*34 + 2 + (kk & 1)*16, 16);
+#endif
                 }
             }
         }
@@ -559,10 +605,17 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
                 S.vs[warp][b][lane] = __half2float(vsc[b]);
             }
             if (warp == 0) {
+#if defined(QATTN_F16_GFX12)
+                S.maskf[lane] = __half2float(rm) * kLog2E;
+                if constexpr (PAIR) {
+                    S.maskf2[lane] = __half2float(rm2) * kLog2E;
+                }
+#else
                 S.maskf[lane] = __half2float(rm);
                 if constexpr (PAIR) {
                     S.maskf2[lane] = __half2float(rm2);
                 }
+#endif
             }
         }
         // q.k over the wave's 64 values, two tiles of 16 cells
@@ -574,6 +627,22 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
             for (int kk = 0; kk < 4; ++kk) {
                 const _Float16 d = __builtin_bit_cast(_Float16, ksc[nt][kk >> 1]);
                 const qattn_h2 sc = {d, d};
+#if defined(QATTN_F16_GFX12)
+                struct { uint32_t w[4]; } tb;
+#pragma unroll
+                for (int w = 0; w < 2; ++w) {
+                    const uint32_t u = kx[nt][kk][w] ^ 0x80808080u;
+                    const qattn_h2 c0 = __builtin_bit_cast(qattn_h2, __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u)) + off;
+                    const qattn_h2 c1 = __builtin_bit_cast(qattn_h2, __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u)) + off;
+                    tb.w[2*w]     = __builtin_bit_cast(uint32_t, KSC ? c0 : c0*sc);
+                    tb.w[2*w + 1] = __builtin_bit_cast(uint32_t, KSC ? c1 : c1*sc);
+                }
+                if constexpr (KSC) {
+                    sb[kk >> 1] = qattn_wmma(qh[kk], __builtin_bit_cast(qattn_h8, tb), sb[kk >> 1]);
+                } else {
+                    s = qattn_wmma(qh[kk], __builtin_bit_cast(qattn_h8, tb), s);
+                }
+#else
                 uint32_t hw[8];
 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
@@ -593,6 +662,7 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
                 } else {
                     s = qattn_wmma(qh[kk], __builtin_bit_cast(qattn_h16, tb), s);
                 }
+#endif
             }
             if constexpr (KSC) {
                 const float d0 = __half2float(ksc[nt][0]), d1 = __half2float(ksc[nt][1]);
@@ -603,10 +673,14 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
+#if defined(QATTN_F16_GFX12)
+                S.part[warp][8*half_ + i][nt*16 + col] = s[i];
+#else
                 S.part[warp][2*i + half_][nt*16 + col] = s[i];
+#endif
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         // the online softmax: 8 threads a head, 4 cells each
         {
             const int r = t >> 3, sub = t & 7;
@@ -618,38 +692,58 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
                     (PAIR && r >= n_head ? S.maskf2[c] : S.maskf[c]);
                 mx = fmaxf(mx, x[j]);
             }
+#if defined(QATTN_F16_GFX12)
+            mx = warp_reduce_max<8>(mx);
+#else
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) {
                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o, 32));
             }
+#endif
             const float m_old = S.mrow[r];
             const float m_new = fmaxf(m_old, mx);
             float sum = 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
+#if defined(QATTN_F16_GFX12)
+                const float e = x[j] == -INFINITY ? 0.0f : __builtin_amdgcn_exp2f(x[j] - m_new);
+#else
                 const float e = x[j] == -INFINITY ? 0.0f : expf(x[j] - m_new);
+#endif
                 S.p[r][sub*4 + j] = e;
                 sum += e;
             }
+#if defined(QATTN_F16_GFX12)
+            sum = warp_reduce_sum<8>(sum);
+#else
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) {
                 sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o, 32);
             }
+#endif
             if (sub == 0) {
+#if defined(QATTN_F16_GFX12)
+                const float al = m_old == -INFINITY ? 0.0f : __builtin_amdgcn_exp2f(m_old - m_new);
+#else
                 const float al = m_old == -INFINITY ? 0.0f : expf(m_old - m_new);
+#endif
                 S.alpha[r] = al;
                 S.lsum[r]  = fmaf(S.lsum[r], al, sum);
                 S.mrow[r]  = m_new;
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         // p.v over the wave's 64 values: 4 tiles of 16 values, 2 steps of 16 cells; p times the block's V scale is the row
         {
             float vmax = fmaxf(fabsf(S.vs[warp][0][lane]), fabsf(S.vs[warp][1][lane]));
+#if defined(QATTN_F16_GFX12)
+            vmax = warp_reduce_max<32>(vmax);
+#else
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
                 vmax = fmaxf(vmax, __shfl_xor_sync(0xFFFFFFFFu, vmax, o, 32));
             }
+#endif
             const float vup = vmax > 0.0f ? 16384.0f/vmax : 0.0f, vdown = vmax*(1.0f/16384.0f);
             qattn_f8 tmp[4];
 #pragma unroll
@@ -658,21 +752,35 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
             }
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
-                qattn_h16 ah[2];
+                qattn_frag ah[2];
 #pragma unroll
                 for (int b = 0; b < 2; ++b) {
+#if defined(QATTN_F16_GFX12)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        ah[b][i] = (_Float16) (S.p[col][ks*16 + 8*half_ + i]*(S.vs[warp][b][ks*16 + 8*half_ + i]*vup));
+                    }
+#else
 #pragma unroll
                     for (int i = 0; i < 16; ++i) {
                         ah[b][i] = (_Float16) (S.p[col][ks*16 + i]*(S.vs[warp][b][ks*16 + i]*vup));
                     }
+#endif
                 }
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    qattn_h16 bv;
+                    qattn_frag bv;
+#if defined(QATTN_F16_GFX12)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        bv[i] = (_Float16) (int) (int8_t) S.v[warp][ks*16 + 8*half_ + i][j*16 + col];
+                    }
+#else
 #pragma unroll
                     for (int i = 0; i < 16; ++i) {
                         bv[i] = (_Float16) (int) (int8_t) S.v[warp][ks*16 + i][j*16 + col];
                     }
+#endif
                     tmp[j] = qattn_wmma(ah[j >> 1], bv, tmp[j]);
                 }
             }
@@ -680,7 +788,11 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
             for (int j = 0; j < 4; ++j) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
+#if defined(QATTN_F16_GFX12)
+                    acc[j][i] = fmaf(acc[j][i], S.alpha[8*half_ + i], tmp[j][i]*vdown);
+#else
                     acc[j][i] = fmaf(acc[j][i], S.alpha[2*i + half_], tmp[j][i]*vdown);
+#endif
                 }
             }
         }
@@ -690,7 +802,11 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
     for (int j = 0; j < 4; ++j) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
+#if defined(QATTN_F16_GFX12)
+            const int h = 8*half_ + i;
+#else
             const int h = 2*i + half_;
+#endif
             // a pair's second query: its rows follow the first's, its output the first's n_head*n_head_kv heads on
             if (h < n_head || (PAIR && hasb && h < 2*n_head)) {
                 const float l = S.lsum[h];
@@ -1125,7 +1241,7 @@ static bool qattn_f16_pairs(ggml_backend_cuda_context & ctx, const qattn_args & 
 
 static bool qattn_f16_on(const int cc) {
     static const bool on = !getenv("GGML_CUDA_QATTN_F16") || atoi(getenv("GGML_CUDA_QATTN_F16")) != 0;
-    return on && GGML_CUDA_CC_IS_RDNA3(cc);
+    return on && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
 }
 
 // the cells from which a list per query replaces the tiles of 16 (ggml_moe_cache.qsa_query_min_kv): 16384 when every

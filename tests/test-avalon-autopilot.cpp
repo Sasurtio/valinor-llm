@@ -33,9 +33,9 @@ static avalon_gpu_info make_gpu(int kfd_idx, int ord, uint32_t gfx, uint64_t tot
     g.vram_used_mib      = used_mib;
     g.vram_free_mib      = total_mib > used_mib ? (total_mib - used_mib) : 0;
     g.render_accessible  = true;
-    g.is_discrete        = total_mib >= 8192;
-    g.is_free            = g.is_discrete && g.vram_free_mib >= 14336 &&
-                           (g.vram_used_mib <= 3072 || g.vram_free_mib * 5 >= g.vram_total_mib * 4);
+    g.is_unified         = (gfx >= 110500 && gfx < 110600);
+    g.is_discrete        = !g.is_unified && total_mib >= 7168;
+    g.is_free            = avalon_gpu_is_free_for_plan(g);
     return g;
 }
 
@@ -101,8 +101,8 @@ static void test_single_7900xt_64gb_nemochonk_iq3() {
     CHECK(!plan.use_tp);
     CHECK(!plan.partial_arena_expected);
     CHECK(plan.host_tier_desc == "PIN_ALL");
-    CHECK(plan.arena_margin_mib == 4096);
-    CHECK(plan.cache_ram_mib == 4096);
+    CHECK(plan.arena_margin_mib == 5120); // 8.5% of 60 GiB rounded down to 512 MiB
+    CHECK(plan.cache_ram_mib == 8192);    // smooth 45% of excess headroom above 4 GiB
     CHECK(plan.n_ctx == 262144);
     CHECK(plan.n_batch == 2048);
     CHECK(plan.add_cpu_moe);
@@ -112,7 +112,7 @@ static void test_single_7900xt_64gb_nemochonk_iq3() {
     CHECK(plan.spec_vocab_path == "/models/nemochonk-en65k.bin");
     CHECK(find_env(plan, "LLAMA_TP").empty());
     CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
-    CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "4096");
+    CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "5120");
 }
 
 static void test_dual_7900xt_128gb_qwen38_dflash2() {
@@ -135,7 +135,7 @@ static void test_dual_7900xt_128gb_qwen38_dflash2() {
     CHECK(plan.tp_expert_pct0 >= 45 && plan.tp_expert_pct0 <= 49);
     CHECK(!plan.partial_arena_expected);
     CHECK(plan.arena_margin_mib == 10240);
-    CHECK(plan.cache_ram_mib == 10240);
+    CHECK(plan.cache_ram_mib == 12288); // smooth 45% of ~27.6 GiB excess headroom
     CHECK(plan.n_ctx == 262144);
     CHECK(plan.n_batch == 32768);
     CHECK(plan.n_ubatch == 32768);
@@ -508,6 +508,326 @@ static void test_gguf_probe_and_companion_discovery() {
     fs::remove_all(tmp, ec);
 }
 
+static void test_windows_9070xt_with_igpu() {
+    avalon_hw_snapshot hw;
+    hw.probed        = true;
+    hw.is_windows    = true;
+    hw.ram_total_mib = 64 * 1024;
+    hw.ram_avail_mib = 45 * 1024;
+    // Matches Windows desktop: 610M iGPU at index 0, RX 9070 XT (gfx1201) at index 1
+    hw.gpus.push_back(make_gpu(0, 0, 100306, 2021, 1484));
+    hw.gpus.push_back(make_gpu(1, 1, 120001, 16191, 415));
+
+    avalon_user_overrides ov;
+    const auto plan = avalon_compute_plan(hw, make_nemochonk(32928, 4433, AVALON_DRAFT_DFLASH2, 737), ov);
+
+    CHECK(plan.active);
+    CHECK(!plan.use_tp);
+    CHECK(plan.set_hip_visible);
+    CHECK(plan.hip_visible_value == "1");
+    CHECK(find_env(plan, "HIP_VISIBLE_DEVICES") == "1");
+    CHECK(plan.device_name == "ROCm0");
+    CHECK(plan.n_ctx == 131072);
+    CHECK(plan.host_tier_desc == "WIN_PAGE_CACHE");
+    CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
+    CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+    CHECK(avalon_format_plan_summary(plan, false).find("RDNA4(gfx1201,") != std::string::npos);
+
+    // 16 GiB desktop card with 2.4 GiB WDDM/browser usage (~13.4 GiB free) must still qualify at 65k ctx
+    hw.gpus[1] = make_gpu(1, 1, 120001, 16191, 2450);
+    const auto plan_desktop = avalon_compute_plan(hw, make_nemochonk(32928, 4433), ov);
+    CHECK(plan_desktop.active);
+    CHECK(plan_desktop.n_ctx == 65536);
+}
+
+static void test_dual_rdna4_tp_and_pci_classifier() {
+    avalon_hw_snapshot hw;
+    hw.probed        = true;
+    hw.ram_total_mib = 128 * 1024;
+    hw.ram_avail_mib = 118 * 1024;
+    hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+    hw.gpus.push_back(make_gpu(1, 1, 120001, 16191, 400));
+
+    avalon_user_overrides ov;
+    const auto plan = avalon_compute_plan(hw, make_qwen38(40000, 4000, AVALON_DRAFT_DFLASH2, 1100), ov);
+
+    CHECK(plan.active);
+    CHECK(plan.use_tp);
+    CHECK(plan.n_ctx == 131072);
+    CHECK(find_env(plan, "LLAMA_TP") == "1");
+    CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+    CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
+
+    // PCI Device ID & description classifier checks
+    CHECK(avalon_classify_amd_pci_device(0x7550, "AMD Radeon RX 9070 XT") == 120001);
+    CHECK(avalon_classify_amd_pci_device(0x7551, "AMD Radeon AI PRO R9700") == 120001);
+    CHECK(avalon_classify_amd_pci_device(0x7590, "AMD Radeon RX 9060 XT") == 120000);
+    CHECK(avalon_classify_amd_pci_device(0x744C, "AMD Radeon RX 7900 XTX") == 110000);
+    CHECK(avalon_classify_amd_pci_device(0x7448, "AMD Radeon PRO W7900") == 110000);
+    CHECK(avalon_classify_amd_pci_device(0x744A, "AMD Radeon PRO W7900 Dual Slot") == 110000);
+    CHECK(avalon_classify_amd_pci_device(0x747E, "AMD Radeon RX 7800 XT") == 110001);
+    CHECK(avalon_classify_amd_pci_device(0x7480, "AMD Radeon RX 7600 XT") == 110002);
+    CHECK(avalon_classify_amd_pci_device(0x1586, "AMD Radeon 8060S") == 110501);
+    CHECK(avalon_classify_amd_pci_device(0x73BF, "AMD Radeon RX 6800 XT") == 100300);
+    CHECK(avalon_classify_amd_pci_device(0x73A3, "AMD Radeon PRO W6800") == 100300);
+    CHECK(avalon_classify_amd_pci_device(0x73A1, "AMD Radeon PRO V620") == 100300);
+    CHECK(avalon_classify_amd_pci_device(0x73AF, "AMD Radeon RX 6900 XT LC") == 100300);
+    CHECK(avalon_classify_amd_pci_device(0x73DF, "AMD Radeon RX 6700 XT") == 100301);
+    CHECK(avalon_classify_amd_pci_device(0x73EF, "AMD Radeon RX 6650 XT") == 100302);
+    CHECK(avalon_classify_amd_pci_device(0x164E, "AMD Radeon(TM) 610M") == 100306);
+    CHECK(avalon_classify_amd_pci_device(0x0000, "AMD Radeon AI PRO R9700") == 120001);
+    CHECK(avalon_classify_gfx_version(120001) == AVALON_GPU_RDNA4);
+    CHECK(avalon_classify_gfx_version(110501) == AVALON_GPU_RDNA3);
+}
+
+static avalon_model_snapshot make_qwen4_35b(uint64_t exp_mib = 18500, uint64_t dense_mib = 2250, avalon_draft_kind draft = AVALON_DRAFT_NONE, uint64_t draft_mib = 0) {
+    avalon_model_snapshot m;
+    m.probed       = true;
+    m.path         = "/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+    m.arch         = "qwen4exp";
+    m.block_count  = 40;
+    m.expert_count = 256;
+    m.split_count  = 2;
+    m.expert_bytes = exp_mib * 1024ull * 1024ull;
+    m.dense_bytes  = dense_mib * 1024ull * 1024ull;
+    m.total_bytes  = m.expert_bytes + m.dense_bytes;
+    m.draft_kind   = draft;
+    m.draft_bytes  = draft_mib * 1024ull * 1024ull;
+    if (draft != AVALON_DRAFT_NONE) {
+        m.draft_path = "/models/dflash-Qwen4-35B-A3B-Q8_0.gguf";
+    }
+    return m;
+}
+
+static void test_unusual_ram_capacities_linux_and_windows() {
+    // Non-power-of-two and boundary RAM sizes: 16, 24, 32, 48, 64, 80, 96, 128, 192, 256 GB
+    const uint64_t tiers_gb[] = { 16, 24, 32, 48, 64, 80, 96, 128, 192, 256 };
+    for (int win = 0; win <= 1; ++win) {
+        int64_t prev_margin = 0;
+        int32_t prev_cache  = -1;
+        for (uint64_t gb : tiers_gb) {
+            avalon_hw_snapshot hw;
+            hw.probed        = true;
+            hw.is_windows    = (win != 0);
+            hw.ram_total_mib = gb * 1024;
+            hw.ram_avail_mib = (gb * 90 / 100) * 1024; // ~90% available
+            hw.gpus.push_back(make_gpu(0, 0, 120001, 16384, 512));
+
+            avalon_user_overrides ov;
+            const auto plan = avalon_compute_plan(hw, make_qwen4_35b(18500, 2250, AVALON_DRAFT_DFLASH2, 700), ov);
+
+            CHECK(plan.active);
+            CHECK(plan.arena_margin_mib >= 1536 && plan.arena_margin_mib <= 10240);
+            CHECK(plan.arena_margin_mib >= prev_margin);
+            CHECK(plan.cache_ram_mib >= 0 && plan.cache_ram_mib <= 32768);
+            CHECK(plan.cache_ram_mib >= prev_cache);
+            if (plan.partial_arena_expected) {
+                CHECK(plan.cache_ram_mib == 0);
+            } else {
+                // Prompt cache must never exceed remaining RAM headroom
+                const int64_t headroom = (int64_t) hw.ram_avail_mib - plan.arena_margin_mib - 18500;
+                CHECK((int64_t) plan.cache_ram_mib <= std::max<int64_t>(0, headroom));
+            }
+            prev_margin = plan.arena_margin_mib;
+            prev_cache  = plan.cache_ram_mib;
+        }
+    }
+
+    // Specific unusual RAM checks:
+    // 1) 48 GB Linux (44 GiB avail) + NemoChonk 33 GiB -> PIN_ALL, margin ~3.5 GiB, modest cache_ram (>0, <=2 GiB)
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 48 * 1024;
+        hw.ram_avail_mib = 44 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+        const auto plan = avalon_compute_plan(hw, make_nemochonk(32928, 4433), {});
+        CHECK(plan.active);
+        CHECK(!plan.partial_arena_expected);
+        CHECK(plan.arena_margin_mib == 3584);
+        CHECK(plan.cache_ram_mib >= 1024 && plan.cache_ram_mib <= 2560);
+        CHECK(plan.ctx_checkpoints == 4 && plan.park_checkpoints == 1);
+    }
+    // 2) 96 GB Linux (90 GiB avail) + Qwen3.8 81 GiB -> PIN_ALL (fits with 7 GiB margin!), cache_ram=0 to protect experts
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 96 * 1024;
+        hw.ram_avail_mib = 90 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
+        const auto plan = avalon_compute_plan(hw, make_qwen38(81000, 5500), {});
+        CHECK(plan.active);
+        CHECK(!plan.partial_arena_expected);
+        CHECK(plan.arena_margin_mib == 7680);
+        CHECK(plan.cache_ram_mib == 0);
+    }
+    // 3) 192 GB Linux (180 GiB avail) + Qwen3.8 81 GiB -> capped at 32 GiB prompt cache
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 192 * 1024;
+        hw.ram_avail_mib = 180 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 32768, 256)); // R9700 32 GB
+        const auto plan = avalon_compute_plan(hw, make_qwen38(81000, 5500), {});
+        CHECK(plan.active);
+        CHECK(plan.arena_margin_mib == 10240);
+        CHECK(plan.cache_ram_mib == 32768);
+        CHECK(plan.n_ctx == 262144);
+        CHECK(plan.n_batch == 32768);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+    }
+    // 4) 24 GB Windows (18 GiB avail) + Qwen4-35B 18.5 GiB -> WIN_PAGING, cache_ram=0, warning emitted
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 24 * 1024;
+        hw.ram_avail_mib = 18 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16384, 512));
+        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
+        CHECK(plan.active);
+        CHECK(plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "WIN_PAGING");
+        CHECK(plan.cache_ram_mib == 0);
+        CHECK(plan.n_batch == 8192);
+        CHECK(!plan.warnings.empty());
+    }
+}
+
+static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
+    // 1) Windows RX 7900 XTX (Navi 31): must keep SHEXP_STREAM=0 on Windows WDDM!
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 54 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 1024));
+        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), {});
+        CHECK(plan.active);
+        CHECK(plan.n_ctx == 262144);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
+    }
+    // 2) Linux RX 7800 XT (16 GB, Navi 32 gfx1101): untested die -> conservative SHEXP_STREAM=0, batch=8192, ctx=131072
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110001, 16368, 300));
+        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), {});
+        CHECK(plan.active);
+        CHECK(plan.n_ctx == 131072);
+        CHECK(plan.n_batch == 8192);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
+    }
+    // 3) 12 GB discrete cards (RX 7700 XT / RX 6700 XT / RX 9070 GRE 12G): ctx=32768, batch=4096
+    for (uint32_t gfx : { 110001u, 100301u, 120001u }) {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 48 * 1024;
+        hw.ram_avail_mib = 40 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, gfx, 12288, 1200)); // ~11 GiB free
+        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), {});
+        CHECK(plan.active);
+        CHECK(plan.n_ctx == 32768);
+        CHECK(plan.n_batch == 4096);
+        CHECK(plan.cache_reserve_mib == 1280);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+    }
+    // 4) 8 GB discrete card (RX 9060 XT 8G / RX 7600 / RX 6600 XT):
+    //    Qwen4-35B (2.25 GiB dense) fits safely at ctx=16384, batch=2048; NemoChonk (5.2 GiB dense) safely declines!
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 32 * 1024;
+        hw.ram_avail_mib = 28 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120000, 8176, 600)); // ~7.4 GiB free
+        const auto plan_ok = avalon_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
+        CHECK(plan_ok.active);
+        CHECK(plan_ok.n_ctx == 16384);
+        CHECK(plan_ok.n_batch == 2048);
+
+        const auto plan_oom = avalon_compute_plan(hw, make_nemochonk(32928, 5200), {});
+        CHECK(!plan_oom.active); // dense 5200 + 2560 > 7576 free -> safely skipped
+    }
+    // 5) Strix Halo (gfx1151, RDNA3.5 unified LPDDR5X): recognized via is_unified, conservative reserve=1536, cache<=8192
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 96 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110501, 65536, 1024)); // 64 GiB UMA pool
+        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.cache_reserve_mib == 1536);
+        CHECK(plan.cache_ram_mib <= 8192);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
+        CHECK(avalon_format_plan_summary(plan, false).find("unified") != std::string::npos);
+    }
+    // 6) Workstation PRO W7900 (48 GB) + W7800 (32 GB) mixed RDNA3 Linux TP pair: auto-orders W7900 to rank 0
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 32768, 256)); // W7800
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 49152, 256)); // W7900
+        const auto plan = avalon_compute_plan(hw, make_qwen38(81000, 5500, AVALON_DRAFT_DFLASH2, 1100), {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.set_hip_visible && plan.hip_visible_value == "1,0");
+        CHECK(plan.tp_expert_pct0 >= 57 && plan.tp_expert_pct0 <= 65);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "5");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES") == "3");
+    }
+    // 7) RDNA2 PRO W6800 (32 GB, gfx1030): ctx=262144, SHEXP_STREAM=0
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 100300, 32768, 256));
+        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), {});
+        CHECK(plan.active);
+        CHECK(plan.n_ctx == 262144);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
+    }
+    // 8) Opt-in LLAMA_TP=1 LLAMA_TP_SAME_GPU=1 on single RX 9070 XT (16 GB)
+    {
+        avalon_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 48 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 100306, 2021, 1484));
+        hw.gpus.push_back(make_gpu(1, 1, 120001, 16191, 600));
+        avalon_user_overrides ov;
+        ov.tp_explicit          = true;
+        ov.tp_value             = true;
+        ov.tp_same_gpu_explicit = true;
+        const auto plan = avalon_compute_plan(hw, make_qwen4_35b(), ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.same_gpu_tp);
+        CHECK(plan.set_hip_visible && plan.hip_visible_value == "1");
+        CHECK(plan.n_ctx == 16384); // halved free VRAM (~7.8 GiB/rank)
+        CHECK(plan.n_batch == 2048);
+        CHECK(find_env(plan, "LLAMA_TP") == "1");
+        CHECK(find_env(plan, "LLAMA_TP_SAME_GPU") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_GPU_FAST").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(!plan.warnings.empty());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -523,6 +843,10 @@ int main() {
     test_borderline_64gb_margin_nudge();
     test_overrides_and_apply_params_sentinels();
     test_gguf_probe_and_companion_discovery();
+    test_windows_9070xt_with_igpu();
+    test_dual_rdna4_tp_and_pci_classifier();
+    test_unusual_ram_capacities_linux_and_windows();
+    test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-avalon-autopilot: %d check(s) FAILED\n", g_failed);

@@ -651,7 +651,22 @@ llama_context::llama_context(
                            __func__, tp_is_mtp ? "MTP draft" : "target");
             ggml_backend_dev_t dev0 = model.devices.empty() ? nullptr : model.devices[0].dev;
             ggml_backend_dev_t dev1 = nullptr;
+            const bool tp_same_gpu = getenv("LLAMA_TP_SAME_GPU") && atoi(getenv("LLAMA_TP_SAME_GPU")) != 0;
             if (dev0) {
+                auto phys_prefix = [](ggml_backend_dev_t dev) -> std::string {
+                    ggml_backend_dev_props props = {};
+                    ggml_backend_dev_get_props(dev, &props);
+                    if (!props.device_id) {
+                        return "";
+                    }
+                    std::string s(props.device_id);
+                    const size_t vp = s.rfind("-v");
+                    if (vp != std::string::npos) {
+                        s.resize(vp);
+                    }
+                    return s;
+                };
+                const std::string dev0_phys = tp_same_gpu ? phys_prefix(dev0) : "";
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev0);
                 size_t gpu_seen = 0;
                 for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
@@ -673,10 +688,24 @@ llama_context::llama_context(
                     if (claimed) {
                         continue;
                     }
+                    if (tp_same_gpu && !dev0_phys.empty()) {
+                        if (phys_prefix(d) == dev0_phys) {
+                            dev1 = d;
+                            break;
+                        }
+                        continue;
+                    }
                     if (gpu_seen++ == 0) {   // first GPU not claimed by this model
                         dev1 = d;
                         break;
                     }
+                }
+                if (tp_same_gpu && dev1) {
+                    ggml_backend_dev_props p0 = {}, p1 = {};
+                    ggml_backend_dev_get_props(dev0, &p0);
+                    ggml_backend_dev_get_props(dev1, &p1);
+                    LLAMA_LOG_INFO("%s: tensor-parallel (LLAMA_TP_SAME_GPU=1): pairing virtual devices %s and %s on physical %s\n",
+                                   __func__, p0.name ? p0.name : "?", p1.name ? p1.name : "?", dev0_phys.c_str());
                 }
             }
             if (!dev1) {

@@ -15,14 +15,23 @@
 #include <cstdint>
 #include <hip/hip_runtime.h>
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define GDN_AB_WMMA_GFX12 1
+#define GDN_AB_WMMA 1
+#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
 #define GDN_AB_WMMA 1
 #endif
 
 namespace gdn_ab {
 
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
+typedef _Float16 v8h  __attribute__((ext_vector_type(8)));
 typedef float    v8f  __attribute__((ext_vector_type(8)));
+#if defined(GDN_AB_WMMA_GFX12)
+typedef v8h  vfrag;
+#else
+typedef v16h vfrag;
+#endif
 
 constexpr int ROWS = 32;           // rows of each weight
 constexpr int BT   = 64;           // tokens of a block
@@ -31,8 +40,10 @@ constexpr int KC   = 32;           // K of a stage
 constexpr int LD   = KC + 8;       // a staged row, in halves
 constexpr int PD   = 2;            // stages loaded ahead
 
-static __device__ __forceinline__ v8f wmma(const v16h a, const v16h b, const v8f c) {
-#if defined(GDN_AB_WMMA)
+static __device__ __forceinline__ v8f wmma(const vfrag a, const vfrag b, const v8f c) {
+#if defined(GDN_AB_WMMA_GFX12)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif defined(GDN_AB_WMMA)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     (void) a; (void) b;
@@ -88,9 +99,14 @@ static __global__ void __launch_bounds__(NT) k_gdn_ab(const char * __restrict__ 
         dw[0] = make_uint4(bf2_to_h2(s.w[0].x), bf2_to_h2(s.w[0].y), bf2_to_h2(s.w[0].z), bf2_to_h2(s.w[0].w));
         dw[1] = make_uint4(bf2_to_h2(s.w[1].x), bf2_to_h2(s.w[1].y), bf2_to_h2(s.w[1].z), bf2_to_h2(s.w[1].w));
     };
-    const auto frag = [](const _Float16 * p) {
+    const auto frag = [hi](const _Float16 * p) {
+#if defined(GDN_AB_WMMA_GFX12)
+        return __builtin_bit_cast(v8h, *(const uint4 *) (p + 8*hi));
+#else
+        (void) hi;
         struct { uint4 a, b; } t{*(const uint4 *) p, *(const uint4 *) (p + 8)};
         return __builtin_bit_cast(v16h, t);
+#endif
     };
     v8f acc[4];
 #pragma unroll
@@ -113,7 +129,7 @@ static __global__ void __launch_bounds__(NT) k_gdn_ab(const char * __restrict__ 
             const int cc = c + p, buf = cc & 1;
 #pragma unroll
             for (int ks = 0; ks < KC; ks += 16) {
-                const v16h a = frag(&sx[buf][16*wave + l16][ks]);
+                const vfrag a = frag(&sx[buf][16*wave + l16][ks]);
 #pragma unroll
                 for (int j = 0; j < 4; j++) {
                     acc[j] = wmma(a, frag(&sw[buf][16*j + l16][ks]), acc[j]);
@@ -134,7 +150,11 @@ static __global__ void __launch_bounds__(NT) k_gdn_ab(const char * __restrict__ 
         const int n = 16*(j & 1) + l16;
 #pragma unroll
         for (int e = 0; e < 8; e++) {
+#if defined(GDN_AB_WMMA_GFX12)
+            const int t = t0 + 8*hi + e;
+#else
             const int t = t0 + 2*e + hi;
+#endif
             if (t < T) {
                 y[(size_t) t*ld + n] = acc[j][e];
             }

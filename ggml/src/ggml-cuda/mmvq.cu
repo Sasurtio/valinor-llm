@@ -1179,7 +1179,7 @@ static __global__ void mul_mat_vec_q(
             }
         }
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     if (threadIdx.y > 0) {
         return;
     }
@@ -2150,7 +2150,7 @@ static __global__ void mul_mat_vec_q_moe_grouped_ks(
                     }
                 }
             }
-            __syncthreads();
+            ggml_cuda_lds_barrier();
             if (threadIdx.y == 0) {
 #pragma unroll
                 for (int w = 0; w < nwarps - 1; ++w) {
@@ -2225,7 +2225,7 @@ static __global__ void mul_mat_vec_q_moe_grouped_ks(
             }
         }
         if constexpr (nwarps > 1) {
-            __syncthreads();   // partial is written again for the next chunk
+            ggml_cuda_lds_barrier();   // partial is written again for the next chunk
         }
     }
     side_done();
@@ -2466,7 +2466,7 @@ static __device__ __forceinline__ void mmvq_grouped_half_body(
         for (int i = tid; i < 1024; i += nt) {
             s_grid[i] = ((const uint2 *) iq2s_grid)[i];
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
 
     const int warp_row0 = rows_per_warp*(bx*blockDim.y + threadIdx.y);
@@ -2805,7 +2805,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q_moe_ungated_up_q8(
                     }
                 }
             }
-            __syncthreads();
+            ggml_cuda_lds_barrier();
             if (warp < nc) {
                 const float xi   = s_val[slot][warp][lane];
                 float       amax = warp_reduce_max<QK8_1>(fabsf(xi));
@@ -2850,7 +2850,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q_moe_ungated_up_q8(
             }
             s_val[0][0][r_in_blk] = act;
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         if (warp == 0) {
             const float xi   = s_val[0][0][lane];
             float       amax = warp_reduce_max<QK8_1>(fabsf(xi));
@@ -2956,7 +2956,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q_moe_ungated_up_down(
                     }
                 }
             }
-            __syncthreads();
+            ggml_cuda_lds_barrier();
             if (warp < nc) {
                 const float xi   = s_val[warp][lane];
                 float       amax = warp_reduce_max<QK8_1>(fabsf(xi));
@@ -3714,7 +3714,7 @@ static __global__ void __launch_bounds__(128) rdna_q80_wmma_head_kernel(
                 s_xd[sc] = 0.0f;
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
         const int row = row0 + r16;
         v4i a0 = { 0, 0, 0, 0 }, a1 = { 0, 0, 0, 0 };
@@ -3742,7 +3742,7 @@ static __global__ void __launch_bounds__(128) rdna_q80_wmma_head_kernel(
             const float wdk = __shfl_sync(0xffffffffu, wd, 2 * k + half_l, 32);
             acc[k] = fmaf(wdk * xd, (float) ci[k], acc[k]);
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
     if (r16 < ncols_dst) {
 #pragma unroll
@@ -4338,7 +4338,7 @@ static __global__ void k_mmid_plan(const int32_t * __restrict__ ids, const int i
         return;
     }
     int32_t * grp = (int32_t *) (plan + 3*rows);
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     if (r < rows) {
         int rank = 0;
         for (int j = 0; j < r; j++) {
@@ -4347,7 +4347,7 @@ static __global__ void k_mmid_plan(const int32_t * __restrict__ ids, const int i
         head = rank % MOE_GROUP_COLS == 0;
         s_head[r] = head;
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     if (head) {
         int c = 0;
         for (int j = 0; j < r; j++) {
@@ -5261,16 +5261,24 @@ static __device__ __forceinline__ void moe4_plan_body(const float * __restrict__
                     cand = min(cand, (uint32_t) (32*j + lane));
                 }
             }
+#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
+            cand = min(cand, (uint32_t) ggml_cuda_hip_dpp_xor_i32<16>((int) cand));
+            cand = min(cand, (uint32_t) ggml_cuda_hip_dpp_xor_i32<8>((int) cand));
+            cand = min(cand, (uint32_t) ggml_cuda_hip_dpp_xor_i32<4>((int) cand));
+            cand = min(cand, (uint32_t) ggml_cuda_hip_dpp_xor_i32<2>((int) cand));
+            cand = min(cand, (uint32_t) ggml_cuda_hip_dpp_xor_i32<1>((int) cand));
+#else
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
                 cand = min(cand, (uint32_t) __shfl_xor_sync(0xFFFFFFFF, (int) cand, o, 32));
             }
+#endif
             if (k == 0) {
                 peak = best;
             }
             if (lane == k) {
                 assigned = cand;
-                weight = expf(best - peak);
+                weight = ggml_cuda_fast_expf(best - peak);
             }
 #pragma unroll
             for (int j = 0; j < 8; j++) {
@@ -5646,7 +5654,7 @@ static __device__ __forceinline__ void moe4_project(const char * gate, const cha
                 gs = warp_reduce_sum<32>(gs);
                 us = warp_reduce_sum<32>(us);
                 if (lane == 0) {
-                    act[32*t + local_row] = gs / (1.0f + expf(-gs)) * us;
+                    act[32*t + local_row] = gs * ggml_cuda_fast_sigmoid_f32(gs) * us;
                 }
             }
             return;
@@ -5671,7 +5679,7 @@ static __device__ __forceinline__ void moe4_project(const char * gate, const cha
                 const float gs = warp_reduce_sum<32>(g[t]);
                 const float us = warp_reduce_sum<32>(u[t]);
                 if (lane == 0) {
-                    act[32*t + local_row] = gs / (1.0f + expf(-gs)) * us;
+                    act[32*t + local_row] = gs * ggml_cuda_fast_sigmoid_f32(gs) * us;
                 }
             }
         }
@@ -5686,7 +5694,7 @@ static __device__ __forceinline__ void moe4_project(const char * gate, const cha
             g = warp_reduce_sum<32>(g);
             u = warp_reduce_sum<32>(u);
             if (lane == 0) {
-                act[32*t + local_row] = g / (1.0f + expf(-g)) * u;
+                act[32*t + local_row] = g * ggml_cuda_fast_sigmoid_f32(g) * u;
             }
         }
     }
@@ -5721,7 +5729,7 @@ static __global__ void __launch_bounds__(512) k_moe4_gate(const block_q8_1 * __r
             moe4_project<gtype, preload>((const char *) a[0], (const char *) a[1], row, j, lane, mask, xq, act);
         }
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     const int t = threadIdx.x / 32;
     if (t < 8) {
         const uint32_t digit = (mask >> (4*t)) & 15;
@@ -5827,7 +5835,7 @@ static __global__ void __launch_bounds__(128) k_moe4_down(const block_q8_1 * __r
         : moe4_dot<GGML_TYPE_Q8_0, 16, MOE4_FF/64>(sdown, row, MOE4_FF/64, mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32), l16);
     v = moe4_sum16<dpp>(v);
     if (l16 == 0) {
-        const float g = 1.0f / (1.0f + expf(-logits[t*(MOE4_NEXP + 1) + MOE4_NEXP]));
+        const float g = ggml_cuda_fast_sigmoid_f32(logits[t*(MOE4_NEXP + 1) + MOE4_NEXP]);
         out[(size_t) t*MOE4_EMB + row] = routed + g*v;
     }
     if (tl && threadIdx.x == 0 && job == gridDim.x*gridDim.y - 1) {
@@ -5877,7 +5885,7 @@ static __global__ void __launch_bounds__(128) k_moe4_down_plain(const block_q8_1
         : moe4_dot<GGML_TYPE_Q8_0, 16, MOE4_FF/64>(sdown, row, MOE4_FF/64, mid + ((MOE4_USED + 1)*t + MOE4_USED)*(MOE4_FF/32), l16);
     v = moe4_sum16<dpp>(v);
     if (l16 == 0) {
-        const float g = 1.0f / (1.0f + expf(-logits[t*(MOE4_NEXP + 1) + MOE4_NEXP]));
+        const float g = ggml_cuda_fast_sigmoid_f32(logits[t*(MOE4_NEXP + 1) + MOE4_NEXP]);
         out[(size_t) t*MOE4_EMB + row] = routed + g*v;
     }
 }

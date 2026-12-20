@@ -45,7 +45,7 @@ static __global__ void norm_f32(
 
             if constexpr (block_size > WARP_SIZE) {
                 // sync is needed as we reuse s_sum2 across block_reduce invocations, see #26385
-                __syncthreads();
+                ggml_cuda_lds_barrier();
             }
         }
     }
@@ -239,7 +239,7 @@ static __global__ void rms_norm_f32(const float * x,
 
             if constexpr (block_size > WARP_SIZE) {
                 // sync is needed as we reuse s_sum across block_reduce invocations, see #26385
-                __syncthreads();
+                ggml_cuda_lds_barrier();
             }
         }
     }
@@ -278,7 +278,7 @@ static __global__ void rms_norm_back_f32(
             s_sum_xx[warp_id] = sum_xx;
             s_sum_xg[warp_id] = sum_xg;
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
         sum_xx = s_sum_xx[lane_id];
         sum_xx = warp_reduce_sum(sum_xx);
@@ -369,7 +369,7 @@ static __global__ void l2_norm_f32(
 
             if constexpr (block_size > WARP_SIZE) {
                 // sync is needed as we reuse s_sum across block_reduce invocations, see #26385
-                __syncthreads();
+                ggml_cuda_lds_barrier();
             }
         }
     }

@@ -6,6 +6,57 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-20 — RDNA4 (`gfx12`) WMMA Ports, Radiance-Inspired Pass 1/2 Optimizations, Same-GPU TP (`LLAMA_TP_SAME_GPU=1`), & Hardened Autopilot
+
+- **Ported Avalon's RDNA3 (`gfx11`) Wave32 WMMA kernels to RDNA4 (`gfx12`, `gfx1200`/`gfx1201`)** using the verified `gfx12` non-mirrored 8-element fragment layout (`A[c][8*hi + 0..7]`, `B[8*hi + 0..7][c]`, `C/D[8*hi + e][c]`):
+  - `ggml/src/ggml-cuda/gdn-wmma.cu`: Both 64-token (`gdn_c64_prep`/`gdn_c64_scan`) and 16-token (`gdn_wmma_prep`/`gdn_wmma_scan`) chunked GDN WMMA paths (`GDN_WMMA_GFX12`), eliminating cross-lane `permlanex16` + `v_perm_b32` repacks because `C` and `A/B` share the `8*hi + e` layout.
+  - `ggml/src/ggml-cuda/gdn-ab-kernel.cuh`, `ggml/src/ggml-cuda/gdn-ab.cu`: Fused GDN alpha/beta projection (`k_gdn_ab` + `k_gdn_ab_decode`) enabled on RDNA4.
+  - `ggml/src/ggml-cuda/moe-f16.cu`: Both gated (`k_exp_f16`) and ungated (`k_exp_f16_up_relu2`) FP16 WMMA MoE expert kernels (`MOE_F16_GFX12`, `s_wait_dscnt 0`), using 8-row gate/up blocking to preserve the SwiGLU epilogue and contiguous down stores.
+  - `ggml/src/ggml-cuda/hc-mix.cu`: Both single- and two-stream fused hyper-connection upmix kernels (`k_hc_upmix`, `k_hc_upmix2`, `HC_MIX_GFX12`).
+  - `ggml/src/ggml-cuda/dense-f16.cu`: FP16 WMMA dense Q8_0 and BF16 prompt GEMM (`k_dense_f16`, `k_dense_f16_sc`, `DENSE_F16_GFX12`; zero register spills on ROCm 10.2 `gfx1201`).
+  - `ggml/src/ggml-cuda/lightning-indexer.cu`: FP16 WMMA Lightning Indexer (`lightning_indexer_kernel_f16`) and fused top-k (`lightning_indexer_topk_f16`, `LIGHTNING_INDEXER_F16_GFX12`).
+  - `ggml/src/ggml-cuda/qattn-i8.cu`: FP16 WMMA sparse prompt attention (`k_qattn_f16` + query pairs, `QATTN_F16_GFX12`; 150 VGPRs, 0 spills; `3.47 ms` best on `GGML_CUDA_QATTN_BENCH` vs `5.64 ms` for `k_qattn_i8`, `0.01%` max error vs FP64).
+  - `ggml/src/ggml-cuda/dflash2-kernels.cu`: Native GPU DFlash2 drafter FP16 WMMA attention (`attn_part_wmma_gfx11_kernel`, unlocks FP16 KV ring: `575 → 565 MiB` VRAM) and INT8 WMMA GEMM (`gemm_wmma_gfx11_kernel`, `gemm_wmma_gfx11_32r_kernel`).
+- **Pass 1 & Pass 2 RDNA4 (`gfx12`) Microarchitecture Optimizations (inspired by Radiance `libr4d`, gated strictly under `defined(RDNA4)`):**
+  - `ggml/src/ggml-cuda/common.cuh`: Added `ggml_cuda_lds_barrier()` (local-scoped fence + `s_wait_dscnt 0` + `s_barrier`, eliminating redundant `global_inv` L0 cache invalidations on pure-LDS barriers), `ggml_cuda_pack_f16x2_rtz()` (`__builtin_amdgcn_cvt_pkrtz`), `ggml_cuda_fast_expf()`, and NaN-safe `ggml_cuda_fast_sigmoid_f32()` (`__builtin_amdgcn_exp2f` + `__builtin_amdgcn_rcpf` + Newton FMA).
+  - Applied `ggml_cuda_lds_barrier()`, `pkrtz`, `fast_expf`/`fast_sigmoid_f32`, DPP16, `sched_group_barrier` + `readfirstlane`, and `TH_STORE_NT` (`GGML_CUDA_GDN_STORE_SLC=1` in `gdn-body.cuh`) across `dense-f16.cu`, `hc-mix.cu`, `qattn-i8.cu`, `lightning-indexer.cu`, `moe-f16.cu`, `dflash2-kernels.cu`, `mmq.cuh`, `gdn-wmma.cu`, `qsa-decode.cu` (also fixing missing `s_wait_dscnt 0` on `gfx12` in `qsa_a3_barrier()`), `qwen4-hc.cu`, `mmvq.cu`, `norm.cu`, and `moe-cache.cu`.
+  - ISA audit (`gfx1201`): eliminated 1,400+ redundant `global_inv` instructions across `mmvq`, `qwen4-hc`, `norm`, `qsa-decode`, and `dflash2-kernels` with 0 new spills.
+- **Same-GPU Dual-Rank TP Validation Mode (`LLAMA_TP_SAME_GPU=1`):**
+  - `ggml/src/ggml-cuda/ggml-cuda.cu`, `src/llama-context.cpp`, `ggml/src/ggml-cuda/tp-add-peer.{cuh,cu}`, `ggml/src/ggml-cuda/tp-vtopk.cu`, `ggml/src/ggml-cuda/moe-cache.cu`:
+    - Exposes 2 virtual HIP devices per physical GPU (`ggml_cuda_vtrack_on = true`, split virtual VRAM accounting), pairs virtual siblings by physical PCI bus ID prefix, disables HIP graph capture & GPU-spin exchange, and serializes physical-GPU submission via an exclusive turn lock releasing around peer host waits.
+    - Fixed Q8 SDMA prefill `cudaEventSynchronize(g_tp_d2h_ev)` in `tp-add-peer.cu` to call `ggml_cuda_moe_hosted_wait` (prevents hosted-MoE deadlock when `n_tokens > 32` across all TP configs) and upgraded `k_moe_hosted_enter`/`k_moe_hosted_merge` host-flag reads to `__hip_atomic_load(..., __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)` on HIP.
+    - Verified 100% token-for-token FP32 parity (`GGML_TP_FP16=0`) between `LLAMA_TP=0` and `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` on a single RX 9070 XT (short decode + 1,855-token prefill).
+- **Hardened `avalon-autopilot` across RDNA2 / RDNA3 / RDNA3.5 / RDNA4 (Linux & Windows) and arbitrary host RAM capacities (`common/avalon-autopilot.{h,cpp}`, `tests/test-avalon-autopilot.cpp`):**
+  - Added full AMD PCI ID coverage (`0x73A3` W6800, `0x73A1` V620, `0x73AF` 6900 XT LC, Navi 21–23, Navi 31–33, Strix Halo `0x1586` `gfx1151`, Navi 44/48).
+  - Tiered VRAM support across **8 / 12 / 16 / 20 / 24 / 32 / 48 GB** discrete GPUs + **Strix Halo unified LPDDR5X** (`is_unified`), with an 8 GB dense-weight fit guard to prevent guaranteed OOMs and conservative `n_batch`/`n_ubatch` caps by VRAM tier (`8192` single 16 GB, `4096` 12 GB, `2048` 8 GB).
+  - Restricted `GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3` strictly to **Linux ROCm KFD Navi 31 (`gfx1100`)**; forces `SHEXP_STREAM=0` on Windows, RDNA4, RDNA3 Navi 32/33, Strix Halo, RDNA2, and same-GPU TP.
+  - Replaced rigid 32/64/128 GB RAM step buckets with smooth continuous 512-MiB-aligned formulas handling any RAM size (`16, 24, 32, 48, 64, 80, 96, 128, 192, 256+ GB`) cleanly, and classified `per_layer_token_embd` (PLE) into host footprint rather than GPU dense VRAM.
+- **Verified on Windows 11 + AMD Radeon RX 9070 XT (`gfx1201`, 16 GiB, ROCm 10.2) with `Qwen4-35B-A3B-UD-Q4_K_XL` + `dflash-Qwen4-35B-A3B-Q8_0.gguf`:**
+  - Warm-GPU prefill progression (unported → Pass 1 → Pass 2):
+    - **PP2K (1,985 tok):** `1,380.7 → 1,510.1 →` **`1,542.6 t/s`** (peak **`1,551.3`**, **+11.7%**)
+    - **PP8K (7,835 tok):** `3,695.9 → 4,264.3 →` **`4,299.0 t/s`** (peak **`4,300.7`**, **+16.3%**)
+    - **PP24K (23,435 tok):** `3,544.0 → 4,130.3 →` **`4,170.6 t/s`** (peak **`4,178.3`**, **+17.7%**)
+  - Decode: `101.9 t/s` median (peak `105.3 t/s`) pure target; **`175.9 t/s`** median (peak **`187.1 t/s`**) with DFlash2.
+  - **BetterBench v26.12.2.2 (`--quick`, Autopilot ON, cold prefix cache):** **`146.4 t/s`** weighted single-stream decode median (`math 179.8`, `json 162.0`, `code 157.7 t/s`), **`3,293.0 t/s`** end-to-end 32K prefill (`23,567 tok`), 0 errors across all 72 requests.
+  - **RDNA3 (`gfx1100`, 2× RX 7900 XT Linux) zero-regression verified:** Clean `gfx1100` build (`amdclang++` / ROCm 10.2), `test-avalon-autopilot` 16/16 passed + live dual-7900-XT dry runs verified, `test-backend-ops` 100% passed (`5093/5093` core + FA ops, `800/800` `MUL_MAT`, `174/174` `MUL_MAT_ID`), and head-to-head `Qwen4-35B-A3B-Avalon-IQ4K` + DFlash2 TP=2 A/B showed zero regression (`2.8K PP: 3,047.3 vs 3,046.8 t/s`, `decode: 129.7 vs 124.2 t/s`, `post-2.8K decode: 145.9 vs 137.3 t/s`). All new `gfx12` paths retain their standard runtime env kill-switches (`GGML_CUDA_GDN_WMMA_MIN=0`, `GGML_CUDA_GDN_AB=0`, `GGML_CUDA_DENSE_F16=0`, `GGML_CUDA_HC_UPMIX=0`, `GGML_CUDA_INDEXER_F16=0`, `GGML_CUDA_INDEXER_TOPK=0`, `GGML_CUDA_QATTN_F16=0`, `GGML_CUDA_MOE_F16=0`, `STRATA_DFLASH_WMMA=0`, `LLAMA_DFLASH_WMMA_GEMM=0`, `GGML_CUDA_GDN_STORE_SLC=0`).
+
+---
+
+## 2026-12-20 — Windows HIP (RDNA4 `gfx1201`) Build & Windows Autopilot Support
+
+- **Windows HIP build portability (`ggml/src/ggml-cuda/tp-add-peer.cu`, `ggml/src/ggml-cuda/moe-f16.cu`, `ggml/src/ggml-hip/CMakeLists.txt`):**
+  - Replaced POSIX `clock_gettime(CLOCK_MONOTONIC, ...)` in `tp-add-peer.cu` with `std::chrono::steady_clock`.
+  - Guarded RDNA3 `s_waitcnt lgkmcnt(0)` inline asm in `moe-f16.cu` with `defined(MOE_F16_DEVICE)`.
+  - Automatically forward `--rocm-path` and `--rocm-device-lib-path` on Windows `ggml-hip` builds when `${ROCM_PATH}/lib/llvm/amdgcn/bitcode` exists (enables TheRock ROCm Python wheel builds with zero extra CMake flags).
+  - Verified on Windows 11 + RX 9070 XT (`gfx1201`, ROCm 10.2): `test-backend-ops` (`QSA_DECODE`, `GATED_DELTA_NET`, `DFLASH_CONV`, `TOP_K`) 687/687 passed with HIP graphs enabled, plus live `llama-server.exe` inference.
+- **Windows & RDNA4 Autopilot (`common/avalon-autopilot.{h,cpp}`, `tests/test-avalon-autopilot.cpp`):**
+  - Added pre-HIP Windows hardware probing using `GlobalMemoryStatusEx` + dynamic `dxgi.dll` (`CreateDXGIFactory1`) + `gdi32.dll` (`D3DKMTQueryAdapterInfo` / `D3DKMTQueryStatistics`) — zero extra link dependencies and zero HIP initialization before `HIP_VISIBLE_DEVICES` is set.
+  - Filters out software adapters, phantom indirect-display LUIDs (`RenderSupported==0 && ComputeOnly==0`), duplicate PCI BDF handles, and integrated GPUs (`HybridIntegrated` / `< 8 GiB` dedicated VRAM), automatically setting `HIP_VISIBLE_DEVICES` to hide iGPUs (e.g., Radeon 610M alongside RX 9070 XT).
+  - Added AMD PCI Device ID + description classifier (`avalon_classify_amd_pci_device`) covering RDNA4 (`gfx1200`/`gfx1201`), RDNA3/3.5 (`gfx1100`–`gfx1151`), and RDNA2 (`gfx1030`–`gfx1036`).
+  - Enabled RDNA4 (`gfx1200`–`gfx1201`) TP=2 pair matching (with `GGML_CUDA_MOE_SHEXP_STREAM=0`), allowed 16 GiB desktop cards with `>= 12 GiB` free VRAM (`<= 3 GiB` desktop usage, scaling `n_ctx` to `65536` below `14 GiB` free), and labeled Windows host tiers `WIN_PAGE_CACHE` / `WIN_PAGING` (omitting Linux-only `GGML_CUDA_MOE_ARENA_MARGIN_MB`).
+
+---
+
 ## 2026-12-20 — Native Avalon Autopilot & C++ Default Cleanup
 
 - **Engine-native auto-configuration (`common/avalon-autopilot.{h,cpp}`, `tools/server/server.cpp`, `common/arg.cpp`):**

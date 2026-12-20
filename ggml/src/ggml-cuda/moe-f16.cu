@@ -52,24 +52,35 @@ static __host__ __device__ constexpr int raw_words(int t)   {
 #define MOE_F16_KSCALE_F32 1
 #endif
 
-// the host pass sees the kernels too; only the RDNA3 device pass has the FP16 WMMA
+// the host pass sees the kernels too; RDNA3 and RDNA4 device passes have FP16 WMMA
 #if defined(GGML_USE_HIP)
 #define MOE_F16_HIP 1
-#if defined(RDNA3)
+#if defined(RDNA4)
+#define MOE_F16_GFX12 1
+#define MOE_F16_DEVICE 1
+#elif defined(RDNA3)
 #define MOE_F16_DEVICE 1
 #endif
 
 namespace {
 
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
+typedef _Float16 v8h  __attribute__((ext_vector_type(8)));
 typedef float    v8f  __attribute__((ext_vector_type(8)));
+#if defined(MOE_F16_GFX12)
+typedef v8h  vfrag;
+#else
+typedef v16h vfrag;
+#endif
 
 
 
 
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-static __device__ __forceinline__ v8f wmma(const v16h a, const v16h b, const v8f c) {
-#if defined(MOE_F16_DEVICE)
+static __device__ __forceinline__ v8f wmma(const vfrag a, const vfrag b, const v8f c) {
+#if defined(MOE_F16_GFX12)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif defined(MOE_F16_DEVICE)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     GGML_UNUSED_VARS(a, b);
@@ -80,10 +91,16 @@ struct u4 { uint32_t x, y, z, w; };
 constexpr int HLD = 72;   // halves per LDS row: 64 values + 8 (no bank conflicts between the rows of a fragment)
 static __device__ __forceinline__ uint32_t ld16(const uint8_t * p) { return *(const uint16_t *) p; }
 static __device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return ld16(p) | (ld16(p + 2) << 16); }
-static __device__ __forceinline__ v16h ldf(const _Float16 * p) {   // 16 halves, 32-byte aligned
+static __device__ __forceinline__ vfrag ldf(const _Float16 * p) {   // 16 halves (gfx11) or 8 halves (gfx12)
+#if defined(MOE_F16_GFX12)
+    const int hi = (threadIdx.x & 31) >> 4;
+    const u4 q0 = *(const u4 *) (p + 8*hi);
+    return __builtin_bit_cast(v8h, q0);
+#else
     const u4 * q = (const u4 *) p;
     struct { u4 a, b; } t{q[0], q[1]};
     return __builtin_bit_cast(v16h, t);
+#endif
 }
 
 
@@ -461,10 +478,14 @@ static __global__ void k_iq3xxs_grid16(uint8_t * out) {
 #define MOE_F16_LDS_WAIT 1
 #endif
 static __device__ __forceinline__ void lds_barrier() {
-#if MOE_F16_LDS_WAIT
+#if MOE_F16_LDS_WAIT && defined(MOE_F16_GFX12)
+    ggml_cuda_lds_barrier();
+#elif MOE_F16_LDS_WAIT && defined(MOE_F16_DEVICE)
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#endif
     __syncthreads();
+#else
+    __syncthreads();
+#endif
 }
 
 // GU: gate and up of 64 features (128 weight rows, interleaved) with their SwiGLU, written as FP16 rows; else down, 128
@@ -497,8 +518,13 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const moe_f16_tile t = a.tiles[w / NFB];
         const int fb = w % NFB, nrows = t.n;
-        const uint8_t * wrow = GU ? (const uint8_t *) (uintptr_t) ((ur & 1) ? a.xw1 : a.xw0)[t.e] + (int64_t) (fb*64 + (ur >> 1))*a.row_bytes
-                                  : (const uint8_t *) (uintptr_t) a.xw0[t.e] + (int64_t) (fb*128 + ur)*a.row_bytes;
+        const uint8_t * wrow = GU
+#if defined(MOE_F16_GFX12)
+            ? (const uint8_t *) (uintptr_t) ((ur & 8) ? a.xw1 : a.xw0)[t.e] + (int64_t) (fb*64 + (((ur >> 4) << 3) | (ur & 7)))*a.row_bytes
+#else
+            ? (const uint8_t *) (uintptr_t) ((ur & 1) ? a.xw1 : a.xw0)[t.e] + (int64_t) (fb*64 + (ur >> 1))*a.row_bytes
+#endif
+            : (const uint8_t *) (uintptr_t) a.xw0[t.e] + (int64_t) (fb*128 + ur)*a.row_bytes;
         u4 * bdst = (u4 *) &bt[ur][32*uj];
         u4 * wdst = (u4 *) &wt[ur][32*uj];
         uint32_t raw[raw_words(WT)];
@@ -530,9 +556,9 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
                 if (ncol == 4) {
 #pragma unroll
                     for (int q = 0; q < 4; q++) {
-                        const v16h B0 = ldf(&bt[64*wn + l16][16*q]), B1 = ldf(&bt[64*wn + 16 + l16][16*q]);
-                        const v16h B2 = ldf(&bt[64*wn + 32 + l16][16*q]), B3 = ldf(&bt[64*wn + 48 + l16][16*q]);
-                        const v16h A0 = ldf(&wt[32*wm + l16][16*q]), A1 = ldf(&wt[32*wm + 16 + l16][16*q]);
+                        const vfrag B0 = ldf(&bt[64*wn + l16][16*q]), B1 = ldf(&bt[64*wn + 16 + l16][16*q]);
+                        const vfrag B2 = ldf(&bt[64*wn + 32 + l16][16*q]), B3 = ldf(&bt[64*wn + 48 + l16][16*q]);
+                        const vfrag A0 = ldf(&wt[32*wm + l16][16*q]), A1 = ldf(&wt[32*wm + 16 + l16][16*q]);
                         acc[0][0] = wmma(A0, B0, acc[0][0]);
                         acc[0][1] = wmma(A0, B1, acc[0][1]);
                         acc[0][2] = wmma(A0, B2, acc[0][2]);
@@ -545,11 +571,11 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
                 } else {
 #pragma unroll
                     for (int q = 0; q < 4; q++) {
-                        const v16h A0 = ldf(&wt[32*wm + l16][16*q]), A1 = ldf(&wt[32*wm + 16 + l16][16*q]);
+                        const vfrag A0 = ldf(&wt[32*wm + l16][16*q]), A1 = ldf(&wt[32*wm + 16 + l16][16*q]);
 #pragma unroll
                         for (int nt = 0; nt < 3; nt++) {
                             if (nt < ncol) {
-                                const v16h Bn = ldf(&bt[64*wn + 16*nt + l16][16*q]);
+                                const vfrag Bn = ldf(&bt[64*wn + 16*nt + l16][16*q]);
                                 acc[0][nt] = wmma(A0, Bn, acc[0][nt]);
                                 acc[1][nt] = wmma(A1, Bn, acc[1][nt]);
                             }
@@ -603,12 +629,31 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
                     if (r < nrows) {
                         const int idx = a.ids[t.row0 + r];
                         if constexpr (SUM) {   // weighted into its token's row; the adds' order varies
+#if defined(MOE_F16_GFX12)
+                            float * d = a.out + (int64_t) (idx / a.n_used)*a.out_stride + fb*128 + 32*wm + 16*mt + 8*hi;
+                            const float wgt = a.sum_w[idx];
+#pragma unroll
+                            for (int i = 0; i < 8; i++) unsafeAtomicAdd(d + i, wgt*acc[mt][nt][i]);
+#else
                             float * d = a.out + (int64_t) (idx / a.n_used)*a.out_stride + fb*128 + 32*wm + 16*mt + hi;
                             const float wgt = a.sum_w[idx];
 #pragma unroll
                             for (int i = 0; i < 8; i++) unsafeAtomicAdd(d + 2*i, wgt*acc[mt][nt][i]);
+#endif
                         } else {
                             const int pc = (idx >= a.out_row0[1]) + (idx >= a.out_row0[2]) + (idx >= a.out_row0[3]) + (idx >= a.out_row0[4]);
+#if defined(MOE_F16_GFX12)
+                            const int64_t at = (int64_t) (idx - a.out_row0[pc])*a.out_stride + fb*128 + 32*wm + 16*mt + 8*hi;
+                            if (a.rows16) {
+                                _Float16 * d = (_Float16 *) a.outp[pc] + at;
+#pragma unroll
+                                for (int i = 0; i < 8; i++) d[i] = (_Float16) fminf(fmaxf(acc[mt][nt][i], -65504.0f), 65504.0f);
+                            } else {
+                                float * d = a.outp[pc] + at;
+#pragma unroll
+                                for (int i = 0; i < 8; i++) d[i] = acc[mt][nt][i];
+                            }
+#else
                             const int64_t at = (int64_t) (idx - a.out_row0[pc])*a.out_stride + fb*128 + 32*wm + 16*mt + hi;
                             if (a.rows16) {
                                 _Float16 * d = (_Float16 *) a.outp[pc] + at;
@@ -619,6 +664,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
 #pragma unroll
                                 for (int i = 0; i < 8; i++) d[2*i] = acc[mt][nt][i];
                             }
+#endif
                         }
                     }
                 }
@@ -948,7 +994,7 @@ bool ggml_cuda_moe_f16_applies(const int cc, const ggml_tensor * wg, const ggml_
     if ((only_gu >= 0 && (int) wg->type != only_gu) || (only_d >= 0 && (int) wd->type != only_d) || (int) wg->type == no_gu) {
         return false;
     }
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && shape_ok && gu_ok(wg->type) && d_ok(wd->type) &&
+    return on && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && shape_ok && gu_ok(wg->type) && d_ok(wd->type) &&
         wd->ne[0] == F && wd->ne[1] == E &&
         wg->nb[1] == (size_t) (E/block_vals(wg->type)*block_bytes(wg->type)) &&
         wd->nb[1] == (size_t) (F/block_vals(wd->type)*block_bytes(wd->type));
@@ -1225,9 +1271,9 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
                 if (ncol == 4) {
 #pragma unroll
                     for (int q = 0; q < 4; q++) {
-                        const v16h B0 = ldf(&bt[64 * wn + l16][16 * q]),      B1 = ldf(&bt[64 * wn + 16 + l16][16 * q]);
-                        const v16h B2 = ldf(&bt[64 * wn + 32 + l16][16 * q]), B3 = ldf(&bt[64 * wn + 48 + l16][16 * q]);
-                        const v16h A0 = ldf(&wt[32 * wm + l16][16 * q]),      A1 = ldf(&wt[32 * wm + 16 + l16][16 * q]);
+                        const vfrag B0 = ldf(&bt[64 * wn + l16][16 * q]),      B1 = ldf(&bt[64 * wn + 16 + l16][16 * q]);
+                        const vfrag B2 = ldf(&bt[64 * wn + 32 + l16][16 * q]), B3 = ldf(&bt[64 * wn + 48 + l16][16 * q]);
+                        const vfrag A0 = ldf(&wt[32 * wm + l16][16 * q]),      A1 = ldf(&wt[32 * wm + 16 + l16][16 * q]);
                         acc[0][0] = wmma(A0, B0, acc[0][0]);
                         acc[0][1] = wmma(A0, B1, acc[0][1]);
                         acc[0][2] = wmma(A0, B2, acc[0][2]);
@@ -1240,11 +1286,11 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
                 } else {
 #pragma unroll
                     for (int q = 0; q < 4; q++) {
-                        const v16h A0 = ldf(&wt[32 * wm + l16][16 * q]), A1 = ldf(&wt[32 * wm + 16 + l16][16 * q]);
+                        const vfrag A0 = ldf(&wt[32 * wm + l16][16 * q]), A1 = ldf(&wt[32 * wm + 16 + l16][16 * q]);
 #pragma unroll
                         for (int nt = 0; nt < 3; nt++) {
                             if (nt < ncol) {
-                                const v16h Bn = ldf(&bt[64 * wn + 16 * nt + l16][16 * q]);
+                                const vfrag Bn = ldf(&bt[64 * wn + 16 * nt + l16][16 * q]);
                                 acc[0][nt] = wmma(A0, Bn, acc[0][nt]);
                                 acc[1][nt] = wmma(A1, Bn, acc[1][nt]);
                             }
@@ -1271,6 +1317,19 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
             for (int nt = 0; nt < 4; nt++) {
                 const int r = 64 * wn + 16 * nt + l16;
                 if (r < nrows) {
+#if defined(MOE_F16_GFX12)
+                    _Float16 * d = a.out16 + (int64_t) (t.row0 + r) * F + fb * 128 + 32 * wm + 16 * mt + 8 * hi;
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        const float v = acc[mt][nt][i];
+                        float y = 0.0f;
+                        if (v > 0.0f) {
+                            const float th = tanhf(s1 * v) * s2;
+                            y = fminf(th * th, 65504.0f);
+                        }
+                        d[i] = (_Float16) y;
+                    }
+#else
                     _Float16 * d = a.out16 + (int64_t) (t.row0 + r) * F + fb * 128 + 32 * wm + 16 * mt + hi;
 #pragma unroll
                     for (int i = 0; i < 8; i++) {
@@ -1282,6 +1341,7 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
                         }
                         d[2 * i] = (_Float16) y;
                     }
+#endif
                 }
             }
     }
@@ -1325,7 +1385,7 @@ bool ungated_f16_type_ok(const ggml_type t) {
 bool ggml_cuda_moe_ungated_f16_types_ok(int cc, const ggml_tensor * wu, const ggml_tensor * wd) {
 #if defined(MOE_F16_HIP)
     static const bool on = !getenv("GGML_CUDA_MOE_UNGATED_F16") || atoi(getenv("GGML_CUDA_MOE_UNGATED_F16")) != 0;
-    if (!on || !wu || !wd || !GGML_CUDA_CC_IS_RDNA3(cc)) {
+    if (!on || !wu || !wd || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
         return false;
     }
     const int64_t E = wu->ne[0], F = wu->ne[1], n_expert = wu->ne[2];
@@ -1347,7 +1407,7 @@ bool ggml_cuda_moe_ungated_f16_types_ok(int cc, const ggml_tensor * wu, const gg
 static bool ggml_cuda_moe_ungated_f16_match_common(const ggml_cgraph * cgraph, int i, int cc, bool host_weights, int64_t min_tok) {
 #if defined(MOE_F16_HIP)
     static const bool on = !getenv("GGML_CUDA_MOE_UNGATED_F16") || atoi(getenv("GGML_CUDA_MOE_UNGATED_F16")) != 0;
-    if (!on || i + 6 >= cgraph->n_nodes || !GGML_CUDA_CC_IS_RDNA3(cc)) {
+    if (!on || i + 6 >= cgraph->n_nodes || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
         return false;
     }
     const ggml_tensor * up   = cgraph->nodes[i];

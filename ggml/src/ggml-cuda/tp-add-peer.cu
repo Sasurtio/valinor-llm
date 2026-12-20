@@ -2,10 +2,10 @@
 #include "moe-cache.cuh"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <time.h>
 #include <mutex>
 
 // Exchange memory owned by the CUDA/HIP backend (pinned, mapped, coherent host memory):
@@ -234,7 +234,8 @@ static uint64_t tp_wall_clock_khz(int dev) {
             return v;
         }
         int khz = 0;
-        if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) == hipSuccess && khz > 0) {
+        const int phys = (dev >= 0 && dev < ggml_cuda_info().device_count) ? ggml_cuda_info().devices[dev].physical_device : dev;
+        if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, phys) == hipSuccess && khz > 0) {
             v = (uint64_t) khz;
         } else {
             (void) hipGetLastError();
@@ -311,10 +312,13 @@ uint32_t ggml_backend_cuda_tp_seq(int rank, int row) {
     return ((volatile uint32_t *) tp_seq_ptr())[rank * g_tp_n_max + row];
 }
 
+static uint64_t tp_now_us() {
+    using namespace std::chrono;
+    return (uint64_t) duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 static uint64_t tp_now_ms() {
-    timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000ull + (uint64_t) ts.tv_nsec / 1000000ull;
+    return tp_now_us() / 1000ull;
 }
 
 static uint64_t tp_timeout_ms() {
@@ -1300,9 +1304,46 @@ static __global__ void tp_exchange_spin_1blk_q8_kernel(
     }
 }
 
+static bool tp_same_gpu_mode() {
+    static const bool env_on = getenv("LLAMA_TP_SAME_GPU") && atoi(getenv("LLAMA_TP_SAME_GPU")) != 0;
+    if (env_on) {
+        return true;
+    }
+    const int d0 = g_tp_rank_dev[0].load(std::memory_order_relaxed);
+    const int d1 = g_tp_rank_dev[1].load(std::memory_order_relaxed);
+    const auto & info = ggml_cuda_info();
+    if (d0 >= 0 && d0 < info.device_count && d1 >= 0 && d1 < info.device_count &&
+        info.devices[d0].physical_device == info.devices[d1].physical_device) {
+        return true;
+    }
+    return false;
+}
+
+static std::mutex g_tp_same_gpu_mu;
+static thread_local int g_tp_same_gpu_held = 0;
+
+void ggml_cuda_tp_same_gpu_lock() {
+    if (!tp_same_gpu_mode()) {
+        return;
+    }
+    if (g_tp_same_gpu_held == 0) {
+        g_tp_same_gpu_mu.lock();
+    }
+    ++g_tp_same_gpu_held;
+}
+
+void ggml_cuda_tp_same_gpu_unlock() {
+    if (!tp_same_gpu_mode() || g_tp_same_gpu_held <= 0) {
+        return;
+    }
+    if (--g_tp_same_gpu_held == 0) {
+        g_tp_same_gpu_mu.unlock();
+    }
+}
+
 bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, ggml_cuda_tp_xargs * out) {
     static const bool fuse_on = !getenv("GGML_TP_FUSE_K1") || atoi(getenv("GGML_TP_FUSE_K1")) != 0;
-    if (!fuse_on || !g_tp_mem || dst->op != GGML_OP_TP_ADD_PEER) {
+    if (!fuse_on || !g_tp_mem || dst->op != GGML_OP_TP_ADD_PEER || tp_same_gpu_mode()) {
         return false;
     }
     const ggml_tensor * self = dst->src[0];
@@ -1387,8 +1428,9 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     // Capture path (or GGML_TP_FORCE_SPIN=1 for small decode batches): single fused GPU-spin kernel.
     // All Tensile/rocBLAS modules were pre-loaded during the eager warmup pass.
-    if ((is_capturing || force_spin) && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max) {
-        g_tp_rank_dev[self_idx].store(ctx.device, std::memory_order_relaxed);
+    // Never spin-wait on GPU when both TP ranks share one physical GPU (LLAMA_TP_SAME_GPU=1) to avoid single-GPU deadlock.
+    g_tp_rank_dev[self_idx].store(ctx.device, std::memory_order_relaxed);
+    if ((is_capturing || force_spin) && !tp_same_gpu_mode() && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max) {
         static const bool one_blk = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
         // GGML_TP_SPIN_CAP_MS (diagnostic): the cap of a GPU-side wait (15 s), raised to keep a hang in place for a debugger
         static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
@@ -1478,7 +1520,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     static const int  sdma_min_tok = getenv("GGML_TP_SDMA_MIN_TOK") ? atoi(getenv("GGML_TP_SDMA_MIN_TOK")) : 1024;
     static const bool q8_pre       = !getenv("GGML_TP_PREFILL_Q8") || atoi(getenv("GGML_TP_PREFILL_Q8")) != 0;
     static const bool pipe_pre     = !getenv("GGML_TP_PREFILL_PIPE") || atoi(getenv("GGML_TP_PREFILL_PIPE")) != 0;
-    if (sdma_on && n_tokens > sdma_min_tok && !is_capturing) {
+    if (sdma_on && !tp_same_gpu_mode() && n_tokens > sdma_min_tok && !is_capturing) {
         const bool use_q8 = q8_pre && use_fp16 && (n_embd % 32 == 0);
         bool sdma_ok = false;
         {
@@ -1522,7 +1564,9 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 const int sbytes = (int) tp_q8_scales_bytes(rows, n_embd);
                 const size_t tbytes = tp_q8_chunk_bytes(rows, n_embd);
 
-                CUDA_CHECK(cudaEventSynchronize(g_tp_d2h_ev[self_idx][buf]));
+                if (!ggml_cuda_moe_hosted_wait(nullptr, (void *) g_tp_d2h_ev[self_idx][buf], ctx.device)) {
+                    CUDA_CHECK(cudaEventSynchronize(g_tp_d2h_ev[self_idx][buf]));
+                }
                 g_tp_eager_seq[self_idx].store(mine, std::memory_order_release);
                 const uint64_t t0 = tp_now_ms();
                 bool ok = true;
@@ -1646,8 +1690,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 const uint64_t t0 = tp_now_ms();
                 uint64_t wait_t0_us = 0;
                 if (ta) {
-                    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-                    wait_t0_us = (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
+                    wait_t0_us = tp_now_us();
                 }
                 bool ok = true;
                 while (g_tp_eager_seq[1 - self_idx].load(std::memory_order_acquire) < mine) {
@@ -1681,8 +1724,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 if (ta) {
                     CUDA_CHECK(hipEventRecord(ta->add1, ctx.stream()));
                     ta->add_pending = true;
-                    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-                    const uint64_t now_us = (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
+                    const uint64_t now_us = tp_now_us();
                     ta->wait_us += (double) now_us - (double) wait_t0_us;
                     ta->n += 1;
                     if (ta->n % eager_stride == 0) {
@@ -1794,12 +1836,14 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             }
         }
 
+        const bool relock_same = tp_same_gpu_mode() && g_tp_same_gpu_held > 0;
+        if (relock_same) {
+            g_tp_same_gpu_mu.unlock();
+        }
         const uint64_t t0 = tp_now_ms();
         uint64_t wait_t0_us = 0;
         if (ta) {
-            timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            wait_t0_us = (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
+            wait_t0_us = tp_now_us();
         }
         int bad = -1;
         uint32_t bad_mine = 0, bad_peer = 0;
@@ -1818,6 +1862,9 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             if (bad >= 0) {
                 break;
             }
+        }
+        if (relock_same) {
+            g_tp_same_gpu_mu.lock();
         }
         if (bad >= 0) {
             tp_hdr * h = tp_hdr_ptr();
@@ -1840,9 +1887,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (ta) {
             CUDA_CHECK(hipEventRecord(ta->add1, ctx.stream()));
             ta->add_pending = true;
-            timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            const uint64_t now_us = (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
+            const uint64_t now_us = tp_now_us();
             ta->wait_us += (double) now_us - (double) wait_t0_us;
             ta->n += 1;
             if (ta->n % eager_stride == 0) {

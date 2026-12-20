@@ -91,10 +91,15 @@ __device__ __forceinline__ void df2_reduce_store_cols(float (&acc)[R][MAX_COLS],
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_DF2_WMMA_GFX12 1
+#define STRATA_DF2_WMMA_GFX11 1
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#define STRATA_DF2_WMMA_GFX12 0
 #define STRATA_DF2_WMMA_GFX11 1
 #else
+#define STRATA_DF2_WMMA_GFX12 0
 #define STRATA_DF2_WMMA_GFX11 0
 #endif
 
@@ -359,9 +364,24 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
 // All 4 Wave32s stay 100% active on S = Q * K^T (2x2 tiles of 16x16x16) and O += P * V (2x8 tiles of 16x16x16)
 // via direct __builtin_amdgcn_wmma_f32_16x16x16_f16_w32 (zero rocWMMA dependency).
 typedef _Float16 df2_h16 __attribute__((ext_vector_type(16)));
+typedef _Float16 df2_h8  __attribute__((ext_vector_type(8)));
 typedef float df2_f8 __attribute__((ext_vector_type(8)));
-__device__ __forceinline__ df2_f8 df2_wmma_f16(df2_h16 a, df2_h16 b, df2_f8 c) {
-#if STRATA_DF2_WMMA_GFX11
+#if STRATA_DF2_WMMA_GFX12
+typedef df2_h8  df2_hfrag;
+#else
+typedef df2_h16 df2_hfrag;
+#endif
+__device__ __forceinline__ int df2_wmma_row(int i, int hi) {
+#if STRATA_DF2_WMMA_GFX12
+    return 8 * hi + i;
+#else
+    return 2 * i + hi;
+#endif
+}
+__device__ __forceinline__ df2_f8 df2_wmma_f16(df2_hfrag a, df2_hfrag b, df2_f8 c) {
+#if STRATA_DF2_WMMA_GFX12
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif STRATA_DF2_WMMA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     (void) a; (void) b;
@@ -369,11 +389,17 @@ __device__ __forceinline__ df2_f8 df2_wmma_f16(df2_h16 a, df2_h16 b, df2_f8 c) {
     return c;
 #endif
 }
-__device__ __forceinline__ df2_h16 df2_ld_h16(const _Float16* p) {
+__device__ __forceinline__ df2_hfrag df2_ld_h16(const _Float16* p) {
+#if STRATA_DF2_WMMA_GFX12
+    const int hi = (threadIdx.x & 31) >> 4;
+    const uint4 a = *reinterpret_cast<const uint4*>(p + 8 * hi);
+    return __builtin_bit_cast(df2_h8, a);
+#else
     const uint4 a = *reinterpret_cast<const uint4*>(p);
     const uint4 b = *reinterpret_cast<const uint4*>(p + 8);
     struct { uint4 x, y; } t{a, b};
     return __builtin_bit_cast(df2_h16, t);
+#endif
 }
 
 constexpr int AS_H = 136;   // 16-byte aligned FP16 Q/K stride (272 B)
@@ -459,7 +485,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     uint2 kreg[8], vreg[8];
     fetch(k_begin, kreg, kring_v, kblk);
     for (int k0 = k_begin; k0 < k_end; k0 += 32) {
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
@@ -470,19 +496,19 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
         }
         fetch(k0, vreg, vring_v, vblk);
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
         // S = Q * K^T: all 4 Wave32s active on 2x2 grid of 16x16 tiles, 8 K-steps of 16
         df2_f8 sc_acc = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int d = 0; d < HD; d += 16) {
-            const df2_h16 qa = df2_ld_h16(&Qs[(q_tile + l16) * AS_H + d]);
-            const df2_h16 kb = df2_ld_h16(&KV.Ks[(k_tile + l16) * AS_H + d]);
+            const df2_hfrag qa = df2_ld_h16(&Qs[(q_tile + l16) * AS_H + d]);
+            const df2_hfrag kb = df2_ld_h16(&KV.Ks[(k_tile + l16) * AS_H + d]);
             sc_acc = df2_wmma_f16(qa, kb, sc_acc);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int qi = q_tile + 2 * i + hi;
+            const int qi = q_tile + df2_wmma_row(i, hi);
             const int t = k_tile + l16;
             const int k = k0 + t;
             const int row = row_off + (qi >> 2);
@@ -491,7 +517,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
             Sc[qi * 33 + t] = ok ? sc_acc[i] : -INFINITY;
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
         // Online softmax: 4 lanes per query, DPP register reduction, writes row-major FP16 Ps[qi][t]
         {
@@ -517,7 +543,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             psum += s26ts::xmov<2>(psum);
             if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
         // Stage V transposed as Vt[d][t] so both P[q][0..15] and Vt[d][0..15] are contiguous 32B WMMA fragment loads
 #pragma unroll
@@ -531,33 +557,33 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             KV.Vt[(d4 * 4 + 3) * VS_H + t] = h4[3];
         }
         if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring_v, kblk);
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
         // Rescale O and accumulate O += P * V via 2 K-steps of 16 keys across 4 dim tiles (64 dims/wave)
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float cr = corr_s[q_tile + 2 * i + hi];
+            const float cr = corr_s[q_tile + df2_wmma_row(i, hi)];
 #pragma unroll
             for (int dt = 0; dt < 4; ++dt) O[dt][i] *= cr;
         }
-        const df2_h16 pa0 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 0]);
-        const df2_h16 pa1 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 16]);
+        const df2_hfrag pa0 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 0]);
+        const df2_hfrag pa1 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 16]);
 #pragma unroll
         for (int dt = 0; dt < 4; ++dt) {
-            const df2_h16 vb0 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 0]);
-            const df2_h16 vb1 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 16]);
+            const df2_hfrag vb0 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 0]);
+            const df2_hfrag vb1 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 16]);
             O[dt] = df2_wmma_f16(pa0, vb0, O[dt]);
             O[dt] = df2_wmma_f16(pa1, vb1, O[dt]);
         }
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
 #pragma unroll
     for (int dt = 0; dt < 4; ++dt) {
         const int col = d_base + dt * 16 + l16;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int qi = q_tile + 2 * i + hi;
+            const int qi = q_tile + df2_wmma_row(i, hi);
             pbase[(size_t) qi * 130 + 2 + col] = O[dt][i];
         }
     }
@@ -581,7 +607,8 @@ static bool df2_attn_wmma_enabled() {
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     const bool g11 = g11_dev.get(dev, [](int d) {
         cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
+               (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName));
     });
     if (!g11) return false;
     if (env > 0) return true;
@@ -1554,13 +1581,52 @@ __global__ void __launch_bounds__(128) gemm_wmma_gfx11_kernel(Df2Segs segs, cons
                 s_xd[c][bi] = xd[(size_t) c * nb + st * 16 + bi];
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int bi = warp + s * 4;
-            v4i a0, a1;
             v8i ci;
+#if STRATA_DF2_WMMA_GFX12
+            using v2i = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+            v2i a0, a1;
+            if constexpr (Q4) {
+                const uint32_t* p32 = reinterpret_cast<const uint32_t*>(base_q + (size_t) st * 4096 + bi * 256 + r16 * 16);
+                const uint32_t rw0 = p32[half_l];
+                const uint32_t rw1 = p32[2 + half_l];
+                a0 = { (int) (rw0 & 0x0F0F0F0Fu), (int) ((rw0 >> 4) & 0x0F0F0F0Fu) };
+                a1 = { (int) (rw1 & 0x0F0F0F0Fu), (int) ((rw1 >> 4) & 0x0F0F0F0Fu) };
+                const int x8 = s_xsum[r16][bi];
+                ci = { x8, x8, x8, x8, x8, x8, x8, x8 };
+            } else {
+                const uint8_t* p = base_q + (size_t) st * 8192 + bi * 512 + r16 * 32 + half_l * 8;
+                const int2 raw0 = *reinterpret_cast<const int2*>(p);
+                const int2 raw1 = *reinterpret_cast<const int2*>(p + 16);
+                a0 = { raw0.x, raw0.y };
+                a1 = { raw1.x, raw1.y };
+                ci = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            }
+            const int4 xb0 = smem.x[r16][bi * 2];
+            const int4 xb1 = smem.x[r16][bi * 2 + 1];
+            const v2i b0 = half_l ? v2i{ xb0.z, xb0.w } : v2i{ xb0.x, xb0.y };
+            const v2i b1 = half_l ? v2i{ xb1.z, xb1.w } : v2i{ xb1.x, xb1.y };
+
+            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(!Q4, a0, true, b0, ci, false);
+            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(!Q4, a1, true, b1, ci, false);
+
+            // Half-wave uniform 16-byte load of the 8 contiguous row scales (8*half_l .. +7)
+            const uint4 dp_v = *reinterpret_cast<const uint4*>(base_d + (size_t) st * 256 + bi * 16 + half_l * 8);
+            const uint32_t dp_w[4] = { dp_v.x, dp_v.y, dp_v.z, dp_v.w };
+            const float xd_c = s_xd[r16][bi];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float w0 = __half2float(__ushort_as_half((uint16_t) (dp_w[k] & 0xFFFFu)));
+                const float w1 = __half2float(__ushort_as_half((uint16_t) (dp_w[k] >> 16)));
+                acc[2 * k]     = fmaf(w0 * xd_c, (float) ci[2 * k],     acc[2 * k]);
+                acc[2 * k + 1] = fmaf(w1 * xd_c, (float) ci[2 * k + 1], acc[2 * k + 1]);
+            }
+#else
+            v4i a0, a1;
             if constexpr (Q4) {
                 const uint4 raw = *reinterpret_cast<const uint4*>(base_q + (size_t) st * 4096 + bi * 256 + r16 * 16);
                 a0 = {
@@ -1603,15 +1669,16 @@ __global__ void __launch_bounds__(128) gemm_wmma_gfx11_kernel(Df2Segs segs, cons
                 const float wdk = __half2float(__ushort_as_half((uint16_t) (dp[k] >> d_sh)));
                 acc[k] = fmaf(wdk * xd_c, (float) ci[k], acc[k]);
             }
+#endif
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
 
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        smem.out[warp][2 * k + half_l][r16] = acc[k];
+        smem.out[warp][df2_wmma_row(k, half_l)][r16] = acc[k];
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
 
     const int tot_out = ncols * 16;
     for (int idx = tid; idx < tot_out; idx += 128) {
@@ -1712,13 +1779,51 @@ __global__ void __launch_bounds__(128) gemm_wmma_gfx11_32r_kernel(Df2Segs segs, 
                 s_xd[i >> 4][i & 15] = xd[(size_t) (i >> 4) * nb + st * 16 + (i & 15)];
             }
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
 
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const int bi = kw + s * 2;
-            v4i a0, a1;
             v8i ci;
+#if STRATA_DF2_WMMA_GFX12
+            using v2i = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+            v2i a0, a1;
+            if constexpr (Q4) {
+                const uint32_t* p32 = reinterpret_cast<const uint32_t*>(base_q + (size_t) st * 4096 + bi * 256 + r16 * 16);
+                const uint32_t rw0 = p32[half_l];
+                const uint32_t rw1 = p32[2 + half_l];
+                a0 = { (int) (rw0 & 0x0F0F0F0Fu), (int) ((rw0 >> 4) & 0x0F0F0F0Fu) };
+                a1 = { (int) (rw1 & 0x0F0F0F0Fu), (int) ((rw1 >> 4) & 0x0F0F0F0Fu) };
+                const int x8 = s_xsum[r16][bi];
+                ci = { x8, x8, x8, x8, x8, x8, x8, x8 };
+            } else {
+                const uint8_t* p = base_q + (size_t) st * 8192 + bi * 512 + r16 * 32 + half_l * 8;
+                const int2 raw0 = *reinterpret_cast<const int2*>(p);
+                const int2 raw1 = *reinterpret_cast<const int2*>(p + 16);
+                a0 = { raw0.x, raw0.y };
+                a1 = { raw1.x, raw1.y };
+                ci = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            }
+            const int4 xb0 = smem.x[r16][bi * 2];
+            const int4 xb1 = smem.x[r16][bi * 2 + 1];
+            const v2i b0 = half_l ? v2i{ xb0.z, xb0.w } : v2i{ xb0.x, xb0.y };
+            const v2i b1 = half_l ? v2i{ xb1.z, xb1.w } : v2i{ xb1.x, xb1.y };
+
+            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(!Q4, a0, true, b0, ci, false);
+            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(!Q4, a1, true, b1, ci, false);
+
+            const uint4 dp_v = *reinterpret_cast<const uint4*>(base_d + (size_t) st * 256 + bi * 16 + half_l * 8);
+            const uint32_t dp_w[4] = { dp_v.x, dp_v.y, dp_v.z, dp_v.w };
+            const float xd_c = s_xd[r16][bi];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float w0 = __half2float(__ushort_as_half((uint16_t) (dp_w[k] & 0xFFFFu)));
+                const float w1 = __half2float(__ushort_as_half((uint16_t) (dp_w[k] >> 16)));
+                acc[2 * k]     = fmaf(w0 * xd_c, (float) ci[2 * k],     acc[2 * k]);
+                acc[2 * k + 1] = fmaf(w1 * xd_c, (float) ci[2 * k + 1], acc[2 * k + 1]);
+            }
+#else
+            v4i a0, a1;
             if constexpr (Q4) {
                 const uint4 raw = *reinterpret_cast<const uint4*>(base_q + (size_t) st * 4096 + bi * 256 + r16 * 16);
                 a0 = {
@@ -1760,15 +1865,16 @@ __global__ void __launch_bounds__(128) gemm_wmma_gfx11_32r_kernel(Df2Segs segs, 
                 const float wdk = __half2float(__ushort_as_half((uint16_t) (dp[k] >> d_sh)));
                 acc[k] = fmaf(wdk * xd_c, (float) ci[k], acc[k]);
             }
+#endif
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
 
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        smem.out[warp][2 * k + half_l][r16] = acc[k];
+        smem.out[warp][df2_wmma_row(k, half_l)][r16] = acc[k];
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
 
     const Df2Seg sg0 = df2_pick(segs, row_base);
     const Df2Seg sg1 = df2_pick(segs, row_base + 16);
@@ -1801,7 +1907,8 @@ static bool df2_wmma_gemm_enabled() {
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     const bool g11 = g11_dev.get(dev, [](int d) {
         cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
+               (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName));
     });
     if (!g11) return false;
     if (env > 0) return true;
@@ -1986,12 +2093,12 @@ __global__ void kv_ring_kernel(const float* kin_, const float* vin_, const float
     float ss = x * x;
     ss = df2_wave_sum(ss);
     if ((d & 31) == 0) red[d >> 5] = ss;
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     const float v = x * rsqrtf((red[0] + red[1] + red[2] + red[3]) / (float) HD + eps) * gval;
     float kval = v;
     if (table != nullptr) {
         y[d] = v;
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         const int i = d & 63;
         const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
         kval = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
@@ -2026,12 +2133,12 @@ __global__ void kv_ring_bf16_kernel(const float* kin_, const float* vin_, const 
     float ss = x * x;
     ss = df2_wave_sum(ss);
     if ((d & 31) == 0) red[d >> 5] = ss;
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     const float v = x * rsqrtf((red[0] + red[1] + red[2] + red[3]) / (float) HD + eps) * gval;
     float kval = v;
     if (table != nullptr) {
         y[d] = v;
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         const int i = d & 63;
         const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
         kval = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
@@ -2075,12 +2182,12 @@ __global__ void kv_ring_f16_kernel(const float* kin_, const float* vin_, const f
     float ss = x * x;
     ss = df2_wave_sum(ss);
     if ((d & 31) == 0) red[d >> 5] = ss;
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     const float v = x * rsqrtf((red[0] + red[1] + red[2] + red[3]) / (float) HD + eps) * gval;
     float kval = v;
     if (table != nullptr) {
         y[d] = v;
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         const int i = d & 63;
         const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
         kval = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
@@ -2113,7 +2220,7 @@ __global__ void swiglu_quant_kernel(const float* gate_, const float* up_, int I,
     const size_t i = (size_t) b * I + blk * 32 + lane;
     pdl_wait();
     const float g = gate[i];
-    const float v = g / (1.0f + __expf(-g)) * up[i];
+    const float v = g * ggml_cuda_fast_sigmoid_f32(g) * up[i];
     pdl_trigger();
     quant_block(v, blk, b, I, xq_, xd_);
 }
@@ -2231,7 +2338,7 @@ __global__ void topk_part_kernel(const float* logits_, int n, int row_stride, fl
         vals[i] = lv;
         if (better(lv, i, my_v, my_i)) { my_v = lv; my_i = i; }
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     for (int k = 0; k < TOP_K; ++k) {
         if (k > 0 && win >= 0 && (win & 255) == tid) {
             my_v = -INFINITY;
@@ -2247,7 +2354,7 @@ __global__ void topk_part_kernel(const float* logits_, int n, int row_stride, fl
         df2_topk_step<2>(bv, bi);
         df2_topk_step<1>(bv, bi);
         if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         if (k == TOP_K - 1) pdl_trigger();
         if (tid == 0) {
             float v = wv[0];
@@ -2260,7 +2367,7 @@ __global__ void topk_part_kernel(const float* logits_, int n, int row_stride, fl
             win = (v != -INFINITY) ? ix : -1;
             if (v != -INFINITY) vals[ix] = -INFINITY;
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
 }
 
@@ -2288,7 +2395,7 @@ __global__ void topk_merge_kernel(const float* cval_, const int32_t* cidx_, cons
         si[i] = li;
         if (li >= 0 && better(lv, li, my_v, my_i)) { my_v = lv; my_i = li; my_p = i; }
     }
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     for (int k = 0; k < TOP_K; ++k) {
         if (k > 0 && win_p >= 0 && (win_p & 255) == tid) {
             my_v = -INFINITY;
@@ -2305,7 +2412,7 @@ __global__ void topk_merge_kernel(const float* cval_, const int32_t* cidx_, cons
         df2_topk_step3<2>(bv, bi, bp);
         df2_topk_step3<1>(bv, bi, bp);
         if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; wp[tid >> 5] = bp; }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
         if (k == TOP_K - 1) pdl_trigger();
         if (tid == 0) {
             float v = wv[0];
@@ -2318,7 +2425,7 @@ __global__ void topk_merge_kernel(const float* cval_, const int32_t* cidx_, cons
             if (raw_idx_) raw_idx_[row * TOP_K + k] = p >= 0 ? ix : 0;
             tok[row * TOP_K + k] = p >= 0 ? (idx_map ? idx_map[ix] : ix) : 0;
         }
-        __syncthreads();
+        ggml_cuda_lds_barrier();
     }
 }
 
@@ -2830,7 +2937,8 @@ static int df2_q8_auto(int rows) {
     if (cudaGetDevice(&dev) != cudaSuccess) (void) cudaGetLastError();
     const bool g11 = gfx11_dev.get(dev, [](int d) {
         cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
+               (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName));
     });
     if (g11) return 20;   // W=4, R=1, U=8: RDNA3 (gfx11) winner across all shapes (Carnelian rx7900xtx), bitwise identical
 #elif !defined(__HIPCC__)
@@ -3339,14 +3447,14 @@ __device__ __forceinline__ float df2_fuse_norm_rope(const float* __restrict__ in
     float ss = x * x;
     ss = df2_wave_sum(ss);
     if ((d & 31) == 0) red[d >> 5] = ss;
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     const float v = x * rsqrtf((red[0] + red[1] + red[2] + red[3]) / (float) HD + eps) * gval;
     y[d] = v;
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     const int i = d & 63;
     const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
     const float out = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
-    __syncthreads();   // red and y are reused by the next row
+    ggml_cuda_lds_barrier();   // red and y are reused by the next row
     return out;
 }
 
@@ -3363,7 +3471,7 @@ __global__ void __launch_bounds__(128) df2_gemm_conv_quant_kernel(Df2Seg sg, con
     const int row = j < nq ? (warp >> 1) * groups + 2 * j + (warp & 1) : 2 * groups + (j - nq) * 4 + warp;
     df2_fuse_row<Q4>(sg, row, lane, xq_in, xd_in, n_in, 8, j < nq ? sdyn[warp] : nullptr);
     if (j >= nq) return;
-    __syncthreads();
+    ggml_cuda_lds_barrier();
     const int c = j * 32 + lane, gs = lane >> 4;   // the channel's group, 2j + gs
 #pragma unroll
     for (int bb = 0; bb < 2; ++bb) {

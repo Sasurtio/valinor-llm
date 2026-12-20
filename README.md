@@ -56,7 +56,7 @@ On Linux, Avalon-TP automatically detects your AMD GPUs, free VRAM, available sy
 **What Autopilot does for you:**
 - **1 GPU vs 2-GPU TP:** Automatically enables **2-GPU Tensor Parallel (`LLAMA_TP=1`)** when two free compatible AMD GPUs are present, and falls back cleanly to single-GPU mode when only one GPU is free (including inside 1-GPU LXC containers).
 - **Symmetric & mixed VRAM cards:** Works on 1× or 2× **RX 7900 XT**, **RX 7900 XTX**, or mixed **7900 XT + 7900 XTX** (places the larger-VRAM card on rank 0 and balances the expert cache split automatically).
-- **RAM-safe sizing (32 / 64 / 128 GB+):** Scales host expert arena margins and `--cache-ram` automatically so smaller-RAM machines don't starve the expert cache or thrash SSD.
+- **RAM-safe sizing (16 GB – 256+ GB, including 24 / 48 / 80 / 96 / 192 GB):** Continuously scales host expert arena margins and `--cache-ram` automatically so unusual or smaller RAM capacities never starve the expert cache or thrash SSD.
 - **Model & drafter detection:** Auto-configures `Qwen3.8-Flash-Next`, `Agnes`, `Qwen4-35B-A3B`, and `NemoChonk-Nano-95B`, detects DFlash2 / DSpine / DSpine2 / MTP drafters, and picks up companion `moe-cache-ranking*.bin` and `nemochonk-en65k.bin` files in the model folder.
 - **Easy overrides:** Any explicit CLI flag or environment variable takes precedence over Autopilot (`CLI > env > Autopilot > default`). Pass `--avalon-auto off` (or `AVALON_AUTO=0`) to disable it completely, or `LLAMA_TP=0` / `HIP_VISIBLE_DEVICES=0` to force single-GPU mode.
 
@@ -64,35 +64,35 @@ See [docs/AVALON-AUTOPILOT.md](docs/AVALON-AUTOPILOT.md) for the full GPU/RAM ma
 
 ---
 
-### Windows (Untested on Avalon-TP)
+### Windows (ROCm / HIP — RDNA4 Optimized & Verified)
 
-> **Note:** Windows builds are **untested on Avalon-TP**. Windows HIP support is inherited from upstream, and **Avalon-TP Autopilot is Linux-only** (it is a no-op on Windows), so you must pass launch flags manually.
+> **Note:** Verified on Windows 11 with **RX 9070 XT (`gfx1201`, 16 GiB)** using ROCm 10.2 (TheRock wheels): full RDNA4 `gfx12` WMMA kernels + Pass 1/2 optimizations achieve **`146.4 t/s`** BetterBench combined decode median (`179.8 t/s` math, `162.0 t/s` JSON, `157.7 t/s` code; up to `4,300 t/s` warm PP8K / `3,293 t/s` end-to-end BetterBench 32K prefill) on `Qwen4-35B-A3B-UD-Q4_K_XL` + DFlash2 with Autopilot ON. **Avalon-TP Autopilot works on Windows** via pre-HIP `DXGI` + `D3DKMT` + `GlobalMemoryStatusEx` probing, and `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` enables single-GPU dual-rank TP validation. Windows uses the OS page cache rather than Linux's `O_DIRECT` expert arena; multi-GPU physical Windows TP remains untested.
 
 #### 1. Build `llama-server`
 
-From an **x64 Native Tools Command Prompt for Visual Studio** with the **AMD HIP SDK** and **Ninja** installed:
+From an **x64 Native Tools Command Prompt for Visual Studio** with **ROCm / HIP SDK** (or TheRock ROCm Python wheels) and **Ninja** installed:
 
 ```bat
 git clone https://github.com/chaples55/Avalon-TP
 cd Avalon-TP
-set PATH=%HIP_PATH%\bin;%PATH%
-cmake -S . -B build -G Ninja -DGGML_HIP=ON -DGPU_TARGETS=gfx1100 ^
-  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+set ROCM_PATH=C:\path\to\rocm
+set PATH=%ROCM_PATH%\bin;%ROCM_PATH%\lib\llvm\bin;%PATH%
+cmake -S . -B build -G Ninja -DGGML_HIP=ON -DGPU_TARGETS=gfx1201 ^
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ ^
+  -DCMAKE_PREFIX_PATH=%ROCM_PATH% -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target llama-server
 ```
 
-#### 2. Launch Manually
+*(Use `-DGPU_TARGETS=gfx1100` for RX 7900 XT/XTX or `gfx1201` for RX 9070 XT / R9700.)*
 
-Single-GPU example (adjust paths and context/batch sizes for your VRAM and RAM):
+#### 2. Launch with Autopilot
 
 ```bat
-build\bin\llama-server.exe ^
-  -m C:\models\model.gguf ^
-  -c 131072 -b 16384 -ub 16384 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 ^
-  -md C:\models\draft.gguf --spec-type draft-dflash --spec-draft-n-max 6
+build\bin\llama-server.exe --avalon-auto-dry-run -m C:\models\model.gguf
+build\bin\llama-server.exe -m C:\models\model.gguf [-md C:\models\draft.gguf]
 ```
 
-To try 2-GPU Tensor Parallel on Windows, set `LLAMA_TP=1` in the environment and pass `--device ROCm0` (see [docs/AVALON-FEATURES.md](docs/AVALON-FEATURES.md) for full manual recipes). If you test Avalon-TP on Windows, feedback and bug reports are welcome.
+*(Explicit CLI flags or env vars always override Autopilot; pass `--avalon-auto off` to configure manually.)*
 
 ---
 

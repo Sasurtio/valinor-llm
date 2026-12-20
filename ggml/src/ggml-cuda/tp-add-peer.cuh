@@ -24,3 +24,8 @@ struct ggml_cuda_tp_xargs {
 // true (and the arguments) when this exchange would run as the captured FP16 single-block kernel, the only form
 // that may be fused
 bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * tp_node, ggml_cuda_tp_xargs * out);
+
+// Exclusive turn lock for LLAMA_TP_SAME_GPU=1 (2 virtual ranks sharing 1 physical GPU):
+// serializes GPU kernel submission between TP exchanges and releases around peer host-waits.
+void ggml_cuda_tp_same_gpu_lock();
+void ggml_cuda_tp_same_gpu_unlock();

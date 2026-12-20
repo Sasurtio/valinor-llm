@@ -1,20 +1,21 @@
 <p align="center"><img src="media/nemochonk-betterbench-card.png" alt="NemoChonk Nano on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 
-# Avalon
+# Avalon-TP
 
-> **Fork (`chaples55/Avalon`):** Builds on [freriadoc/Avalon](https://github.com/freriadoc/Avalon) with **2-GPU Full Tensor Parallel (`LLAMA_TP=1`) and RDNA3 engine optimizations**, **[NemoChonk-Nano-95B-A7B-Preview](#nemochonk-nano-95b-a7b-preview) support** (1× &amp; 2× GPU ungated `moe-cache`, Native RDNA3 GPU DFlash2 &amp; MTP, fused wide-residual/GDP/DSA/FP16-WMMA prefill at 262k context), **Native RDNA3 GPU DFlash2 speculative decoding (`--spec-type draft-dflash`)**, **Strata-style RAM conversation caching + MTP/DFlash2 state restore**, and **`IQ4_KS` quantization support** (CPU AVX2 + HIP/CUDA + RDNA3 `moe-f16`). Standalone upstream-rebased PR branches live on `tp`, `dflash2`, `conv-cache`, `iq4ks`, and `chonker`; this `main` branch combines all features and optimizations in one tested production build. Stock `--spec-type draft-mtp` remains fully functional alongside `--spec-type draft-dflash`.
+> **Fork (`chaples55/Avalon-TP`):** Builds on [freriadoc/Avalon](https://github.com/freriadoc/Avalon) with **2-GPU Full Tensor Parallel (`LLAMA_TP=1`) and RDNA3 Wave32/MAD-Engine optimizations**, **[NemoChonk-Nano-95B-A7B-Preview](#nemochonk-nano-95b-a7b-preview) support** (1× &amp; 2× GPU ungated `moe-cache`, Native RDNA3 GPU DFlash2, custom DSpine `b=8` &amp; MTP, fused wide-residual/GDP/DSA/FP16-WMMA prefill at 262k context), **Native RDNA3 GPU DFlash2 (`--spec-type draft-dflash`) &amp; DSpine2 (`b=8`)**, **TP shared host-arena fix (`196afc9f1`)**, **Strata-style RAM conversation caching + state restore**, and **`IQ4_KS` quantization support** (CPU AVX2 + HIP/CUDA + RDNA3 `moe-f16`). Binary names (`llama-server` / `avalon-server`) remain unchanged, and stock `--spec-type draft-mtp` remains fully functional alongside DFlash2 and DSpine.
 >
-> **Headline gains on 2× AMD RX 7900 XT (ROCm 10.2, Qwen3.8-Flash-Next 125B MoE, Qwen4-35B-A3B &amp; NemoChonk-Nano-95B):**
-> - **[NemoChonk-Nano-95B-A7B-Preview](#nemochonk-nano-95b-a7b-preview) (262k context `-ctk q8_0 -ctv q4_0`, Native RDNA3 GPU DFlash2 `1.95 ms / 794 MiB`, Vision `--mmproj`, `2× 262k` unified concurrency, BetterBench `--quick`):**
->   - **`IQ3_XXS` (`36.5 GiB`):** **`173.1 t/s`** weighted decode (**+7.2% vs MTP `161.4`**, `211.3` JSON, `197.8` math, `184.3` summary, `181.4` file edit, `179.1` code, `140 ms` TTFT, `100%` cache hit) &amp; **`2,547–3,293 t/s`** end-to-end prefill on **2× RX 7900 XT TP** (`205+ t/s` aggregate across 2 concurrent `262k` slots); **`132.9 t/s`** decode (**+8.2% vs MTP `122.8`**) &amp; **`1,385–1,719 t/s`** prefill on **1× RX 7900 XT**.
->   - **`MXFP4_MOE` (`51.0 GiB`):** **`152.0 t/s`** weighted decode (**+10.4% vs MTP `137.7`**, `167.7` math, `166.5` code, `163.0` summary, `159.5` file edit, `156.5` JSON) &amp; **`2,074–2,374 t/s`** end-to-end prefill on **2× RX 7900 XT TP**; **`95.5 t/s`** decode (**+5.5% vs MTP `90.5`**) &amp; **`829–1,336 t/s`** prefill on **1× RX 7900 XT**.
-> - **Native RDNA3 GPU DFlash2 (`1.66–1.73 ms` draft on Flash-Next, `1.16 ms` on Qwen4 — −42% to −58% vs MTP):**
->   - **[Agnes IQ4_XS (Recommended)](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF)** (`101.8 GiB`, 23/24 coding &amp; math tasks, **635k completion tokens / −23.7% vs IQ3**): **`144.4 t/s` weighted long-context decode (+10.7% vs MTP)**, **`176.4 t/s` (+34.9%) across multi-turn RAM cache park/restore**, **`142.7` / `139.0` / `135.9 t/s`** at 32k / 131k / 250k (`170.3 mean / 174.4 median` multi-turn).
->   - **[Stock IQ3_KS](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF)** (`89 GiB`, 22/24 tasks, 832k tokens): **`184.9 t/s` mean / `207.2 t/s` median** multi-turn (**+9.6% vs MTP**), **`185.2 t/s` (+12.8%) across RAM cache park/restore**, **`150.7 t/s`** at 250k, and **4,395–4,452 t/s prefill**.
->   - **[Floor-Fix IQ4_KS](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF)** (`97.4 GiB`, 23/24 tasks, 794k tokens): **`175.2 t/s` mean / `194.2 t/s` median** multi-turn (**+6.2% vs MTP**), **`178.6 t/s`** across RAM cache park/restore, **`147.0 t/s` short**, **`141.5` / `134.4` / `145.0 t/s`** at 32k / 131k / 250k (**+6.1% at 250k**), and **4,077–4,388 t/s prefill**.
->   - **Stock [Qwen4-35B-A3B](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF) (1× RX 7900 XT):** **`180.9 t/s` mean / `189.6 t/s` median** (`228.6 t/s` code, **`204.1 t/s`** at 27.6k, **`151.5 t/s`** at 250k, `1.16 ms` drafter, `502 MiB` VRAM, `+413` more experts cached in VRAM vs MTP).
+> **Headline BetterBench `--quick` results on 1× &amp; 2× AMD RX 7900 XT (`gfx1100`, ROCm 10.2, Threadripper 2920X, 128 GiB DDR4-2933):**
+> - **[NemoChonk-Nano-95B-A7B-Preview](#nemochonk-nano-95b-a7b-preview) (`262k` ctx, DFlash2 `1.92–1.95 ms / 794 MiB`, Vision `--mmproj`):**
+>   - **`IQ3_XXS` (`36.5 GiB`):** **`173.1 t/s`** weighted decode (**+7.2% vs MTP `161.4`**, `211.3` JSON, `197.8` math, `100.0%` hit, `141 ms` TTFT) &amp; **`2,547–3,293 t/s`** prefill on **2× TP**; **`132.9 t/s`** (**+8.2% vs MTP**) &amp; **`1,385–1,719 t/s`** prefill on **1× GPU**. Runner-up custom **DSpine `b=8`**: **`153.9 t/s`** (`T=0.7`) / **`161.5 t/s`** (greedy, `1.83 ms`, `721 MiB`).
+>   - **`MXFP4_MOE` (`51.0 GiB`):** **`152.0 t/s`** weighted decode (**+10.4% vs MTP `137.7`**, `167.7` math, `166.5` code, `99.0%` hit) &amp; **`2,074–2,374 t/s`** prefill on **2× TP**; **`95.5 t/s`** (**+5.5% vs MTP**) &amp; **`829–1,336 t/s`** prefill on **1× GPU**.
+> - **[Qwen4-35B-A3B-Avalon-IQ4K](#qwen4-35b-a3b) (DFlash2 `Q8_0` + `en-fr` 65k head `565 MiB`):**
+>   - **2× TP (`262k` ctx, `-ub 32768`):** **`238.3 t/s`** weighted decode (**`330.0`** math, **`300.7`** JSON, **`264.0`** code, **`252.3`** file edit, `99.1%` hit) &amp; **`4,463–6,443 t/s`** prefill. Greedy `qwen4-curves`: **`297.4 t/s` code / `196.7–201.4 t/s` prose** (**+13.3% / +11.1%** vs upstream Dec 19 `262.4 / 177.1`).
+>   - **1× GPU (`65k` ctx, `-ub 16384`):** **`205.9 t/s`** weighted decode (**`261.6`** math, **`241.5`** JSON, **`221.6`** code, `99.1%` hit) &amp; **`3,510–5,959 t/s`** prefill.
+> - **Qwen3.8-Flash-Next (125B MoE, `262k` ctx, `-ub 32768`, DFlash2 `Q8_0-FR65k`):**
+>   - **[Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF) (`89.0 GiB`):** **`165.1 t/s`** weighted decode (**`216.6`** summary, **`209.0`** math, **`199.9`** JSON, `96.3%` hit, **+94% vs 1×**) &amp; **`1,311–3,721 t/s`** prefill on **2× TP**; **`85.3 t/s`** &amp; **`1,293–3,334 t/s`** prefill on **1× GPU**.
+>   - **[Agnes `IQ4_XS` (Recommended)](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (`101.8 GiB`):** **`142.8 t/s`** weighted decode (**`180.0`** summary, **`165.6`** math, `90.4%` hit, **+102% vs 1×**) &amp; **`867–3,631 t/s`** prefill on **2× TP**; **`70.7 t/s`** &amp; **`1,003–3,325 t/s`** prefill on **1× GPU**.
 > - **+20% to +30% faster OpenAI-API sampled generation** (`top_p`, `min_p`, penalties) via exact GPU vocab-split top-k (`vtopk`, −86% sampler latency, 0 mismatches).
-> - **Zero single-GPU regression:** out-of-the-box single-GPU defaults run **+1.6% to +4.2% faster** than base Avalon (`110.6 t/s` short, `112.2 t/s` at 32k).
+> - **Reliability &amp; zero single-GPU regression:** Hardened TP shared host-arena lifecycle (`196afc9f1` — RAII `moe_arena_shared`, `drain()`, cross-session locking, O_DIRECT file sharing, post-seed ordering) + graph-capture guard for 1G NemoChonk ungated FP16 prefill (`fa348c07d`).
 
 **Upstream baseline:** **98 tokens/s on an AMD RX 7900 XT (PCIe 3.0, Ryzen 7 3800XT, 64 GB DDR4) for Qwen3.8-Flash-Next (125B MoE).**
 
@@ -81,9 +82,11 @@ of VRAM.
 
 ### 2-GPU Tensor Parallel & Fork Gains (2× RX 7900 XT, ROCm 10.2)
 
-<p align="center"><img src="media/avalon-social-card.png" alt="Avalon-tp — Full Tensor Parallel &amp; Native GPU DFlash2 on 2× RX 7900 XT" width="100%"></p>
+<p align="center"><img src="media/flash-next-betterbench-card.png" alt="Flash-Next 125B (IQ3_KS &amp; Agnes IQ4_XS) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 
-Measured head-to-head on the same host (**2× AMD Radeon RX 7900 XT 20 GiB**, AMD EPYC 7542, 120 GiB DDR4, ROCm 10.2)
+<p align="center"><img src="media/avalon-social-card.png" alt="Avalon-TP — Full Tensor Parallel &amp; Native GPU DFlash2 on 2× RX 7900 XT" width="100%"></p>
+
+Measured head-to-head on the same host (**2× AMD Radeon RX 7900 XT 20 GiB**, AMD Ryzen Threadripper 2920X, 128 GiB DDR4-2933, ROCm 10.2)
 using upstream's exact `README.md` benchmark protocol (`-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`,
 65k-vocab draft head, `temp=0`, `top_k=1`, `n_predict=512`, `cache_prompt=false`, 1 warmup + mean of 3 short
 runs; median of 2 runs at 32k / 131k / 250k; `--moe-tail-skip` set to `5` on 2-GPU rows vs default `7` on 1-GPU):
@@ -100,6 +103,17 @@ runs; median of 2 runs at 32k / 131k / 250k; `--moe-tail-skip` set to `5` on 2-G
 | **This fork — 2-GPU TP (Agnes DFlash2\*)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF), DFlash2 `Q8_0` (max 5 drafts, `NT=1`) | **143.8 t/s** | 4,317 / **142.7 t/s** *(+7.9%)* | 4,209 / **139.0 t/s** *(+4.6%)* | 3,995 / **135.9 t/s** *(+8.5%)* | **170.3 / 174.4 t/s** *(+15.3% med)* | **176.4 t/s** *(+34.9%, `85.9%` acc)* |
 
 *\*Agnes rows were measured back-to-back with 1 GiB reserved VRAM per GPU (`GGML_CUDA_MOE_CACHE_RESERVE_MB=1024`). Across a long-context workload mix (36% 16–48k, 40% 48–128k, 24% 128k+), Native GPU DFlash2 lifts Agnes from **130.5 → 144.4 t/s (+10.7%)** while cutting drafter time by **56%** (`4.45 → 1.95 ms/step`). Under Agnes's recommended sampling settings (`temperature=1.0, top_p=0.95, top_k=20, repeat_penalty=1.05`), calibrating `LLAMA_DFLASH_CAL_FILE` with `--spec-draft-n-max 6` lifts multi-seed sampled decode to **132.9 t/s** (+4.1% over default DFlash2, +10.2% over MTP).*
+
+#### Flash-Next BetterBench `--quick` Results (`IQ3_KS` &amp; `Agnes IQ4_XS`, 262k Context, DFlash2 `Q8_0-FR65k`)
+
+Measured on **1× &amp; 2× RX 7900 XT (20 GB)** + AMD Ryzen Threadripper 2920X (ROCm 10.2, `-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`, BetterBench v26.12.2.2 `--quick`, `T=0.7`, cold prefix cache, `n_max=7` `IQ3_KS` / `n_max=5` `Agnes IQ4_XS`):
+
+| Config (262k ctx, DFlash2) | Weighted Decode | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Hit | Prefill (`2k` / `8k` / `16k` / `32k`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **2× TP · `IQ3_KS`** (`89.0 GiB`) | **165.1 t/s** *(+94% vs 1×)* | 199.9 | 189.1 | 209.0 | 163.5 | **216.6** | 122.6 | 135.7 | 110.3 | 96.3% | **1,311 / 2,588 / 3,320 / 3,721 t/s** |
+| **1× GPU · `IQ3_KS`** (`89.0 GiB`) | **85.3 t/s** | 90.3 | 88.8 | **99.0** | 83.3 | 88.2 | 83.7 | 82.5 | 82.0 | 84.4% | **1,293 / 2,504 / 3,092 / 3,334 t/s** |
+| **2× TP · `Agnes IQ4_XS`** (`101.8 GiB`) | **142.8 t/s** *(+102% vs 1×)* | 149.7 | 155.5 | 165.6 | 139.0 | **180.0** | 120.9 | 135.0 | 125.3 | 90.4% | **867 / 2,052 / 2,860 / 3,631 t/s** |
+| **1× GPU · `Agnes IQ4_XS`** (`101.8 GiB`) | **70.7 t/s** | 69.1 | 69.3 | **79.6** | 73.9 | 64.2 | 71.0 | 70.9 | 69.7 | 77.7% | **1,003 / 2,186 / 2,519 / 3,325 t/s** |
 
 #### Custom Packs &amp; 24-Task Eval Summary (18 Coding + 6 Math Tasks, Unbounded Reasoning)
 
@@ -541,6 +555,8 @@ and `test-backend-ops` — enabling higher-precision expert/hybrid GGUF packs (s
 
 ## Qwen4-35B-A3B
 
+<p align="center"><img src="media/qwen4-betterbench-card.png" alt="Qwen4-35B-A3B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
+
 Qwen4-35B-A3B (256 experts, 40 layers) came out on Dec 4, 2026, and three users had it running on Avalon the
 same day, each on their own card: [ParadiceNZ](https://github.com/ParadiceNZ) (RX 7800 XT, Windows),
 [bilboquet](https://github.com/bilboquet) (RX 6800 XT) and [Mariomarquezt](https://github.com/Mariomarquezt)
@@ -597,8 +613,16 @@ Best single values: 151.4 t/s generation and 6,258 t/s prefill on the 7900 XT; 1
 (peak VRAM 11.0 GiB, 262k context). On the 12 GB card, `-ub 32768` does not load yet (the load-time reservation
 takes the full ubatch's compute buffer): use `-ub 16384`.
 
-**Native GPU DFlash2 on Qwen4-35B-A3B (1× RX 7900 XT, ROCm 10.2, `dflash2-Qwen4-35B-A3B-Q8_0.gguf` + `--spec-draft-vocab data/draft-vocab/en.bin`):**
-Cuts drafter latency in half (`2.30 → 1.16 ms/step`, `−49.6%`), uses only `502 MiB` VRAM (**+413 more experts cached in VRAM**, `98.5%` vs `97.9%` hit rate), and reaches **`180.9 t/s` mean / `189.6 t/s` median** multi-turn (**+7.7% / +11.3%** vs MTP max-3 `168.0 / 170.3`; code: **`228.6` vs `188.7 t/s`**), **`204.1 t/s`** at 27.6k (**+14.6%**), and **`151.5 t/s`** at 250k (even full 248k vocab without `--spec-draft-vocab` beats MTP at `178.2 t/s` mean, `243.6 t/s` code, `1.75 ms` draft).
+**Native GPU DFlash2 on Qwen4-35B-A3B (`Avalon-TP`, 1× &amp; 2× RX 7900 XT, ROCm 10.2, `dflash2-Qwen4-35B-A3B-Q8_0.gguf` + `--spec-draft-vocab data/draft-vocab/en-fr.bin`, `565 MiB` VRAM):**
+
+| Config (DFlash2 `en-fr` 65k, `n_max=7`) | Weighted Decode | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Hit | Prefill (`2k` / `8k` / `16k` / `32k`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **2× TP · `IQ4K`** (`262k` ctx, `-ub 32768`) | **238.3 t/s** *(+16% vs 1×)* | **300.7** | **252.3** | **330.0** | **264.0** | **223.5** | **161.6** | **210.5** | **160.8** | 99.1% | **4,463 / 5,574 / 6,037 / 6,443 t/s** |
+| **1× GPU · `IQ4K`** (`65k` ctx, `-ub 16384`) | **205.9 t/s** | 241.5 | 212.3 | **261.6** | 221.6 | 218.3 | 144.9 | 192.2 | 146.2 | 99.1% | **3,510 / 5,413 / 5,947 / 5,959 t/s** |
+
+- *Greedy `qwen4-curves` (`T=0`, MAD-Engine Wave32 opts + `MOE4` TP direct-resident):* **2× TP `IQ4K` + DFlash2 (`en-fr.bin`)** averages **`297.4 t/s` codegen** (`300.5 / 298.6 / 273.6`) and **`196.7–201.4 t/s` prose** — **+13.3% / +11.1%** over upstream Dec 19 (`262.4 / 177.1 t/s`, 1× HRX).
+- *Earlier 1× RX 7900 XT `en.bin` (`502 MiB`, `1.16 ms` draft):* **`180.9 t/s` mean / `189.6 t/s` median** multi-turn (`228.6 t/s` code, `204.1 t/s` at 27.6k, `151.5 t/s` at 250k).
+- *Native Wave32 HIP DSpine2 (`b=8`, `ggml/src/ggml-cuda/dspine2*.{cu,cuh}`):* Fully integrated with radix top-K and zero-P2P host-pinned TP staging (`8.09–8.69 ms/step` draft, 0 spills); DFlash2 remains the Qwen4 throughput winner (`~2×` faster draft/decode).
 
 Same RTX 4070, against [Strata](https://github.com/Niko1221/Strata) 0.2.28 from its main branch at `209be8e` (strata-q4-lite engine 0.1.75.1) with its Balanced package (its MTP
 draft on with 2 tokens, same prompts, one run; Strata has no `ignore_eos`, so a few of its answers stop before 512
@@ -634,7 +658,9 @@ Measured on **1× and 2× AMD Radeon RX 7900 XT (20 GB)** + Threadripper 2920X (
 | **1× GPU · `IQ3_XXS`** (`36.5 GiB`) | **132.9 t/s** | **+8.2%** *(122.8)* | **156.2** | 138.3 | 147.5 | 135.8 | 138.6 | 112.1 | 120.8 | 110.7 | **1,385 / 1,586 / 1,719 / 1,710 t/s** |
 | **1× GPU · `MXFP4_MOE`** (`51.0 GiB`) | **95.5 t/s** | **+5.5%** *(90.5)* | **111.7** | 103.3 | 109.0 | 88.3 | 109.6 | 84.8 | 91.3 | 82.0 | **829 / 1,172 / 1,336 / 1,327 t/s** |
 
-*Prefill: uniform BetterBench end-to-end (`prompt_tokens ÷ TTFT`) across all 4 configs (`-ub 2048` on 2× `IQ3_XXS`, `100.0%` decode cache hit, `140 ms` weighted TTFT; `-ub 4096` on 1× &amp; `MXFP4_MOE`, `99.0% / 94.9% / 86.9%` hit). Stock MTP (`--spec-type draft-mtp`) remains supported with zero regression (`161.4 / 137.7 / 122.8 / 90.5 t/s`).*
+*Prefill: uniform BetterBench end-to-end (`prompt_tokens ÷ TTFT`) across all 4 configs (`-ub 2048` on 2× `IQ3_XXS`, `100.0%` decode cache hit, `141 ms` weighted TTFT; `-ub 4096` on 1× &amp; `MXFP4_MOE`, `99.0% / 94.9% / 86.9%` hit). Stock MTP (`--spec-type draft-mtp`) remains supported with zero regression (`161.4 / 137.7 / 122.8 / 90.5 t/s`).*
+
+*Custom **DSpine `b=8`** drafter shootout (`NemoChonk-Nano-DSpine-b8-Q4_0_Q8cb-FR65k.gguf`, `721 MiB` VRAM, **`1.83 ms/round`**, `0` spills, `100.0%` first-draft parity):* **`153.9 t/s`** weighted (`T=0.7` BetterBench `--quick`, `177.5` math, `171.9` JSON, `100.0%` hit) and **`161.5 t/s`** greedy (`n_max=5`, **`149.1` reasoning** vs DFlash2 `146.2`, `17.6 ms` p99 vs `19.0 ms`). DFlash2 `65k` `n_max=7` (`173.1 t/s` `T=0.7`, `173.4 t/s` greedy) remains the overall production winner.
 
 Recommended **2× RX 7900 XT Tensor Parallel** launch (262k context, Native GPU DFlash2, `IQ3_XXS` or `MXFP4_MOE`):
 

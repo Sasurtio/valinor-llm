@@ -46,6 +46,10 @@ enum ControlId : int {
     IDC_BTN_COPY_CLI     = 1003,
     IDC_BTN_RESET_SAFE   = 1004,
 
+    IDC_CMB_PROFILE      = 1051,
+    IDC_BTN_PROF_SAVE    = 1052,
+    IDC_BTN_PROF_DELETE  = 1053,
+
     IDC_EDIT_MODEL       = 1101,
     IDC_BTN_BROWSE_MODEL = 1102,
     IDC_BTN_CLEAR_MODEL  = 1103,
@@ -131,6 +135,17 @@ static std::wstring get_exe_dir_w() {
     return fs::path(buf).parent_path().wstring();
 }
 
+static fs::path get_config_dir_p() {
+    wchar_t appdata[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata))) {
+        fs::path dir = fs::path(appdata) / L"Valinor";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        return dir;
+    }
+    return fs::path(get_exe_dir_w());
+}
+
 static std::wstring get_ini_path_w() {
     wchar_t appdata[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata))) {
@@ -140,6 +155,13 @@ static std::wstring get_ini_path_w() {
         return (dir / L"launcher.ini").wstring();
     }
     return (fs::path(get_exe_dir_w()) / L"valinor-launcher.ini").wstring();
+}
+
+static fs::path get_profiles_dir_p() {
+    fs::path dir = get_config_dir_p() / L"profiles";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return dir;
 }
 
 static std::string current_hhmmss() {
@@ -450,6 +472,11 @@ struct LauncherConfig {
     std::string extra_args;
 };
 
+struct SavedProfileEntry {
+    std::string  name;
+    std::wstring file_path;
+};
+
 struct LauncherApp {
     HWND hwnd = nullptr;
     HINSTANCE hinst = nullptr;
@@ -480,6 +507,12 @@ struct LauncherApp {
     HWND btn_rocm_browse  = nullptr;
     HWND btn_rocm_install = nullptr;
     HWND btn_rocm_recheck = nullptr;
+
+    // Config Profiles bar
+    HWND lbl_profile     = nullptr;
+    HWND cmb_profile     = nullptr;
+    HWND btn_prof_save   = nullptr;
+    HWND btn_prof_del    = nullptr;
 
     HWND grp_files       = nullptr;
     HWND lbl_model       = nullptr, edit_model = nullptr, btn_browse_model = nullptr, btn_clear_model = nullptr;
@@ -514,7 +547,9 @@ struct LauncherApp {
 
     valinor_hw_snapshot hw_snap;
     valinor_plan        current_plan;
-    LauncherConfig     cfg;
+    LauncherConfig      cfg;
+    std::string         active_profile;
+    std::vector<SavedProfileEntry> profiles;
 
     ValinorHwMonitor   hw_mon;
     ValinorHwTelemetry hw_telem;
@@ -924,40 +959,264 @@ static std::string format_launch_command_preview(const LaunchSpec & spec) {
 }
 
 // ============================================================================
-// Persistence (launcher.ini in %APPDATA%\Valinor)
+// Persistence (launcher.ini & profiles\*.ini in %APPDATA%\Valinor)
 // ============================================================================
-static void load_settings(LauncherApp & app) {
-    const std::wstring ini = get_ini_path_w();
+static bool equals_ci(const std::string & a, const std::string & b) {
+    return _wcsicmp(utf8_to_wide(a).c_str(), utf8_to_wide(b).c_str()) == 0;
+}
+
+static bool read_config_from_ini(const std::wstring & ini_path, LauncherConfig & cfg) {
     auto read_str = [&](const wchar_t * key, const std::string & dflt) -> std::string {
         wchar_t buf[MAX_PATH * 4] = {};
         std::wstring wd = utf8_to_wide(dflt);
-        GetPrivateProfileStringW(L"Config", key, wd.c_str(), buf, (DWORD) (sizeof(buf) / sizeof(buf[0])), ini.c_str());
+        GetPrivateProfileStringW(L"Config", key, wd.c_str(), buf, (DWORD) (sizeof(buf) / sizeof(buf[0])), ini_path.c_str());
         return wide_to_utf8(buf);
     };
 
-    app.cfg.model_path  = read_str(L"ModelPath", "");
-    app.cfg.draft_path  = read_str(L"DraftPath", "");
-    app.cfg.vocab_path  = read_str(L"VocabPath", "");
-    app.cfg.mmproj_path = read_str(L"MmprojPath", "");
-    app.cfg.host        = read_str(L"Host", "127.0.0.1");
-    app.cfg.port        = (int) GetPrivateProfileIntW(L"Config", L"Port", DEFAULT_SERVER_PORT, ini.c_str());
-    app.cfg.extra_args  = read_str(L"ExtraArgs", "");
-    app.cfg.autopilot   = GetPrivateProfileIntW(L"Config", L"Autopilot", 1, ini.c_str()) != 0;
+    cfg.model_path  = read_str(L"ModelPath", "");
+    cfg.draft_path  = read_str(L"DraftPath", "");
+    cfg.vocab_path  = read_str(L"VocabPath", "");
+    cfg.mmproj_path = read_str(L"MmprojPath", "");
+    cfg.host        = read_str(L"Host", "127.0.0.1");
+    if (cfg.host.empty()) {
+        cfg.host = "127.0.0.1";
+    }
+    cfg.port = (int) GetPrivateProfileIntW(L"Config", L"Port", DEFAULT_SERVER_PORT, ini_path.c_str());
+    if (cfg.port <= 0 || cfg.port > 65535) {
+        cfg.port = DEFAULT_SERVER_PORT;
+    }
+    cfg.extra_args = read_str(L"ExtraArgs", "");
+    cfg.autopilot  = GetPrivateProfileIntW(L"Config", L"Autopilot", 1, ini_path.c_str()) != 0;
+
+    const bool has_tuning = GetPrivateProfileIntW(L"Config", L"HasTuning", 0, ini_path.c_str()) != 0;
+    if (has_tuning) {
+        cfg.n_ctx        = (int) GetPrivateProfileIntW(L"Config", L"Context",   cfg.n_ctx,        ini_path.c_str());
+        cfg.n_gpu_layers = (int) GetPrivateProfileIntW(L"Config", L"GpuLayers", cfg.n_gpu_layers, ini_path.c_str());
+        cfg.n_batch      = (int) GetPrivateProfileIntW(L"Config", L"Batch",     cfg.n_batch,      ini_path.c_str());
+        cfg.n_ubatch     = (int) GetPrivateProfileIntW(L"Config", L"UBatch",    cfg.n_ubatch,     ini_path.c_str());
+        cfg.cache_ram    = (int) GetPrivateProfileIntW(L"Config", L"CacheRam",  cfg.cache_ram,    ini_path.c_str());
+        cfg.kv_preset    = read_str(L"KvPreset", cfg.kv_preset);
+        if (cfg.kv_preset != "q8_0 / q4_0" && cfg.kv_preset != "q8_0 / q8_0" && cfg.kv_preset != "f16 / f16") {
+            cfg.kv_preset = "q8_0 / q4_0";
+        }
+        int topo = (int) GetPrivateProfileIntW(L"Config", L"Topology", cfg.topology, ini_path.c_str());
+        cfg.topology   = (topo >= 0 && topo <= 3) ? topo : 0;
+        cfg.draft_nmax = read_str(L"DraftNMax", cfg.draft_nmax);
+        if (cfg.draft_nmax.empty()) {
+            cfg.draft_nmax = "Auto";
+        }
+    }
+    return has_tuning;
+}
+
+static bool write_config_to_ini(const std::wstring & ini_path, const LauncherConfig & cfg) {
+    bool ok = true;
+    auto write_str = [&](const wchar_t * key, const std::string & val) {
+        if (!WritePrivateProfileStringW(L"Config", key, utf8_to_wide(val).c_str(), ini_path.c_str())) {
+            ok = false;
+        }
+    };
+    write_str(L"ModelPath",  cfg.model_path);
+    write_str(L"DraftPath",  cfg.draft_path);
+    write_str(L"VocabPath",  cfg.vocab_path);
+    write_str(L"MmprojPath", cfg.mmproj_path);
+    write_str(L"Host",       cfg.host);
+    write_str(L"Port",       std::to_string(cfg.port));
+    write_str(L"ExtraArgs",  cfg.extra_args);
+    write_str(L"Autopilot",  cfg.autopilot ? "1" : "0");
+    write_str(L"HasTuning",  "1");
+    write_str(L"Context",    std::to_string(cfg.n_ctx));
+    write_str(L"GpuLayers",  std::to_string(cfg.n_gpu_layers));
+    write_str(L"Batch",      std::to_string(cfg.n_batch));
+    write_str(L"UBatch",     std::to_string(cfg.n_ubatch));
+    write_str(L"CacheRam",   std::to_string(cfg.cache_ram));
+    write_str(L"KvPreset",   cfg.kv_preset);
+    write_str(L"Topology",   std::to_string(cfg.topology));
+    write_str(L"DraftNMax",  cfg.draft_nmax);
+    return ok;
+}
+
+static std::wstring sanitize_profile_filename(const std::string & name) {
+    std::wstring w = utf8_to_wide(trim_copy(name));
+    std::wstring out;
+    out.reserve(w.size());
+    for (wchar_t ch : w) {
+        if (ch < 32 || ch == L'<' || ch == L'>' || ch == L':' || ch == L'"' ||
+            ch == L'/' || ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*') {
+            out.push_back(L'_');
+        } else {
+            out.push_back(ch);
+        }
+    }
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'.')) {
+        out.pop_back();
+    }
+    if (out.empty()) {
+        out = L"profile";
+    }
+    return out;
+}
+
+static std::vector<SavedProfileEntry> list_profiles_in_dir(const fs::path & profiles_dir) {
+    std::vector<SavedProfileEntry> out;
+    std::error_code ec;
+    if (!fs::is_directory(profiles_dir, ec)) {
+        return out;
+    }
+    for (const auto & entry : fs::directory_iterator(profiles_dir, ec)) {
+        if (!entry.is_regular_file(ec)) {
+            continue;
+        }
+        const fs::path & p = entry.path();
+        if (_wcsicmp(p.extension().c_str(), L".ini") != 0) {
+            continue;
+        }
+        wchar_t buf[512] = {};
+        GetPrivateProfileStringW(L"Profile", L"Name", L"", buf, (DWORD) (sizeof(buf) / sizeof(buf[0])), p.c_str());
+        std::string name = trim_copy(wide_to_utf8(buf));
+        if (name.empty()) {
+            name = wide_to_utf8(p.stem().wstring());
+        }
+        if (!name.empty()) {
+            out.push_back({ name, p.wstring() });
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const SavedProfileEntry & a, const SavedProfileEntry & b) {
+        return _wcsicmp(utf8_to_wide(a.name).c_str(), utf8_to_wide(b.name).c_str()) < 0;
+    });
+    return out;
+}
+
+static bool save_profile_to_dir(const fs::path & profiles_dir, const std::string & raw_name, const LauncherConfig & cfg) {
+    const std::string name = trim_copy(raw_name);
+    if (name.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    fs::create_directories(profiles_dir, ec);
+
+    // Reuse existing file if a profile with this name (case-insensitive) already exists
+    std::wstring target_path;
+    const auto existing = list_profiles_in_dir(profiles_dir);
+    for (const auto & e : existing) {
+        if (equals_ci(e.name, name)) {
+            target_path = e.file_path;
+            break;
+        }
+    }
+    if (target_path.empty()) {
+        const std::wstring base = sanitize_profile_filename(name);
+        fs::path cand = profiles_dir / (base + L".ini");
+        int suffix = 2;
+        while (fs::exists(cand, ec)) {
+            cand = profiles_dir / (base + L"_" + std::to_wstring(suffix++) + L".ini");
+        }
+        target_path = cand.wstring();
+    }
+
+    if (!WritePrivateProfileStringW(L"Profile", L"Name", utf8_to_wide(name).c_str(), target_path.c_str())) {
+        return false;
+    }
+    return write_config_to_ini(target_path, cfg);
+}
+
+static bool load_profile_from_file(const std::wstring & file_path, LauncherConfig & cfg) {
+    std::error_code ec;
+    if (!fs::is_regular_file(file_path, ec)) {
+        return false;
+    }
+    LauncherConfig next;
+    read_config_from_ini(file_path, next);
+    cfg = std::move(next);
+    return true;
+}
+
+static bool delete_profile_from_dir(const fs::path & profiles_dir, const std::string & raw_name) {
+    const std::string name = trim_copy(raw_name);
+    if (name.empty()) {
+        return false;
+    }
+    const auto existing = list_profiles_in_dir(profiles_dir);
+    for (const auto & e : existing) {
+        if (equals_ci(e.name, name)) {
+            std::error_code ec;
+            return fs::remove(e.file_path, ec);
+        }
+    }
+    return false;
+}
+
+static std::string suggest_profile_name(const LauncherConfig & cfg) {
+    if (cfg.model_path.empty()) {
+        return "";
+    }
+    std::string stem = wide_to_utf8(fs::path(utf8_to_wide(cfg.model_path)).stem().wstring());
+    // Strip common GGUF shard suffix "-00001-of-000NN"
+    const size_t pos = stem.rfind("-00001-of-");
+    if (pos != std::string::npos && pos > 0) {
+        stem = stem.substr(0, pos);
+    }
+    if (!cfg.draft_path.empty()) {
+        stem += " + Draft";
+    }
+    return stem;
+}
+
+static bool load_settings(LauncherApp & app) {
+    const std::wstring ini = get_ini_path_w();
+    const bool has_tuning = read_config_from_ini(ini, app.cfg);
+    wchar_t buf[512] = {};
+    GetPrivateProfileStringW(L"Config", L"ActiveProfile", L"", buf, (DWORD) (sizeof(buf) / sizeof(buf[0])), ini.c_str());
+    app.active_profile = trim_copy(wide_to_utf8(buf));
+    return has_tuning;
 }
 
 static void save_settings(const LauncherApp & app) {
     const std::wstring ini = get_ini_path_w();
-    auto write_str = [&](const wchar_t * key, const std::string & val) {
-        WritePrivateProfileStringW(L"Config", key, utf8_to_wide(val).c_str(), ini.c_str());
-    };
-    write_str(L"ModelPath",  app.cfg.model_path);
-    write_str(L"DraftPath",  app.cfg.draft_path);
-    write_str(L"VocabPath",  app.cfg.vocab_path);
-    write_str(L"MmprojPath", app.cfg.mmproj_path);
-    write_str(L"Host",       app.cfg.host);
-    write_str(L"Port",       std::to_string(app.cfg.port));
-    write_str(L"ExtraArgs",  app.cfg.extra_args);
-    write_str(L"Autopilot",  app.cfg.autopilot ? "1" : "0");
+    write_config_to_ini(ini, app.cfg);
+    WritePrivateProfileStringW(L"Config", L"ActiveProfile", utf8_to_wide(app.active_profile).c_str(), ini.c_str());
+}
+
+static void update_profile_delete_button(LauncherApp & app) {
+    if (!app.btn_prof_del || !app.cmb_profile) {
+        return;
+    }
+    const std::string cur = trim_copy(get_ctrl_text(app.cmb_profile));
+    bool found = false;
+    for (const auto & p : app.profiles) {
+        if (equals_ci(p.name, cur)) {
+            found = true;
+            break;
+        }
+    }
+    EnableWindow(app.btn_prof_del, found ? TRUE : FALSE);
+}
+
+static void refresh_profile_combo(LauncherApp & app) {
+    app.profiles = list_profiles_in_dir(get_profiles_dir_p());
+    if (!app.cmb_profile) {
+        return;
+    }
+    const bool prev_updating = app.updating_ui;
+    app.updating_ui = true;
+    SendMessageW(app.cmb_profile, CB_RESETCONTENT, 0, 0);
+    int active_idx = -1;
+    for (size_t i = 0; i < app.profiles.size(); ++i) {
+        std::wstring wn = utf8_to_wide(app.profiles[i].name);
+        SendMessageW(app.cmb_profile, CB_ADDSTRING, 0, (LPARAM) wn.c_str());
+        if (!app.active_profile.empty() && equals_ci(app.profiles[i].name, app.active_profile)) {
+            active_idx = (int) i;
+        }
+    }
+    if (active_idx >= 0) {
+        SendMessageW(app.cmb_profile, CB_SETCURSEL, (WPARAM) active_idx, 0);
+    } else {
+        app.active_profile.clear();
+        SetWindowTextW(app.cmb_profile, L"");
+    }
+    SendMessageW(app.cmb_profile, CB_SETEDITSEL, 0, MAKELPARAM(-1, 0));
+    app.updating_ui = prev_updating;
+    update_profile_delete_button(app);
 }
 
 // ============================================================================
@@ -1678,12 +1937,25 @@ static void layout_window(LauncherApp & app, int W, int H) {
         place_rocm_btn(app.btn_rocm_browse,  app.s(122));
     }
 
-    // ---- LEFT COLUMN: Model Pickers + Config ----
+    // ---- LEFT COLUMN: Profile Bar + Model Pickers + Config ----
+    const int prof_row_h = app.s(26);
+    {
+        const int plw = app.s(54);
+        const int sbw = app.s(58);
+        const int dbw = app.s(58);
+        const int pcw = std::max(app.s(120), left_w - plw - sbw - dbw - app.s(16));
+        MoveWindow(app.lbl_profile,   margin, body_y + app.s(3), plw, app.s(20), TRUE);
+        MoveWindow(app.cmb_profile,   margin + plw + app.s(4), body_y, pcw, app.s(220), TRUE);
+        MoveWindow(app.btn_prof_save, margin + plw + app.s(10) + pcw, body_y, sbw, prof_row_h, TRUE);
+        MoveWindow(app.btn_prof_del,  margin + plw + app.s(16) + pcw + sbw, body_y, dbw, prof_row_h, TRUE);
+    }
+
+    const int files_y = body_y + prof_row_h + app.s(8);
     const int files_h = app.s(154);
-    MoveWindow(app.grp_files, margin, body_y, left_w, files_h, TRUE);
+    MoveWindow(app.grp_files, margin, files_y, left_w, files_h, TRUE);
 
     auto place_file_row = [&](int row_idx, HWND lbl, HWND edit, HWND browse, HWND clr) {
-        const int y = body_y + app.s(22) + row_idx * app.s(31);
+        const int y = files_y + app.s(22) + row_idx * app.s(31);
         const int ix = margin + app.s(10);
         const int iw = left_w - app.s(20);
         const int lw = app.s(106);
@@ -1701,8 +1973,8 @@ static void layout_window(LauncherApp & app, int W, int H) {
     place_file_row(3, app.lbl_mmproj, app.edit_mmproj, app.btn_browse_mmproj, app.btn_clear_mmproj);
 
     // Config group box
-    const int cfg_y = body_y + files_h + app.s(10);
-    const int cfg_h = std::max(app.s(255), body_h - files_h - app.s(10));
+    const int cfg_y = files_y + files_h + app.s(10);
+    const int cfg_h = std::max(app.s(255), (body_y + body_h) - cfg_y);
     MoveWindow(app.grp_cfg, margin, cfg_y, left_w, cfg_h, TRUE);
 
     const int cx = margin + app.s(12);
@@ -1768,7 +2040,7 @@ static void layout_window(LauncherApp & app, int W, int H) {
     MoveWindow(app.edit_log, margin, log_lbl_y + app.s(20), W - margin * 2, log_h, TRUE);
 
     // Windows COMBOBOX re-selects its edit text on resize; clear highlight cleanly.
-    for (HWND cmb : { app.cmb_ctx, app.cmb_batch, app.cmb_ubatch, app.cmb_cache_ram, app.cmb_nmax }) {
+    for (HWND cmb : { app.cmb_profile, app.cmb_ctx, app.cmb_batch, app.cmb_ubatch, app.cmb_cache_ram, app.cmb_nmax }) {
         if (cmb) {
             PostMessageW(cmb, CB_SETEDITSEL, 0, MAKELPARAM(-1, 0));
         }
@@ -1790,6 +2062,14 @@ static void create_controls(LauncherApp & app, HWND hwnd) {
     app.btn_rocm_browse  = make_ctrl(hwnd, hi, L"BUTTON", L"Select ROCm...", BS_PUSHBUTTON, 0, IDC_BTN_ROCM_BROWSE,  app.font_ui_bold);
     app.btn_rocm_install = make_ctrl(hwnd, hi, L"BUTTON", L"Install ROCm...", BS_PUSHBUTTON, 0, IDC_BTN_ROCM_INSTALL, app.font_ui);
     app.btn_rocm_recheck = make_ctrl(hwnd, hi, L"BUTTON", L"Re-check",       BS_PUSHBUTTON, 0, IDC_BTN_ROCM_RECHECK, app.font_ui);
+
+    // Config Profiles bar
+    app.lbl_profile   = make_ctrl(hwnd, hi, L"STATIC",   L"Profile:", SS_LEFT | SS_CENTERIMAGE, 0, 0, app.font_ui_bold);
+    app.cmb_profile   = make_ctrl(hwnd, hi, L"COMBOBOX", L"",         CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, IDC_CMB_PROFILE, app.font_ui);
+    SendMessageW(app.cmb_profile, CB_SETCUEBANNER, 0, (LPARAM) L"Select or type profile name...");
+    app.btn_prof_save = make_ctrl(hwnd, hi, L"BUTTON",   L"Save",     BS_PUSHBUTTON | WS_TABSTOP, 0, IDC_BTN_PROF_SAVE, app.font_ui);
+    app.btn_prof_del  = make_ctrl(hwnd, hi, L"BUTTON",   L"Delete",   BS_PUSHBUTTON | WS_TABSTOP, 0, IDC_BTN_PROF_DELETE, app.font_ui);
+    EnableWindow(app.btn_prof_del, FALSE);
 
     // Files group (escape && for Win32 mnemonic parsing)
     app.grp_files = make_ctrl(hwnd, hi, L"BUTTON", L"Model, Drafter && Vision Files", BS_GROUPBOX, 0, 0, app.font_ui_bold);
@@ -2100,8 +2380,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             app.hw_mon.init();
             app.hw_telem = app.hw_mon.sample();
-            load_settings(app);
-            compute_safe_defaults_from_hw(app, true);
+            const bool has_saved_tuning = load_settings(app);
+            compute_safe_defaults_from_hw(app, !has_saved_tuning);
+            refresh_profile_combo(app);
             push_config_to_ui(app);
             refresh_buttons_for_running_state(app);
 
@@ -2150,6 +2431,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             set_f(app.btn_rocm_browse,  app.font_ui_bold);
             set_f(app.btn_rocm_install, app.font_ui);
             set_f(app.btn_rocm_recheck, app.font_ui);
+            set_f(app.lbl_profile,      app.font_ui_bold);
+            set_f(app.cmb_profile,      app.font_ui);
+            set_f(app.btn_prof_save,    app.font_ui);
+            set_f(app.btn_prof_del,     app.font_ui);
             set_f(app.grp_files,      app.font_ui_bold);
             set_f(app.grp_cfg,        app.font_ui_bold);
             set_f(app.lbl_recent,     app.font_ui_bold);
@@ -2183,7 +2468,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_GETMINMAXINFO: {
             auto * mmi = (MINMAXINFO *) lp;
             mmi->ptMinTrackSize.x = app.s(920);
-            mmi->ptMinTrackSize.y = app.s(640);
+            mmi->ptMinTrackSize.y = app.s(680);
             return 0;
         }
 
@@ -2299,6 +2584,74 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 app.cfg.topology  = 0;
                 compute_safe_defaults_from_hw(app, true);
                 push_config_to_ui(app);
+                return 0;
+            }
+
+            // Config Profiles: Select / Save / Delete
+            if (id == IDC_CMB_PROFILE && code == CBN_SELCHANGE && !app.updating_ui) {
+                const LRESULT sel = SendMessageW(app.cmb_profile, CB_GETCURSEL, 0, 0);
+                if (sel >= 0 && (size_t) sel < app.profiles.size()) {
+                    const SavedProfileEntry chosen = app.profiles[(size_t) sel];
+                    if (load_profile_from_file(chosen.file_path, app.cfg)) {
+                        app.active_profile = chosen.name;
+                        compute_safe_defaults_from_hw(app, false);
+                        push_config_to_ui(app);
+                        save_settings(app);
+                        update_profile_delete_button(app);
+                        const std::string suffix = app.server_running.load() ? " (restart server to apply)" : "";
+                        set_ctrl_text(app.lbl_plan, "Loaded profile '" + chosen.name + "'" + suffix + ".  " + format_plan_strip(app));
+                        append_launcher_log(app, "[launcher] Loaded profile '" + chosen.name + "'" + suffix + ".");
+                    } else {
+                        MessageBoxW(hwnd, L"Failed to read the selected profile file.", L"Valinor Launcher", MB_ICONERROR | MB_OK);
+                    }
+                }
+                return 0;
+            }
+            if (id == IDC_CMB_PROFILE && code == CBN_EDITCHANGE && !app.updating_ui) {
+                update_profile_delete_button(app);
+                return 0;
+            }
+            if (id == IDC_BTN_PROF_SAVE && code == BN_CLICKED) {
+                pull_ui_to_config(app);
+                std::string prof_name = trim_copy(get_ctrl_text(app.cmb_profile));
+                if (prof_name.empty()) {
+                    prof_name = suggest_profile_name(app.cfg);
+                }
+                if (prof_name.empty()) {
+                    MessageBoxW(hwnd,
+                        L"Enter a profile name in the Profile box (or select a model first) to save a profile.",
+                        L"Save Config Profile", MB_ICONINFORMATION | MB_OK);
+                    SetFocus(app.cmb_profile);
+                    return 0;
+                }
+                if (save_profile_to_dir(get_profiles_dir_p(), prof_name, app.cfg)) {
+                    app.active_profile = prof_name;
+                    refresh_profile_combo(app);
+                    save_settings(app);
+                    set_ctrl_text(app.lbl_plan, "Saved profile '" + prof_name + "'.");
+                    append_launcher_log(app, "[launcher] Saved profile '" + prof_name + "'.");
+                } else {
+                    MessageBoxW(hwnd, L"Failed to save profile file.", L"Valinor Launcher", MB_ICONERROR | MB_OK);
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_PROF_DELETE && code == BN_CLICKED) {
+                const std::string prof_name = trim_copy(get_ctrl_text(app.cmb_profile));
+                if (prof_name.empty()) {
+                    return 0;
+                }
+                std::wstring prompt = L"Delete saved profile \"" + utf8_to_wide(prof_name) + L"\"?";
+                if (MessageBoxW(hwnd, prompt.c_str(), L"Delete Config Profile", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+                    if (delete_profile_from_dir(get_profiles_dir_p(), prof_name)) {
+                        if (equals_ci(app.active_profile, prof_name)) {
+                            app.active_profile.clear();
+                        }
+                        refresh_profile_combo(app);
+                        save_settings(app);
+                        set_ctrl_text(app.lbl_plan, "Deleted profile '" + prof_name + "'.");
+                        append_launcher_log(app, "[launcher] Deleted profile '" + prof_name + "'.");
+                    }
+                }
                 return 0;
             }
 
@@ -2506,6 +2859,82 @@ static int run_self_test(bool rocm_ok, const std::string & model_path, const std
         all_ok = false;
     }
 
+    // 5. Config Profiles save/list/load/overwrite/delete round-trip test
+    {
+        fs::path tmp_prof_dir = fs::temp_directory_path(ec) / L"valinor-launcher-profile-selftest";
+        fs::remove_all(tmp_prof_dir, ec);
+
+        LauncherConfig p1;
+        p1.model_path   = "C:\\Models\\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+        p1.draft_path   = "C:\\Models\\dflash-Qwen4-35B-A3B-Q8_0.gguf";
+        p1.vocab_path   = "C:\\Models\\en-fr.bin";
+        p1.mmproj_path  = "C:\\Models\\mmproj.gguf";
+        p1.autopilot    = false;
+        p1.n_ctx        = 131072;
+        p1.n_batch      = 16384;
+        p1.n_ubatch     = 4096;
+        p1.cache_ram    = 8192;
+        p1.n_gpu_layers = 48;
+        p1.kv_preset    = "q8_0 / q8_0";
+        p1.topology     = 2;
+        p1.draft_nmax   = "5";
+        p1.host         = "0.0.0.0";
+        p1.port         = 19001;
+        p1.extra_args   = "--parallel 2 --metrics";
+
+        LauncherConfig p2;
+        p2.model_path = "C:\\Models\\NemoChonk-Nano-IQ3_XXS.gguf";
+        p2.port       = 18480;
+
+        bool prof_ok = save_profile_to_dir(tmp_prof_dir, "Qwen4 / Fast:Test", p1)
+                    && save_profile_to_dir(tmp_prof_dir, "Alpha NemoChonk", p2);
+        auto listed = list_profiles_in_dir(tmp_prof_dir);
+        prof_ok = prof_ok && listed.size() == 2
+               && listed[0].name == "Alpha NemoChonk"
+               && listed[1].name == "Qwen4 / Fast:Test";
+
+        LauncherConfig loaded;
+        if (prof_ok) {
+            prof_ok = load_profile_from_file(listed[1].file_path, loaded)
+                   && loaded.model_path   == p1.model_path
+                   && loaded.draft_path   == p1.draft_path
+                   && loaded.vocab_path   == p1.vocab_path
+                   && loaded.mmproj_path  == p1.mmproj_path
+                   && loaded.autopilot    == p1.autopilot
+                   && loaded.n_ctx        == p1.n_ctx
+                   && loaded.n_batch      == p1.n_batch
+                   && loaded.n_ubatch     == p1.n_ubatch
+                   && loaded.cache_ram    == p1.cache_ram
+                   && loaded.n_gpu_layers == p1.n_gpu_layers
+                   && loaded.kv_preset    == p1.kv_preset
+                   && loaded.topology     == p1.topology
+                   && loaded.draft_nmax   == p1.draft_nmax
+                   && loaded.host         == p1.host
+                   && loaded.port         == p1.port
+                   && loaded.extra_args   == p1.extra_args;
+        }
+
+        // Overwrite case-insensitively without creating a duplicate file
+        p1.port = 19002;
+        prof_ok = prof_ok && save_profile_to_dir(tmp_prof_dir, "qwen4 / fast:test", p1);
+        auto listed2 = list_profiles_in_dir(tmp_prof_dir);
+        LauncherConfig reloaded;
+        prof_ok = prof_ok && listed2.size() == 2
+               && load_profile_from_file(listed2[1].file_path, reloaded)
+               && reloaded.port == 19002;
+
+        // Delete one profile
+        prof_ok = prof_ok && delete_profile_from_dir(tmp_prof_dir, "Alpha NemoChonk");
+        auto listed3 = list_profiles_in_dir(tmp_prof_dir);
+        prof_ok = prof_ok && listed3.size() == 1;
+
+        fs::remove_all(tmp_prof_dir, ec);
+        oss << "Config Profiles round-trip: " << (prof_ok ? "PASS" : "FAIL") << "\n";
+        if (!prof_ok) {
+            all_ok = false;
+        }
+    }
+
     oss << (all_ok ? "SELF_TEST: PASS\n" : "SELF_TEST: FAIL\n");
 
     const std::string report = oss.str();
@@ -2602,7 +3031,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         L"ValinorTPLauncherWnd",
         L"Valinor Configurator & Launcher",
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1120, 780,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1120, 815,
         nullptr, nullptr, hInstance, nullptr);
     if (!hwnd) {
         return 1;
@@ -2610,7 +3039,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     const int win_dpi = (int) GetDpiForWindow(hwnd);
     int target_w = MulDiv(1120, win_dpi > 0 ? win_dpi : 96, 96);
-    int target_h = MulDiv(780,  win_dpi > 0 ? win_dpi : 96, 96);
+    int target_h = MulDiv(815,  win_dpi > 0 ? win_dpi : 96, 96);
     HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {};
     mi.cbSize = sizeof(mi);

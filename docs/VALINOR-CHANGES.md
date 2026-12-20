@@ -12,6 +12,7 @@ Living changelog of features, default changes, and stability fixes added on top 
 - Renamed Autopilot module, CLI flags, env var, log tag, and tests: `common/valinor-autopilot.{h,cpp}`, `--valinor-auto` / `--no-valinor-auto` / `--valinor-auto-dry-run`, `VALINOR_AUTO`, `[valinor-auto]`, and `tests/test-valinor-autopilot.cpp`.
 - Renamed Prometheus `/metrics` namespace from `avalon:*` to `valinor:*` in `tools/server/server-task.cpp`.
 - Renamed Windows GUI launcher to `tools/valinor-launcher/` (`valinor-launcher.exe`, `valinor-launcher.ini`), helper script to `scripts/valinor-server.cmd`, and documentation suite to `docs/VALINOR-*.md`.
+- Added saved config profiles to `valinor-launcher.exe`: editable **Profile** dropdown with **Save** / **Delete** controls, full 15-field profile persistence in `%APPDATA%\Valinor\profiles\*.ini`, tuning preservation across restarts, and `--self-test` round-trip verification.
 
 ## 2026-12-20 — RDNA4 (`gfx12`) WMMA Ports, Radiance-Inspired Pass 1/2 Optimizations, Same-GPU TP (`LLAMA_TP_SAME_GPU=1`), & Hardened Autopilot
 

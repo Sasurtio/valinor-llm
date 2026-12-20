@@ -4993,7 +4993,8 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
             // a prompt's MoE block by groups reads its experts' rows back to the host (GGML_CUDA_MOE_GROUPED, and
             // the blocks the prefill ring takes: GGML_CUDA_MOE_RING_PREFILL)
             static const bool moe_grouped = getenv("GGML_CUDA_MOE_GROUPED") && atoi(getenv("GGML_CUDA_MOE_GROUPED")) > 0;
-            if ((moe_grouped && node->src[2] && node->src[2]->ne[1] >= 128) || ggml_cuda_moe_ring_takes(ctx, node)) {
+            if ((moe_grouped && node->src[2] && node->src[2]->ne[1] >= 128) || ggml_cuda_moe_ring_takes(ctx, node) ||
+                    ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc)) {
                 use_cuda_graph = false;
             }
             if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {

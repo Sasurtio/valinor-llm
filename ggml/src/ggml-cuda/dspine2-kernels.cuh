@@ -142,7 +142,8 @@ void ds2_launch_qsa_attn(
         const ggml_cuda_dspine2_kv_desc & kv,
         const int32_t * sel_slots, const int32_t * sel_cnt, int k_sel_cap,
         float * ao_heads, float * qsa_stats,
-        int B, int n_qh, int n_kvh, int hd, float scale, cudaStream_t stream);
+        int B, int n_qh, int n_kvh, int hd, float scale, cudaStream_t stream,
+        float * split_buf = nullptr, int n_splits = 1);
 
 void ds2_launch_gdn_conv4_prep(
         const float * q_d, const float * k_d, const float * v_d,
@@ -227,7 +228,26 @@ void ds2_launch_tail_rescore_argmax(
         const float * h_fin, const int32_t * cand_ids_s,
         const void * lm_head, int32_t lm_fmt, size_t lm_row_bytes,
         float * cand_logits_s, int32_t * cur_tok, int32_t * out_tok_s, float * out_prob_s,
-        int H, int k_cand, cudaStream_t stream);
+        int H, int k_cand, cudaStream_t stream, ds2_q8_1_blk * x_q8_scratch = nullptr);
 
 void ds2_launch_broadcast_i32(int32_t * dst, int32_t val, cudaStream_t stream);
 void ds2_launch_diff_i32_sub(const float * a, const float * b, float * out, int N, cudaStream_t stream);
+
+void ds2_launch_commit_bnd(
+        const float * gdn_src, int32_t gdn_rows,
+        float * bnd_ring, uint8_t * bnd_valid,
+        bool is_extend, int32_t commit_len, int32_t seq_len,
+        int32_t H, bool update_valid, cudaStream_t stream);
+
+void ds2_launch_commit_qsa(
+        const int32_t * sink_slots, const int32_t * sink_cnts, int32_t * sink_step_tag,
+        int32_t * dst_slots, int32_t * dst_cnt,
+        bool is_extend, int32_t commit_len, int32_t n_kv_used,
+        int32_t max_rows, int32_t k_sel_cap, cudaStream_t stream);
+
+void ds2_launch_gather_peer_kv(
+        const void * src_k, const void * src_v,
+        size_t k_row_bytes, size_t v_row_bytes,
+        const int32_t * slots, const int32_t * cnt_ptr,
+        int32_t n_cells, int32_t k_sel_cap,
+        void * dst_k, void * dst_v, cudaStream_t stream);

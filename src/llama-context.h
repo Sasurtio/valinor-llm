@@ -141,6 +141,13 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_tail(uint32_t n_tail);                                    // llama_set_embeddings_layer_inp_tail
     void set_embeddings_layer_inp_dev_only(bool dev_only) { cparams.embeddings_layer_inp_dev_only = dev_only; }
+    void set_keep_embd_dev(bool enable) { cparams.keep_embd_dev = enable; }
+    bool get_dspine2_kv_layer(int32_t il, llama_dspine2_kv_info * out);
+    bool get_dspine2_gdn_layer(int32_t il, llama_seq_id seq_id, llama_dspine2_gdn_info * out);
+    const float * get_embd_dev(int64_t * n_rows) const {
+        if (n_rows) { *n_rows = embd_dev ? embd_dev_rows : 0; }
+        return embd_dev ? (const float *) embd_dev->data : nullptr;
+    }
     bool set_dflash_feat_from(llama_context & tgt, const int32_t * layer_ids, uint32_t n_layers, int64_t row0,
                               int64_t n_rows);                                              // llama_set_dflash_feat_from
     void set_nextn_layer_offset(int32_t offset);
@@ -523,6 +530,8 @@ private:
     ggml_backend_t layer_inp_dev_backend = nullptr;
     int64_t        layer_inp_dev_row0    = 0;
     int64_t        layer_inp_dev_rows    = 0;
+    const ggml_tensor * embd_dev         = nullptr;
+    int64_t        embd_dev_rows         = 0;
     // this context's DFlash feature input read from another's device rows (cparams.dflash_src points here)
     llama_dflash_feat_src dflash_src;
     llama_context *       dflash_tgt = nullptr;      // the context those rows belong to

@@ -126,6 +126,7 @@ public:
     void gdn_commit_now();
     // the host waits for that commit before touching the states
     void gdn_commit_wait() const;
+    bool get_dspine2_layer(int32_t il, llama_seq_id seq_id, const ggml_tensor * & s_out, int32_t & cell_row_out);
     bool (*gdn_commit_fn)(const ggml_tensor *, float * const *, float * const *, int, int, int, int, int64_t, int64_t,
                           int, int) = nullptr;
     void (*gdn_commit_wait_fn)(const ggml_tensor *) = nullptr;

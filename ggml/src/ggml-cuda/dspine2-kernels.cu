@@ -906,6 +906,224 @@ __device__ __forceinline__ void ds2_fwht_wave(float * r, int lane, float scale) 
     }
 }
 
+// Coalesced Q8_0 wave dot/load helpers for hd=256 (8 blocks of 32 bytes/lane):
+// All 32 lanes read the same block_q8_0 scale (uniform) and contiguous qs[lane].
+__device__ __forceinline__ float ds2_q8_row_dot_hd256(const char * row, const float * qr, int lane) {
+    const block_q8_0 * b = reinterpret_cast<const block_q8_0 *>(row);
+    float dot = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float d = __half2float(b[j].d);
+        dot = fmaf(qr[j] * d, (float) b[j].qs[lane], dot);
+    }
+    return dot;
+}
+
+__device__ __forceinline__ void ds2_q8_row_accum_hd256(const char * row, float p, float alpha, float * acc, int lane) {
+    const block_q8_0 * b = reinterpret_cast<const block_q8_0 *>(row);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float pd = p * __half2float(b[j].d);
+        acc[j] = fmaf(pd, (float) b[j].qs[lane], acc[j] * alpha);
+    }
+}
+
+// Split-K prefix attention partial kernel (when split_buf != nullptr and n_splits > 1).
+// split_buf layout: [n_qh * B * n_splits * (2 + 256)] floats:
+//   per (qh, s, sp): [m, l, acc_pre[0..255]]
+__launch_bounds__(32)
+static __global__ void ds2_qsa_attn_split_kernel(
+        const float * __restrict__ q_fin,
+        ggml_cuda_dspine2_kv_desc kv,
+        const int32_t * __restrict__ sel_slots,
+        const int32_t * __restrict__ sel_cnt,
+        int k_sel_cap,
+        float * __restrict__ split_buf,
+        int B, int n_qh, int n_kvh_total, int hd, float scale, int n_splits) {
+    const int qh = blockIdx.x;
+    const int s  = blockIdx.y;
+    const int sp = blockIdx.z;
+    const int lane = threadIdx.x;
+    const int g_per_kv = n_qh / n_kvh_total;
+    const int kvh_g = qh / g_per_kv;
+
+    const bool use_peer = (kv.peer_k_data != nullptr && kvh_g >= kv.n_kvh);
+    const int kvh_l = use_peer ? (kvh_g - kv.n_kvh) : kvh_g;
+    const char * k_pool = static_cast<const char *>(use_peer ? kv.peer_k_data : kv.k_data);
+    const char * v_pool = static_cast<const char *>(use_peer ? kv.peer_v_data : kv.v_data);
+    const size_t k_head_bytes = kv.k_row_bytes / (size_t) kv.n_kvh;
+    const size_t v_head_bytes = kv.v_row_bytes / (size_t) kv.n_kvh;
+
+    const int cnt = sel_cnt ? min(k_sel_cap, max(*sel_cnt, 0)) : 0;
+    const int per = (cnt + n_splits - 1) / n_splits;
+    const int i0 = sp * per;
+    const int i1 = min(cnt, i0 + per);
+
+    float * out_p = split_buf + (((size_t) qh * B + s) * n_splits + sp) * (2 + 256);
+    if (i0 >= i1) {
+        if (lane == 0) {
+            out_p[0] = -FLT_MAX;
+            out_p[1] = 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) out_p[2 + j * 32 + lane] = 0.0f;
+        return;
+    }
+
+    const float * q_ptr = q_fin + ((size_t) qh * B + s) * hd;
+    float qr_rot[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) qr_rot[j] = q_ptr[j * 32 + lane];
+    if (kv.n_rot_k == 256) {
+        ds2_fwht_wave<256>(qr_rot, lane, 1.0f / 16.0f);
+    } else if (kv.n_rot_k == 128) {
+        ds2_fwht_wave<128>(qr_rot, lane, 1.0f / sqrtf(128.0f));
+        ds2_fwht_wave<128>(qr_rot + 4, lane, 1.0f / sqrtf(128.0f));
+    } else if (kv.n_rot_k == 64) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) ds2_fwht_wave<64>(qr_rot + c * 2, lane, 0.125f);
+    }
+
+    float acc_pre[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc_pre[j] = 0.0f;
+    float m_run = -FLT_MAX;
+    float l_run = 0.0f;
+
+    const bool fast_k_q8 = (kv.k_type == GGML_CUDA_DS2_Q8_0 && hd == 256);
+    const bool fast_v_q8 = (kv.v_type == GGML_CUDA_DS2_Q8_0 && hd == 256);
+    for (int i = i0; i < i1; ++i) {
+        const int32_t slot = sel_slots[i];
+        if (slot < 0 || slot >= kv.n_cells) continue;
+        const int32_t r_idx = (use_peer && kv.peer_dev == -2) ? i : slot;
+        const char * k_row = k_pool + (size_t) r_idx * kv.k_row_bytes + (size_t) kvh_l * k_head_bytes;
+        const char * v_row = v_pool + (size_t) r_idx * kv.v_row_bytes + (size_t) kvh_l * v_head_bytes;
+        float dot = 0.0f;
+        if (fast_k_q8) {
+            dot = ds2_q8_row_dot_hd256(k_row, qr_rot, lane);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) dot = fmaf(qr_rot[j], ds2_load_elem(k_row, kv.k_type, j * 32 + lane), dot);
+        }
+        const float sc = ds2_wave_sum(dot) * scale;
+        const float m_new = fmaxf(m_run, sc);
+        const float alpha = (m_run == -FLT_MAX) ? 0.0f : expf(m_run - m_new);
+        const float p = expf(sc - m_new);
+        l_run = l_run * alpha + p;
+        if (fast_v_q8) {
+            ds2_q8_row_accum_hd256(v_row, p, alpha, acc_pre, lane);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc_pre[j] = fmaf(p, ds2_load_elem(v_row, kv.v_type, j * 32 + lane), acc_pre[j] * alpha);
+        }
+        m_run = m_new;
+    }
+    if (lane == 0) {
+        out_p[0] = m_run;
+        out_p[1] = l_run;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) out_p[2 + j * 32 + lane] = acc_pre[j];
+}
+
+__launch_bounds__(32)
+static __global__ void ds2_qsa_attn_merge_kernel(
+        const float * __restrict__ q_fin,
+        const float * __restrict__ q_gate_sig,
+        const float * __restrict__ k_blk,
+        const float * __restrict__ v_blk,
+        const float * __restrict__ sink_logits,
+        int n_rot_v,
+        const float * __restrict__ split_buf,
+        float * __restrict__ ao_heads,
+        float * __restrict__ qsa_stats,
+        int B, int n_qh, int n_kvh_total, int hd, float scale, int n_splits) {
+    const int qh = blockIdx.x;
+    const int s  = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int g_per_kv = n_qh / n_kvh_total;
+    const int kvh_g = qh / g_per_kv;
+
+    float acc_pre[8];
+    float acc_blk[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { acc_pre[j] = 0.0f; acc_blk[j] = 0.0f; }
+    float m_run = -FLT_MAX;
+    float l_run = 0.0f;
+
+    const float * sp_base = split_buf + ((size_t) qh * B + s) * n_splits * (2 + 256);
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const float * p_in = sp_base + (size_t) sp * (2 + 256);
+        const float m_s = p_in[0];
+        const float l_s = p_in[1];
+        if (l_s <= 0.0f || m_s == -FLT_MAX) continue;
+        const float m_new = fmaxf(m_run, m_s);
+        const float a_run = (m_run == -FLT_MAX) ? 0.0f : expf(m_run - m_new);
+        const float a_s   = expf(m_s - m_new);
+        l_run = l_run * a_run + l_s * a_s;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc_pre[j] = fmaf(a_s, p_in[2 + j * 32 + lane], acc_pre[j] * a_run);
+        }
+        m_run = m_new;
+    }
+
+    // 2. Causal in-block K/V (0..s) — unrotated
+    const float * q_ptr = q_fin + ((size_t) qh * B + s) * hd;
+    float qr[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) qr[j] = q_ptr[j * 32 + lane];
+    const float * kb_h = k_blk + (size_t) kvh_g * B * hd;
+    for (int t = 0; t <= s; ++t) {
+        const float * kt = kb_h + (size_t) t * hd;
+        const float * vt = v_blk + ((size_t) t * n_kvh_total + kvh_g) * hd;
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dot = fmaf(qr[j], kt[j * 32 + lane], dot);
+        const float sc = ds2_wave_sum(dot) * scale;
+        const float m_new = fmaxf(m_run, sc);
+        const float alpha = (m_run == -FLT_MAX) ? 0.0f : expf(m_run - m_new);
+        const float p = expf(sc - m_new);
+        l_run = l_run * alpha + p;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc_pre[j] *= alpha;
+            acc_blk[j] = fmaf(p, vt[j * 32 + lane], acc_blk[j] * alpha);
+        }
+        m_run = m_new;
+    }
+
+    if (n_rot_v == 256) {
+        ds2_fwht_wave<256>(acc_pre, lane, 1.0f / 16.0f);
+    } else if (n_rot_v == 128) {
+        ds2_fwht_wave<128>(acc_pre, lane, 1.0f / sqrtf(128.0f));
+        ds2_fwht_wave<128>(acc_pre + 4, lane, 1.0f / sqrtf(128.0f));
+    } else if (n_rot_v == 64) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) ds2_fwht_wave<64>(acc_pre + c * 2, lane, 0.125f);
+    }
+
+    const float s_sink = sink_logits[qh];
+    const float lse_kv = m_run + logf(fmaxf(l_run, 1e-30f));
+    const float p_sink = ds2_sigmoid(s_sink - lse_kv);
+    const float m_all = fmaxf(lse_kv, s_sink);
+    const float lse_all = m_all + logf(expf(lse_kv - m_all) + expf(s_sink - m_all));
+    const float norm_inv = expf(m_run - lse_all);
+
+    float * ao_dst = ao_heads + ((size_t) s * n_qh + qh) * hd;
+    const float * gs_ptr = q_gate_sig + ((size_t) s * n_qh + qh) * hd;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = j * 32 + lane;
+        ao_dst[d] = (acc_pre[j] + acc_blk[j]) * norm_inv * gs_ptr[d];
+    }
+    if (lane == 0) {
+        float * st = qsa_stats + (size_t) s * (2 * n_qh);
+        st[qh] = p_sink;
+        st[n_qh + qh] = 2.0f * ds2_sigmoid(0.2f * lse_kv) - 1.0f;
+    }
+}
+
 // QSA prefix + causal in-block attention with learned sink_logits and exact stats = [p_sink, 2*sigmoid(0.2*lse_kv)-1].
 // Grid (n_qh, B), 1 Wave32 (32 threads) per (qh, s) — zero LDS, exact online softmax!
 // Supports KV cache types F32, F16, BF16, Q8_0, Q4_0 and optional TP peer KV pool + FWHT rotation.
@@ -968,8 +1186,9 @@ static __global__ void ds2_qsa_attn_kernel(
     for (int i = 0; i < cnt; ++i) {
         const int32_t slot = sel_slots[i];
         if (slot < 0 || slot >= kv.n_cells) continue;
-        const char * k_row = k_pool + (size_t) slot * kv.k_row_bytes + (size_t) kvh_l * k_head_bytes;
-        const char * v_row = v_pool + (size_t) slot * kv.v_row_bytes + (size_t) kvh_l * v_head_bytes;
+        const int32_t r_idx = (use_peer && kv.peer_dev == -2) ? i : slot;
+        const char * k_row = k_pool + (size_t) r_idx * kv.k_row_bytes + (size_t) kvh_l * k_head_bytes;
+        const char * v_row = v_pool + (size_t) r_idx * kv.v_row_bytes + (size_t) kvh_l * v_head_bytes;
         float dot = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -1134,8 +1353,9 @@ static __global__ void ds2_gdn_readonly_kernel(
     }
     const bool use_peer = (ssm.peer_s_data != nullptr && hv >= ssm.n_hv);
     const int hv_l = use_peer ? (hv - ssm.n_hv) : hv;
+    const int32_t cell_l = (use_peer && ssm.peer_dev == -2) ? 0 : cell;
     const float * sp = static_cast<const float *>(use_peer ? ssm.peer_s_data : ssm.s_data)
-                     + (size_t) cell * ssm.cell_stride_f32
+                     + (size_t) cell_l * ssm.cell_stride_f32
                      + ((size_t) hv_l * hd + v_col) * hd;
     const float * q = q_hv + ((size_t) hv * B + s) * hd;
     float acc = 0.0f;
@@ -1156,34 +1376,60 @@ static __global__ void ds2_gdn_wy7_kernel(
     const int tid = threadIdx.x;
     __shared__ float s_inv[8][8];
     __shared__ float s_qk[8][8];
-    __shared__ float s_exp_cg[8];
+    __shared__ float s_g[8], s_bt[8], s_cg[8], s_exp_cg[8];
     __shared__ float s_L[8][8], s_L2[8][8], s_T1[8][8], s_L4[8][8];
+    __shared__ float s_qk_red[4];
 
     if (tid == 0) {
         const float exp_a = expf(a_log[hv]);
         const float dtb = dt_bias[hv];
-        float g[8], bt[8], cg[8];
         for (int i = 0; i < B; ++i) {
-            g[i]  = -exp_a * ds2_softplus(a_d[(size_t) i * n_hv_total + hv] + dtb);
-            bt[i] = ds2_sigmoid(b_d[(size_t) i * n_hv_total + hv]);
-            cg[i] = (i == 0 ? 0.0f : cg[i - 1]) + g[i];
-            s_exp_cg[i] = expf(fminf(fmaxf(cg[i], -88.0f), 88.0f));
+            s_g[i]  = -exp_a * ds2_softplus(a_d[(size_t) i * n_hv_total + hv] + dtb);
+            s_bt[i] = ds2_sigmoid(b_d[(size_t) i * n_hv_total + hv]);
+            s_cg[i] = (i == 0 ? 0.0f : s_cg[i - 1]) + s_g[i];
+            s_exp_cg[i] = expf(fminf(fmaxf(s_cg[i], -88.0f), 88.0f));
         }
         for (int i = 0; i < B; ++i) {
-            const float * qi = q_hv + ((size_t) hv * B + i) * hd;
-            const float * ki = k_hv + ((size_t) hv * B + i) * hd;
             for (int j = 0; j < B; ++j) {
-                const float * kj = k_hv + ((size_t) hv * B + j) * hd;
-                float qk = 0.0f, kk = 0.0f;
-                for (int d = 0; d < hd; ++d) {
-                    qk = fmaf(qi[d], kj[d], qk);
-                    kk = fmaf(ki[d], kj[d], kk);
-                }
-                const float pd = (j < i) ? expf(fminf(fmaxf(cg[i] - cg[j], -88.0f), 88.0f)) : 0.0f;
-                s_L[i][j] = (j < i) ? (kk * bt[i] * pd) : 0.0f;
-                s_qk[i][j] = (j <= i) ? (qk * scale * (pd + (i == j ? 1.0f : 0.0f))) : 0.0f;
+                s_L[i][j] = 0.0f;
+                s_qk[i][j] = 0.0f;
             }
         }
+    }
+    __syncthreads();
+
+    // Parallel 128-thread dot products for j <= i (only 28 pairs for B=7)
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    for (int i = 0; i < B; ++i) {
+        const float qd = (tid < hd) ? q_hv[((size_t) hv * B + i) * hd + tid] : 0.0f;
+        const float kd = (tid < hd) ? k_hv[((size_t) hv * B + i) * hd + tid] : 0.0f;
+        for (int j = 0; j <= i; ++j) {
+            const float kjd = (tid < hd) ? k_hv[((size_t) hv * B + j) * hd + tid] : 0.0f;
+            const float pqk = ds2_wave_sum(qd * kjd);
+            const float pkk = (j < i) ? ds2_wave_sum(kd * kjd) : 0.0f;
+            if (lane == 0) s_qk_red[wave] = pqk;
+            __syncthreads();
+            float qk_tot = 0.0f;
+            if (tid == 0) {
+                qk_tot = s_qk_red[0] + s_qk_red[1] + s_qk_red[2] + s_qk_red[3];
+                const float pd = (j < i) ? expf(fminf(fmaxf(s_cg[i] - s_cg[j], -88.0f), 88.0f)) : 0.0f;
+                s_qk[i][j] = qk_tot * scale * (pd + (i == j ? 1.0f : 0.0f));
+            }
+            if (j < i) {
+                if (lane == 0) s_qk_red[wave] = pkk;
+                __syncthreads();
+                if (tid == 0) {
+                    const float kk_tot = s_qk_red[0] + s_qk_red[1] + s_qk_red[2] + s_qk_red[3];
+                    const float pd = expf(fminf(fmaxf(s_cg[i] - s_cg[j], -88.0f), 88.0f));
+                    s_L[i][j] = kk_tot * s_bt[i] * pd;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
         // L2 = L * L
         for (int i = 0; i < B; ++i)
             for (int j = 0; j < B; ++j) {
@@ -1226,9 +1472,10 @@ static __global__ void ds2_gdn_wy7_kernel(
     const bool s_valid = (valid_prev != 0 && cell >= 0);
     const bool use_peer = (ssm.peer_s_data != nullptr && hv >= ssm.n_hv);
     const int hv_l = use_peer ? (hv - ssm.n_hv) : hv;
+    const int32_t cell_l = (use_peer && ssm.peer_dev == -2) ? 0 : cell;
     const float * sp = s_valid
         ? (static_cast<const float *>(use_peer ? ssm.peer_s_data : ssm.s_data)
-           + (size_t) cell * ssm.cell_stride_f32
+           + (size_t) cell_l * ssm.cell_stride_f32
            + ((size_t) hv_l * hd + tid) * hd)
         : nullptr;
 
@@ -1807,6 +2054,114 @@ static __global__ void ds2_tail_attn_step_kernel(
     ao_t[col] = acc;
 }
 
+template <int FMT>
+__launch_bounds__(256)
+static __global__ void ds2_tail_rescore_dp4a_kernel(
+        const ds2_q8_1_blk * __restrict__ x_q8,
+        const int32_t * __restrict__ cand_ids_s,
+        const char * __restrict__ lm_head, size_t lm_row_bytes,
+        float * __restrict__ cand_logits_s,
+        int H, int k_cand) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c = blockIdx.x * 8 + wave;
+    if (c >= k_cand) return;
+    const int id = cand_ids_s[c];
+    const char * wrow = lm_head + (size_t) id * lm_row_bytes;
+    const int nb = H >> 5;
+    float acc = 0.0f;
+    if constexpr (FMT == GGML_CUDA_DS2_Q8_0) {
+        const block_q8_0 * wb = reinterpret_cast<const block_q8_0 *>(wrow);
+        for (int b = lane; b < nb; b += 32) {
+            const float d_w = __half2float(wb[b].d);
+            const uint16_t * wp16 = reinterpret_cast<const uint16_t *>(wb[b].qs);
+            const ds2_q8_1_blk & xb = x_q8[b];
+            int32_t idot = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int32_t wq = (int32_t) ((uint32_t) wp16[2 * j] | ((uint32_t) wp16[2 * j + 1] << 16));
+                idot = ggml_cuda_dp4a(wq, xb.q[j], idot);
+            }
+            acc = fmaf(d_w * xb.d, (float) idot, acc);
+        }
+    } else if constexpr (FMT == GGML_CUDA_DS2_Q4_0) {
+        const block_q4_0 * wb = reinterpret_cast<const block_q4_0 *>(wrow);
+        for (int b = lane; b < nb; b += 32) {
+            const float d_w = __half2float(wb[b].d);
+            const uint16_t * wp16 = reinterpret_cast<const uint16_t *>(wb[b].qs);
+            const ds2_q8_1_blk & xb = x_q8[b];
+            int32_t idot = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t raw = (uint32_t) wp16[2 * j] | ((uint32_t) wp16[2 * j + 1] << 16);
+                idot = ggml_cuda_dp4a((int32_t) (raw & 0x0F0F0F0Fu), xb.q[j], idot);
+                idot = ggml_cuda_dp4a((int32_t) ((raw >> 4) & 0x0F0F0F0Fu), xb.q[j + 4], idot);
+            }
+            acc = fmaf(d_w, fmaf(xb.d, (float) idot, -8.0f * xb.s), acc);
+        }
+    }
+    const float v = ds2_wave_sum(acc);
+    if (lane == 0) cand_logits_s[c] = v;
+}
+
+__launch_bounds__(256)
+static __global__ void ds2_tail_argmax_softmax_kernel(
+        const float * __restrict__ cand_logits_s,
+        const int32_t * __restrict__ cand_ids_s,
+        int32_t * __restrict__ cur_tok,
+        int32_t * __restrict__ out_tok_s,
+        float * __restrict__ out_prob_s,
+        int k_cand) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    float bv = -FLT_MAX;
+    int32_t bi = 0;
+    for (int c = threadIdx.x; c < k_cand; c += 256) {
+        const float v = cand_logits_s[c];
+        if (v > bv || (v == bv && c < bi)) {
+            bv = v;
+            bi = c;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off, 32);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float wv[8];
+    __shared__ int32_t wi[8];
+    if (lane == 0) { wv[wave] = bv; wi[wave] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float gv = wv[0];
+        int32_t gi = wi[0];
+        for (int w = 1; w < 8; ++w) {
+            if (wv[w] > gv || (wv[w] == gv && wi[w] < gi)) { gv = wv[w]; gi = wi[w]; }
+        }
+        wv[0] = gv;
+        wi[0] = gi;
+    }
+    __syncthreads();
+    const float max_v = wv[0];
+    const int32_t best_i = wi[0];
+    float ls = 0.0f;
+    for (int c = threadIdx.x; c < k_cand; c += 256) {
+        ls += expf(fmaxf(cand_logits_s[c] - max_v, -88.0f));
+    }
+    ls = ds2_wave_sum(ls);
+    if (lane == 0) wv[wave] = ls;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += wv[w];
+        const int32_t tok = cand_ids_s[best_i];
+        *cur_tok = tok;
+        if (out_tok_s) *out_tok_s = tok;
+        if (out_prob_s) *out_prob_s = 1.0f / fmaxf(tot, 1e-30f);
+    }
+}
+
 __launch_bounds__(256)
 static __global__ void ds2_tail_rescore_argmax_kernel(
         const float * __restrict__ h_fin, const int32_t * __restrict__ cand_ids_s,
@@ -2056,7 +2411,19 @@ void ds2_launch_qsa_attn(
         const ggml_cuda_dspine2_kv_desc & kv,
         const int32_t * sel_slots, const int32_t * sel_cnt, int k_sel_cap,
         float * ao_heads, float * qsa_stats,
-        int B, int n_qh, int n_kvh, int hd, float scale, cudaStream_t stream) {
+        int B, int n_qh, int n_kvh, int hd, float scale, cudaStream_t stream,
+        float * split_buf, int n_splits) {
+    if (split_buf != nullptr && n_splits > 1 && hd == 256) {
+        const dim3 g_sp((unsigned) n_qh, (unsigned) B, (unsigned) n_splits);
+        ds2_qsa_attn_split_kernel<<<g_sp, 32, 0, stream>>>(
+            q_fin, kv, sel_slots, sel_cnt, k_sel_cap, split_buf,
+            B, n_qh, n_kvh, hd, scale, n_splits);
+        const dim3 g_mg((unsigned) n_qh, (unsigned) B);
+        ds2_qsa_attn_merge_kernel<<<g_mg, 32, 0, stream>>>(
+            q_fin, q_gate_sig, k_blk, v_blk, sink_logits, kv.n_rot_v,
+            split_buf, ao_heads, qsa_stats, B, n_qh, n_kvh, hd, scale, n_splits);
+        return;
+    }
     const dim3 grid((unsigned) n_qh, (unsigned) B);
     ds2_qsa_attn_kernel<<<grid, 32, 0, stream>>>(
         q_fin, q_gate_sig, k_blk, v_blk, sink_logits, kv, sel_slots, sel_cnt, k_sel_cap,
@@ -2200,7 +2567,25 @@ void ds2_launch_tail_rescore_argmax(
         const float * h_fin, const int32_t * cand_ids_s,
         const void * lm_head, int32_t lm_fmt, size_t lm_row_bytes,
         float * cand_logits_s, int32_t * cur_tok, int32_t * out_tok_s, float * out_prob_s,
-        int H, int k_cand, cudaStream_t stream) {
+        int H, int k_cand, cudaStream_t stream, ds2_q8_1_blk * x_q8_scratch) {
+    if (x_q8_scratch != nullptr &&
+            (lm_fmt == GGML_CUDA_DS2_Q8_0 || lm_fmt == GGML_CUDA_DS2_Q4_0) &&
+            (H & 31) == 0) {
+        const int nb = H >> 5;
+        ds2_quantize_q8_1_kernel<<<dim3((unsigned) ((nb + 7) / 8), 1), 256, 0, stream>>>(
+            h_fin, x_q8_scratch, 1, H);
+        const unsigned blocks = (unsigned) ((k_cand + 7) / 8);
+        if (lm_fmt == GGML_CUDA_DS2_Q8_0) {
+            ds2_tail_rescore_dp4a_kernel<GGML_CUDA_DS2_Q8_0><<<blocks, 256, 0, stream>>>(
+                x_q8_scratch, cand_ids_s, static_cast<const char *>(lm_head), lm_row_bytes, cand_logits_s, H, k_cand);
+        } else {
+            ds2_tail_rescore_dp4a_kernel<GGML_CUDA_DS2_Q4_0><<<blocks, 256, 0, stream>>>(
+                x_q8_scratch, cand_ids_s, static_cast<const char *>(lm_head), lm_row_bytes, cand_logits_s, H, k_cand);
+        }
+        ds2_tail_argmax_softmax_kernel<<<1, 256, 0, stream>>>(
+            cand_logits_s, cand_ids_s, cur_tok, out_tok_s, out_prob_s, k_cand);
+        return;
+    }
     ds2_tail_rescore_argmax_kernel<<<1, 256, 0, stream>>>(
         h_fin, cand_ids_s, static_cast<const char *>(lm_head), lm_fmt, lm_row_bytes,
         cand_logits_s, cur_tok, out_tok_s, out_prob_s, H, k_cand);
@@ -2208,4 +2593,152 @@ void ds2_launch_tail_rescore_argmax(
 
 void ds2_launch_broadcast_i32(int32_t * dst, int32_t val, cudaStream_t stream) {
     ds2_broadcast_i32_kernel<<<1, 1, 0, stream>>>(dst, val);
+}
+
+// Shift & update 3-row GDN boundary ring [3, H] + validity flags [3] (mirrors SGLang _commit_extend/verify_states_kernel).
+__launch_bounds__(256)
+static __global__ void ds2_commit_bnd_kernel(
+        const float * __restrict__ src, int32_t src_rows,
+        float * __restrict__ ring, uint8_t * __restrict__ bval,
+        bool is_extend, int32_t commit_len, int32_t seq_len,
+        int32_t H, bool update_valid) {
+    const int32_t cl = max(0, min(commit_len, src_rows));
+    const int32_t last_off = src_rows - 1;
+    const int32_t ver_last = max(0, min(commit_len - 1, src_rows - 1));
+    const int32_t base_off = is_extend ? last_off : ver_last;
+
+    const bool ob1 = (!is_extend) && (bval[1] != 0);
+    const bool ob2 = (!is_extend) && (bval[2] != 0);
+
+    for (int i = threadIdx.x + blockIdx.x * blockDim.x; i < H; i += blockDim.x * gridDim.x) {
+        const float o1 = ob1 ? ring[(size_t) 1 * H + i] : 0.0f;
+        const float o2 = ob2 ? ring[(size_t) 2 * H + i] : 0.0f;
+        float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f;
+        if (cl == 1) {
+            n0 = o1;
+            n1 = o2;
+            n2 = src[(size_t) (is_extend ? last_off : 0) * H + i];
+        } else if (cl == 2) {
+            n0 = o2;
+            n1 = src[(size_t) (is_extend ? (last_off - 1) : 0) * H + i];
+            n2 = src[(size_t) (is_extend ? last_off : 1) * H + i];
+        } else if (cl >= 3) {
+            n0 = src[(size_t) (base_off - 2) * H + i];
+            n1 = src[(size_t) (base_off - 1) * H + i];
+            n2 = src[(size_t) base_off * H + i];
+        }
+        if (cl >= 1) {
+            ring[(size_t) 0 * H + i] = n0;
+            ring[(size_t) 1 * H + i] = n1;
+            ring[(size_t) 2 * H + i] = n2;
+        }
+    }
+    if (update_valid && blockIdx.x == 0 && threadIdx.x == 0 && cl >= 1) {
+        if (is_extend) {
+            bval[0] = (cl >= 3) ? 1 : 0;
+            bval[1] = (cl >= 2) ? 1 : 0;
+            bval[2] = 1;
+        } else if (cl == 1) {
+            bval[0] = (ob1 && seq_len >= 3) ? 1 : 0;
+            bval[1] = (ob2 && seq_len >= 2) ? 1 : 0;
+            bval[2] = (seq_len >= 1) ? 1 : 0;
+        } else if (cl == 2) {
+            bval[0] = (ob2 && seq_len >= 3) ? 1 : 0;
+            bval[1] = (seq_len >= 2) ? 1 : 0;
+            bval[2] = (seq_len >= 1) ? 1 : 0;
+        } else {
+            bval[0] = (seq_len >= 3) ? 1 : 0;
+            bval[1] = (seq_len >= 2) ? 1 : 0;
+            bval[2] = (seq_len >= 1) ? 1 : 0;
+        }
+    }
+}
+
+__launch_bounds__(256)
+static __global__ void ds2_commit_qsa_kernel(
+        const int32_t * __restrict__ sink_slots,
+        const int32_t * __restrict__ sink_cnts,
+        int32_t * __restrict__ sink_step_tag,
+        int32_t * __restrict__ dst_slots,
+        int32_t * __restrict__ dst_cnt,
+        bool is_extend, int32_t commit_len, int32_t n_kv_used,
+        int32_t max_rows, int32_t k_sel_cap) {
+    const int32_t tag = sink_step_tag ? *sink_step_tag : 0;
+    const bool use_sink = (!is_extend) && (tag > 0);
+    if (use_sink) {
+        const int32_t n_t = min(tag, max_rows);
+        const int32_t r = max(0, min(commit_len - 1, n_t - 1));
+        const int32_t cnt = max(0, min(sink_cnts[r], k_sel_cap));
+        const int32_t * src = sink_slots + (size_t) r * k_sel_cap;
+        for (int i = threadIdx.x; i < k_sel_cap; i += blockDim.x) {
+            dst_slots[i] = (i < cnt) ? src[i] : -1;
+        }
+        if (threadIdx.x == 0) {
+            *dst_cnt = cnt;
+            *sink_step_tag = 0;
+        }
+    } else {
+        const int32_t cnt = max(0, min(n_kv_used, k_sel_cap));
+        const int32_t base = max(0, n_kv_used - cnt);
+        for (int i = threadIdx.x; i < k_sel_cap; i += blockDim.x) {
+            dst_slots[i] = (i < cnt) ? (base + i) : -1;
+        }
+        if (threadIdx.x == 0) {
+            *dst_cnt = cnt;
+            if (sink_step_tag) *sink_step_tag = 0;
+        }
+    }
+}
+
+__launch_bounds__(256)
+static __global__ void ds2_gather_peer_kv_kernel(
+        const char * __restrict__ src_k, const char * __restrict__ src_v,
+        size_t k_row_bytes, size_t v_row_bytes,
+        const int32_t * __restrict__ slots, const int32_t * __restrict__ cnt_ptr,
+        int32_t n_cells, int32_t k_sel_cap,
+        char * __restrict__ dst_k, char * __restrict__ dst_v) {
+    const int i = blockIdx.x;
+    const int cnt = cnt_ptr ? max(0, min(*cnt_ptr, k_sel_cap)) : 0;
+    if (i >= cnt) return;
+    const int32_t slot = slots[i];
+    if (slot < 0 || slot >= n_cells) return;
+    const char * sk = src_k + (size_t) slot * k_row_bytes;
+    const char * sv = src_v + (size_t) slot * v_row_bytes;
+    char * dk = dst_k + (size_t) i * k_row_bytes;
+    char * dv = dst_v + (size_t) i * v_row_bytes;
+    for (size_t j = threadIdx.x; j < k_row_bytes; j += blockDim.x) dk[j] = sk[j];
+    for (size_t j = threadIdx.x; j < v_row_bytes; j += blockDim.x) dv[j] = sv[j];
+}
+
+void ds2_launch_commit_bnd(
+        const float * gdn_src, int32_t gdn_rows,
+        float * bnd_ring, uint8_t * bnd_valid,
+        bool is_extend, int32_t commit_len, int32_t seq_len,
+        int32_t H, bool update_valid, cudaStream_t stream) {
+    if (!gdn_src || gdn_rows <= 0) return;
+    // Run 1 block when update_valid so bval is updated cleanly after ring reads
+    ds2_commit_bnd_kernel<<<1, 256, 0, stream>>>(
+        gdn_src, gdn_rows, bnd_ring, bnd_valid, is_extend, commit_len, seq_len, H, update_valid);
+}
+
+void ds2_launch_commit_qsa(
+        const int32_t * sink_slots, const int32_t * sink_cnts, int32_t * sink_step_tag,
+        int32_t * dst_slots, int32_t * dst_cnt,
+        bool is_extend, int32_t commit_len, int32_t n_kv_used,
+        int32_t max_rows, int32_t k_sel_cap, cudaStream_t stream) {
+    ds2_commit_qsa_kernel<<<1, 256, 0, stream>>>(
+        sink_slots, sink_cnts, sink_step_tag, dst_slots, dst_cnt,
+        is_extend, commit_len, n_kv_used, max_rows, k_sel_cap);
+}
+
+void ds2_launch_gather_peer_kv(
+        const void * src_k, const void * src_v,
+        size_t k_row_bytes, size_t v_row_bytes,
+        const int32_t * slots, const int32_t * cnt_ptr,
+        int32_t n_cells, int32_t k_sel_cap,
+        void * dst_k, void * dst_v, cudaStream_t stream) {
+    ds2_gather_peer_kv_kernel<<<(unsigned) k_sel_cap, 256, 0, stream>>>(
+        static_cast<const char *>(src_k), static_cast<const char *>(src_v),
+        k_row_bytes, v_row_bytes, slots, cnt_ptr, n_cells, k_sel_cap,
+        static_cast<char *>(dst_k), static_cast<char *>(dst_v));
 }

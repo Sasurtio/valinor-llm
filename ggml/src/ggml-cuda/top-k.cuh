@@ -28,3 +28,8 @@ bool ggml_cuda_top_k_qsa_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 void ggml_cuda_top_k_live(ggml_cuda_pool & pool, const float * src, int * dst, int ncols, int nrows, int k, const int * n_live,
         cudaStream_t stream, char * scratch = nullptr);
 size_t ggml_cuda_top_k_live_scratch_size(int ncols, int nrows);
+
+// pool-free radix top-k over preallocated device scratch (used by native DSpine2 Pass-1 shortlist)
+size_t ggml_cuda_top_k_radix_scratch_size(int ncols, int nrows);
+void ggml_cuda_top_k_radix_scratch(const float * src, int * dst, int ncols, int nrows, int k,
+        cudaStream_t stream, char * scratch);

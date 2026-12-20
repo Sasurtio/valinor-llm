@@ -109,6 +109,8 @@ struct llama_cparams {
     uint32_t embeddings_layer_inp_tail = 0;
     // a one-ubatch batch's layer inputs left on the device only (llama_set_embeddings_layer_inp_dev_only)
     bool embeddings_layer_inp_dev_only = false;
+    // keep res->t_embd (final mixer output before lm_head) resident on GPU for DSpine2
+    bool keep_embd_dev = false;
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

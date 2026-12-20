@@ -132,6 +132,7 @@ struct common_speculative_init_result {
 
     llama_model   * model();
     llama_context * context();
+    bool            has_native_engine() const;
 
 private:
     struct impl;

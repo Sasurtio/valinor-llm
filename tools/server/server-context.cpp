@@ -1390,12 +1390,12 @@ private:
                 model_dft = spec_init->model();
                 ctx_dft   = spec_init->context();
 
-                if (has_draft && model_dft == nullptr) {
+                if (has_draft && model_dft == nullptr && !spec_init->has_native_engine()) {
                     SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
                     return false;
                 }
 
-                if (ctx_dft == nullptr) {
+                if (ctx_dft == nullptr && !spec_init->has_native_engine()) {
                     SRV_ERR("%s", "failed to create MTP context\n");
                     return false;
                 }
@@ -1458,7 +1458,7 @@ private:
 
         // before the warmup: sharing makes the target reserve (which sizes the MoE cache on what is left
         // after both draft and mmproj are loaded), then the draft reserves with buffers borrowed from the cache
-        if (has_spec && share_moe_cache_with_draft && llama_share_moe_cache(ctx_dft, ctx_tgt)) {
+        if (has_spec && ctx_dft && share_moe_cache_with_draft && llama_share_moe_cache(ctx_dft, ctx_tgt)) {
             SRV_INF("%s", "MoE expert cache shared with the draft context\n");
         }
 
@@ -2867,7 +2867,7 @@ private:
         }
         // a checkpoint from a snapshot takes the draft's state after the whole batch: a restore removes the later
         // positions (seq_rm) after loading it
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (ctx_dft) cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -4159,7 +4159,7 @@ private:
                                     if (!do_reset) {
                                         // restore the context checkpoint
                                         if (!it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                            !it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                            (ctx_dft && !it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY))) {
                                             if (it->id_task != -1) {
                                                 GGML_ABORT("failed to restore context checkpoint\n");
                                             }
@@ -4658,7 +4658,7 @@ private:
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd()) {
+        if (spec && model_dft && batch.has_embd()) {
             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                 throw std::runtime_error("unsupported batch.has_embd + spec case");

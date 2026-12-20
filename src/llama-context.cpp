@@ -3255,6 +3255,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
     }
+    embd_dev = nullptr;
+    embd_dev_rows = 0;
 
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -4073,6 +4075,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
         bool extract_all_idxs = extract_layer_inputs(res, ubatch, n_tokens_prev, ubatch.n_tokens, n_tokens_all);
+        if (cparams.keep_embd_dev) {
+            const ggml_tensor * te = res->get_embd();
+            if (te && te->data && ggml_is_contiguous(te)) {
+                embd_dev = te;
+                embd_dev_rows = te->ne[1];
+            }
+        }
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -4593,7 +4602,8 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, const lla
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
         const size_t row_bytes = row_floats * sizeof(float);
-        const bool keep_dev = whole && ggml_is_contiguous(t) && il < layer_inp_dev.size();
+        const bool keep_dev = (whole || (cparams.keep_embd_dev && in_order && token_offset + n_tokens == n_tokens_all)) &&
+                              ggml_is_contiguous(t) && il < layer_inp_dev.size();
         const bool skip_d2h = dev_only && keep_dev;
         if (skip_d2h) {
             embd_layer_inp_host_ok = false;
@@ -6974,6 +6984,149 @@ void llama_set_embeddings_layer_inp_tail(llama_context * ctx, uint32_t n_tail) {
 
 void llama_set_embeddings_layer_inp_dev_only(llama_context * ctx, bool dev_only) {
     ctx->set_embeddings_layer_inp_dev_only(dev_only);
+}
+
+void llama_set_keep_embd_dev(llama_context * ctx, bool enable) {
+    if (ctx) {
+        ctx->set_keep_embd_dev(enable);
+    }
+}
+
+const float * llama_get_embd_dev(llama_context * ctx, int64_t * n_rows) {
+    if (!ctx) {
+        if (n_rows) { *n_rows = 0; }
+        return nullptr;
+    }
+    ctx->synchronize();
+    return ctx->get_embd_dev(n_rows);
+}
+
+static int32_t ds2_tensor_dev_ordinal(const ggml_tensor * t) {
+    if (!t || !t->buffer) {
+        return -1;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    if (!dev) {
+        return -1;
+    }
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("ROCm");
+    if (!reg) {
+        reg = ggml_backend_reg_by_name("CUDA");
+    }
+    if (!reg || ggml_backend_dev_backend_reg(dev) != reg) {
+        return -1;
+    }
+    const size_t n = ggml_backend_reg_dev_count(reg);
+    for (size_t i = 0; i < n; ++i) {
+        if (ggml_backend_reg_dev_get(reg, i) == dev) {
+            return (int32_t) i;
+        }
+    }
+    return -1;
+}
+
+static llama_memory_hybrid * ds2_unwrap_hybrid(llama_memory_i * mem) {
+    if (auto * pair = dynamic_cast<llama_memory_stage_pair *>(mem)) {
+        mem = pair->own.get();
+    }
+    return dynamic_cast<llama_memory_hybrid *>(mem);
+}
+
+bool llama_context::get_dspine2_kv_layer(int32_t il, llama_dspine2_kv_info * out) {
+    if (!out) {
+        return false;
+    }
+    std::memset(out, 0, sizeof(*out));
+    out->peer_dev = -1;
+    auto * mh = ds2_unwrap_hybrid(memory.get());
+    if (!mh || !mh->get_mem_attn()) {
+        return false;
+    }
+    const ggml_tensor * k = nullptr, * v = nullptr;
+    uint32_t rk = 0, rv = 0, n_used = 0;
+    if (!mh->get_mem_attn()->get_dspine2_layer(il, k, v, rk, rv, n_used)) {
+        return false;
+    }
+    const int32_t hd = (int32_t) model.hparams.n_embd_head_k(il);
+    if (hd <= 0) {
+        return false;
+    }
+    out->k_data      = k->data;
+    out->v_data      = v->data;
+    out->k_type      = (int32_t) k->type;
+    out->v_type      = (int32_t) v->type;
+    out->k_row_bytes = k->nb[1];
+    out->v_row_bytes = v->nb[1];
+    out->n_kvh       = (int32_t) (k->ne[0] / hd);
+    out->head_dim    = hd;
+    out->n_cells     = (int32_t) k->ne[1];
+    out->n_kv_used   = (int32_t) n_used;
+    out->n_rot_k     = (int32_t) rk;
+    out->n_rot_v     = (int32_t) rv;
+    if (tp_rank1) {
+        auto * mh1 = ds2_unwrap_hybrid(tp_rank1->memory.get());
+        const ggml_tensor * k1 = nullptr, * v1 = nullptr;
+        uint32_t rk1 = 0, rv1 = 0, nu1 = 0;
+        if (mh1 && mh1->get_mem_attn() && mh1->get_mem_attn()->get_dspine2_layer(il, k1, v1, rk1, rv1, nu1)) {
+            out->peer_k_data = k1->data;
+            out->peer_v_data = v1->data;
+            out->peer_dev    = ds2_tensor_dev_ordinal(k1);
+        }
+    }
+    return true;
+}
+
+bool llama_context::get_dspine2_gdn_layer(int32_t il, llama_seq_id seq_id, llama_dspine2_gdn_info * out) {
+    if (!out) {
+        return false;
+    }
+    std::memset(out, 0, sizeof(*out));
+    out->cell_row = -1;
+    out->peer_dev = -1;
+    auto * mh = ds2_unwrap_hybrid(memory.get());
+    if (!mh || !mh->get_mem_recr()) {
+        return false;
+    }
+    const ggml_tensor * s = nullptr;
+    int32_t cell = -1;
+    if (!mh->get_mem_recr()->get_dspine2_layer(il, seq_id, s, cell)) {
+        return false;
+    }
+    const int32_t hd = (int32_t) model.hparams.ssm_d_state;
+    if (hd <= 0) {
+        return false;
+    }
+    out->s_data          = s->data;
+    out->head_dim        = hd;
+    out->n_hv            = (int32_t) (s->ne[0] / ((int64_t) hd * hd));
+    out->cell_stride_f32 = (int64_t) (s->nb[1] / sizeof(float));
+    out->cell_row        = cell;
+    if (tp_rank1) {
+        auto * mh1 = ds2_unwrap_hybrid(tp_rank1->memory.get());
+        const ggml_tensor * s1 = nullptr;
+        int32_t cell1 = -1;
+        if (mh1 && mh1->get_mem_recr() && mh1->get_mem_recr()->get_dspine2_layer(il, seq_id, s1, cell1)) {
+            out->peer_s_data = s1->data;
+            out->peer_dev    = ds2_tensor_dev_ordinal(s1);
+        }
+    }
+    return true;
+}
+
+bool llama_get_dspine2_kv_layer(llama_context * ctx, int32_t il, llama_dspine2_kv_info * out) {
+    if (!ctx) {
+        return false;
+    }
+    ctx->synchronize();
+    return ctx->get_dspine2_kv_layer(il, out);
+}
+
+bool llama_get_dspine2_gdn_layer(llama_context * ctx, int32_t il, llama_seq_id seq_id, llama_dspine2_gdn_info * out) {
+    if (!ctx) {
+        return false;
+    }
+    ctx->synchronize();
+    return ctx->get_dspine2_gdn_layer(il, seq_id, out);
 }
 
 int32_t llama_get_embeddings_layer_inp_first(llama_context * ctx) {

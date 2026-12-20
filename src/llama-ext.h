@@ -279,3 +279,38 @@ LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, fl
 // if dst == NULL, only fills out_type, out_row_bytes, and out_n_vocab without reading data.
 LLAMA_API bool llama_model_read_output_rows(const struct llama_model * model, const int32_t * ids, size_t n_ids,
                                             void * dst, int32_t * out_type, size_t * out_row_bytes, int64_t * out_n_vocab);
+
+// DSpine2 target hooks (zero-cost when disabled)
+LLAMA_API void          llama_set_keep_embd_dev(struct llama_context * ctx, bool enable);
+LLAMA_API const float * llama_get_embd_dev(struct llama_context * ctx, int64_t * n_rows);
+
+struct llama_dspine2_kv_info {
+    const void * k_data;
+    const void * v_data;
+    int32_t      k_type;
+    int32_t      v_type;
+    size_t       k_row_bytes;
+    size_t       v_row_bytes;
+    int32_t      n_kvh;
+    int32_t      head_dim;
+    int32_t      n_cells;
+    int32_t      n_kv_used;
+    int32_t      n_rot_k;
+    int32_t      n_rot_v;
+    const void * peer_k_data;
+    const void * peer_v_data;
+    int32_t      peer_dev;
+};
+
+struct llama_dspine2_gdn_info {
+    const void * s_data;
+    int32_t      n_hv;
+    int32_t      head_dim;
+    int64_t      cell_stride_f32;
+    int32_t      cell_row;
+    const void * peer_s_data;
+    int32_t      peer_dev;
+};
+
+LLAMA_API bool llama_get_dspine2_kv_layer(struct llama_context * ctx, int32_t il, struct llama_dspine2_kv_info * out);
+LLAMA_API bool llama_get_dspine2_gdn_layer(struct llama_context * ctx, int32_t il, llama_seq_id seq_id, struct llama_dspine2_gdn_info * out);

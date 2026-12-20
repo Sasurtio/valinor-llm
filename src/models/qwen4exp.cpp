@@ -916,6 +916,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+    if (cparams.keep_embd_dev) {
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+    }
 
     cur = build_lora_mm(model.output, cur, model.output_s);
     cb(cur, "result_output", -1);
@@ -1092,6 +1096,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
             nullptr, nullptr, il);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+    if (cparams.keep_embd_dev) {
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+    }
 
     if (model.output) {
         cur = build_lora_mm(model.output, cur, model.output_s);

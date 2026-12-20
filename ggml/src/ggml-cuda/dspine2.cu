@@ -3,6 +3,7 @@
 
 #include "dspine2.cuh"
 #include "dspine2-kernels.cuh"
+#include "top-k.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -277,6 +278,9 @@ struct ggml_cuda_dspine2 {
     float * d_steer_in = nullptr, * d_q_steer = nullptr;
     float * d_p1_logits = nullptr, * d_topk_tmp_v = nullptr;
     int32_t * d_topk_tmp_i = nullptr, * d_cand_ids = nullptr;
+    char  * d_topk_scratch = nullptr;
+    float * d_qsa_split_buf = nullptr;
+    static constexpr int DS2_QSA_SPLITS = 4;
     float * d_tail_e = nullptr, * d_tail_w = nullptr, * d_tail_in_cat = nullptr, * d_tail_in_lat = nullptr, * d_tail_h_base = nullptr;
     float * d_tail_hn = nullptr, * d_tail_en = nullptr, * d_tail_wn = nullptr, * d_tail_cat3 = nullptr;
     float * d_tail_g = nullptr, * d_tail_u = nullptr, * d_tail_m = nullptr, * d_tail_mn = nullptr;
@@ -288,6 +292,42 @@ struct ggml_cuda_dspine2 {
     // Debug snapshots (copied only when GGML_CUDA_DSPINE2_DEBUG=1)
     bool debug_on = false;
     bool dp4a_on  = true;
+
+    // Persistent GPU state & QSA decode sink buffers (used by speculative.cpp)
+    static constexpr int DS2_MAX_VER = 8;
+    static constexpr int DS2_K_SEL   = 2304;
+    float *   d_state_h_prev = nullptr;
+    float *   d_state_aux_prev = nullptr;
+    float *   d_state_bnd[2] = {};
+    uint8_t * d_state_bnd_valid = nullptr;
+    int32_t * d_state_qsa_slots[5] = {};
+    int32_t * d_state_qsa_cnts[5]  = {};
+    int32_t * d_sink_slots[5]      = {};
+    int32_t * d_sink_cnts[5]       = {};
+    int32_t * d_sink_step_tags[5]  = {};
+
+    // P2P state & host-pinned peer staging buffers (allocated lazily if P2P disabled/unavailable)
+    int       peer_checked_dev = -1;
+    bool      peer_p2p_ok      = false;
+    cudaStream_t peer_stream   = nullptr;
+    void *    d_peer_gdn_stage[2]  = {};
+    size_t    peer_gdn_stage_bytes = 0;
+    void *    h_peer_gdn_bounce[2] = {};
+    void *    d_peer_qsa_k_stage[5] = {};
+    void *    d_peer_qsa_v_stage[5] = {};
+    void *    d_peer_qsa_k_rem[5]   = {};
+    void *    d_peer_qsa_v_rem[5]   = {};
+    void *    h_peer_qsa_k_bounce[5] = {};
+    void *    h_peer_qsa_v_bounce[5] = {};
+    int32_t * d_peer_slots_rem[5]   = {};
+    int32_t * d_peer_cnt_rem[5]     = {};
+    int32_t * h_peer_slots_bounce[5] = {};
+    int32_t * h_peer_cnt_bounce     = nullptr;
+    size_t    peer_qsa_k_bytes      = 0;
+    size_t    peer_qsa_v_bytes      = 0;
+    int       peer_owned_dev        = -1;
+    std::vector<void *> peer_owned_ptrs;
+    std::vector<void *> host_pinned_ptrs;
     float * d_dbg_blk_h[5] = {};
     float * d_dbg_gdn_o[5] = {};
     float * d_dbg_hop_e[4] = {};
@@ -795,6 +835,28 @@ ggml_cuda_dspine2 * ggml_backend_cuda_dspine2_init_gguf(
     if (cudaMalloc(&d->d_dyn_nov, n_snd * K_dyn * sizeof(int8_t))  != cudaSuccess) ok = false; else d->track(d->d_dyn_nov);
     if (cudaMalloc(&d->d_topk_tmp_i, (size_t) B * 64 * d->k_cand_cap * sizeof(int32_t)) != cudaSuccess) ok = false; else d->track(d->d_topk_tmp_i);
     if (cudaMalloc(&d->d_x_q8, (size_t) 7 * (12288 / 32) * sizeof(ds2_q8_1_blk)) != cudaSuccess) ok = false; else d->track(d->d_x_q8);
+    {
+        const size_t tk_bytes = ggml_cuda_top_k_radix_scratch_size(d->V, B);
+        if (tk_bytes > 0) {
+            if (cudaMalloc(&d->d_topk_scratch, tk_bytes) != cudaSuccess) ok = false; else d->track(d->d_topk_scratch);
+        }
+    }
+    ok = ok && af(d->d_qsa_split_buf, (size_t) d->qsa_nh * B * ggml_cuda_dspine2::DS2_QSA_SPLITS * (2 + 256));
+
+    // Persistent target-tap state & QSA decode sink buffers (~0.6 MiB total)
+    ok = ok && af(d->d_state_h_prev, H);
+    ok = ok && af(d->d_state_aux_prev, 5 * H);
+    ok = ok && af(d->d_state_bnd[0], 3 * H);
+    ok = ok && af(d->d_state_bnd[1], 3 * H);
+    if (cudaMalloc(&d->d_state_bnd_valid, 16) != cudaSuccess) ok = false; else d->track(d->d_state_bnd_valid);
+    for (int i = 0; i < 5; ++i) {
+        if (cudaMalloc(&d->d_state_qsa_slots[i], ggml_cuda_dspine2::DS2_K_SEL * sizeof(int32_t)) != cudaSuccess) ok = false; else d->track(d->d_state_qsa_slots[i]);
+        if (cudaMalloc(&d->d_state_qsa_cnts[i],  sizeof(int32_t)) != cudaSuccess) ok = false; else d->track(d->d_state_qsa_cnts[i]);
+        if (cudaMalloc(&d->d_sink_slots[i], (size_t) ggml_cuda_dspine2::DS2_MAX_VER * ggml_cuda_dspine2::DS2_K_SEL * sizeof(int32_t)) != cudaSuccess) ok = false; else d->track(d->d_sink_slots[i]);
+        if (cudaMalloc(&d->d_sink_cnts[i],  (size_t) ggml_cuda_dspine2::DS2_MAX_VER * sizeof(int32_t)) != cudaSuccess) ok = false; else d->track(d->d_sink_cnts[i]);
+        if (cudaMalloc(&d->d_sink_step_tags[i], sizeof(int32_t)) != cudaSuccess) ok = false; else d->track(d->d_sink_step_tags[i]);
+    }
+    if (ok) ggml_backend_cuda_dspine2_reset_state(d);
     if (cudaMalloc(&d->d_cand_ids, (size_t) B * d->k_cand_cap * sizeof(int32_t)) != cudaSuccess) ok = false; else d->track(d->d_cand_ids);
     if (cudaMalloc(&d->d_cur_tok, sizeof(int32_t)) != cudaSuccess) ok = false; else d->track(d->d_cur_tok);
     if (cudaMalloc(&d->d_out_toks, B * sizeof(int32_t)) != cudaSuccess) ok = false; else d->track(d->d_out_toks);
@@ -823,11 +885,17 @@ ggml_cuda_dspine2 * ggml_backend_cuda_dspine2_init_gguf(
 
 void ggml_backend_cuda_dspine2_free(ggml_cuda_dspine2 * d) {
     if (!d) return;
-    cudaSetDevice(d->device);
-    if (d->ev_t0) cudaEventDestroy(d->ev_t0);
-    if (d->ev_t1) cudaEventDestroy(d->ev_t1);
-    for (void * p : d->owned_ptrs) cudaFree(p);
-    if (d->stream) cudaStreamDestroy(d->stream);
+    if (d->peer_owned_dev >= 0) {
+        (void) cudaSetDevice(d->peer_owned_dev);
+        if (d->peer_stream) (void) cudaStreamDestroy(d->peer_stream);
+        for (void * p : d->peer_owned_ptrs) (void) cudaFree(p);
+    }
+    for (void * p : d->host_pinned_ptrs) (void) cudaFreeHost(p);
+    (void) cudaSetDevice(d->device);
+    if (d->ev_t0) (void) cudaEventDestroy(d->ev_t0);
+    if (d->ev_t1) (void) cudaEventDestroy(d->ev_t1);
+    for (void * p : d->owned_ptrs) (void) cudaFree(p);
+    if (d->stream) (void) cudaStreamDestroy(d->stream);
     delete d;
 }
 
@@ -999,8 +1067,9 @@ bool ggml_backend_cuda_dspine2_draft(ggml_cuda_dspine2 * d,
         if (kv_loc.k_type < 0 || kv_loc.v_type < 0) return false;
         ds2_launch_qsa_attn(d->d_q_fin, d->d_q_gate_sig, d->d_k_blk, d->d_v_blk,
             static_cast<const float *>(L.attn_sink_logits.data),
-            kv_loc, in->d_qsa_sel_slots[li], in->d_qsa_sel_cnts[li], 2048,
-            d->d_ao_heads, d->d_qsa_stats, B, d->qsa_nh, d->qsa_kvh, d->qsa_hd, qsa_scale, st);
+            kv_loc, in->d_qsa_sel_slots[li], in->d_qsa_sel_cnts[li], ggml_cuda_dspine2::DS2_K_SEL,
+            d->d_ao_heads, d->d_qsa_stats, B, d->qsa_nh, d->qsa_kvh, d->qsa_hd, qsa_scale, st,
+            d->d_qsa_split_buf, ggml_cuda_dspine2::DS2_QSA_SPLITS);
         lin(d->d_ao_heads, L.attn_output, nullptr, nullptr, 1.0f, d->d_ao, B, false, false);
 
         // o_adapt on ao (both none & GDN layers apply it before adding GDN output)
@@ -1158,7 +1227,11 @@ bool ggml_backend_cuda_dspine2_draft(ggml_cuda_dspine2 * d,
     lin_raw(d->d_hn, d->lm_head_p1_ptr, d->lm_head_p1_fmt, d->lm_head_p1_row_bytes, H, d->V,
         nullptr, nullptr, 1.0f, d->d_p1_logits, B, false, false);
     if (!chk("p1_logits")) return false;
-    ds2_launch_pass1_topk(d->d_p1_logits, d->d_cand_ids, d->d_topk_tmp_v, d->d_topk_tmp_i, B, d->V, d->k_cand, st);
+    if (d->d_topk_scratch != nullptr && d->V > 1024) {
+        ggml_cuda_top_k_radix_scratch(d->d_p1_logits, d->d_cand_ids, d->V, B, d->k_cand, st, d->d_topk_scratch);
+    } else {
+        ds2_launch_pass1_topk(d->d_p1_logits, d->d_cand_ids, d->d_topk_tmp_v, d->d_topk_tmp_i, B, d->V, d->k_cand, st);
+    }
     if (!chk("p1_topk")) return false;
 
     // 4. 7-step CausalTailCorrector
@@ -1197,7 +1270,8 @@ bool ggml_backend_cuda_dspine2_draft(ggml_cuda_dspine2 * d,
         ds2_launch_tail_rescore_argmax(d->d_tail_hfin, d->d_cand_ids + (size_t) s * d->k_cand,
             d->lm_head_ptr, d->lm_head_fmt, d->lm_head_row_bytes,
             d->d_tail_cand_logits + (size_t) s * d->k_cand, d->d_cur_tok,
-            d->d_out_toks + s, d->d_out_probs + s, H, d->k_cand, st);
+            d->d_out_toks + s, d->d_out_probs + s, H, d->k_cand, st,
+            d->dp4a_on ? d->d_x_q8 : nullptr);
         if (!chk("tail_step")) return false;
     }
 
@@ -1251,4 +1325,277 @@ bool ggml_backend_cuda_dspine2_debug_dump(ggml_cuda_dspine2 * d,
     if (fp && dst_f32) return cudaMemcpy(dst_f32, fp, n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
     if (ip && dst_i32) return cudaMemcpy(dst_i32, ip, n * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
     return false;
+}
+
+static bool ds2_ensure_peer_access(ggml_cuda_dspine2 * d, int peer_dev) {
+    if (peer_dev < 0 || peer_dev == d->device) return true;
+    if (d->peer_checked_dev == peer_dev) return d->peer_p2p_ok;
+    d->peer_checked_dev = peer_dev;
+#if defined(GGML_USE_HIP)
+    // On RDNA3 / non-P2P ROCm hosts (e.g. X399 PCIe 3.0 x16), NEVER probe/enable P2P
+    // unless explicitly opted in via GGML_CUDA_P2P=1; always default to host-pinned bounce staging.
+    const char * p2p_env = getenv("GGML_CUDA_P2P");
+    if (!p2p_env || atoi(p2p_env) == 0) {
+        d->peer_p2p_ok = false;
+        fprintf(stderr, "dspine2: using host-pinned peer staging (dev %d <- dev %d)\n", d->device, peer_dev);
+        return false;
+    }
+    int can = 0;
+    (void) hipDeviceCanAccessPeer(&can, d->device, peer_dev);
+    if (can) {
+        (void) hipSetDevice(d->device);
+        hipError_t e = hipDeviceEnablePeerAccess(peer_dev, 0);
+        if (e == hipSuccess || e == hipErrorPeerAccessAlreadyEnabled) {
+            if (e == hipErrorPeerAccessAlreadyEnabled) (void) hipGetLastError();
+            d->peer_p2p_ok = true;
+            fprintf(stderr, "dspine2: P2P direct access enabled (dev %d -> dev %d)\n", d->device, peer_dev);
+            return true;
+        }
+        (void) hipGetLastError();
+    }
+    d->peer_p2p_ok = false;
+    fprintf(stderr, "dspine2: P2P unavailable (dev %d -> dev %d), using host-pinned peer staging\n", d->device, peer_dev);
+    return false;
+#else
+    int can = 0;
+    (void) cudaDeviceCanAccessPeer(&can, d->device, peer_dev);
+    if (can) {
+        (void) cudaSetDevice(d->device);
+        cudaError_t e = cudaDeviceEnablePeerAccess(peer_dev, 0);
+        if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) {
+            if (e == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+            d->peer_p2p_ok = true;
+            return true;
+        }
+        (void) cudaGetLastError();
+    }
+    d->peer_p2p_ok = false;
+    return false;
+#endif
+}
+
+void ggml_backend_cuda_dspine2_state_buffers(ggml_cuda_dspine2 * d,
+                                             int32_t ** sink_slots_5,
+                                             int32_t ** sink_cnts_5,
+                                             int32_t ** sink_step_tag_5) {
+    if (!d) return;
+    for (int i = 0; i < 5; ++i) {
+        if (sink_slots_5)    sink_slots_5[i]    = d->d_sink_slots[i];
+        if (sink_cnts_5)     sink_cnts_5[i]     = d->d_sink_cnts[i];
+        if (sink_step_tag_5) sink_step_tag_5[i] = d->d_sink_step_tags[i];
+    }
+}
+
+void ggml_backend_cuda_dspine2_reset_state(ggml_cuda_dspine2 * d) {
+    if (!d) return;
+    (void) cudaSetDevice(d->device);
+    const size_t H = (size_t) d->H;
+    (void) cudaMemsetAsync(d->d_state_h_prev,   0, H * sizeof(float), d->stream);
+    (void) cudaMemsetAsync(d->d_state_aux_prev, 0, 5 * H * sizeof(float), d->stream);
+    (void) cudaMemsetAsync(d->d_state_bnd[0],   0, 3 * H * sizeof(float), d->stream);
+    (void) cudaMemsetAsync(d->d_state_bnd[1],   0, 3 * H * sizeof(float), d->stream);
+    (void) cudaMemsetAsync(d->d_state_bnd_valid, 0, 16, d->stream);
+    for (int i = 0; i < 5; ++i) {
+        (void) cudaMemsetAsync(d->d_state_qsa_cnts[i], 0, sizeof(int32_t), d->stream);
+        (void) cudaMemsetAsync(d->d_sink_step_tags[i], 0, sizeof(int32_t), d->stream);
+    }
+}
+
+void ggml_backend_cuda_dspine2_commit_step(ggml_cuda_dspine2 * d,
+                                           bool is_extend,
+                                           int32_t commit_len,
+                                           int32_t seq_len,
+                                           const float * d_embd_dev, int32_t embd_rows,
+                                           const float * const d_aux_dev[5], int32_t aux_rows,
+                                           const float * const d_gdn_dev[2], int32_t gdn_rows,
+                                           const int32_t n_kv_used[5]) {
+    if (!d) return;
+    (void) cudaSetDevice(d->device);
+    cudaStream_t st = d->stream;
+    const int H = d->H;
+    if (d_embd_dev && embd_rows > 0) {
+        const int32_t r = is_extend ? (embd_rows - 1) : std::max(0, std::min(commit_len - 1, embd_rows - 1));
+        (void) cudaMemcpyAsync(d->d_state_h_prev, d_embd_dev + (size_t) r * H,
+                               (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, st);
+    }
+    if (d_aux_dev && aux_rows > 0) {
+        const int32_t r = is_extend ? (aux_rows - 1) : std::max(0, std::min(commit_len - 1, aux_rows - 1));
+        for (int t = 0; t < 5; ++t) {
+            if (d_aux_dev[t]) {
+                (void) cudaMemcpyAsync(d->d_state_aux_prev + (size_t) t * H,
+                                       d_aux_dev[t] + (size_t) r * H,
+                                       (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            }
+        }
+    }
+    if (d_gdn_dev && gdn_rows > 0) {
+        for (int g = 0; g < 2; ++g) {
+            if (d_gdn_dev[g]) {
+                ds2_launch_commit_bnd(d_gdn_dev[g], gdn_rows, d->d_state_bnd[g], d->d_state_bnd_valid,
+                                      is_extend, commit_len, seq_len, H, g == 1, st);
+            }
+        }
+    }
+    for (int i = 0; i < 5; ++i) {
+        const int32_t nk = n_kv_used ? n_kv_used[i] : 0;
+        ds2_launch_commit_qsa(d->d_sink_slots[i], d->d_sink_cnts[i], d->d_sink_step_tags[i],
+                              d->d_state_qsa_slots[i], d->d_state_qsa_cnts[i],
+                              is_extend, commit_len, nk,
+                              ggml_cuda_dspine2::DS2_MAX_VER, ggml_cuda_dspine2::DS2_K_SEL, st);
+    }
+}
+
+bool ggml_backend_cuda_dspine2_draft_state(ggml_cuda_dspine2 * d,
+                                           int32_t anc_tok,
+                                           int64_t anc_pos,
+                                           int32_t valid_prev,
+                                           const ggml_cuda_dspine2_kv_desc * const qsa_kv[5],
+                                           const ggml_cuda_dspine2_gdn_desc * const gdn_ssm[2],
+                                           const int32_t gdn_cell[2],
+                                           int32_t * out_toks,
+                                           float * out_probs) {
+    if (!d || !qsa_kv || !gdn_ssm || !gdn_cell) return false;
+    (void) cudaSetDevice(d->device);
+
+    ggml_cuda_dspine2_kv_desc kv_loc[5];
+    ggml_cuda_dspine2_gdn_desc gdn_loc[2];
+    for (int i = 0; i < 5; ++i) kv_loc[i] = *qsa_kv[i];
+    for (int g = 0; g < 2; ++g) gdn_loc[g] = *gdn_ssm[g];
+
+    int pdev = -1;
+    for (int i = 0; i < 5; ++i) if (kv_loc[i].peer_k_data && kv_loc[i].peer_dev >= 0 && kv_loc[i].peer_dev != d->device) pdev = kv_loc[i].peer_dev;
+    if (pdev < 0) for (int g = 0; g < 2; ++g) if (gdn_loc[g].peer_s_data && gdn_loc[g].peer_dev >= 0 && gdn_loc[g].peer_dev != d->device) pdev = gdn_loc[g].peer_dev;
+
+    if (pdev >= 0 && !ds2_ensure_peer_access(d, pdev)) {
+        // Safe 3-phase host-pinned bounce staging (zero P2P / hipMemcpyPeer calls):
+        //   1. GPU 0 -> host-pinned: selected QSA slot lists + counts
+        //   2. GPU 1 -> host-pinned: active GDN cells + gathered QSA peer K/V rows (on peer_stream)
+        //   3. host-pinned -> GPU 0: async H2D into staging buffers on d->stream
+        const size_t gbytes = (size_t) gdn_loc[0].n_hv * gdn_loc[0].head_dim * gdn_loc[0].head_dim * sizeof(float);
+        if (d->peer_gdn_stage_bytes < gbytes) {
+            for (int g = 0; g < 2; ++g) {
+                (void) cudaMalloc(&d->d_peer_gdn_stage[g], gbytes);
+                d->track(d->d_peer_gdn_stage[g]);
+                (void) cudaHostAlloc(&d->h_peer_gdn_bounce[g], gbytes, 0);
+                d->host_pinned_ptrs.push_back(d->h_peer_gdn_bounce[g]);
+            }
+            d->peer_gdn_stage_bytes = gbytes;
+        }
+        const size_t k_tot = (size_t) ggml_cuda_dspine2::DS2_K_SEL * kv_loc[0].k_row_bytes;
+        const size_t v_tot = (size_t) ggml_cuda_dspine2::DS2_K_SEL * kv_loc[0].v_row_bytes;
+        if (d->peer_qsa_k_bytes < k_tot || d->peer_qsa_v_bytes < v_tot) {
+            d->peer_owned_dev = pdev;
+            (void) cudaSetDevice(pdev);
+            if (!d->peer_stream) {
+                (void) cudaStreamCreateWithFlags(&d->peer_stream, cudaStreamNonBlocking);
+            }
+            for (int i = 0; i < 5; ++i) {
+                (void) cudaMalloc(&d->d_peer_qsa_k_rem[i], k_tot); d->peer_owned_ptrs.push_back(d->d_peer_qsa_k_rem[i]);
+                (void) cudaMalloc(&d->d_peer_qsa_v_rem[i], v_tot); d->peer_owned_ptrs.push_back(d->d_peer_qsa_v_rem[i]);
+                (void) cudaMalloc(&d->d_peer_slots_rem[i], ggml_cuda_dspine2::DS2_K_SEL * sizeof(int32_t)); d->peer_owned_ptrs.push_back(d->d_peer_slots_rem[i]);
+                (void) cudaMalloc(&d->d_peer_cnt_rem[i], sizeof(int32_t)); d->peer_owned_ptrs.push_back(d->d_peer_cnt_rem[i]);
+            }
+            (void) cudaSetDevice(d->device);
+            for (int i = 0; i < 5; ++i) {
+                (void) cudaMalloc(&d->d_peer_qsa_k_stage[i], k_tot); d->track(d->d_peer_qsa_k_stage[i]);
+                (void) cudaMalloc(&d->d_peer_qsa_v_stage[i], v_tot); d->track(d->d_peer_qsa_v_stage[i]);
+                (void) cudaHostAlloc(&d->h_peer_qsa_k_bounce[i], k_tot, 0); d->host_pinned_ptrs.push_back(d->h_peer_qsa_k_bounce[i]);
+                (void) cudaHostAlloc(&d->h_peer_qsa_v_bounce[i], v_tot, 0); d->host_pinned_ptrs.push_back(d->h_peer_qsa_v_bounce[i]);
+                (void) cudaHostAlloc(&d->h_peer_slots_bounce[i], ggml_cuda_dspine2::DS2_K_SEL * sizeof(int32_t), 0); d->host_pinned_ptrs.push_back(d->h_peer_slots_bounce[i]);
+            }
+            if (!d->h_peer_cnt_bounce) {
+                (void) cudaHostAlloc(&d->h_peer_cnt_bounce, 5 * sizeof(int32_t), 0);
+                d->host_pinned_ptrs.push_back(d->h_peer_cnt_bounce);
+            }
+            d->peer_qsa_k_bytes = k_tot;
+            d->peer_qsa_v_bytes = v_tot;
+        }
+
+        // Phase 1 (GPU 0 -> host-pinned): QSA selected slots + counts
+        for (int i = 0; i < 5; ++i) {
+            if (!kv_loc[i].peer_k_data) continue;
+            (void) cudaMemcpyAsync(d->h_peer_slots_bounce[i], d->d_state_qsa_slots[i],
+                                   ggml_cuda_dspine2::DS2_K_SEL * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, d->stream);
+            (void) cudaMemcpyAsync(&d->h_peer_cnt_bounce[i], d->d_state_qsa_cnts[i],
+                                   sizeof(int32_t), cudaMemcpyDeviceToHost, d->stream);
+        }
+        (void) cudaStreamSynchronize(d->stream);
+
+        // Phase 2 (GPU 1 -> host-pinned on peer_stream): GDN active cell + gathered QSA rows
+        int32_t cnt_arr[5] = {};
+        (void) cudaSetDevice(pdev);
+        for (int g = 0; g < 2; ++g) {
+            if (gdn_loc[g].peer_s_data && gdn_cell[g] >= 0) {
+                const float * src = static_cast<const float *>(gdn_loc[g].peer_s_data)
+                                  + (size_t) gdn_cell[g] * gdn_loc[g].cell_stride_f32;
+                (void) cudaMemcpyAsync(d->h_peer_gdn_bounce[g], src, gbytes,
+                                       cudaMemcpyDeviceToHost, d->peer_stream);
+            }
+        }
+        for (int i = 0; i < 5; ++i) {
+            if (!kv_loc[i].peer_k_data) continue;
+            const int32_t cnt = std::max(0, std::min(d->h_peer_cnt_bounce[i], ggml_cuda_dspine2::DS2_K_SEL));
+            cnt_arr[i] = cnt;
+            if (cnt > 0) {
+                (void) cudaMemcpyAsync(d->d_peer_slots_rem[i], d->h_peer_slots_bounce[i],
+                                       (size_t) cnt * sizeof(int32_t), cudaMemcpyHostToDevice, d->peer_stream);
+                (void) cudaMemcpyAsync(d->d_peer_cnt_rem[i], &d->h_peer_cnt_bounce[i],
+                                       sizeof(int32_t), cudaMemcpyHostToDevice, d->peer_stream);
+                ds2_launch_gather_peer_kv(kv_loc[i].peer_k_data, kv_loc[i].peer_v_data,
+                    kv_loc[i].k_row_bytes, kv_loc[i].v_row_bytes,
+                    d->d_peer_slots_rem[i], d->d_peer_cnt_rem[i],
+                    kv_loc[i].n_cells, cnt,
+                    d->d_peer_qsa_k_rem[i], d->d_peer_qsa_v_rem[i], d->peer_stream);
+                (void) cudaMemcpyAsync(d->h_peer_qsa_k_bounce[i], d->d_peer_qsa_k_rem[i],
+                                       (size_t) cnt * kv_loc[i].k_row_bytes, cudaMemcpyDeviceToHost, d->peer_stream);
+                (void) cudaMemcpyAsync(d->h_peer_qsa_v_bounce[i], d->d_peer_qsa_v_rem[i],
+                                       (size_t) cnt * kv_loc[i].v_row_bytes, cudaMemcpyDeviceToHost, d->peer_stream);
+            }
+        }
+        (void) cudaStreamSynchronize(d->peer_stream);
+
+        // Phase 3 (host-pinned -> GPU 0 on d->stream): upload staged GDN & QSA peer data
+        (void) cudaSetDevice(d->device);
+        for (int g = 0; g < 2; ++g) {
+            if (gdn_loc[g].peer_s_data && gdn_cell[g] >= 0) {
+                (void) cudaMemcpyAsync(d->d_peer_gdn_stage[g], d->h_peer_gdn_bounce[g], gbytes,
+                                       cudaMemcpyHostToDevice, d->stream);
+                gdn_loc[g].peer_s_data = d->d_peer_gdn_stage[g];
+                gdn_loc[g].peer_dev = -2;
+            }
+        }
+        for (int i = 0; i < 5; ++i) {
+            if (!kv_loc[i].peer_k_data) continue;
+            const int32_t cnt = cnt_arr[i];
+            if (cnt > 0) {
+                (void) cudaMemcpyAsync(d->d_peer_qsa_k_stage[i], d->h_peer_qsa_k_bounce[i],
+                                       (size_t) cnt * kv_loc[i].k_row_bytes, cudaMemcpyHostToDevice, d->stream);
+                (void) cudaMemcpyAsync(d->d_peer_qsa_v_stage[i], d->h_peer_qsa_v_bounce[i],
+                                       (size_t) cnt * kv_loc[i].v_row_bytes, cudaMemcpyHostToDevice, d->stream);
+            }
+            kv_loc[i].peer_k_data = d->d_peer_qsa_k_stage[i];
+            kv_loc[i].peer_v_data = d->d_peer_qsa_v_stage[i];
+            kv_loc[i].peer_dev = -2;
+        }
+    }
+
+    ggml_cuda_dspine2_step_in in = {};
+    in.anc_tok    = anc_tok;
+    in.anc_pos    = anc_pos;
+    in.valid_prev = valid_prev;
+    in.d_h_prev   = d->d_state_h_prev;
+    in.d_aux_prev = d->d_state_aux_prev;
+    for (int i = 0; i < 5; ++i) {
+        in.d_qsa_sel_slots[i] = d->d_state_qsa_slots[i];
+        in.d_qsa_sel_cnts[i]  = d->d_state_qsa_cnts[i];
+        in.qsa_kv[i]          = &kv_loc[i];
+    }
+    for (int g = 0; g < 2; ++g) {
+        in.gdn_ssm[g]    = &gdn_loc[g];
+        in.gdn_cell[g]   = gdn_cell[g];
+        in.d_gdn_bnd_x[g]= d->d_state_bnd[g];
+    }
+    in.d_gdn_bnd_valid = d->d_state_bnd_valid;
+    return ggml_backend_cuda_dspine2_draft(d, &in, out_toks, out_probs);
 }

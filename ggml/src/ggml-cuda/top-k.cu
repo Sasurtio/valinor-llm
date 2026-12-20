@@ -1147,3 +1147,49 @@ void ggml_cuda_top_k_live(ggml_cuda_pool & pool, const float * src, int * dst, i
 size_t ggml_cuda_top_k_live_scratch_size(int ncols, int nrows) {
     return top_k_row_min_rows() > 0 && nrows >= top_k_row_min_rows() ? 0 : top_k_radix_scratch_bytes(ncols, nrows);
 }
+
+size_t ggml_cuda_top_k_radix_scratch_size(int ncols, int nrows) {
+#if !defined(GGML_USE_MUSA)
+    return top_k_radix_scratch_bytes(ncols, nrows);
+#else
+    GGML_UNUSED(ncols); GGML_UNUSED(nrows);
+    return 0;
+#endif
+}
+
+void ggml_cuda_top_k_radix_scratch(const float * src, int * dst, int ncols, int nrows, int k,
+        cudaStream_t stream, char * scratch) {
+#if !defined(GGML_USE_MUSA)
+    GGML_ASSERT(scratch != nullptr);
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int RADIX_BITS = 8;
+    const int blocks_per_row = top_k_radix_blocks_per_row(ncols);
+    const size_t hist_count = top_k_radix_hist_count(ncols, nrows);
+    const bool few = nrows <= top_k_radix_fused_max_rows;
+    top_k_radix_state * states = (top_k_radix_state *) scratch;
+    int * histograms = (int *) (scratch + top_k_radix_states_bytes(nrows));
+
+    if (few && top_k_radix_fused_cuda<BLOCK_SIZE, RADIX_BITS>(histograms, hist_count, src, dst, ncols, nrows, k, stream, nullptr, nullptr)) {
+        return;
+    }
+
+    top_k_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
+    const dim3 row_grid(blocks_per_row * nrows);
+    for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+        top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
+            <<<row_grid, BLOCK_SIZE, 0, stream>>>(src, states, histograms, ncols, blocks_per_row, shift, k, nullptr);
+        top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
+            <<<nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
+    }
+    const int chunk = (ncols + blocks_per_row - 1) / blocks_per_row;
+    int2 * counts = (int2 *) histograms;
+    top_k_radix_count<BLOCK_SIZE>
+        <<<row_grid, BLOCK_SIZE, 0, stream>>>(src, states, counts, ncols, chunk, blocks_per_row, k, nullptr);
+    top_k_radix_gather<BLOCK_SIZE>
+        <<<row_grid, BLOCK_SIZE, 0, stream>>>(src, dst, states, counts, ncols, k, chunk, blocks_per_row, nullptr);
+#else
+    GGML_UNUSED(src); GGML_UNUSED(dst); GGML_UNUSED(ncols); GGML_UNUSED(nrows);
+    GGML_UNUSED(k); GGML_UNUSED(stream); GGML_UNUSED(scratch);
+    GGML_ABORT("ggml_cuda_top_k_radix_scratch unsupported on MUSA");
+#endif
+}

@@ -83,3 +83,27 @@ bool    ggml_backend_cuda_dspine2_debug_dump(ggml_cuda_dspine2 * d,
                                              int32_t * dst_i32,
                                              size_t max_elems);
 float   ggml_backend_cuda_dspine2_last_timing_ms(const ggml_cuda_dspine2 * d);
+
+// Internal GPU state buffers & zero-copy commit/draft helpers for speculative.cpp
+void    ggml_backend_cuda_dspine2_state_buffers(ggml_cuda_dspine2 * d,
+                                                int32_t ** sink_slots_5,
+                                                int32_t ** sink_cnts_5,
+                                                int32_t ** sink_step_tag_5);
+void    ggml_backend_cuda_dspine2_reset_state(ggml_cuda_dspine2 * d);
+void    ggml_backend_cuda_dspine2_commit_step(ggml_cuda_dspine2 * d,
+                                              bool is_extend,
+                                              int32_t commit_len,
+                                              int32_t seq_len,
+                                              const float * d_embd_dev, int32_t embd_rows,
+                                              const float * const d_aux_dev[5], int32_t aux_rows,
+                                              const float * const d_gdn_dev[2], int32_t gdn_rows,
+                                              const int32_t n_kv_used[5]);
+bool    ggml_backend_cuda_dspine2_draft_state(ggml_cuda_dspine2 * d,
+                                              int32_t anc_tok,
+                                              int64_t anc_pos,
+                                              int32_t valid_prev,
+                                              const ggml_cuda_dspine2_kv_desc * const qsa_kv[5],
+                                              const ggml_cuda_dspine2_gdn_desc * const gdn_ssm[2],
+                                              const int32_t gdn_cell[2],
+                                              int32_t * out_toks,
+                                              float * out_probs);

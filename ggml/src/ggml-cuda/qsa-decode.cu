@@ -1059,6 +1059,85 @@ size_t ggml_cuda_qsa_decode_scratch_size(ggml_backend_cuda_context & ctx, ggml_t
     return qsa_dec_get_layout(a, fa_bytes).size;
 }
 
+static constexpr int QSA_DEC_SEL_SINK_MAX = 8;
+struct qsa_sel_sink_entry {
+    const void * k_ptr;
+    int32_t *    out_slots;
+    int32_t *    out_cnt;
+    int32_t *    out_step_tag;
+    int32_t      max_rows;
+    int32_t      k_sel_cap;
+};
+static qsa_sel_sink_entry g_qsa_sel_sinks[QSA_DEC_SEL_SINK_MAX] = {};
+static int g_qsa_sel_sink_n = 0;
+
+void ggml_backend_cuda_qsa_sel_sink_set(
+        const void * k_ptr, int32_t * out_slots, int32_t * out_cnt,
+        int32_t * out_step_tag, int32_t max_rows, int32_t k_sel_cap) {
+    if (!k_ptr) {
+        g_qsa_sel_sink_n = 0;
+        return;
+    }
+    for (int i = 0; i < g_qsa_sel_sink_n; ++i) {
+        if (g_qsa_sel_sinks[i].k_ptr == k_ptr) {
+            g_qsa_sel_sinks[i] = { k_ptr, out_slots, out_cnt, out_step_tag, max_rows, k_sel_cap };
+            return;
+        }
+    }
+    if (g_qsa_sel_sink_n < QSA_DEC_SEL_SINK_MAX) {
+        g_qsa_sel_sinks[g_qsa_sel_sink_n++] = { k_ptr, out_slots, out_cnt, out_step_tag, max_rows, k_sel_cap };
+    }
+}
+
+__launch_bounds__(256)
+static __global__ void k_qsa_dec_export_sel(
+        const qsa_dec_args a, int32_t * out_slots, int32_t * out_cnt,
+        int32_t * out_step_tag, int32_t k_sel_cap) {
+    const int t = blockIdx.x;
+    const int n_real = min(a.n_pool, max(a.meta[1], 0));
+    const int n_e = a.n_top * a.kpool + a.n_tail;
+    const int per = (n_e + 255) / 256;
+    const int j0 = threadIdx.x * per;
+    const int j1 = min(n_e, j0 + per);
+    int n = 0;
+    for (int j = j0; j < j1; ++j) {
+        n += (qsa_dec_cell(a, t, j, n_real) >= 0);
+    }
+    __shared__ int32_t s_warp[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    int w_scan = n;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int v = __shfl_up_sync(0xFFFFFFFFu, w_scan, off, 32);
+        if (lane >= off) w_scan += v;
+    }
+    if (lane == 31) s_warp[warp] = w_scan;
+    __syncthreads();
+    if (warp == 0) {
+        int t_scan = (lane < 8) ? s_warp[lane] : 0;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int v = __shfl_up_sync(0xFFFFFFFFu, t_scan, off, 32);
+            if (lane >= off) t_scan += v;
+        }
+        if (lane < 8) s_warp[lane] = t_scan;
+    }
+    __syncthreads();
+    const int w_base = warp > 0 ? s_warp[warp - 1] : 0;
+    int o = w_base + w_scan - n;
+    const int total = min(s_warp[7], k_sel_cap);
+    int32_t * dst = out_slots + (size_t) t * k_sel_cap;
+    for (int j = j0; j < j1 && o < k_sel_cap; ++j) {
+        const int32_t c = qsa_dec_cell(a, t, j, n_real);
+        if (c >= 0) dst[o++] = c;
+    }
+    if (threadIdx.x == 0) {
+        out_cnt[t] = total;
+        if (t == 0 && out_step_tag) *out_step_tag = a.n_t;
+    }
+}
+
 void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * idx_q    = dst->src[1];
     const ggml_tensor * idx_k    = dst->src[2];
@@ -1127,6 +1206,18 @@ void ggml_cuda_op_qsa_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     CUDA_CHECK(cudaGetLastError());
     const bool topk_scratch = scratch && scratch_bytes >= l.fa && ggml_cuda_top_k_live_scratch_size(a.n_pool, a.n_t) > 0;
     ggml_cuda_top_k_live(pool, a.score, a.top, a.n_pool, a.n_t, a.n_top, a.meta + 1, stream, topk_scratch ? scratch + l.topk : nullptr);
+    if (g_qsa_sel_sink_n > 0) {
+        for (int si = 0; si < g_qsa_sel_sink_n; ++si) {
+            const auto & sk = g_qsa_sel_sinks[si];
+            if (sk.k_ptr == k->data && sk.out_slots && sk.out_cnt && sk.max_rows > 0 && sk.k_sel_cap > 0) {
+                const int rows_exp = min(a.n_t, sk.max_rows);
+                k_qsa_dec_export_sel<<<(unsigned) rows_exp, 256, 0, stream>>>(
+                    a, sk.out_slots, sk.out_cnt, sk.out_step_tag, sk.k_sel_cap);
+                CUDA_CHECK(cudaGetLastError());
+                break;
+            }
+        }
+    }
     // 3 to 5, GGML_CUDA_QSA_ATTN (on by default on CUDA, off on HIP; 0 for the path below): the attention by the entries (k_qsa_dec_attn), its chunks' parts in the K copy's
     // memory (unused on this path)
     {

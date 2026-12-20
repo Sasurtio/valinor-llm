@@ -1572,6 +1572,34 @@ ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
     return mem->s_l[il];
 }
 
+bool llama_memory_recurrent::get_dspine2_layer(int32_t il, llama_seq_id seq_id,
+                                               const ggml_tensor * & s_out, int32_t & cell_row_out) {
+    if (il < 0 || (size_t) il >= s_l.size() || !s_l[il] || !s_l[il]->data) {
+        s_out = nullptr;
+        cell_row_out = -1;
+        return false;
+    }
+    if (gdn_replay) {
+        gdn_commit_now();
+        gdn_commit_wait();
+    }
+    int32_t found = -1;
+    for (uint32_t c = 0; c < size; ++c) {
+        if (cells[c].has_seq_id(seq_id)) {
+            found = (int32_t) c;
+            break;
+        }
+    }
+    s_out = s_l[il];
+    if (found < 0) {
+        cell_row_out = -1;
+        return true;
+    }
+    const uint32_t ridx = (!gdn_replay && seq_id >= 0 && (size_t) seq_id < rs_idx.size()) ? rs_idx[seq_id] : 0;
+    cell_row_out = gdn_replay ? found : (int32_t) (ridx * size + (uint32_t) found);
+    return true;
+}
+
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
     return mem->p_l[il];
 }

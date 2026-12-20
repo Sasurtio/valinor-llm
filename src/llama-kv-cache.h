@@ -172,6 +172,8 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    bool get_dspine2_layer(int32_t il, const ggml_tensor * & k_out, const ggml_tensor * & v_out,
+                           uint32_t & n_rot_k_out, uint32_t & n_rot_v_out, uint32_t & n_used_out) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 

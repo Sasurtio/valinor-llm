@@ -78,6 +78,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+    {"draft-dspine2", COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2},
     {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -1991,6 +1992,333 @@ static void * df2_native_create(const char * pack, const llama_model * model_tgt
 static void * g_df2_pre          = nullptr;
 static bool   g_df2_pre_gpu_embd = false;
 static std::string g_df2_pre_src;
+
+static void * g_ds2_pre          = nullptr;
+static std::string g_ds2_pre_src;
+
+struct ds2_c_kv_desc {
+    const void * k_data;
+    const void * v_data;
+    int32_t      k_type;
+    int32_t      v_type;
+    size_t       k_row_bytes;
+    size_t       v_row_bytes;
+    int32_t      n_kvh;
+    int32_t      head_dim;
+    int32_t      n_cells;
+    int32_t      n_rot_k;
+    int32_t      n_rot_v;
+    const void * peer_k_data;
+    const void * peer_v_data;
+    int32_t      peer_dev;
+};
+
+struct ds2_c_gdn_desc {
+    const void * s_data;
+    int32_t      n_hv;
+    int32_t      head_dim;
+    int64_t      cell_stride_f32;
+    const void * peer_s_data;
+    int32_t      peer_dev;
+};
+
+static void * ds2_native_create_gguf(const std::string & gguf_path, const llama_model * model_tgt) {
+    typedef void * (*init_t)(int, const char *, const void *, int32_t, size_t, bool,
+                             const void *, int32_t, size_t, bool, int32_t, char *, size_t);
+    auto init = (init_t) df2_proc("ggml_backend_cuda_dspine2_init_gguf");
+    if (!init || !model_tgt) {
+        return nullptr;
+    }
+    const int dev_idx = df2_target_device_index(model_tgt, nullptr);
+    if (dev_idx < 0) {
+        return nullptr;
+    }
+    ggml_backend_reg_t reg = df2_reg();
+    const ggml_tensor * te = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
+    if (!te || !te->buffer) {
+        LOG_ERR("%s: DSpine2 requires target token_embd.weight\n", __func__);
+        return nullptr;
+    }
+    const int32_t n_vocab_full = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
+    std::vector<uint8_t> emb_host, head_host;
+    const void * emb_ptr = nullptr;
+    int32_t emb_type = (int32_t) te->type;
+    size_t emb_rb = te->nb[1];
+    bool emb_is_dev = false;
+    ggml_backend_dev_t te_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(te->buffer));
+    if (df2_dev_ordinal(reg, te_dev) == dev_idx && te->ne[1] >= n_vocab_full && te->data) {
+        emb_ptr = te->data;
+        emb_is_dev = true;
+    } else {
+        emb_host.resize(ggml_nbytes(te));
+        ggml_backend_tensor_get(te, emb_host.data(), 0, emb_host.size());
+        emb_ptr = emb_host.data();
+    }
+
+    const ggml_tensor * to = llama_model_get_tensor_by_name(model_tgt, "output.weight");
+    const void * lm_ptr = nullptr;
+    int32_t lm_type = 0;
+    size_t lm_rb = 0;
+    bool lm_is_dev = false;
+    if (to && to->buffer && to->ne[1] >= n_vocab_full && to->data &&
+            df2_dev_ordinal(reg, ggml_backend_buft_get_device(ggml_backend_buffer_get_type(to->buffer))) == dev_idx) {
+        lm_ptr = to->data;
+        lm_type = (int32_t) to->type;
+        lm_rb = to->nb[1];
+        lm_is_dev = true;
+    } else {
+        int64_t n_v = 0;
+        if (!llama_model_read_output_rows(model_tgt, nullptr, 0, nullptr, &lm_type, &lm_rb, &n_v)) {
+            LOG_ERR("%s: DSpine2 cannot read target output.weight\n", __func__);
+            return nullptr;
+        }
+        head_host.resize((size_t) n_v * lm_rb);
+        if (!llama_model_read_output_rows(model_tgt, nullptr, 0, head_host.data(), nullptr, nullptr, nullptr)) {
+            LOG_ERR("%s: DSpine2 failed reading full output.weight rows\n", __func__);
+            return nullptr;
+        }
+        lm_ptr = head_host.data();
+    }
+
+    const int32_t head_q4 = (getenv("LLAMA_DSPINE2_HEAD_Q4") && atoi(getenv("LLAMA_DSPINE2_HEAD_Q4")) != 0) ? 1 : 0;
+    char err[512] = {};
+    void * d = init(dev_idx, gguf_path.c_str(),
+                    emb_ptr, emb_type, emb_rb, emb_is_dev,
+                    lm_ptr,  lm_type,  lm_rb,  lm_is_dev,
+                    head_q4, err, sizeof(err));
+    if (!d) {
+        LOG_ERR("%s: DSpine2 native init failed: %s\n", __func__, err);
+        return nullptr;
+    }
+    LOG_INF("%s: loaded native GPU DSpine2 drafter '%s' on dev=%d (embd_dev=%d, lm_dev=%d, head_q4=%d)\n",
+            __func__, gguf_path.c_str(), dev_idx, (int) emb_is_dev, (int) lm_is_dev, head_q4);
+    return d;
+}
+
+struct common_speculative_impl_draft_dspine2 : public common_speculative_impl {
+    common_params_speculative_draft params;
+    void * d = nullptr;
+    int32_t aux_layers[5] = {};
+    int32_t qsa_layers[5] = {};
+    int32_t gdn_layers[2] = {};
+    int32_t mask_tok = 248077;
+    bool sinks_bound = false;
+    int32_t last_seq_len = 0;
+    double sum_ms = 0.0;
+    uint64_t n_draft_calls = 0;
+
+    typedef void (*free_t)(void *);
+    typedef int (*taps_t)(const void *, int32_t *, int, int32_t *, int, int32_t *, int);
+    typedef int32_t (*mask_t)(const void *);
+    typedef void (*state_bufs_t)(void *, int32_t **, int32_t **, int32_t **);
+    typedef void (*reset_t)(void *);
+    typedef void (*commit_t)(void *, bool, int32_t, int32_t, const float *, int32_t,
+                             const float * const *, int32_t, const float * const *, int32_t, const int32_t *);
+    typedef bool (*draft_st_t)(void *, int32_t, int64_t, int32_t,
+                               const ds2_c_kv_desc * const *, const ds2_c_gdn_desc * const *,
+                               const int32_t *, int32_t *, float *);
+    typedef float (*time_t)(const void *);
+    typedef void (*sink_set_t)(const void *, int32_t *, int32_t *, int32_t *, int32_t, int32_t);
+
+    free_t       fn_free = nullptr;
+    state_bufs_t fn_state_bufs = nullptr;
+    reset_t      fn_reset = nullptr;
+    commit_t     fn_commit = nullptr;
+    draft_st_t   fn_draft = nullptr;
+    time_t       fn_time = nullptr;
+    sink_set_t   fn_sink_set = nullptr;
+
+    common_speculative_impl_draft_dspine2(const common_params_speculative & sp, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2, n_seq, std::min(7, std::max(1, sp.draft.n_max)))
+        , params(sp.draft) {
+        d = g_ds2_pre;
+        g_ds2_pre = nullptr;
+        g_ds2_pre_src.clear();
+        GGML_ASSERT(d && params.ctx_tgt && "DSpine2 requires preloaded native engine and ctx_tgt");
+
+        fn_free       = (free_t)       df2_proc("ggml_backend_cuda_dspine2_free");
+        fn_state_bufs = (state_bufs_t) df2_proc("ggml_backend_cuda_dspine2_state_buffers");
+        fn_reset      = (reset_t)      df2_proc("ggml_backend_cuda_dspine2_reset_state");
+        fn_commit     = (commit_t)     df2_proc("ggml_backend_cuda_dspine2_commit_step");
+        fn_draft      = (draft_st_t)   df2_proc("ggml_backend_cuda_dspine2_draft_state");
+        fn_time       = (time_t)       df2_proc("ggml_backend_cuda_dspine2_last_timing_ms");
+        fn_sink_set   = (sink_set_t)   df2_proc("ggml_backend_cuda_qsa_sel_sink_set");
+        auto fn_taps  = (taps_t)       df2_proc("ggml_backend_cuda_dspine2_taps");
+        auto fn_mask  = (mask_t)       df2_proc("ggml_backend_cuda_dspine2_mask_token");
+
+        GGML_ASSERT(fn_free && fn_state_bufs && fn_reset && fn_commit && fn_draft && fn_sink_set && fn_taps);
+        fn_taps(d, aux_layers, 5, qsa_layers, 5, gdn_layers, 2);
+        if (fn_mask) mask_tok = fn_mask(d);
+
+        // Enable device-only taps for aux_prev[0..4] (cap_lid = target_layer + 1) and gdn_bnd_x[0..1]
+        auto * ctx_tgt = params.ctx_tgt;
+        for (int i = 0; i < 5; ++i) {
+            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) (aux_layers[i] + 1), true);
+        }
+        for (int g = 0; g < 2; ++g) {
+            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) gdn_layers[g], true);
+        }
+        llama_set_embeddings_layer_inp_tail(ctx_tgt, 8);
+        llama_set_embeddings_layer_inp_dev_only(ctx_tgt, true);
+        llama_set_keep_embd_dev(ctx_tgt, true);
+
+        if (params.n_max > 7) {
+            params.n_max = 7;
+        }
+        this->n_max = params.n_max;
+        LOG_INF("%s: DSpine2 active: n_max=%d, aux_cap=[%d,%d,%d,%d,%d], qsa=[%d,%d,%d,%d,%d], gdn=[%d,%d]\n",
+                __func__, this->n_max,
+                aux_layers[0]+1, aux_layers[1]+1, aux_layers[2]+1, aux_layers[3]+1, aux_layers[4]+1,
+                qsa_layers[0], qsa_layers[1], qsa_layers[2], qsa_layers[3], qsa_layers[4],
+                gdn_layers[0], gdn_layers[1]);
+    }
+
+    ~common_speculative_impl_draft_dspine2() override {
+        if (fn_sink_set) {
+            fn_sink_set(nullptr, nullptr, nullptr, nullptr, 0, 0);
+        }
+        if (d && fn_free) {
+            fn_free(d);
+            d = nullptr;
+        }
+    }
+
+    void ensure_sinks_bound() {
+        if (sinks_bound || !fn_sink_set || !d) return;
+        int32_t * sl[5] = {}, * sc[5] = {}, * st[5] = {};
+        fn_state_bufs(d, sl, sc, st);
+        int ok_cnt = 0;
+        for (int i = 0; i < 5; ++i) {
+            llama_dspine2_kv_info ki = {};
+            if (llama_get_dspine2_kv_layer(params.ctx_tgt, qsa_layers[i], &ki) && ki.k_data) {
+                fn_sink_set(ki.k_data, sl[i], sc[i], st[i], 8, 2304);
+                ok_cnt++;
+            }
+        }
+        if (ok_cnt == 5) {
+            sinks_bound = true;
+        }
+    }
+
+    void commit_from_target(bool is_extend, int32_t commit_len, int32_t seq_len) {
+        if (!d || !fn_commit) return;
+        auto * ctx_tgt = params.ctx_tgt;
+        int64_t embd_rows = 0;
+        const float * d_embd = llama_get_embd_dev(ctx_tgt, &embd_rows);
+        const float * d_aux[5] = {};
+        int64_t aux_rows = 0;
+        for (int i = 0; i < 5; ++i) {
+            int64_t r0 = 0, nr = 0;
+            d_aux[i] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) (aux_layers[i] + 1), &r0, &nr);
+            if (i == 0) aux_rows = nr;
+        }
+        const float * d_gdn[2] = {};
+        int64_t gdn_rows = 0;
+        for (int g = 0; g < 2; ++g) {
+            int64_t r0 = 0, nr = 0;
+            d_gdn[g] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) gdn_layers[g], &r0, &nr);
+            if (g == 0) gdn_rows = nr;
+        }
+        int32_t n_kv_used[5] = {};
+        for (int i = 0; i < 5; ++i) {
+            llama_dspine2_kv_info ki = {};
+            if (llama_get_dspine2_kv_layer(ctx_tgt, qsa_layers[i], &ki)) {
+                n_kv_used[i] = ki.n_kv_used;
+            }
+        }
+        fn_commit(d, is_extend, commit_len, seq_len,
+                  d_embd, (int32_t) embd_rows,
+                  d_aux,  (int32_t) aux_rows,
+                  d_gdn,  (int32_t) gdn_rows,
+                  n_kv_used);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (seq_id != 0 || !d) return;
+        ensure_sinks_bound();
+        fn_reset(d);
+        last_seq_len = (int32_t) prompt.size();
+        commit_from_target(true, std::max(1, std::min(last_seq_len, 8)), last_seq_len);
+    }
+
+    bool process(const common_batch &) override { return true; }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (seq_id != 0 || !d || is_other) return;
+        ensure_sinks_bound();
+        const int32_t cl = (int32_t) n_accepted + 1;
+        last_seq_len += cl;
+        commit_from_target(false, cl, last_seq_len);
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        if (dparams.empty() || !dparams[0].drafting || !d) return;
+        ensure_sinks_bound();
+        auto & dp = dparams[0];
+        auto * ctx_tgt = params.ctx_tgt;
+
+        llama_dspine2_kv_info kvi[5] = {};
+        ds2_c_kv_desc kvd[5] = {};
+        const ds2_c_kv_desc * kvd_p[5] = {};
+        for (int i = 0; i < 5; ++i) {
+            if (!llama_get_dspine2_kv_layer(ctx_tgt, qsa_layers[i], &kvi[i])) {
+                static bool logged = false;
+                if (!logged) { logged = true; LOG_WRN("dspine2 draft: get_kv_layer(%d) returned false\n", qsa_layers[i]); }
+                return;
+            }
+            kvd[i] = {
+                kvi[i].k_data, kvi[i].v_data, kvi[i].k_type, kvi[i].v_type,
+                kvi[i].k_row_bytes, kvi[i].v_row_bytes, kvi[i].n_kvh, kvi[i].head_dim,
+                kvi[i].n_cells, kvi[i].n_rot_k, kvi[i].n_rot_v,
+                kvi[i].peer_k_data, kvi[i].peer_v_data, kvi[i].peer_dev
+            };
+            kvd_p[i] = &kvd[i];
+        }
+        llama_dspine2_gdn_info gdi[2] = {};
+        ds2_c_gdn_desc gdd[2] = {};
+        const ds2_c_gdn_desc * gdd_p[2] = {};
+        int32_t gdn_cells[2] = { -1, -1 };
+        for (int g = 0; g < 2; ++g) {
+            if (!llama_get_dspine2_gdn_layer(ctx_tgt, gdn_layers[g], 0, &gdi[g])) {
+                static bool logged = false;
+                if (!logged) { logged = true; LOG_WRN("dspine2 draft: get_gdn_layer(%d) returned false\n", gdn_layers[g]); }
+                return;
+            }
+            gdd[g] = {
+                gdi[g].s_data, gdi[g].n_hv, gdi[g].head_dim, gdi[g].cell_stride_f32,
+                gdi[g].peer_s_data, gdi[g].peer_dev
+            };
+            gdd_p[g] = &gdd[g];
+            gdn_cells[g] = gdi[g].cell_row;
+        }
+
+        int32_t out_toks[7] = {};
+        float out_probs[7] = {};
+        const int32_t vp = (dp.pos0 > 0) ? 1 : 0;
+        if (!fn_draft(d, dp.id_last, dp.pos0, vp, kvd_p, gdd_p, gdn_cells, out_toks, out_probs)) {
+            static bool logged = false;
+            if (!logged) { logged = true; LOG_WRN("dspine2 draft: fn_draft returned false\n"); }
+            return;
+        }
+        if (fn_time) {
+            sum_ms += fn_time(d);
+            n_draft_calls++;
+            if (getenv("LLAMA_SPEC_TIMING") && n_draft_calls % 50 == 0) {
+                LOG_INF("dspine2 timing: %llu calls, mean=%.3f ms/step\n",
+                        (unsigned long long) n_draft_calls, sum_ms / n_draft_calls);
+            }
+        }
+        auto & result = *dp.result;
+        const int n_want = std::min(7, params.n_max);
+        for (int j = 0; j < n_want; ++j) {
+            if (params.p_min > 0.0f && out_probs[j] < params.p_min) break;
+            result.push_back(out_toks[j]);
+        }
+        if (result.size() < (size_t) params.n_min) {
+            result.clear();
+        }
+    }
+};
 
 // DIAGNOSTIC LLAMA_DFLASH_NO_TAPS=1: the target extracts no tap (the GPU drafter's rows are zeros, its drafts worthless): what
 // the extraction costs the target's prompt
@@ -5251,6 +5579,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft-mtp";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2: return "draft-dspine2";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
@@ -5304,6 +5633,10 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     }
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    if (arch == "dspine2") {
+        SPC_INF("auto-detected speculative type '%s' from the draft model metadata\n", "draft-dspine2");
+        return { COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2 };
+    }
     if (arch != "dflash") {
         const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
 
@@ -5342,6 +5675,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -5535,6 +5869,7 @@ struct common_speculative_init_result::impl {
     llama_model_ptr   model;
     std::vector<llama_sampler *> samplers; // the MTP draft's backend samplers at creation, freed after the context
     llama_context_ptr context;
+    bool              native_engine = false;
 
     ~impl() {
         context.reset();
@@ -5598,6 +5933,19 @@ common_speculative_init_result::common_speculative_init_result(
             mparams.tp_nranks = 2;
             llama_tp_set_draft_model_path(model_path.c_str());
             llama_tp_set_draft_buft_overrides(mparams.tensor_buft_overrides);
+        }
+
+        const bool spec_dspine2 = std::find(params.speculative.types.begin(),
+                                            params.speculative.types.end(),
+                                            COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2) != params.speculative.types.end();
+        if (spec_dspine2) {
+            g_ds2_pre = ds2_native_create_gguf(model_path, model_tgt);
+            g_ds2_pre_src = model_path;
+            pimpl->native_engine = (g_ds2_pre != nullptr);
+            if (!pimpl->native_engine) {
+                LOG_ERR("%s: failed to initialize native DSpine2 drafter '%s'\n", __func__, model_path.c_str());
+            }
+            return;
         }
 
         const bool spec_dflash = std::any_of(params.speculative.types.begin(),
@@ -5743,6 +6091,10 @@ llama_context * common_speculative_init_result::context() {
     return pimpl->context.get();
 }
 
+bool common_speculative_init_result::has_native_engine() const {
+    return pimpl->native_engine;
+}
+
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
     return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
 }
@@ -5773,7 +6125,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 11);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -5788,6 +6140,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,    params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2, g_ds2_pre != nullptr);
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -5815,6 +6168,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
                         config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_dspine2>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {

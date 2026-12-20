@@ -13503,6 +13503,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             { "ggml_backend_cuda_dspine2_draft",          (void *) ggml_backend_cuda_dspine2_draft },
             { "ggml_backend_cuda_dspine2_debug_dump",     (void *) ggml_backend_cuda_dspine2_debug_dump },
             { "ggml_backend_cuda_dspine2_last_timing_ms", (void *) ggml_backend_cuda_dspine2_last_timing_ms },
+            { "ggml_backend_cuda_dspine2_state_buffers",  (void *) ggml_backend_cuda_dspine2_state_buffers },
+            { "ggml_backend_cuda_dspine2_reset_state",    (void *) ggml_backend_cuda_dspine2_reset_state },
+            { "ggml_backend_cuda_dspine2_commit_step",    (void *) ggml_backend_cuda_dspine2_commit_step },
+            { "ggml_backend_cuda_dspine2_draft_state",    (void *) ggml_backend_cuda_dspine2_draft_state },
+            { "ggml_backend_cuda_qsa_sel_sink_set",       (void *) ggml_backend_cuda_qsa_sel_sink_set },
         };
         for (const auto & e : df2) {
             if (strcmp(name, e.n) == 0) {

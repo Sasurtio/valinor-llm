@@ -8,6 +8,7 @@
 #include "ggml-cuda/moe-cache-nemochonk.cuh"
 #include "ggml-cuda/moe-f16.cuh"
 #include "ggml-cuda/dflash2.cuh"
+#include "ggml-cuda/dspine2.cuh"
 #include "../ggml-backend-moe-cache.h"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -13494,6 +13495,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             { "ggml_backend_cuda_dflash2_set_state",      (void *) ggml_backend_cuda_dflash2_set_state },
             { "ggml_backend_cuda_dflash2_debug_top",      (void *) ggml_backend_cuda_dflash2_debug_top },
             { "ggml_backend_cuda_dflash2_debug_rows",     (void *) ggml_backend_cuda_dflash2_debug_rows },
+            { "ggml_backend_cuda_dspine2_init_gguf",      (void *) ggml_backend_cuda_dspine2_init_gguf },
+            { "ggml_backend_cuda_dspine2_free",           (void *) ggml_backend_cuda_dspine2_free },
+            { "ggml_backend_cuda_dspine2_taps",           (void *) ggml_backend_cuda_dspine2_taps },
+            { "ggml_backend_cuda_dspine2_mask_token",     (void *) ggml_backend_cuda_dspine2_mask_token },
+            { "ggml_backend_cuda_dspine2_set_topk_cand",  (void *) ggml_backend_cuda_dspine2_set_topk_cand },
+            { "ggml_backend_cuda_dspine2_draft",          (void *) ggml_backend_cuda_dspine2_draft },
+            { "ggml_backend_cuda_dspine2_debug_dump",     (void *) ggml_backend_cuda_dspine2_debug_dump },
+            { "ggml_backend_cuda_dspine2_last_timing_ms", (void *) ggml_backend_cuda_dspine2_last_timing_ms },
         };
         for (const auto & e : df2) {
             if (strcmp(name, e.n) == 0) {

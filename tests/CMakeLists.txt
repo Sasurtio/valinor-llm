@@ -371,6 +371,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml-backend-moe-cache.h
     llama_build_and_test(test-moe-ringzone.cpp LINK ggml)
+
+    llama_build(test-dspine2.cpp LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

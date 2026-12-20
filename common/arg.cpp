@@ -2885,6 +2885,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_TAIL_SKIP"));
     add_opt(common_arg(
+        {"--avalon-auto"}, "on|off",
+        "Avalon autopilot: auto-detect AMD RDNA3/RDNA2 GPUs, free VRAM, available RAM, and model/draft GGUF headers\n"
+        "to pick safe, fast single-GPU or TP=2 defaults (default: on; explicit CLI flags and env vars always override)",
+        [](common_params &, const std::string & value) {
+            if (value == "on" || value == "1" || value == "true") {
+                common_set_env("AVALON_AUTO", "1");
+            } else if (value == "off" || value == "0" || value == "false") {
+                common_set_env("AVALON_AUTO", "0");
+            } else {
+                throw std::invalid_argument("expected 'on' or 'off' for --avalon-auto");
+            }
+        }
+    ).set_env("AVALON_AUTO").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--no-avalon-auto"},
+        "disable Avalon autopilot auto-configuration (alias for --avalon-auto off)",
+        [](common_params &) {
+            common_set_env("AVALON_AUTO", "0");
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--avalon-auto-dry-run"},
+        "print detected hardware, RAM tier, and resolved Avalon autopilot settings for the given model, then exit",
+        [](common_params &) {
+            // handled before backend init in llama-server
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

@@ -363,7 +363,28 @@ cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=R
 cmake --build build -j$(nproc) --target llama-server
 ```
 
-## Run
+## Run (Zero-Config with Avalon Autopilot)
+
+Avalon's `llama-server` auto-detects AMD RDNA3 / RDNA2 GPUs (1× or 2× **RX 7900 XT**, **RX 7900 XTX**, or mixed **7900 XT + 7900 XTX**), free VRAM, usable RAM/cgroup headroom, and target/draft GGUF headers before ROCm initializes:
+
+```bash
+# Single GPU or Dual GPU TP=2 — auto-configured from your hardware, RAM, and GGUF header:
+./build/bin/llama-server -m /path/to/model.gguf [-md /path/to/draft.gguf]
+
+# Inspect what Autopilot will pick for your machine without loading the model (~20 ms):
+./build/bin/llama-server --avalon-auto-dry-run -m /path/to/model.gguf [-md /path/to/draft.gguf]
+```
+
+- **2 free discrete RDNA3/RDNA2 GPUs:** automatically enables **TP=2** (`LLAMA_TP=1`), balances `GGML_TP_EXPERT_PCT0` across symmetric or mixed 20/24 GB VRAM cards, and turns on RDNA3 kernels (`GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3` on Qwen3.8).
+- **1 free discrete GPU (or second GPU busy):** falls back cleanly to single-GPU mode.
+- **32 / 64 / 128 GB+ RAM:** scales `GGML_CUDA_MOE_ARENA_MARGIN_MB` and `--cache-ram` automatically so smaller-RAM boxes don't starve the expert arena and thrash SSD.
+- **Any explicit CLI flag or env var overrides Autopilot**, and `--avalon-auto off` (`AVALON_AUTO=0`) disables it completely.
+
+Full hardware/RAM tables, override reference, and fork changelog:
+- [docs/AVALON-AUTOPILOT.md](docs/AVALON-AUTOPILOT.md) — supported GPUs, RAM/quant fit table, and all overrides
+- [docs/AVALON-CHANGES.md](docs/AVALON-CHANGES.md) — fork feature & default changelog
+
+Manual single-GPU example (equivalent to what Autopilot selects on a 1× 7900 XT/XTX + 128 GB host):
 
 ```bash
 hf download freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF --local-dir Qwen3.8-Flash-Next-Avalon-GGUF
@@ -427,11 +448,18 @@ Setting `LLAMA_TP=1` runs **all 48 layers in lockstep across both GPUs** for bot
   exact log-sum-exp on-device, avoiding full 248k-float D2H copies for greedy, `top_k`, `min_p`, `top_p`, and monotone
   penalty chains (automatically falling back to full copies only when mathematical sufficiency is not guaranteed).
 
-Recommended 2× RX 7900 XT launch:
+Recommended 2× RX 7900 XT / 7900 XTX / mixed XT+XTX launch (Avalon Autopilot enables TP=2 and sets `GGML_TP_EXPERT_PCT0`, RAM-safe `ARENA_MARGIN_MB` / `--cache-ram`, and RDNA3 queue/stream flags automatically):
+
+```bash
+./build/bin/llama-server \
+  -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
+  -md MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf
+```
+
+Or to pass every TP option explicitly (with `--avalon-auto off` if desired):
 
 ```bash
 LLAMA_TP=1 \
-GGML_TP_FP16=1 \
 GGML_TP_EXPERT_PCT0=48 \
 GGML_CUDA_MOE_SHEXP_STREAM=5 \
 GPU_MAX_HW_QUEUES=3 \
@@ -444,17 +472,18 @@ GPU_MAX_HW_QUEUES=3 \
   --moe-tail-skip 5 --cache-ram 10240
 ```
 
-Key Tensor-Parallel options:
+Key Tensor-Parallel options (all auto-configured by default — see [docs/AVALON-AUTOPILOT.md](docs/AVALON-AUTOPILOT.md)):
 - `LLAMA_TP=1` + `--device ROCm0` (or `CUDA0`): enable 2-GPU tensor parallel with Rank 0 pinned to GPU 0 and Rank 1
-  automatically loaded on GPU 1 (mutually exclusive with pipeline stages; off by default so single-GPU and default
-  2-GPU behavior stay unchanged).
-- `GGML_TP_FP16=1`: exchange FP16 hidden partials across PCIe and enable fused `TP_ADD_PEER + K1 + K2` decode kernels.
+  automatically loaded on GPU 1 (auto-enabled by Avalon Autopilot when 2 free compatible AMD GPUs are detected; set
+  `LLAMA_TP=0` or `-sm layer` to opt out).
+- `GGML_TP_FP16=1` (default `1`): exchange FP16 hidden partials across PCIe and enable fused `TP_ADD_PEER + K1 + K2` decode kernels.
 - `GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3`: enable lock-free HIP-event stream-1 shared-expert overlap on
-  RDNA3 (requires `GPU_FAST=1`, automatically guarded off on single-GPU).
-- `GGML_TP_EXPERT_PCT0=48`: percentage of routed experts owned by GPU0 (default `50`; `48` balances VRAM when GPU0 also
-  hosts the single-GPU MTP draft).
-- `--moe-tail-skip R` (`0..9`, default `7`, `5` for max throughput): CLI flag for `GGML_CUDA_MOE_TAIL_SKIP`.
+  RDNA3 Qwen3.8 (auto-enabled on RDNA3; kept at `0` on RDNA2 and NemoChonk).
+- `GGML_TP_EXPERT_PCT0`: percentage of routed experts owned by GPU0 (auto-computed by Autopilot from each card's free
+  post-overhead VRAM slab — ~47–48 on symmetric pairs with a drafter, ~54 on mixed 7900 XTX + 7900 XT).
+- `--moe-tail-skip R` (`0..9`, default `7`, auto `5` on Qwen3.8): CLI flag for `GGML_CUDA_MOE_TAIL_SKIP`.
 - `LLAMA_TP_VOCAB_SPLIT=0` / `LLAMA_TP_VOCAB_TOPK=0`: disable vocab-split LM head or on-device top-k summary.
+- `LLAMA_TP_EXPERT_VRAM=1` (default `0`): opt into NemoChonk direct-VRAM expert upload instead of `moe-cache`.
 - `LLAMA_TP_DRAFT=1` (opt-in, default `0`): also TP-split the MTP draft model across both GPUs (kept off by default
   because on the 1-layer `FR65k` draft, per-pass 2-GPU sync overhead slightly exceeds the 1-layer compute split).
 

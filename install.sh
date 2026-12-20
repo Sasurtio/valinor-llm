@@ -465,10 +465,12 @@ fi
 # and takes the page cache and other programs' idle memory instead; without systemd, started as it is
 RUN=()
 systemd-run --user --scope -q -p MemorySwapMax=0 true 2>/dev/null && RUN=(systemd-run --user --scope -q -p MemorySwapMax=0)
+# Avalon Autopilot inside llama-server automatically detects 1x/2x RDNA3/RDNA2 GPUs (including mixed 7900 XT + XTX),
+# free VRAM, and available RAM to configure TP=2, context, batch, arena margin, and --cache-ram.
+# Pass any extra flags (e.g. -c 65536, --avalon-auto off, LLAMA_TP=0) to override.
 exec "\${RUN[@]}" "$SERVER" -m $MAIN_GGUF \\
-  -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \\
   -md $MTP_GGUF $SPEC "\${DRAFT_VOCAB[@]}" \\
-  -ctkd q8_0 -ctvd q8_0 "\${VISION[@]}" "\${LANGFIX[@]}" \\
+  "\${VISION[@]}" "\${LANGFIX[@]}" \\
   --host "\${HOST:-127.0.0.1}" --port "\${PORT:-8080}" "\$@"
 EOF
 } > "$BIN_DIR/$LAUNCHER"

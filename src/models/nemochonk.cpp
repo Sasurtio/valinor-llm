@@ -1482,7 +1482,7 @@ bool llama_nemochonk_hot_build(const llama_model & model_) {
 // Direct-VRAM expert-parallel TP (LLAMA_TP=1): when each rank's expert slice fits in free GPU VRAM (e.g. IQ3_XXS on
 // 2x RX 7900 XT: 16.08 GiB/GPU), upload [e_beg, e_beg + e_cnt) directly into a single GPU buffer after dense VRAM
 // compaction. Zero moe-cache dispatch tax, zero PCIe misses, full GPU decode (mmvq) + full GPU prefill (mmq).
-//   LLAMA_TP_EXPERT_VRAM=0             disable (leave experts in host RAM for moe-cache / hot-zc)
+//   LLAMA_TP_EXPERT_VRAM=1             enable direct VRAM expert upload (default 0: leave experts in host RAM for moe-cache)
 //   LLAMA_TP_EXPERT_VRAM_MARGIN_MB=N   minimum free VRAM to keep per GPU for KV + indexer + compute (default 1280)
 //   GGML_TP_EXPERT_PCT0=N              percentage of experts assigned to rank 0 (default 50; e.g. 46-48 with MTP on GPU 0)
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1584,7 +1584,8 @@ bool llama_nemochonk_tp_upload_experts(llama_model_base & model_, int rank, int 
     }
     auto & model = static_cast<llama_model_nemochonk &>(model_);
     const char * ev = getenv("LLAMA_TP_EXPERT_VRAM");
-    if (ev && atoi(ev) == 0) {
+    // Default off (moe-cache hosts experts cleanly across 20-24 GB cards); set LLAMA_TP_EXPERT_VRAM=1 to opt in.
+    if (!ev || atoi(ev) == 0) {
         if (rank == 0) g_nemochonk_tp_exp_r0.store(0);
         llama_nemochonk_tp_init_prefill_maps(model, rank, nranks);
         return false;

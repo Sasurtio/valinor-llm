@@ -6,6 +6,7 @@
 #include "server-tools.h"
 
 #include "arg.h"
+#include "avalon-autopilot.h"
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
@@ -105,6 +106,15 @@ int llama_server(int argc, char ** argv) {
 
     common_init();
 
+    // Avalon autopilot Phase A: detect AMD GPUs/VRAM/RAM + peek GGUF headers before ROCm/HIP initializes
+    // so GPU_MAX_HW_QUEUES, HIP_VISIBLE_DEVICES, LLAMA_TP, and GGML_* defaults are active in time.
+    avalon_user_overrides avalon_ov;
+    bool avalon_dry_run_exit = false;
+    const avalon_plan avalon_auto_plan = avalon_autopilot_pre_init(argc, argv, &avalon_ov, &avalon_dry_run_exit);
+    if (avalon_dry_run_exit) {
+        return 0;
+    }
+
     // start the stream session manager GC right after common init, before any HTTP route can
     // touch it. lifecycle is symmetric, stop_gc() runs in clean_up() before backend free
     server_stream_session_manager_start();
@@ -117,6 +127,9 @@ int llama_server(int argc, char ** argv) {
 
     llama_backend_init();
     llama_numa_init(params.numa);
+
+    // Avalon autopilot Phase B: apply unset CLI defaults and emit startup summary.
+    avalon_autopilot_apply_params(avalon_auto_plan, params, avalon_ov);
 
     const int result = llama_server(params, argc, argv, child);
     common_log_flush(common_log_main());

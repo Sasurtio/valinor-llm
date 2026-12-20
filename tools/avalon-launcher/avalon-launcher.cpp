@@ -15,6 +15,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <uxtheme.h>
 
 #include <algorithm>
@@ -78,11 +79,19 @@ enum ControlId : int {
     IDC_LIST_REQUESTS    = 1301,
     IDC_EDIT_LOG         = 1302,
     IDC_TELEMETRY_CANVAS = 1303,
+
+    IDC_BTN_ROCM_BROWSE  = 1401,
+    IDC_BTN_ROCM_INSTALL = 1402,
+    IDC_BTN_ROCM_RECHECK = 1403,
 };
 
-constexpr UINT_PTR TIMER_TELEMETRY_ID = 1;
-constexpr UINT_PTR TIMER_UI_FLUSH_ID  = 2;
-constexpr UINT     WM_APP_PROC_EXITED = WM_APP + 10;
+constexpr UINT_PTR TIMER_TELEMETRY_ID  = 1;
+constexpr UINT_PTR TIMER_UI_FLUSH_ID   = 2;
+constexpr UINT     WM_APP_PROC_EXITED  = WM_APP + 10;
+constexpr UINT     WM_APP_ROCM_PROMPT  = WM_APP + 11;
+
+constexpr int         DEFAULT_SERVER_PORT = 18480;
+constexpr const wchar_t * ROCM_WIN_INSTALL_URL = L"https://rocm.docs.amd.com/projects/install-on-windows/en/latest/";
 
 // ============================================================================
 // UTF-8 / UTF-16 & Path Helpers
@@ -175,12 +184,19 @@ static std::string trim_copy(const std::string & s) {
 // ============================================================================
 // ROCm DLL Path Auto-Discovery (Runs BEFORE Delay-Loading llama-common.dll!)
 // ============================================================================
-static std::vector<std::wstring> setup_rocm_dll_paths() {
+static std::wstring read_reg_env_str(HKEY root, const wchar_t * subkey, const wchar_t * name) {
+    wchar_t buf[MAX_PATH * 4] = {};
+    DWORD sz = sizeof(buf);
+    DWORD type = 0;
+    if (RegGetValueW(root, subkey, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, &type, buf, &sz) == ERROR_SUCCESS && buf[0]) {
+        return buf;
+    }
+    return L"";
+}
+
+static std::vector<std::wstring> setup_rocm_dll_paths(const std::wstring & manual_dir = L"", bool include_auto_discovery = true) {
     std::vector<std::wstring> candidates;
     std::error_code ec;
-
-    const fs::path exe_dir = fs::path(get_exe_dir_w());
-    candidates.push_back(exe_dir.wstring());
 
     auto add_rocm_root = [&](const fs::path & root) {
         if (root.empty()) {
@@ -193,53 +209,81 @@ static std::vector<std::wstring> setup_rocm_dll_paths() {
             candidates.push_back((parent / L"_rocm_sdk_core" / L"bin").wstring());
             candidates.push_back((parent / L"_rocm_sdk_devel" / L"bin").wstring());
             candidates.push_back((parent / L"_rocm_sdk_libraries" / L"bin").wstring());
+            // Also handle user picking "...\ROCm\6.2\bin" directly
+            if (_wcsicmp(root.filename().c_str(), L"bin") == 0) {
+                const fs::path grand = parent.parent_path();
+                if (!grand.empty()) {
+                    candidates.push_back((grand / L"_rocm_sdk_core" / L"bin").wstring());
+                    candidates.push_back((grand / L"_rocm_sdk_devel" / L"bin").wstring());
+                    candidates.push_back((grand / L"_rocm_sdk_libraries" / L"bin").wstring());
+                }
+            }
         }
     };
 
-    // 1. Optional custom ROCm dir in launcher.ini
-    {
-        wchar_t buf[MAX_PATH * 2] = {};
-        GetPrivateProfileStringW(L"Paths", L"RocmDir", L"", buf, (DWORD) (sizeof(buf) / sizeof(buf[0])), get_ini_path_w().c_str());
-        if (buf[0]) {
-            add_rocm_root(fs::path(buf));
-        }
+    if (!manual_dir.empty()) {
+        add_rocm_root(fs::path(manual_dir));
     }
 
-    // 2. Environment variables ROCM_PATH / HIP_PATH
-    for (const wchar_t * env_name : { L"ROCM_PATH", L"HIP_PATH" }) {
-        wchar_t buf[MAX_PATH * 2] = {};
-        DWORD n = GetEnvironmentVariableW(env_name, buf, (DWORD) (sizeof(buf) / sizeof(buf[0])));
-        if (n > 0 && n < MAX_PATH * 2) {
-            add_rocm_root(fs::path(buf));
-        }
-    }
+    const fs::path exe_dir = fs::path(get_exe_dir_w());
+    candidates.push_back(exe_dir.wstring());
 
-    // 3. Standard AMD ROCm Windows install directory
-    {
-        fs::path amd_rocm(L"C:\\Program Files\\AMD\\ROCm");
-        if (fs::is_directory(amd_rocm, ec)) {
-            std::vector<fs::path> versions;
-            for (const auto & entry : fs::directory_iterator(amd_rocm, ec)) {
-                if (entry.is_directory(ec)) {
-                    versions.push_back(entry.path());
+    if (include_auto_discovery) {
+        // 1. Optional custom ROCm dir saved in launcher.ini
+        {
+            wchar_t buf[MAX_PATH * 2] = {};
+            GetPrivateProfileStringW(L"Paths", L"RocmDir", L"", buf, (DWORD) (sizeof(buf) / sizeof(buf[0])), get_ini_path_w().c_str());
+            if (buf[0]) {
+                add_rocm_root(fs::path(buf));
+            }
+        }
+
+        // 2. Process & fresh Windows Registry environment variables (ROCM_PATH / HIP_PATH)
+        //    Reading registry too lets "Re-check" detect a brand-new ROCm install without restarting.
+        for (const wchar_t * env_name : { L"ROCM_PATH", L"HIP_PATH" }) {
+            wchar_t buf[MAX_PATH * 2] = {};
+            DWORD n = GetEnvironmentVariableW(env_name, buf, (DWORD) (sizeof(buf) / sizeof(buf[0])));
+            if (n > 0 && n < MAX_PATH * 2) {
+                add_rocm_root(fs::path(buf));
+            }
+            const std::wstring sys_val = read_reg_env_str(
+                HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", env_name);
+            if (!sys_val.empty()) {
+                add_rocm_root(fs::path(sys_val));
+            }
+            const std::wstring usr_val = read_reg_env_str(HKEY_CURRENT_USER, L"Environment", env_name);
+            if (!usr_val.empty()) {
+                add_rocm_root(fs::path(usr_val));
+            }
+        }
+
+        // 3. Standard AMD ROCm Windows install directory
+        {
+            fs::path amd_rocm(L"C:\\Program Files\\AMD\\ROCm");
+            if (fs::is_directory(amd_rocm, ec)) {
+                std::vector<fs::path> versions;
+                for (const auto & entry : fs::directory_iterator(amd_rocm, ec)) {
+                    if (entry.is_directory(ec)) {
+                        versions.push_back(entry.path());
+                    }
+                }
+                std::sort(versions.rbegin(), versions.rend());
+                for (const auto & v : versions) {
+                    add_rocm_root(v);
                 }
             }
-            std::sort(versions.rbegin(), versions.rend());
-            for (const auto & v : versions) {
-                add_rocm_root(v);
+        }
+
+        // 4. Build-time ROCm hint root (e.g. TheRock Python wheel SDK on dev machines)
+#ifdef AVALON_ROCM_HINT_ROOT
+        {
+            const std::wstring hint = utf8_to_wide(AVALON_ROCM_HINT_ROOT);
+            if (!hint.empty()) {
+                add_rocm_root(fs::path(hint));
             }
         }
-    }
-
-    // 4. Build-time ROCm hint root (e.g. TheRock Python wheel SDK on dev machines)
-#ifdef AVALON_ROCM_HINT_ROOT
-    {
-        const std::wstring hint = utf8_to_wide(AVALON_ROCM_HINT_ROOT);
-        if (!hint.empty()) {
-            add_rocm_root(fs::path(hint));
-        }
-    }
 #endif
+    }
 
     // Deduplicate existing directories and prepend to PATH
     std::vector<std::wstring> added;
@@ -286,17 +330,62 @@ static bool ensure_llama_common_available(std::string & err_out) {
     HMODULE hm = LoadLibraryW(L"llama-common.dll");
     if (!hm) {
         DWORD e = GetLastError();
-        char buf[256];
+        char buf[320];
         std::snprintf(buf, sizeof(buf),
-            "Failed to load llama-common.dll (Win32 error %lu).\n"
-            "Make sure avalon-launcher.exe is in the same folder as llama-server.exe / llama-common.dll "
-            "and ROCm runtime DLLs are installed or on PATH.",
+            "Could not load ROCm / llama-common.dll (Win32 error %lu). "
+            "Select your ROCm folder (containing bin\\amdhip64*.dll) or install AMD ROCm for Windows.",
             (unsigned long) e);
         err_out = buf;
         return false;
     }
     // Keep loaded for the process lifetime so delay-loaded calls succeed cleanly.
     return true;
+}
+
+static bool browse_folder(HWND owner, const wchar_t * title, std::wstring & out_dir) {
+    // Prefer modern Vista+ IFileOpenDialog with FOS_PICKFOLDERS
+    IFileOpenDialog * dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog, (void **) &dlg);
+    if (SUCCEEDED(hr) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->GetOptions(&opts))) {
+            dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        dlg->SetTitle(title);
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem * item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    out_dir = path;
+                    CoTaskMemFree(path);
+                    item->Release();
+                    dlg->Release();
+                    return true;
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+        return false;
+    }
+
+    // Fallback to SHBrowseForFolderW if COM dialog is unavailable
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = owner;
+    bi.lpszTitle = title;
+    bi.ulFlags   = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (pidl) {
+        wchar_t path[MAX_PATH * 2] = {};
+        bool ok = SHGetPathFromIDListW(pidl, path) != FALSE;
+        CoTaskMemFree(pidl);
+        if (ok && path[0]) {
+            out_dir = path;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Try to locate a matching draft-vocab .bin file (e.g. data/draft-vocab/en-fr.bin for Qwen4 DFlash2)
@@ -357,13 +446,19 @@ struct LauncherConfig {
     int         topology    = 0;             // 0=Auto, 1=Single GPU, 2=Dual-GPU TP=2, 3=Same-GPU TP=2
     std::string draft_nmax  = "Auto";        // "Auto", "7", "5", "4", "0"
     std::string host        = "127.0.0.1";
-    int         port        = 8080;
+    int         port        = DEFAULT_SERVER_PORT;
     std::string extra_args;
 };
 
 struct LauncherApp {
     HWND hwnd = nullptr;
     HINSTANCE hinst = nullptr;
+
+    // ROCm availability state
+    bool        rocm_available   = false;
+    bool        simulate_no_rocm = false;
+    bool        suppress_prompt  = false;
+    std::string rocm_error;
 
     // Fonts & Brushes
     HFONT font_ui       = nullptr;
@@ -376,10 +471,15 @@ struct LauncherApp {
     HBRUSH brush_card   = nullptr;
 
     // Controls
-    HWND btn_start_stop  = nullptr;
-    HWND btn_open_webui  = nullptr;
-    HWND btn_copy_cli    = nullptr;
-    HWND btn_reset_safe  = nullptr;
+    HWND btn_start_stop   = nullptr;
+    HWND btn_open_webui   = nullptr;
+    HWND btn_copy_cli     = nullptr;
+    HWND btn_reset_safe   = nullptr;
+
+    // ROCm-not-found alert banner buttons (shown only when !rocm_available)
+    HWND btn_rocm_browse  = nullptr;
+    HWND btn_rocm_install = nullptr;
+    HWND btn_rocm_recheck = nullptr;
 
     HWND grp_files       = nullptr;
     HWND lbl_model       = nullptr, edit_model = nullptr, btn_browse_model = nullptr, btn_clear_model = nullptr;
@@ -516,40 +616,92 @@ static bool browse_file(HWND owner, const wchar_t * title, const wchar_t * filte
 // ============================================================================
 // Safe Hardware Defaults Computation (Backed by avalon-autopilot!)
 // ============================================================================
-static std::string describe_hardware_banner(const avalon_hw_snapshot & hw, const AvalonHwTelemetry & telem) {
+static std::string describe_hardware_banner(const LauncherApp & app) {
+    const auto & hw    = app.hw_snap;
+    const auto & telem = app.hw_telem;
     std::ostringstream oss;
     if (telem.has_gpu) {
         oss << telem.primary_gpu.name;
     } else {
         oss << "AMD GPU";
     }
-    int free_dgpus = 0;
-    for (const auto & g : hw.gpus) {
-        if (g.is_discrete || g.is_unified) {
-            if (free_dgpus == 0) {
-                char archbuf[64];
-                const uint32_t major = g.gfx_target_version / 10000;
-                const uint32_t minor = (g.gfx_target_version / 100) % 100;
-                const uint32_t step  = g.gfx_target_version % 100;
-                std::snprintf(archbuf, sizeof(archbuf), " (%s gfx%u%u%x, %.1f GiB)",
-                    avalon_gpu_arch_name(g.arch), major, minor, step,
-                    (double) g.vram_total_mib / 1024.0);
-                oss << archbuf;
+    if (app.rocm_available && hw.probed) {
+        int free_dgpus = 0;
+        for (const auto & g : hw.gpus) {
+            if (g.is_discrete || g.is_unified) {
+                if (free_dgpus == 0) {
+                    char archbuf[64];
+                    const uint32_t major = g.gfx_target_version / 10000;
+                    const uint32_t minor = (g.gfx_target_version / 100) % 100;
+                    const uint32_t step  = g.gfx_target_version % 100;
+                    std::snprintf(archbuf, sizeof(archbuf), " (%s gfx%u%u%x, %.1f GiB)",
+                        avalon_gpu_arch_name(g.arch), major, minor, step,
+                        (double) g.vram_total_mib / 1024.0);
+                    oss << archbuf;
+                }
+                ++free_dgpus;
             }
-            ++free_dgpus;
         }
+        if (free_dgpus > 1) {
+            oss << " [+" << (free_dgpus - 1) << " GPU]";
+        }
+        char rambuf[64];
+        std::snprintf(rambuf, sizeof(rambuf), "  |  %.1f GiB RAM  |  Windows",
+                      (double) hw.ram_total_mib / 1024.0);
+        oss << rambuf;
+    } else {
+        if (telem.has_gpu && telem.primary_gpu.vram_total_mib > 0) {
+            char vbuf[48];
+            std::snprintf(vbuf, sizeof(vbuf), " (%.1f GiB)", (double) telem.primary_gpu.vram_total_mib / 1024.0);
+            oss << vbuf;
+        }
+        char rambuf[96];
+        std::snprintf(rambuf, sizeof(rambuf), "  |  %.1f GiB RAM  |  ROCm runtime not detected",
+                      (double) telem.ram_total_mib / 1024.0);
+        oss << rambuf;
     }
-    if (free_dgpus > 1) {
-        oss << " [+" << (free_dgpus - 1) << " GPU]";
-    }
-    char rambuf[64];
-    std::snprintf(rambuf, sizeof(rambuf), "  |  %.1f GiB RAM  |  Windows",
-                  (double) hw.ram_total_mib / 1024.0);
-    oss << rambuf;
     return oss.str();
 }
 
+static void apply_vram_ram_baseline_defaults(LauncherConfig & cfg, uint64_t vram_tot_mib, uint64_t vram_free_mib, uint64_t ram_avail_mib) {
+    if (vram_tot_mib >= 20000 && vram_free_mib >= 14336) {
+        cfg.n_ctx    = 262144;
+        cfg.n_batch  = 16384;
+        cfg.n_ubatch = 16384;
+    } else if (vram_tot_mib >= 15000 && vram_free_mib >= 11264) {
+        cfg.n_ctx    = (vram_free_mib >= 14336) ? 131072 : 65536;
+        cfg.n_batch  = 8192;
+        cfg.n_ubatch = 8192;
+    } else if (vram_tot_mib >= 10000) {
+        cfg.n_ctx    = 32768;
+        cfg.n_batch  = 4096;
+        cfg.n_ubatch = 4096;
+    } else {
+        cfg.n_ctx    = 16384;
+        cfg.n_batch  = 2048;
+        cfg.n_ubatch = 2048;
+    }
+    cfg.cache_ram    = (ram_avail_mib >= 48000) ? 4096
+                     : (ram_avail_mib >= 24000) ? 1024 : 0;
+    cfg.n_gpu_layers = 99;
+    cfg.kv_preset    = "q8_0 / q4_0";
+    cfg.draft_nmax   = "Auto";
+}
+
 static void compute_safe_defaults_from_hw(LauncherApp & app, bool overwrite_fields) {
+    if (!app.rocm_available) {
+        // ROCm / llama-common.dll unavailable: never trigger delay-load; compute safe baselines from WDDM telemetry!
+        app.hw_snap      = avalon_hw_snapshot{};
+        app.current_plan = avalon_plan{};
+        if (overwrite_fields) {
+            const uint64_t vtot  = app.hw_telem.has_gpu ? app.hw_telem.primary_gpu.vram_total_mib : 0;
+            const uint64_t vused = app.hw_telem.has_gpu ? app.hw_telem.primary_gpu.vram_used_mib  : 0;
+            const uint64_t vfree = (vtot > vused) ? (vtot - vused) : 0;
+            apply_vram_ram_baseline_defaults(app.cfg, vtot, vfree, app.hw_telem.ram_avail_mib);
+        }
+        return;
+    }
+
     app.hw_snap = avalon_probe_hw();
 
     avalon_model_snapshot msnap;
@@ -591,7 +743,6 @@ static void compute_safe_defaults_from_hw(LauncherApp & app, bool overwrite_fiel
                 app.cfg.vocab_path = discover_default_draft_vocab(app.current_plan, app.cfg.model_path, app.cfg.draft_path);
             }
         } else {
-            // Even before a model is selected (or for non-Avalon generic GGUFs), pick hardware-safe baseline defaults!
             uint64_t best_vram_free = 0;
             uint64_t best_vram_tot  = 0;
             for (const auto & g : app.hw_snap.gpus) {
@@ -600,33 +751,15 @@ static void compute_safe_defaults_from_hw(LauncherApp & app, bool overwrite_fiel
                     best_vram_tot  = g.vram_total_mib;
                 }
             }
-            if (best_vram_tot >= 20000 && best_vram_free >= 14336) {
-                app.cfg.n_ctx    = 262144;
-                app.cfg.n_batch  = 16384;
-                app.cfg.n_ubatch = 16384;
-            } else if (best_vram_tot >= 15000 && best_vram_free >= 11264) {
-                app.cfg.n_ctx    = (best_vram_free >= 14336) ? 131072 : 65536;
-                app.cfg.n_batch  = 8192;
-                app.cfg.n_ubatch = 8192;
-            } else if (best_vram_tot >= 10000) {
-                app.cfg.n_ctx    = 32768;
-                app.cfg.n_batch  = 4096;
-                app.cfg.n_ubatch = 4096;
-            } else {
-                app.cfg.n_ctx    = 16384;
-                app.cfg.n_batch  = 2048;
-                app.cfg.n_ubatch = 2048;
-            }
-            app.cfg.cache_ram    = (app.hw_snap.ram_avail_mib >= 48000) ? 4096
-                                 : (app.hw_snap.ram_avail_mib >= 24000) ? 1024 : 0;
-            app.cfg.n_gpu_layers = 99;
-            app.cfg.kv_preset    = "q8_0 / q4_0";
-            app.cfg.draft_nmax   = "Auto";
+            apply_vram_ram_baseline_defaults(app.cfg, best_vram_tot, best_vram_free, app.hw_snap.ram_avail_mib);
         }
     }
 }
 
 static std::string format_plan_strip(const LauncherApp & app) {
+    if (!app.rocm_available) {
+        return "ROCm runtime not detected - select a ROCm folder or install AMD ROCm to enable Autopilot & launch.";
+    }
     const auto & p = app.current_plan;
     if (p.active) {
         std::ostringstream oss;
@@ -757,7 +890,7 @@ static LaunchSpec build_launch_spec(const LauncherApp & app) {
     spec.args.push_back("--host");
     spec.args.push_back(c.host.empty() ? "127.0.0.1" : c.host);
     spec.args.push_back("--port");
-    spec.args.push_back(std::to_string(c.port > 0 ? c.port : 8080));
+    spec.args.push_back(std::to_string(c.port > 0 ? c.port : DEFAULT_SERVER_PORT));
 
     if (!c.extra_args.empty()) {
         split_extra_args(c.extra_args, spec.args);
@@ -807,7 +940,7 @@ static void load_settings(LauncherApp & app) {
     app.cfg.vocab_path  = read_str(L"VocabPath", "");
     app.cfg.mmproj_path = read_str(L"MmprojPath", "");
     app.cfg.host        = read_str(L"Host", "127.0.0.1");
-    app.cfg.port        = (int) GetPrivateProfileIntW(L"Config", L"Port", 8080, ini.c_str());
+    app.cfg.port        = (int) GetPrivateProfileIntW(L"Config", L"Port", DEFAULT_SERVER_PORT, ini.c_str());
     app.cfg.extra_args  = read_str(L"ExtraArgs", "");
     app.cfg.autopilot   = GetPrivateProfileIntW(L"Config", L"Autopilot", 1, ini.c_str()) != 0;
 }
@@ -877,8 +1010,8 @@ static void pull_ui_to_config(LauncherApp & app) {
     app.cfg.draft_nmax   = get_ctrl_text(app.cmb_nmax);
     app.cfg.host         = trim_copy(get_ctrl_text(app.edit_host));
     if (app.cfg.host.empty()) app.cfg.host = "127.0.0.1";
-    app.cfg.port         = parse_int(get_ctrl_text(app.edit_port), 8080);
-    if (app.cfg.port <= 0 || app.cfg.port > 65535) app.cfg.port = 8080;
+    app.cfg.port         = parse_int(get_ctrl_text(app.edit_port), DEFAULT_SERVER_PORT);
+    if (app.cfg.port <= 0 || app.cfg.port > 65535) app.cfg.port = DEFAULT_SERVER_PORT;
     app.cfg.extra_args   = trim_copy(get_ctrl_text(app.edit_extra));
 }
 
@@ -886,6 +1019,11 @@ static void refresh_buttons_for_running_state(LauncherApp & app) {
     const bool running = app.server_running.load();
     SetWindowTextW(app.btn_start_stop, running ? L"Stop Server" : L"Start Server");
     EnableWindow(app.btn_open_webui, running ? TRUE : FALSE);
+
+    const int show_rocm = app.rocm_available ? SW_HIDE : SW_SHOW;
+    if (app.btn_rocm_browse)  ShowWindow(app.btn_rocm_browse,  show_rocm);
+    if (app.btn_rocm_install) ShowWindow(app.btn_rocm_install, show_rocm);
+    if (app.btn_rocm_recheck) ShowWindow(app.btn_rocm_recheck, show_rocm);
 }
 
 // ============================================================================
@@ -1499,11 +1637,12 @@ static void add_combo_items(HWND cmb, const std::vector<const wchar_t *> & items
 }
 
 static void layout_window(LauncherApp & app, int W, int H) {
-    const int margin  = app.s(12);
+    const int margin   = app.s(12);
     const int header_h = app.s(54);
-    const int log_h   = std::max(app.s(115), std::min(app.s(170), H / 5));
-    const int body_y  = header_h + margin;
-    const int body_h  = std::max(app.s(360), H - body_y - log_h - app.s(34));
+    const int rocm_bar_h = app.rocm_available ? 0 : app.s(42);
+    const int log_h    = std::max(app.s(105), std::min(app.s(165), H / 5));
+    const int body_y   = header_h + (rocm_bar_h > 0 ? rocm_bar_h + app.s(8) : margin);
+    const int body_h   = std::max(app.s(360), H - body_y - log_h - app.s(34));
 
     const int col_gap = app.s(12);
     const int left_w  = std::max(app.s(430), (W - margin * 2 - col_gap) * 49 / 100);
@@ -1523,6 +1662,21 @@ static void layout_window(LauncherApp & app, int W, int H) {
     place_hdr_btn(app.btn_copy_cli,   app.s(92));
     place_hdr_btn(app.btn_open_webui, app.s(96));
     place_hdr_btn(app.btn_start_stop, app.s(108));
+
+    // Optional ROCm-not-found alert bar buttons (right-aligned inside amber strip)
+    if (!app.rocm_available && rocm_bar_h > 0) {
+        const int rbtn_h = app.s(26);
+        const int rbtn_y = header_h + (rocm_bar_h - rbtn_h) / 2;
+        int rrx = W - margin - app.s(8);
+        auto place_rocm_btn = [&](HWND b, int w) {
+            rrx -= w;
+            MoveWindow(b, rrx, rbtn_y, w, rbtn_h, TRUE);
+            rrx -= app.s(6);
+        };
+        place_rocm_btn(app.btn_rocm_recheck, app.s(76));
+        place_rocm_btn(app.btn_rocm_install, app.s(110));
+        place_rocm_btn(app.btn_rocm_browse,  app.s(122));
+    }
 
     // ---- LEFT COLUMN: Model Pickers + Config ----
     const int files_h = app.s(154);
@@ -1632,6 +1786,11 @@ static void create_controls(LauncherApp & app, HWND hwnd) {
     app.btn_reset_safe = make_ctrl(hwnd, hi, L"BUTTON", L"Reset Defaults",   BS_PUSHBUTTON, 0, IDC_BTN_RESET_SAFE, app.font_ui);
     EnableWindow(app.btn_open_webui, FALSE);
 
+    // ROCm-not-found action buttons (visibility managed by refresh_buttons_for_running_state)
+    app.btn_rocm_browse  = make_ctrl(hwnd, hi, L"BUTTON", L"Select ROCm...", BS_PUSHBUTTON, 0, IDC_BTN_ROCM_BROWSE,  app.font_ui_bold);
+    app.btn_rocm_install = make_ctrl(hwnd, hi, L"BUTTON", L"Install ROCm...", BS_PUSHBUTTON, 0, IDC_BTN_ROCM_INSTALL, app.font_ui);
+    app.btn_rocm_recheck = make_ctrl(hwnd, hi, L"BUTTON", L"Re-check",       BS_PUSHBUTTON, 0, IDC_BTN_ROCM_RECHECK, app.font_ui);
+
     // Files group (escape && for Win32 mnemonic parsing)
     app.grp_files = make_ctrl(hwnd, hi, L"BUTTON", L"Model, Drafter && Vision Files", BS_GROUPBOX, 0, 0, app.font_ui_bold);
 
@@ -1686,12 +1845,12 @@ static void create_controls(LauncherApp & app, HWND hwnd) {
     app.edit_host     = make_ctrl(hwnd, hi, L"EDIT", L"127.0.0.1", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, IDC_EDIT_HOST, app.font_ui);
 
     app.lbl_port      = make_ctrl(hwnd, hi, L"STATIC", L"Port:", SS_LEFT, 0, 0, app.font_ui);
-    app.edit_port     = make_ctrl(hwnd, hi, L"EDIT", L"8080", ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, IDC_EDIT_PORT, app.font_ui);
+    app.edit_port     = make_ctrl(hwnd, hi, L"EDIT", utf8_to_wide(std::to_string(DEFAULT_SERVER_PORT)).c_str(), ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, IDC_EDIT_PORT, app.font_ui);
 
     app.lbl_extra     = make_ctrl(hwnd, hi, L"STATIC", L"Extra Args:", SS_LEFT, 0, 0, app.font_ui);
     app.edit_extra    = make_ctrl(hwnd, hi, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, IDC_EDIT_EXTRA_ARGS, app.font_ui);
 
-    app.lbl_plan      = make_ctrl(hwnd, hi, L"STATIC", L"", SS_LEFT, 0, IDC_LBL_PLAN_SUMMARY, app.font_small);
+    app.lbl_plan      = make_ctrl(hwnd, hi, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 0, IDC_LBL_PLAN_SUMMARY, app.font_small);
 
     // Right side: custom-painted telemetry canvas
     WNDCLASSW wc_t = {};
@@ -1750,27 +1909,159 @@ static void paint_header_banner(LauncherApp & app, HDC hdc, const RECT & client)
         phase = app.log_state.phase;
     }
     COLORREF pill_bg = RGB(71, 85, 105);
-    switch (phase) {
-        case AvalonServerPhase::STOPPED:     pill_bg = RGB(71, 85, 105);  break;
-        case AvalonServerPhase::LOADING:     pill_bg = RGB(194, 120, 12); break;
-        case AvalonServerPhase::READY:       pill_bg = RGB(22, 148, 92);  break;
-        case AvalonServerPhase::PREFILLING:  pill_bg = RGB(14, 124, 206); break;
-        case AvalonServerPhase::DECODING:    pill_bg = RGB(114, 62, 224); break;
-        case AvalonServerPhase::ERROR_STATE: pill_bg = RGB(208, 52, 44);  break;
+    std::wstring wphase;
+    if (!app.rocm_available) {
+        pill_bg = RGB(196, 82, 24);
+        wphase  = L"ROCm Missing";
+    } else {
+        switch (phase) {
+            case AvalonServerPhase::STOPPED:     pill_bg = RGB(71, 85, 105);  break;
+            case AvalonServerPhase::LOADING:     pill_bg = RGB(194, 120, 12); break;
+            case AvalonServerPhase::READY:       pill_bg = RGB(22, 148, 92);  break;
+            case AvalonServerPhase::PREFILLING:  pill_bg = RGB(14, 124, 206); break;
+            case AvalonServerPhase::DECODING:    pill_bg = RGB(114, 62, 224); break;
+            case AvalonServerPhase::ERROR_STATE: pill_bg = RGB(208, 52, 44);  break;
+        }
+        wphase = utf8_to_wide(avalon_phase_label(phase));
     }
-    RECT r_pill = { app.s(122), app.s(8), app.s(236), app.s(28) };
+    RECT r_pill = { app.s(122), app.s(8), app.s(242), app.s(28) };
     fill_round_rect(hdc, r_pill, app.s(10), pill_bg, pill_bg);
     SelectObject(hdc, app.font_small);
     SetTextColor(hdc, RGB(255, 255, 255));
-    std::wstring wphase = utf8_to_wide(avalon_phase_label(phase));
     DrawTextW(hdc, wphase.c_str(), -1, &r_pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     // Hardware summary subtitle
     SelectObject(hdc, app.font_small);
     SetTextColor(hdc, RGB(176, 192, 214));
-    std::wstring hw_sub = utf8_to_wide(describe_hardware_banner(app.hw_snap, app.hw_telem));
+    std::wstring hw_sub = utf8_to_wide(describe_hardware_banner(app));
     RECT r_sub = { app.s(14), app.s(32), client.right - app.s(455), header_h - app.s(4) };
     DrawTextW(hdc, hw_sub.c_str(), -1, &r_sub, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // Amber ROCm-not-found alert bar directly under header
+    if (!app.rocm_available) {
+        const int rocm_bar_h = app.s(42);
+        RECT r_bar = { 0, header_h, client.right, header_h + rocm_bar_h };
+        HBRUSH bar_br = CreateSolidBrush(RGB(255, 244, 214));
+        FillRect(hdc, &r_bar, bar_br);
+        DeleteObject(bar_br);
+
+        HPEN sep_pen = CreatePen(PS_SOLID, 1, RGB(224, 168, 46));
+        HGDIOBJ old_pen = SelectObject(hdc, sep_pen);
+        MoveToEx(hdc, 0, header_h + rocm_bar_h - 1, nullptr);
+        LineTo(hdc, client.right, header_h + rocm_bar_h - 1);
+        SelectObject(hdc, old_pen);
+        DeleteObject(sep_pen);
+
+        SelectObject(hdc, app.font_ui_bold);
+        SetTextColor(hdc, RGB(138, 72, 8));
+        RECT r_msg = { app.s(14), header_h + app.s(4), client.right - app.s(348), header_h + rocm_bar_h - app.s(4) };
+        DrawTextW(hdc,
+            L"ROCm runtime not detected. Select an existing ROCm folder or install AMD ROCm for Windows to launch.",
+            -1, &r_msg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+}
+
+static void append_launcher_log(LauncherApp & app, const std::string & msg) {
+    std::lock_guard<std::mutex> lk(app.mu);
+    app.pending_log_lines.push_back(msg);
+    app.telemetry_dirty = true;
+}
+
+static void on_rocm_became_available(LauncherApp & app, const std::string & source_desc) {
+    app.rocm_available   = true;
+    app.simulate_no_rocm = false;
+    app.rocm_error.clear();
+
+    refresh_buttons_for_running_state(app);
+    pull_ui_to_config(app);
+    compute_safe_defaults_from_hw(app, true);
+    push_config_to_ui(app);
+
+    RECT rc = {};
+    GetClientRect(app.hwnd, &rc);
+    layout_window(app, rc.right - rc.left, rc.bottom - rc.top);
+    InvalidateRect(app.hwnd, nullptr, TRUE);
+
+    append_launcher_log(app, "[launcher] ROCm runtime ready (" + source_desc + "). Autopilot enabled.");
+}
+
+static bool handle_select_rocm_folder(LauncherApp & app) {
+    std::wstring picked;
+    if (!browse_folder(app.hwnd, L"Select ROCm / HIP SDK Folder (root or bin directory containing amdhip64*.dll)", picked)) {
+        return false;
+    }
+    setup_rocm_dll_paths(picked, false);
+    std::string err;
+    if (ensure_llama_common_available(err)) {
+        WritePrivateProfileStringW(L"Paths", L"RocmDir", picked.c_str(), get_ini_path_w().c_str());
+        on_rocm_became_available(app, wide_to_utf8(picked));
+        return true;
+    }
+
+    std::wstring msg =
+        L"ROCm runtime DLLs could not be loaded from:\n" + picked +
+        L"\n\nPlease select the ROCm installation folder or its 'bin' subdirectory containing amdhip64*.dll "
+        L"(e.g. C:\\Program Files\\AMD\\ROCm\\6.2\\bin or _rocm_sdk_devel\\bin).\n\n" +
+        utf8_to_wide(err);
+    MessageBoxW(app.hwnd, msg.c_str(), L"ROCm Not Found in Selected Folder", MB_ICONWARNING | MB_OK);
+    return false;
+}
+
+static void handle_install_rocm(LauncherApp & app) {
+    ShellExecuteW(app.hwnd, L"open", ROCM_WIN_INSTALL_URL, nullptr, nullptr, SW_SHOWNORMAL);
+    append_launcher_log(app,
+        "[launcher] Opened AMD ROCm for Windows install guide. After installation finishes, click 'Re-check' or 'Select ROCm...'.");
+}
+
+static bool handle_recheck_rocm(LauncherApp & app) {
+    setup_rocm_dll_paths(L"", true);
+    std::string err;
+    if (ensure_llama_common_available(err)) {
+        on_rocm_became_available(app, "auto-detected");
+        return true;
+    }
+    app.rocm_error = err;
+    append_launcher_log(app, "[launcher] Re-check: ROCm runtime still not found.");
+    MessageBoxW(app.hwnd,
+        L"ROCm runtime was still not detected.\n\n"
+        L"If you just installed AMD ROCm / HIP SDK, you can select its folder manually with 'Select ROCm...' "
+        L"(usually under C:\\Program Files\\AMD\\ROCm\\<version>\\bin).",
+        L"Avalon-TP Launcher", MB_ICONINFORMATION | MB_OK);
+    return false;
+}
+
+static void show_rocm_missing_dialog(LauncherApp & app) {
+    constexpr int BTN_SELECT_DIR = 2001;
+    constexpr int BTN_INSTALL    = 2002;
+    constexpr int BTN_CONTINUE   = 2003;
+
+    const TASKDIALOG_BUTTON buttons[] = {
+        { BTN_SELECT_DIR, L"Select ROCm folder manually...\nBrowse to an existing ROCm / HIP SDK directory on this PC (containing amdhip64*.dll)." },
+        { BTN_INSTALL,    L"Install AMD ROCm for Windows\nOpen AMD's official ROCm HIP SDK installation guide in your browser." },
+        { BTN_CONTINUE,   L"Continue in config && monitor mode\nYou can select a ROCm folder or re-check anytime from the top banner." },
+    };
+
+    TASKDIALOGCONFIG tdc = {};
+    tdc.cbSize              = sizeof(tdc);
+    tdc.hwndParent          = app.hwnd;
+    tdc.dwFlags             = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    tdc.pszWindowTitle      = L"Avalon-TP Launcher - ROCm Runtime Required";
+    tdc.pszMainIcon         = TD_WARNING_ICON;
+    tdc.pszMainInstruction  = L"AMD ROCm runtime was not found on this PC";
+    tdc.pszContent          = L"Avalon-TP needs the AMD ROCm (HIP SDK) runtime DLLs to run GPU inference and Autopilot. "
+                              L"Choose how you would like to proceed:";
+    tdc.cButtons            = (UINT) (sizeof(buttons) / sizeof(buttons[0]));
+    tdc.pButtons            = buttons;
+    tdc.nDefaultButton      = BTN_SELECT_DIR;
+
+    int chosen = BTN_CONTINUE;
+    if (SUCCEEDED(TaskDialogIndirect(&tdc, &chosen, nullptr, nullptr))) {
+        if (chosen == BTN_SELECT_DIR) {
+            handle_select_rocm_folder(app);
+        } else if (chosen == BTN_INSTALL) {
+            handle_install_rocm(app);
+        }
+    }
 }
 
 static void copy_text_to_clipboard(HWND hwnd, const std::string & text) {
@@ -1812,13 +2103,28 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             load_settings(app);
             compute_safe_defaults_from_hw(app, true);
             push_config_to_ui(app);
+            refresh_buttons_for_running_state(app);
 
             RECT rc = {};
             GetClientRect(hwnd, &rc);
             layout_window(app, rc.right - rc.left, rc.bottom - rc.top);
 
+            if (!app.rocm_available) {
+                append_launcher_log(app, "[launcher] ROCm runtime not detected. Select a ROCm folder or install AMD ROCm for Windows.");
+                if (!app.suppress_prompt) {
+                    PostMessageW(hwnd, WM_APP_ROCM_PROMPT, 0, 0);
+                }
+            }
+
             SetTimer(hwnd, TIMER_TELEMETRY_ID, 1000, nullptr);
             SetTimer(hwnd, TIMER_UI_FLUSH_ID,   150, nullptr);
+            return 0;
+        }
+
+        case WM_APP_ROCM_PROMPT: {
+            if (!app.rocm_available) {
+                show_rocm_missing_dialog(app);
+            }
             return 0;
         }
 
@@ -1837,10 +2143,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (app.dpi <= 0) app.dpi = 96;
             create_fonts(app);
             auto set_f = [](HWND h, HFONT f) { if (h && f) SendMessageW(h, WM_SETFONT, (WPARAM) f, FALSE); };
-            set_f(app.btn_start_stop, app.font_ui_bold);
-            set_f(app.btn_open_webui, app.font_ui);
-            set_f(app.btn_copy_cli,   app.font_ui);
-            set_f(app.btn_reset_safe, app.font_ui);
+            set_f(app.btn_start_stop,   app.font_ui_bold);
+            set_f(app.btn_open_webui,   app.font_ui);
+            set_f(app.btn_copy_cli,     app.font_ui);
+            set_f(app.btn_reset_safe,   app.font_ui);
+            set_f(app.btn_rocm_browse,  app.font_ui_bold);
+            set_f(app.btn_rocm_install, app.font_ui);
+            set_f(app.btn_rocm_recheck, app.font_ui);
             set_f(app.grp_files,      app.font_ui_bold);
             set_f(app.grp_cfg,        app.font_ui_bold);
             set_f(app.lbl_recent,     app.font_ui_bold);
@@ -1935,6 +2244,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (id == IDC_BTN_START_STOP && code == BN_CLICKED) {
                 if (app.server_running.load()) {
                     stop_server_process(app);
+                } else if (!app.rocm_available) {
+                    show_rocm_missing_dialog(app);
                 } else {
                     start_server_process(app);
                 }
@@ -1942,6 +2253,19 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 GetClientRect(hwnd, &rc);
                 rc.bottom = app.s(54);
                 InvalidateRect(hwnd, &rc, FALSE);
+                return 0;
+            }
+
+            if (id == IDC_BTN_ROCM_BROWSE && code == BN_CLICKED) {
+                handle_select_rocm_folder(app);
+                return 0;
+            }
+            if (id == IDC_BTN_ROCM_INSTALL && code == BN_CLICKED) {
+                handle_install_rocm(app);
+                return 0;
+            }
+            if (id == IDC_BTN_ROCM_RECHECK && code == BN_CLICKED) {
+                handle_recheck_rocm(app);
                 return 0;
             }
 
@@ -2084,11 +2408,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 // ============================================================================
 // Automated --self-test (Non-Interactive Subsystem Verification)
 // ============================================================================
-static int run_self_test(const std::string & model_path, const std::string & draft_path, const std::string & out_file) {
+static int run_self_test(bool rocm_ok, const std::string & model_path, const std::string & draft_path, const std::string & out_file) {
     std::ostringstream oss;
     bool all_ok = true;
 
     oss << "=== avalon-launcher --self-test ===\n";
+    oss << "DefaultPort=" << DEFAULT_SERVER_PORT << " | ROCmAvailable=" << (rocm_ok ? 1 : 0) << "\n";
 
     // 1. Hardware monitor (2 samples separated by 350ms for live CPU & GPU PDH deltas)
     AvalonHwMonitor mon;
@@ -2107,33 +2432,44 @@ static int run_self_test(const std::string & model_path, const std::string & dra
         all_ok = false;
     }
 
-    // 2. Autopilot probe + plan
-    avalon_hw_snapshot hw = avalon_probe_hw();
-    oss << "Autopilot HW: probed=" << hw.probed << " gpus=" << hw.gpus.size()
-        << " ram_avail=" << hw.ram_avail_mib << " MiB\n";
-    if (!hw.probed || hw.gpus.empty()) {
-        oss << "FAIL: avalon_probe_hw found no GPUs\n";
-        all_ok = false;
-    }
-
-    if (!model_path.empty()) {
-        avalon_model_snapshot m = avalon_probe_model(model_path, draft_path);
-        avalon_user_overrides ov;
-        ov.model_path = model_path;
-        ov.draft_path = draft_path;
-        avalon_plan plan = avalon_compute_plan(hw, m, ov);
-        oss << avalon_format_plan_summary(plan, false) << "\n";
-        if (!plan.active) {
-            oss << "FAIL: plan inactive for test model: " << plan.skip_reason << "\n";
+    // 2. Autopilot probe + plan (only when ROCm / llama-common.dll is available)
+    if (rocm_ok) {
+        avalon_hw_snapshot hw = avalon_probe_hw();
+        oss << "Autopilot HW: probed=" << hw.probed << " gpus=" << hw.gpus.size()
+            << " ram_avail=" << hw.ram_avail_mib << " MiB\n";
+        if (!hw.probed || hw.gpus.empty()) {
+            oss << "FAIL: avalon_probe_hw found no GPUs\n";
             all_ok = false;
         }
+
+        if (!model_path.empty()) {
+            avalon_model_snapshot m = avalon_probe_model(model_path, draft_path);
+            avalon_user_overrides ov;
+            ov.model_path = model_path;
+            ov.draft_path = draft_path;
+            avalon_plan plan = avalon_compute_plan(hw, m, ov);
+            oss << avalon_format_plan_summary(plan, false) << "\n";
+            if (!plan.active) {
+                oss << "FAIL: plan inactive for test model: " << plan.skip_reason << "\n";
+                all_ok = false;
+            }
+        }
+    } else {
+        LauncherConfig fallback_cfg;
+        const uint64_t vtot  = t.has_gpu ? t.primary_gpu.vram_total_mib : 0;
+        const uint64_t vused = t.has_gpu ? t.primary_gpu.vram_used_mib  : 0;
+        const uint64_t vfree = (vtot > vused) ? (vtot - vused) : 0;
+        apply_vram_ram_baseline_defaults(fallback_cfg, vtot, vfree, t.ram_avail_mib);
+        oss << "ROCm-not-found fallback defaults: ctx=" << fallback_cfg.n_ctx
+            << " batch=" << fallback_cfg.n_batch << " cache_ram=" << fallback_cfg.cache_ram
+            << " port=" << fallback_cfg.port << "\n";
     }
 
     // 3. Log parser test on realistic llama-server timing lines
     AvalonLogState ls;
     ls.reset_for_start();
-    ls.feed_line("0.04.828.062 I srv  llama_server: listening on http://127.0.0.1:8080", "12:00:00");
-    if (ls.phase != AvalonServerPhase::READY || ls.listening_url != "http://127.0.0.1:8080") {
+    ls.feed_line("0.04.828.062 I srv  llama_server: listening on http://127.0.0.1:18480", "12:00:00");
+    if (ls.phase != AvalonServerPhase::READY || ls.listening_url != "http://127.0.0.1:18480") {
         oss << "FAIL: listening_url parse\n";
         all_ok = false;
     }
@@ -2189,19 +2525,24 @@ static int run_self_test(const std::string & model_path, const std::string & dra
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
-    // 1. Discover ROCm DLL paths BEFORE any delay-loaded llama-common.dll call!
-    setup_rocm_dll_paths();
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
-    // Parse optional CLI args (--self-test, --model, --draft, --out)
+    // Parse optional CLI args (--self-test, --simulate-no-rocm, --no-prompt, --model, --draft, --out)
     int argc = 0;
     LPWSTR * argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    bool self_test = false;
+    bool self_test        = false;
+    bool simulate_no_rocm = false;
+    bool no_prompt        = false;
     std::string test_model, test_draft, test_out;
     if (argv) {
         for (int i = 1; i < argc; ++i) {
             std::string a = wide_to_utf8(argv[i]);
             if (a == "--self-test") {
                 self_test = true;
+            } else if (a == "--simulate-no-rocm") {
+                simulate_no_rocm = true;
+            } else if (a == "--no-prompt") {
+                no_prompt = true;
             } else if (a == "--model" && i + 1 < argc) {
                 test_model = wide_to_utf8(argv[++i]);
             } else if (a == "--draft" && i + 1 < argc) {
@@ -2213,19 +2554,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         LocalFree(argv);
     }
 
+    // 1. Discover ROCm DLL paths BEFORE any delay-loaded llama-common.dll call!
     std::string load_err;
-    if (!ensure_llama_common_available(load_err)) {
-        if (self_test && !test_out.empty()) {
-            std::ofstream f(utf8_to_wide(test_out));
-            f << "SELF_TEST: FAIL\n" << load_err << "\n";
-        } else {
-            MessageBoxW(nullptr, utf8_to_wide(load_err).c_str(), L"Avalon-TP Launcher", MB_ICONERROR | MB_OK);
-        }
-        return 1;
+    bool rocm_ok = false;
+    if (simulate_no_rocm) {
+        load_err = "Simulated ROCm-not-found mode (--simulate-no-rocm).";
+    } else {
+        setup_rocm_dll_paths(L"", true);
+        rocm_ok = ensure_llama_common_available(load_err);
     }
 
     if (self_test) {
-        return run_self_test(test_model, test_draft, test_out);
+        int rc = run_self_test(rocm_ok, test_model, test_draft, test_out);
+        if (SUCCEEDED(co_hr)) CoUninitialize();
+        return rc;
     }
 
     // Enable Per-Monitor V2 DPI awareness explicitly before creating windows
@@ -2237,7 +2579,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     InitCommonControlsEx(&icc);
 
     LauncherApp app;
-    app.hinst = hInstance;
+    app.hinst            = hInstance;
+    app.rocm_available   = rocm_ok;
+    app.simulate_no_rocm = simulate_no_rocm;
+    app.suppress_prompt  = no_prompt;
+    app.rocm_error       = load_err;
     g_app = &app;
 
     WNDCLASSEXW wc = {};
@@ -2288,5 +2634,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     }
 
     g_app = nullptr;
+    if (SUCCEEDED(co_hr)) {
+        CoUninitialize();
+    }
     return (int) msg.wParam;
 }

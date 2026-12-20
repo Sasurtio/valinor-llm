@@ -1,0 +1,54 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct AvalonGpuTelemetry {
+    std::string name;
+    uint32_t    vendor_id      = 0;
+    uint32_t    device_id      = 0;
+    int32_t     luid_high      = 0;
+    uint32_t    luid_low       = 0;
+    uint64_t    vram_used_mib  = 0;
+    uint64_t    vram_total_mib = 0;
+    double      vram_pct       = 0.0;
+    double      gpu_util_pct   = 0.0;
+    bool        is_discrete    = false;
+    bool        is_amd         = false;
+};
+
+struct AvalonHwTelemetry {
+    double   cpu_pct        = 0.0;
+    uint64_t ram_used_mib   = 0;
+    uint64_t ram_total_mib  = 0;
+    uint64_t ram_avail_mib  = 0;
+    double   ram_pct        = 0.0;
+
+    // Primary monitored GPU (first discrete AMD GPU, or largest free GPU)
+    bool               has_gpu = false;
+    AvalonGpuTelemetry primary_gpu;
+    std::vector<AvalonGpuTelemetry> all_gpus;
+};
+
+class AvalonHwMonitor {
+public:
+    AvalonHwMonitor();
+    ~AvalonHwMonitor();
+
+    AvalonHwMonitor(const AvalonHwMonitor &) = delete;
+    AvalonHwMonitor & operator=(const AvalonHwMonitor &) = delete;
+
+    // Initialize DXGI/D3DKMT/PDH handles and take initial baseline sample.
+    void init();
+
+    // Collect a fresh sample (designed for 1 Hz polling).
+    AvalonHwTelemetry sample();
+
+    // Optionally prefer a specific AMD discrete GPU index (0-based among discrete AMD GPUs).
+    void set_preferred_amd_index(int idx);
+
+private:
+    struct Impl;
+    Impl * impl_ = nullptr;
+};

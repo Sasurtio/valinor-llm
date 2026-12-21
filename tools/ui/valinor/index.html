@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valinor · Live Monitor</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<style>
+.kpis{margin-top:var(--gap)}
+.live{display:grid;grid-template-columns:minmax(380px,1.15fr) minmax(0,1.85fr);gap:var(--gap)}
+.now{display:flex;flex-direction:column;gap:18px;justify-content:space-between}
+.phase{display:flex;justify-content:space-between;align-items:center;gap:10px;color:var(--mute);font-size:.95rem}
+.phase b{color:var(--ink);font-weight:650}
+.big{font-size:clamp(54px,4.5vw + 16px,98px);font-weight:800;line-height:1;letter-spacing:-.03em;white-space:nowrap}
+.big small{font-size:clamp(16px,.5vw + 13px,22px);font-weight:500;color:var(--mute);letter-spacing:0;margin-left:8px}
+.big.pre{color:var(--pre)}.big.dec{color:var(--dec-hi)}.big.off{color:var(--mute)}
+.sub{color:var(--mute);font-size:.94rem;margin-top:8px;min-height:22px}
+.kv{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;border-top:1px solid var(--line);padding-top:14px}
+.kv div{font-size:.88rem;color:var(--mute)}
+.kv b{display:block;font-size:clamp(20px,.8vw + 13px,28px);color:var(--ink);font-weight:750;white-space:nowrap;margin-top:2px}
+.strips{display:flex;flex-direction:column}
+.strips .head{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.strips .head span{color:var(--mute);font-size:.88rem}
+.fig{position:relative;flex:1;min-height:clamp(320px,30vh,460px)}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+th:nth-child(2),td:nth-child(2),th:nth-child(3),td:nth-child(3){text-align:left}
+td:nth-child(3){max-width:240px;overflow:hidden;text-overflow:ellipsis}
+tr.run td{background:color-mix(in srgb,var(--pre) 8%,transparent)}
+tr.run.decode td{background:color-mix(in srgb,var(--dec) 9%,transparent)}
+.pager{display:flex;gap:6px}
+.pager button{min-width:44px;padding:0 12px}
+.pager button[aria-current="page"]{border-color:var(--dec);color:var(--dec-hi);background:rgba(16,185,129,.14)}
+#reqs td{height:44px}
+#reqs tr.pad td{border-bottom-color:transparent}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--gap)}
+.two.solo{grid-template-columns:minmax(0,1fr)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(clamp(260px,18vw,340px),1fr));gap:14px}
+.card{background:var(--sunk);border:1px solid var(--line);border-radius:12px;padding:18px;display:grid;gap:12px;align-content:start}
+.card h3{font-size:1rem;margin:0;font-weight:650;display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 10px;color:#f3faf6}
+.card h3 span{color:var(--mute);font-weight:500;font-size:.86rem}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.stats div{font-size:.84rem;color:var(--mute)}
+.stats b{display:block;font-size:1.05rem;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+@media(max-width:980px){.live,.two{grid-template-columns:minmax(0,1fr)}.fig{min-height:260px}}
+@media(max-width:600px){.kv b{font-size:18px}}
+</style>
+</head>
+<body>
+<div class="band top">
+  <a class="brand" href="./" id="brand"></a>
+  <nav class="tabs" aria-label="Pages"><a href="./" aria-current="page">Live</a><a href="stats">Long-term</a><a href="chat">Chat</a><a href="settings">Settings</a></nav>
+  <div class="meta" id="meta">Connecting…</div>
+  <span class="pill" id="pill"><i></i><span id="pillt">Connecting</span></span>
+</div>
+<div class="banner" id="banner"><div id="bannert"></div></div>
+
+<div class="band" style="padding-top:12px">
+  <div class="live">
+    <section class="panel featured now" aria-live="polite">
+      <div class="phase"><span id="ph">Waiting for data</span><span id="task"></span></div>
+      <div>
+        <div class="big off" id="big">–</div>
+        <div class="sub" id="bigsub"></div>
+      </div>
+      <div>
+        <div class="bar" id="tokbar"><span style="background:var(--pre-g);width:0"></span><span style="width:0"></span><span style="background:var(--dec-g);width:0"></span></div>
+        <div class="legend"><span>Reused from cache <b id="lr">–</b></span><span><i style="background:var(--pre)"></i>Prefilled <b id="lp">–</b></span><span><i style="background:var(--dec)"></i>Generated <b id="lg">–</b></span></div>
+      </div>
+      <div class="kv">
+        <div>Time to first token<b id="ttft">–</b></div>
+        <div id="kv2l">Draft acceptance<b id="kv2">–</b></div>
+        <div>Elapsed<b id="el">–</b></div>
+      </div>
+    </section>
+    <section class="panel strips">
+      <div class="head"><h2 id="striph">Last 10 minutes</h2><span>1 s samples · prefill &amp; decode on own scales</span></div>
+      <div class="fig"><svg id="strip" role="img" aria-label="Prefill and decode rate over the last ten minutes"></svg></div>
+    </section>
+  </div>
+  <div class="kpis" id="kpis"></div>
+</div>
+
+<div class="band two solo" id="lower" style="padding-top:0">
+  <section class="panel">
+    <h2>Valinor internals</h2>
+    <div class="rows" id="internals"><div class="note">Waiting for telemetry…</div></div>
+  </section>
+  <section class="panel" id="hwpanel" hidden>
+    <h2>Hardware</h2>
+    <div class="cards" id="gpus"></div>
+    <div class="cards" id="host" style="margin-top:12px"></div>
+    <div class="note" id="energy" style="margin-top:12px"></div>
+  </section>
+</div>
+
+<div class="band" style="padding-top:0">
+  <section class="panel">
+    <h2>Recent requests</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Time</th><th>Status</th><th>Client</th><th>Prompt</th><th>Reused</th><th>Prefilled</th><th>Output</th><th>Prefill tok/s</th><th>Decode tok/s</th><th>Draft acc.</th><th>Expert hits</th><th>TTFT</th><th>Total</th></tr></thead>
+      <tbody id="reqs"></tbody>
+    </table></div>
+    <div class="foot"><span id="summary"></span><nav class="pager" id="pager" aria-label="Request log pages"></nav></div>
+  </section>
+</div>
+
+<script src="common.js"></script>
+<script>
+{
+renderBrand('brand');
+
+let N = 600;
+let hp = new Array(N).fill(0), hd = new Array(N).fill(0), seq = 0, S = null, lastKey = null, lastMsg = 0, reqs = [], reqsLoaded = false, authLocked = false;
+let peakDiskBps = 200e6;
+
+/* ---- header, pill, banner ---- */
+function header(d) {
+  const sv = d.server || {}, bits = [];
+  if (sv.model) bits.push('<b>' + esc(model(sv.model)) + '</b>');
+  if (num(sv.n_ctx)) bits.push(Math.round(sv.n_ctx / 1024) + 'K ctx');
+  if (sv.drafter) bits.push(esc(sv.drafter));
+  if (sv.topology) bits.push(esc(sv.topology));
+  if (num(sv.uptime_s) && sv.status === 'up') bits.push('up ' + secs(sv.uptime_s));
+  if (sv.pid) bits.push('pid ' + esc(sv.pid));
+  bits.push(esc(location.host));
+  $('meta').innerHTML = bits.join(' · ');
+  const st = authLocked ? 'auth' : Date.now() - lastMsg > 6000 ? 'stale' : sv.status === 'down' ? 'offline' : sv.status === 'loading' ? 'loading' : d.phase;
+  const names = { idle: 'Idle', prefill: 'Prefilling', decode: 'Decoding', offline: 'Disconnected', loading: 'Loading model', stale: 'Reconnecting', auth: 'Locked', unknown: 'Waiting' };
+  $('pill').className = 'pill ' + st;
+  $('pillt').textContent = names[st] || st;
+  const msg = st === 'auth' ? 'API key required to view telemetry.'
+            : st === 'stale' ? 'Lost connection to Valinor server. Reconnecting…'
+            : st === 'loading' ? 'Loading model ' + model(sv.model) + '…' : '';
+  $('banner').className = st === 'loading' ? 'banner info' : 'banner';
+  $('banner').style.display = msg ? 'block' : 'none';
+  $('bannert').textContent = msg;
+}
+
+/* ---- live panel ---- */
+function bar(done, total, gen) {
+  const tot = Math.max((total || 0) + (gen || 0), 1), sp = $('tokbar').children;
+  sp[0].style.width = (done || 0) / tot * 100 + '%';
+  sp[1].style.width = Math.max(0, (total || 0) - (done || 0)) / tot * 100 + '%';
+  sp[2].style.width = (gen || 0) / tot * 100 + '%';
+}
+function live(d) {
+  const c = d.current, L = d.last, p = d.phase, bigEl = $('big'), active = d.active_slots || [];
+  if (c && (p === 'prefill' || p === 'decode')) {
+    const multi = active.length > 1 ? '<span class="tag gold" style="margin-right:6px">' + active.length + ' active slots</span>' : '';
+    $('task').innerHTML = multi + 'task <b>' + esc(c.task) + '</b>';
+    $('lr').textContent = fmt(c.cached);
+    $('el').textContent = secs(c.elapsed_s);
+    if (p === 'prefill') {
+      const total = c.new_total, shown = total ?? c.chunk_end;
+      $('ph').innerHTML = '<b>Prefill</b> · reading the new part of the prompt';
+      bigEl.className = 'big pre';
+      bigEl.innerHTML = fmt(c.prefill_rate) + '<small>tok/s prefill' + (c.prefill_rate_measured ? '' : ', est.') + '</small>';
+      const chunk = c.chunks_total > 1 ? ' · chunk ' + Math.min(c.chunks_done + 1, c.chunks_total) + ' of ' + c.chunks_total : '';
+      const eta = total && c.prefill_rate ? ' · ~' + f1(Math.max(0, (total - c.new_done_est) / c.prefill_rate)) + ' s to first token' : '';
+      $('bigsub').textContent = fmt(c.new_done_est) + ' of ' + (total ? '' : '≥ ') + fmt(shown) + ' new tokens' + chunk + eta;
+      $('lp').textContent = fmt(c.new_done_est) + ' / ' + fmt(shown);
+      $('lg').textContent = '0';
+      bar(c.new_done_est, shown, 0);
+      $('ttft').textContent = '…';
+      $('kv2l').firstChild.textContent = 'Chunks done';
+      $('kv2').textContent = c.chunks_total ? c.chunks_done + ' / ' + c.chunks_total : c.chunks_done;
+    } else {
+      $('ph').innerHTML = '<b>Decode</b> · generating';
+      bigEl.className = 'big dec';
+      bigEl.innerHTML = (num(c.decode_rate) ? f1(c.decode_rate) : '…') + '<small>tok/s decode (3 s' + (active.length > 1 ? ', total' : '') + ')</small>';
+      $('bigsub').textContent = fmt(c.decoded) + ' tokens out · ' + fmt(c.new_total) + ' prefilled' + (num(c.prefill_rate) && c.prefill_rate_measured ? ' at ' + fmt(c.prefill_rate) + ' tok/s' : '');
+      $('lp').textContent = fmt(c.new_total);
+      $('lg').textContent = fmt(c.decoded);
+      bar(c.new_total, c.new_total, c.decoded);
+      $('ttft').textContent = secs(c.ttft_s);
+      $('kv2l').firstChild.textContent = 'Context used';
+      $('kv2').textContent = d.context && d.context.n_ctx ? pc0(d.context.used / d.context.n_ctx) : '–';
+    }
+    return;
+  }
+  $('task').textContent = '';
+  $('kv2l').firstChild.textContent = 'Draft acceptance';
+  if (p === 'loading' || p === 'offline' || p === 'unknown' || !L) {
+    $('ph').textContent = p === 'loading' ? 'Loading model…' : p === 'offline' ? 'Disconnected' : 'Waiting for a request';
+    bigEl.className = 'big off';
+    bigEl.textContent = '–';
+    $('bigsub').textContent = p === 'loading' ? 'Inference endpoints will unlock once the model is ready.' : L ? '' : 'No finished requests in the log yet.';
+    bar(0, 0, 0);
+    ['lr', 'lp', 'lg', 'ttft', 'kv2', 'el'].forEach(i => $(i).textContent = '–');
+    if (!L) return;
+  }
+  if (p === 'idle') { $('ph').textContent = 'Waiting for a request'; bigEl.className = 'big dec'; }
+  bigEl.innerHTML = f1(L.decode_tps) + '<small>tok/s decode, last request</small>';
+  $('bigsub').textContent = 'Last: ' + fmt(L.gen_n) + ' tokens out, ' + fmt(L.prompt_n) + ' prefilled at ' + fmt(L.prefill_tps) + ' tok/s, ' + fmt(L.reused) + ' reused · ' + hm(L.t_end);
+  $('lr').textContent = fmt(L.reused);
+  $('lp').textContent = fmt(L.prompt_n);
+  $('lg').textContent = fmt(L.gen_n);
+  bar(L.prompt_n, L.prompt_n, L.gen_n);
+  $('ttft').textContent = num(L.prompt_ms) ? secs(L.prompt_ms / 1000) : '–';
+  $('kv2').textContent = pc0(L.draft_acceptance);
+  $('el').textContent = num(L.t_end) && num(L.t_start) ? secs(L.t_end - L.t_start) : '–';
+}
+
+/* ---- KPIs ---- */
+function kpis(d) {
+  const L = d.last || {}, m = d.metrics || {}, moe = Object.values(m.moe || {})[0] || {}, ctx = d.context || {}, sv = d.server || {};
+  const fill = num(ctx.used) && num(ctx.n_ctx) ? ctx.used / ctx.n_ctx : null;
+  const dftLabel = sv.drafter ? esc(sv.drafter) : 'Speculative';
+  $('kpis').innerHTML = [
+    ['Prefill, last request', fmt(L.prefill_tps), 'tok/s · ' + fmt(L.prompt_n) + ' new'],
+    ['Decode, last request', f1(L.decode_tps), 'tok/s'],
+    ['Context fill', pc0(fill), num(fill) ? Math.round(ctx.used / 1000) + 'K / ' + Math.round(ctx.n_ctx / 1024) + 'K' : ''],
+    ['Expert cache hit, since start', pc(moe.hit_ratio), ''],
+    ['Draft acceptance, since start', pc0((m.spec || {}).acceptance), dftLabel]
+  ].map(k => '<div class="panel kpi"><div>' + k[0] + '</div><b>' + k[1] + '<small>' + k[2] + '</small></b></div>').join('');
+}
+
+/* ---- strips ---- */
+const s = $('strip');
+const nice = (v, step, min) => Math.max(min, Math.ceil(v / step) * step);
+function drawStrip() {
+  const W = s.clientWidth, H = s.clientHeight;
+  if (!W || !H) return;
+  const ml = 8, mr = W < 520 ? 44 : 56, mt = 22, mb = 24, gap = 28, lh = (H - mt - mb - gap) / 2, iw = W - ml - mr;
+  const lane = (arr, max, y0, col, name, dp, gid) => {
+    const x = i => ml + i / Math.max(1, N - 1) * iw, y = v => y0 + lh - Math.min(v, max) / max * lh;
+    let d = 'M' + ml + ' ' + (y0 + lh);
+    arr.forEach((v, i) => { d += 'L' + x(i).toFixed(1) + ' ' + y(v).toFixed(1); });
+    d += 'L' + (ml + iw) + ' ' + (y0 + lh) + 'Z';
+    const cur = arr[arr.length - 1] || 0;
+    return '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + col + '" stop-opacity=".50"/><stop offset="1" stop-color="' + col + '" stop-opacity=".03"/></linearGradient></defs>' +
+      '<line x1="' + ml + '" x2="' + (ml + iw) + '" y1="' + (y0 + lh) + '" y2="' + (y0 + lh) + '" stroke="var(--line)"/>' +
+      '<line x1="' + ml + '" x2="' + (ml + iw) + '" y1="' + y0 + '" y2="' + y0 + '" stroke="var(--line)" stroke-dasharray="2 4"/>' +
+      '<path d="' + d + '" fill="url(#' + gid + ')" stroke="' + col + '" stroke-width="1.6" stroke-linejoin="round"/>' +
+      '<text x="' + ml + '" y="' + (y0 - 7) + '" style="fill:var(--ink);font-weight:600">' + name + (cur > 0 ? '  ' + (dp ? cur.toFixed(1) : fmt(cur)) + ' tok/s' : '') + '</text>' +
+      '<text x="' + (W - 4) + '" y="' + (y0 + 4) + '" text-anchor="end">' + fmt(max) + '</text>' +
+      '<text x="' + (W - 4) + '" y="' + (y0 + lh) + '" text-anchor="end">0</text>';
+  };
+  let out = lane(hp, nice(Math.max(0, ...hp), 500, 1000), mt, 'var(--pre)', 'Prefill', false, 'gp') +
+            lane(hd, nice(Math.max(0, ...hd), 20, 100), mt + lh + gap, 'var(--dec)', 'Decode', true, 'gd');
+  const mins = N / 60;
+  [[0, '−' + mins + ' min', 'start'], [.5, '−' + (mins / 2) + ' min', 'middle'], [1, 'now', 'end']].forEach(t => {
+    out += '<text x="' + (ml + t[0] * iw) + '" y="' + (H - 6) + '" text-anchor="' + t[2] + '">' + t[1] + '</text>';
+  });
+  s.innerHTML = out;
+}
+const ro = new ResizeObserver(drawStrip);
+ro.observe(s);
+
+/* ---- request log ---- */
+function rowHtml(r) {
+  const st = r.gen_n == null && r.prompt_n == null
+    ? '<span class="tag m" title="Released before completion: client cancelled">Cancelled</span>'
+    : r.truncated ? '<span class="tag warn">Truncated</span>' : '<span class="tag">Done</span>';
+  return '<tr><td>' + hm(r.t_start) + '</td><td>' + st + '</td><td title="' + esc((r.client || '') + (r.via ? ' · ' + viaText(r) : '')) + '">' +
+    (r.client ? viaTag(r) + esc(r.client_name || r.client) : '<span class="m">–</span>') + '</td><td>' + fmt(r.prompt_total) + '</td><td>' + fmt(r.reused) +
+    '</td><td>' + fmt(r.prompt_n) + '</td><td>' + fmt(r.gen_n) + '</td><td>' + fmt(r.prefill_tps) + '</td><td>' + f1(r.decode_tps) +
+    '</td><td>' + pc0(r.draft_acceptance) + '</td><td>' + pc(r.expert_hit_ratio) + '</td><td>' + (num(r.prompt_ms) ? secs(r.prompt_ms / 1000) : '–') +
+    '</td><td>' + (num(r.t_end) ? secs(r.t_end - r.t_start) : '–') + '</td></tr>';
+}
+function runRowsHtml(d) {
+  const slots = d.active_slots || (d.current ? [d.current] : []);
+  return slots.map(c => {
+    const p = c.phase || d.phase;
+    if (p !== 'prefill' && p !== 'decode') return '';
+    const pre = p === 'prefill';
+    const cl = c.client ? viaTag(c) + esc(c.client_name || c.client) : '<span class="m">–</span>';
+    return '<tr class="run ' + p + '"><td>' + hm(c.t_start) + '</td><td><span class="tag ' + p + '">' + (pre ? 'Prefill' : 'Decode') +
+      '</span></td><td>' + cl + '</td><td>' + (c.new_total ? fmt(c.cached + c.new_total) : '<span class="m">…</span>') + '</td><td>' + fmt(c.cached) +
+      '</td><td>' + fmt(pre ? c.new_done_est : c.new_total) + '</td><td>' + fmt(c.decoded) + '</td><td>' + fmt(c.prefill_rate) +
+      (c.prefill_rate_measured || !num(c.prefill_rate) ? '' : ' <span class="m">est.</span>') + '</td><td>' + (pre ? '<span class="m">–</span>' : f1(c.decode_rate)) +
+      '</td><td class="m">–</td><td class="m">–</td><td>' + (num(c.ttft_s) ? secs(c.ttft_s) : '<span class="m">…</span>') + '</td><td>' + secs(c.elapsed_s) + '</td></tr>';
+  }).filter(Boolean);
+}
+const PAGES = 5;
+let PAGE = 12, page = 0, pagerKey = '';
+function renderReqs() {
+  if (S && S.ui && S.ui.log_rows && S.ui.log_rows !== PAGE) { PAGE = S.ui.log_rows; pagerKey = ''; loadRequests(); }
+  const runRows = S ? runRowsHtml(S) : [];
+  const items = runRows.concat(reqs.map(rowHtml));
+  const pages = Math.max(1, Math.min(PAGES, Math.ceil(items.length / PAGE)));
+  page = Math.min(page, pages - 1);
+  const rows = items.slice(page * PAGE, page * PAGE + PAGE);
+  if (!items.length) rows.push('<tr><td colspan="13" class="empty">' + (reqsLoaded ? 'No requests logged yet.' : 'Loading the request log…') + '</td></tr>');
+  while (rows.length < PAGE) rows.push('<tr class="pad"><td colspan="13"></td></tr>');
+  $('reqs').innerHTML = rows.join('');
+  const key = page + '/' + pages;
+  if (key === pagerKey) return;
+  pagerKey = key;
+  let b = '<button type="button" data-p="' + (page - 1) + '" aria-label="Previous page"' + (page ? '' : ' disabled') + '>‹</button>';
+  for (let i = 0; i < PAGES; i++) b += '<button type="button" data-p="' + i + '"' + (i === page ? ' aria-current="page"' : '') + (i < pages ? '' : ' disabled') + '>' + (i + 1) + '</button>';
+  b += '<button type="button" data-p="' + (page + 1) + '" aria-label="Next page"' + (page < pages - 1 ? '' : ' disabled') + '>›</button>';
+  $('pager').innerHTML = b;
+}
+$('pager').addEventListener('click', e => { const t = e.target.closest('button'); if (!t || t.disabled) return; page = +t.dataset.p; renderReqs(); });
+
+async function loadRequests() {
+  try {
+    reqs = await (await apiFetch('api/requests?limit=' + PAGE * PAGES)).json();
+    reqsLoaded = true;
+    renderReqs();
+  } catch (e) {}
+}
+async function loadSummary() {
+  try {
+    const sm = await (await apiFetch('api/summary')).json();
+    const a = (sm.since_restart && sm.since_restart.requests) ? sm.since_restart : sm.all;
+    if (!a || !a.requests) { $('summary').textContent = ''; return; }
+    $('summary').textContent = (sm.since_restart && sm.since_restart.requests ? 'Since this server started' : 'Over the whole log') +
+      ', ' + fmt(a.requests) + ' requests: decode averaged ' + f1(a.decode_tps) + ' tok/s, prefill ' + fmt(a.prefill_tps) + ' tok/s, ' +
+      f1(a.reused_tokens / 1e6) + 'M prompt tokens reused' + (num(a.expert_hit_ratio) ? ', ' + pc(a.expert_hit_ratio) + ' expert hits.' : '.');
+  } catch (e) {}
+}
+
+/* ---- internals ---- */
+function meter(label, val, pct, bg) {
+  return '<div class="row"><div class="lab"><span>' + label + '</span><b>' + val + '</b></div>' +
+    (num(pct) ? '<div class="bar"><span style="width:' + Math.max(0, Math.min(100, pct)) + '%;background:' + bg + '"></span></div>' : '') + '</div>';
+}
+function internals(d) {
+  const m = d.metrics || {};
+  if (!m.moe && !m.memory && !m.prompt_cache) return;
+  let h = '';
+  for (const [dev, x] of Object.entries(m.moe || {})) {
+    h += meter('Expert cache hit ratio (' + esc(dev) + ')', pc(x.hit_ratio), x.hit_ratio * 100, 'var(--dec-g)');
+    h += meter('Expert pool slots used', fmt(x.pool_used) + ' / ' + fmt(x.pool_total), x.pool_total ? x.pool_used / x.pool_total * 100 : null, 'var(--pre-g)');
+    h += meter('Miss fill wait, average', num(x.miss_wait_avg_ms) ? x.miss_wait_avg_ms.toFixed(1) + ' ms · ' + fmt(x.fills) + ' fills' : '–', num(x.miss_wait_avg_ms) ? x.miss_wait_avg_ms / 50 * 100 : null, 'var(--aqua-g)');
+  }
+  const pcache = m.prompt_cache || {};
+  if (num(pcache.parked)) h += meter('Prompt cache', '<span>' + fmt(pcache.parked) + ' parked · ' + fmt(pcache.tokens) + ' tok · ' + gb(pcache.bytes) + '</span>', null);
+  if (num(pcache.hit_ratio)) h += meter('Prompt cache hit ratio', pc(pcache.hit_ratio), pcache.hit_ratio * 100, 'var(--aqua-g)');
+  const names = { dense_weights: 'dense', experts_pool: 'expert pool', kv_cache: 'KV', kv_cache_hosted: 'KV hosted', compute: 'compute', experts_loans: 'loans', experts_zones: 'zones' };
+  let hasMemOverlap = false;
+  for (const [dev, x] of Object.entries(m.memory || {})) {
+    const chips = Object.keys(names).filter(k => num(x[k]) && x[k] > 5e7).map(k => names[k] + ' <b>' + gb(x[k]) + '</b>').join('<span>·</span>');
+    if (chips) hasMemOverlap = true;
+    if (num(x.device_total)) {
+      const used = x.device_total - (x.device_free || 0);
+      h += meter(esc(dev) + ' VRAM', gb(used) + ' / ' + gb(x.device_total), used / x.device_total * 100, 'var(--dec-g)') + (chips ? '<div class="chips">' + chips + '</div>' : '');
+    } else if (chips) {
+      h += '<div class="row"><div class="lab"><span>' + esc(dev) + '</span><b></b></div><div class="chips">' + chips + '</div></div>';
+    }
+  }
+  if (num(m.host_available_bytes)) h += meter('Host RAM available', gb(m.host_available_bytes), null);
+  if (hasMemOverlap) h += '<div class="note">Memory kinds can overlap (e.g. expert pool lending to KV), so they are listed rather than stacked.</div>';
+  if (!h) h = '<div class="note">No internal memory or cache counters reported for this model.</div>';
+  $('internals').innerHTML = h;
+}
+
+/* ---- hardware ---- */
+const stat = (label, val, cls) => '<div>' + label + '<b class="' + (cls || '') + '">' + val + '</b></div>';
+const deg = v => num(v) ? Math.round(v) + ' °C' : '–';
+const heat = (v, warm, hot) => num(v) ? (v >= hot ? 'hot' : v >= warm ? 'warm' : '') : '';
+const mbs = b => num(b) ? (b / 1e6).toFixed(b < 1e7 ? 1 : 0) + ' MB/s' : '–';
+function hardware(h) {
+  const show = !!(h && ((h.gpus && h.gpus.length) || h.cpu));
+  $('hwpanel').hidden = !show;
+  $('lower').classList.toggle('solo', !show);
+  if (!show) return;
+
+  $('gpus').innerHTML = (h.gpus || []).map(g => {
+    const subBits = [g.link, g.pci].filter(Boolean).map(esc).join(' · ');
+    const hasPower = num(g.power_w);
+    const hasThermal = num(g.temp_junction) || num(g.temp_edge) || num(g.temp_mem) || num(g.sclk_mhz) || num(g.fan_rpm);
+    const vramPct = num(g.vram_used) && num(g.vram_total) && g.vram_total > 0 ? g.vram_used / g.vram_total * 100 : null;
+    let body = meter('Load', num(g.busy_pct) ? g.busy_pct + '%' : '–', g.busy_pct, 'var(--dec-g)');
+    if (hasPower) {
+      body += meter('Power', Math.round(g.power_w) + (num(g.power_cap_w) ? ' / ' + g.power_cap_w : '') + ' W',
+                    g.power_cap_w ? g.power_w / g.power_cap_w * 100 : null, 'var(--pre-g)');
+    } else if (num(g.vram_total)) {
+      body += meter('VRAM', (num(g.vram_used) ? (g.vram_used / 1e9).toFixed(1) : '–') + ' / ' + (g.vram_total / 1e9).toFixed(1) + ' GB', vramPct, 'var(--pre-g)');
+    }
+    if (hasThermal) {
+      body += '<div class="stats">' +
+        stat('Junction', deg(g.temp_junction), heat(g.temp_junction, 95, 105)) +
+        stat('Edge', deg(g.temp_edge), heat(g.temp_edge, 85, 95)) +
+        stat('Memory', deg(g.temp_mem), heat(g.temp_mem, 90, 100)) +
+        stat('VRAM used', num(g.vram_used) ? (g.vram_used / 1e9).toFixed(1) + ' GB' : '–') +
+        stat('Core clock', num(g.sclk_mhz) ? (g.sclk_mhz ? fmt(g.sclk_mhz) + ' MHz' : 'idle') : '–') +
+        stat('Fan', num(g.fan_rpm) ? (g.fan_rpm ? g.fan_rpm + ' rpm' : 'stopped') : '–') + '</div>';
+    }
+    return '<div class="card"><h3>' + esc(g.label || g.rocm || 'GPU') + ' · ' + esc(g.name) + (subBits ? '<span>' + subBits + '</span>' : '') + '</h3>' + body + '</div>';
+  }).join('');
+
+  const c = h.cpu || {}, m = h.mem || {}, d = h.disk;
+  const cpuMeta = [num(c.threads) ? c.threads + ' threads' : null, c.container ? 'container' : null].filter(Boolean).join(' · ');
+  let host = '<div class="card"><h3>' + esc(c.model || 'CPU') + (cpuMeta ? '<span>' + esc(cpuMeta) + '</span>' : '') + '</h3>' +
+    meter('CPU', num(c.util_pct) ? c.util_pct.toFixed(0) + '%' : '–', c.util_pct, 'var(--pre-g)') +
+    meter('RAM', num(m.total) ? gb(m.total - m.available) + ' / ' + gb(m.total) : '–', num(m.total) ? (m.total - m.available) / m.total * 100 : null, 'var(--aqua-g)') +
+    '<div class="stats">' + stat(esc(c.temp_label || 'Temp'), deg(c.temp_c), heat(c.temp_c, 80, 90)) +
+    stat('Available', gb(m.available)) + stat('Threads', fmt(c.threads)) + '</div></div>';
+
+  if (d) {
+    if (num(d.read_bps)) peakDiskBps = Math.max(peakDiskBps, d.read_bps);
+    if (num(d.write_bps)) peakDiskBps = Math.max(peakDiskBps, d.write_bps);
+    const hasIo = num(d.read_bps) || num(d.write_bps);
+    const diskUsedPct = num(d.used) && num(d.size) && d.size > 0 ? d.used / d.size * 100 : null;
+    const volMeta = (d.device && d.mount && d.mount.startsWith(d.device)) ? esc(d.mount) : [d.device, d.mount].filter(Boolean).map(esc).join(' · ');
+    host += '<div class="card"><h3>Model volume<span>' + volMeta + '</span></h3>' +
+      (hasIo
+        ? meter('Read', mbs(d.read_bps), num(d.read_bps) ? d.read_bps / peakDiskBps * 100 : null, 'var(--aqua-g)') +
+          meter('Write', mbs(d.write_bps), num(d.write_bps) ? d.write_bps / peakDiskBps * 100 : null, 'var(--dec-g)')
+        : meter('Capacity', num(d.used) && num(d.size) ? Math.round(d.used / 1e9) + ' / ' + Math.round(d.size / 1e9) + ' GB' : '–', diskUsedPct, 'var(--aqua-g)')) +
+      '<div class="stats">' + stat('Used', num(d.used) ? Math.round(d.used / 1e9) + ' GB' : '–') +
+      stat('Size', num(d.size) ? Math.round(d.size / 1e9) + ' GB' : '–') +
+      stat('Free', num(d.size) && num(d.used) ? Math.round((d.size - d.used) / 1e9) + ' GB' : '–') + '</div></div>';
+  }
+  $('host').innerHTML = host;
+
+  const e = h.energy || {};
+  $('energy').textContent = num(e.gpu_kwh) && e.gpu_kwh > 0
+    ? 'GPU energy since server start (' + hm(e.since) + '): ' + (e.gpu_kwh < 1 ? (e.gpu_kwh * 1000).toFixed(e.gpu_kwh < 0.01 ? 1 : 0) + ' Wh' : e.gpu_kwh.toFixed(2) + ' kWh') + '.'
+    : '';
+}
+
+/* ---- stream ---- */
+function apply(d) {
+  authLocked = false;
+  S = d;
+  lastMsg = Date.now();
+  header(d); live(d); kpis(d); internals(d); hardware(d.hardware); renderReqs();
+  const key = d.last ? d.last.pid + ':' + d.last.task : '';
+  if (key !== lastKey) { lastKey = key; loadRequests(); loadSummary(); }
+}
+
+apiStream('api/stream', {
+  onInit(d) {
+    if (d.history) {
+      N = d.history.prefill.length;
+      hp = d.history.prefill.slice();
+      hd = d.history.decode.slice();
+      const mins = Math.round(N / 60);
+      $('striph').textContent = 'Last ' + mins + ' minute' + (mins === 1 ? '' : 's');
+      $('strip').setAttribute('aria-label', 'Prefill and decode rate over the last ' + mins + ' minutes');
+    }
+    seq = d.hist_seq;
+    drawStrip();
+    apply(d);
+    if (!reqsLoaded) { loadRequests(); loadSummary(); }
+  },
+  onSnapshot(d) {
+    if (d.hist_seq > seq) {
+      const n = Math.min(N, d.hist_seq - seq);
+      for (let i = 0; i < n; i++) { hp.push(d.sample.prefill); hd.push(d.sample.decode); }
+      hp = hp.slice(-N);
+      hd = hd.slice(-N);
+      seq = d.hist_seq;
+      drawStrip();
+    }
+    apply(d);
+  },
+  onAuthError() {
+    authLocked = true;
+    if (S) header(S);
+    else { $('meta').textContent = 'API key required'; $('pill').className = 'pill auth'; $('pillt').textContent = 'Locked'; }
+  },
+  onError() {
+    if (S) header(S);
+  }
+});
+
+setInterval(() => { if (S && Date.now() - lastMsg > 6000) header(S); }, 1000);
+}
+</script>
+</body>
+</html>

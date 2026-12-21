@@ -830,7 +830,8 @@ static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
 
 static void test_user_override_reflection_and_partial_arena_margin() {
     // 1) User's exact 64 GB Ubuntu 26.04 box (55.4 GiB avail) + 2x 7900 XTX + Qwen3.8 IQ3_KS (83.2 GiB exp) + DFlash2:
-    //    Linux PARTIAL_ARENA bumps proportional margin to 11% (>= 6144 MiB on 48+ GiB avail).
+    //    Linux TP=2 PARTIAL_ARENA bumps margin to 11% (>= 6144 MiB on 48+ GiB avail) + 2048 MiB for rank-1 host
+    //    buffers = 8192 MiB, and caps ctx_checkpoints to 4 even with cache_ram=0 (never leaving llama.cpp's 32!).
     valinor_hw_snapshot hw;
     hw.probed        = true;
     hw.ram_total_mib = 64 * 1024;
@@ -846,13 +847,63 @@ static void test_user_override_reflection_and_partial_arena_margin() {
         CHECK(plan.use_tp);
         CHECK(plan.partial_arena_expected);
         CHECK(plan.host_tier_desc == "PARTIAL_ARENA");
-        CHECK(plan.arena_margin_mib == 6144);
+        CHECK(plan.arena_margin_mib == 8192);
         CHECK(!plan.margin_from_user);
         CHECK(plan.cache_ram_mib == 0);
-        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "6144");
+        CHECK(plan.ctx_checkpoints == 4);
+        CHECK(!plan.ctx_checkpoints_from_user);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "8192");
         const std::string s = valinor_format_plan_summary(plan, false);
-        CHECK(s.find("margin 6144 MiB)") != std::string::npos);
+        CHECK(s.find("margin 8192 MiB)") != std::string::npos);
+        CHECK(s.find("ckpts=4") != std::string::npos);
         CHECK(s.find("[user]") == std::string::npos);
+
+        // Verify valinor_autopilot_apply_params actually overrides common_params default (32) -> 4 when cache_ram==0!
+        common_params params;
+        CHECK(params.n_ctx_checkpoints == 32);
+        params.tensor_buft_overrides.assign(4, { nullptr, nullptr });
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.cache_ram_mib == 0);
+        CHECK(params.n_ctx_checkpoints == 4);
+    }
+
+    // 1b) Tight < 36 GiB PARTIAL_ARENA caps ctx_checkpoints to 2, and explicit --ctx-checkpoints N is respected
+    {
+        valinor_hw_snapshot hw32;
+        hw32.probed        = true;
+        hw32.ram_total_mib = 32 * 1024;
+        hw32.ram_avail_mib = 28 * 1024;
+        hw32.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+        const auto plan32 = valinor_compute_plan(hw32, q38, {});
+        CHECK(plan32.active);
+        CHECK(!plan32.use_tp);
+        CHECK(plan32.partial_arena_expected);
+        CHECK(plan32.cache_ram_mib == 0);
+        CHECK(plan32.ctx_checkpoints == 2);
+
+        const char * cp_argv[] = { "llama-server", "-m", "/tmp/m.gguf", "--ctx-checkpoints", "6", "--no-mmproj-offload" };
+        std::vector<char *> argv_v(6);
+        for (int i = 0; i < 6; ++i) argv_v[i] = const_cast<char *>(cp_argv[i]);
+        const auto ov_cp = valinor_parse_overrides(6, argv_v.data());
+        CHECK(ov_cp.ctx_checkpoints_explicit && ov_cp.ctx_checkpoints_value == 6);
+        CHECK(ov_cp.mmproj_no_offload);
+        const auto plan_cp = valinor_compute_plan(hw32, q38, ov_cp);
+        CHECK(plan_cp.ctx_checkpoints == 6 && plan_cp.ctx_checkpoints_from_user);
+        CHECK(valinor_format_plan_summary(plan_cp, false).find("ckpts=6 [user]") != std::string::npos);
+
+        // --no-mmproj-offload deducts mmproj CPU weight size from effective available host RAM
+        auto m_mm = make_nemochonk(46500, 4400);
+        m_mm.mmproj_path  = "/models/mmproj-bf16.gguf";
+        m_mm.mmproj_bytes = 2048ull * 1024ull * 1024ull; // 2 GiB on CPU
+        valinor_hw_snapshot hw_border = hw;
+        hw_border.ram_avail_mib = 50 * 1024; // 50 GiB avail: fits 46.5 GiB experts without CPU mmproj, partial with 2 GiB CPU mmproj
+        valinor_user_overrides ov_gpu_mm;
+        const auto p_gpu_mm = valinor_compute_plan(hw_border, m_mm, ov_gpu_mm);
+        CHECK(!p_gpu_mm.partial_arena_expected);
+        valinor_user_overrides ov_cpu_mm;
+        ov_cpu_mm.mmproj_no_offload = true;
+        const auto p_cpu_mm = valinor_compute_plan(hw_border, m_mm, ov_cpu_mm);
+        CHECK(p_cpu_mm.partial_arena_expected);
     }
 
     // 2) Explicit user env + CLI overrides are reflected accurately in plan calculations & [user] summary tags
@@ -923,8 +974,8 @@ static void test_user_override_reflection_and_partial_arena_margin() {
         CHECK(plan.cache_ram_mib == 0);
     }
 
-    // 4) Linux PARTIAL_ARENA 11% margin remains monotonic across 16..256 GB
-    {
+    // 4) Linux PARTIAL_ARENA margin remains monotonic across 16..128 GB (1-GPU: >= 6144, TP=2: >= 8192 on >= 48 GiB)
+    for (int tp = 0; tp <= 1; ++tp) {
         const uint64_t tiers_gb[] = { 16, 24, 32, 48, 64, 80, 96, 128 };
         int64_t prev_margin = 0;
         for (uint64_t gb : tiers_gb) {
@@ -933,12 +984,15 @@ static void test_user_override_reflection_and_partial_arena_margin() {
             h.ram_total_mib = gb * 1024;
             h.ram_avail_mib = (gb * 90 / 100) * 1024;
             h.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+            if (tp) {
+                h.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
+            }
             const auto p = valinor_compute_plan(h, make_qwen38(120000, 5120), {});
             CHECK(p.active);
             CHECK(p.partial_arena_expected);
             CHECK(p.arena_margin_mib >= prev_margin);
             if (h.ram_avail_mib >= 48 * 1024) {
-                CHECK(p.arena_margin_mib >= 6144);
+                CHECK(p.arena_margin_mib >= (tp ? 8192 : 6144));
             }
             prev_margin = p.arena_margin_mib;
         }
@@ -1029,6 +1083,155 @@ static void test_nextgen_perf_autopilot_profile() {
     }
 }
 
+static valinor_model_snapshot make_muse_glimmer(uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0, uint64_t mmproj_mib = 0) {
+    valinor_model_snapshot m;
+    m.probed       = true;
+    m.path         = "/models/Muse-Glimmer-1.5-30B.gguf";
+    m.arch         = "muse-glimmer";
+    m.block_count  = 52;
+    m.expert_count = 0;
+    m.split_count  = 1;
+    m.expert_bytes = 0;
+    m.dense_bytes  = dense_mib * 1024ull * 1024ull;
+    m.total_bytes  = m.dense_bytes;
+    m.draft_kind   = draft;
+    m.draft_bytes  = draft_mib * 1024ull * 1024ull;
+    m.mmproj_bytes = mmproj_mib * 1024ull * 1024ull;
+    if (draft != VALINOR_DRAFT_NONE) {
+        m.draft_path = "/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
+    }
+    if (mmproj_mib > 0) {
+        m.mmproj_path = "/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf";
+    }
+    return m;
+}
+
+static void test_muse_glimmer_quants_and_tp() {
+    // 1) Dual 7900 XT (20+20 GiB) + 128 GB RAM + UD-Q4_K_XL (14.6 GiB) + DFlash2 + mmproj Q8_0 (1.9 GiB)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 1955), {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(!plan.add_cpu_moe);
+        CHECK(plan.n_gpu_layers == 99);
+        CHECK(plan.host_tier_desc == "DENSE_VRAM");
+        CHECK(plan.n_ctx == 262144);
+        CHECK(plan.n_batch == 4096);
+        CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+        CHECK(plan.spec_n_max == 7);
+        CHECK(find_env(plan, "LLAMA_TP") == "1");
+        CHECK(find_env(plan, "GGML_TP_FP16") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
+        CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
+        CHECK(valinor_format_plan_summary(plan, false).find("TP=2 (dense)") != std::string::npos);
+    }
+    // 2) Dual 7900 XT (20+20 GiB) + Q8_0 (27.6 GiB) + DFlash2 -> fits in TP=2, auto enables Q4 draft weights+head
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(28240, VALINOR_DRAFT_DFLASH2, 1792), {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.n_gpu_layers == 99);
+        CHECK(plan.n_ctx >= 65536);
+        CHECK(find_env(plan, "LLAMA_TP") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_HEAD_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_WEIGHT_Q4") == "1");
+    }
+    // 3) Dual 7900 XT (20+20 GiB) + BF16 (51.9 GiB) -> exceeds per-card TP VRAM, disables auto-TP cleanly
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(53145), {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.n_gpu_layers == -1);
+        CHECK(plan.host_tier_desc == "DENSE_PARTIAL");
+        CHECK(plan.device_name.empty());
+        CHECK(!plan.warnings.empty());
+    }
+    // 4) Dual PRO W7800 (32+32 GiB) + BF16 (51.9 GiB) -> fits in TP=2!
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 32768, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 32768, 256));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(53145), {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.n_gpu_layers == 99);
+        CHECK(plan.host_tier_desc == "DENSE_VRAM");
+    }
+    // 5) Single 7900 XT (20 GiB) + NVFP4 (15.2 GiB) -> fits single-GPU full offload
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(15605), {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.n_gpu_layers == 99);
+        CHECK(plan.host_tier_desc == "DENSE_VRAM");
+        CHECK(plan.n_ctx == 262144);
+    }
+    // 6) Single 7900 XT (20 GiB) + Q8_0 (27.6 GiB) -> partial offload (-ngl auto) with note
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(28240), {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.n_gpu_layers == -1);
+        CHECK(plan.host_tier_desc == "DENSE_PARTIAL");
+        CHECK(!plan.warnings.empty());
+    }
+    // 7) Dual 7900 XT + --parallel 2 + DFlash2 -> auto-sets LLAMA_TP_VOCAB_SPLIT=0 for ggml DFlash fallback
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 256));
+
+        valinor_user_overrides ov;
+        ov.parallel_explicit = true;
+        ov.parallel_value    = 2;
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1790), ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(find_env(plan, "LLAMA_TP_VOCAB_SPLIT") == "0");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1050,6 +1253,7 @@ int main() {
     test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp();
     test_user_override_reflection_and_partial_arena_margin();
     test_nextgen_perf_autopilot_profile();
+    test_muse_glimmer_quants_and_tp();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

@@ -57,4 +57,8 @@ GGML_BACKEND_API const ggml_cuda_gumbel_row * ggml_backend_cuda_gumbel_sample_as
     return nullptr;
 }
 
+GGML_BACKEND_API int ggml_backend_cuda_reset_graphs(ggml_backend_t /*backend*/) {
+    return 0;
+}
+
 }

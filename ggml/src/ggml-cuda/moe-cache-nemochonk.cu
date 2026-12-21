@@ -644,12 +644,12 @@ bool ggml_cuda_nemochonk_prefill_f16_enabled() {
 }
 
 bool ggml_cuda_nemochonk_prefill_ring_enabled() {
-    static const bool on = getenv("GGML_CUDA_NEMOCHONK_PREFILL_RING") && atoi(getenv("GGML_CUDA_NEMOCHONK_PREFILL_RING")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_NEMOCHONK_PREFILL_RING", false);
     return on;
 }
 
 static inline bool nc_prefill_cpu_split_enabled() {
-    static const bool on = getenv("GGML_CUDA_MOE_PREFILL_CPU_SPLIT") && atoi(getenv("GGML_CUDA_MOE_PREFILL_CPU_SPLIT")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_MOE_PREFILL_CPU_SPLIT", false);
     return on;
 }
 
@@ -1870,8 +1870,7 @@ void ggml_cuda_nemochonk_shexp_launch(
 // ---------------------------------------------------------------------------------------------------------------------
 
 bool ggml_cuda_nemochonk_fuse_shexp_enabled() {
-    static const bool on = getenv("GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH") &&
-                           atoi(getenv("GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH", false);
     return on;
 }
 

@@ -341,6 +341,75 @@ bool localize_nemochonk(llama_hparams & hp, int nr, std::string & err) {
     return true;
 }
 
+// Muse Glimmer (dense GQA + gated attention + dense SwiGLU FFN) tensor-parallel slicing:
+//  - Attention: split Q heads (32 -> 16/rank), KV heads (2 -> 1/rank), attn_gate (4096 -> 2048/rank), wo cols (4096 -> 2048/rank)
+//  - Dense FFN: split ffn_gate/ffn_up rows (19968 -> 9984/rank), ffn_down cols (19968 -> 9984/rank)
+//  - Replicated: token_embd, all norms (incl. QK-norm), all scalar NVFP4 .scale / .input_scale tensors
+std::vector<Range> ranges_for_muse_glimmer(
+        const std::string & name, int il, const llama_hparams & hp, int rank, int nr,
+        Mode & mode, int64_t & full_axis) {
+    mode = NONE; full_axis = 0;
+    const int64_t nh   = hp.n_head(il);
+    const int64_t nhkv = hp.n_head_kv(il);
+    const int64_t hd   = hp.n_embd_head_k(il);
+    const int64_t ff   = hp.n_ff(il);
+
+    if (ends_with(name, "attn_q.weight") || ends_with(name, "attn_gate.weight")) {
+        if (nh % nr == 0) {
+            const int64_t own = nh / nr;
+            mode = ROWS; full_axis = nh * hd;
+            return { { rank * own * hd, own * hd } };
+        }
+    }
+    if (ends_with(name, "attn_k.weight") || ends_with(name, "attn_v.weight")) {
+        if (nhkv % nr == 0) {
+            const int64_t own = nhkv / nr;
+            mode = ROWS; full_axis = nhkv * hd;
+            return { { rank * own * hd, own * hd } };
+        }
+    }
+    if (ends_with(name, "attn_output.weight")) {
+        if (nh % nr == 0) {
+            const int64_t own = nh / nr;
+            mode = COLS; full_axis = nh * hd;
+            return { { rank * own * hd, own * hd } };
+        }
+    }
+    if (ends_with(name, "ffn_gate.weight") || ends_with(name, "ffn_up.weight")) {
+        if (ff > 0 && ff % nr == 0) {
+            const int64_t own = ff / nr;
+            mode = ROWS; full_axis = ff;
+            return { { rank * own, own } };
+        }
+    }
+    if (ends_with(name, "ffn_down.weight")) {
+        if (ff > 0 && ff % nr == 0) {
+            const int64_t own = ff / nr;
+            mode = COLS; full_axis = ff;
+            return { { rank * own, own } };
+        }
+    }
+    return {};
+}
+
+bool localize_muse_glimmer(llama_hparams & hp, int nr, std::string & err) {
+    const uint32_t nl = hp.n_layer();
+    for (uint32_t il = 0; il < nl; ++il) {
+        if (hp.n_head_arr[il] % nr || hp.n_head_kv_arr[il] % nr) {
+            err = "muse-glimmer tp: layer " + std::to_string(il) + " attention heads do not divide by cards";
+            return false;
+        }
+        if (hp.n_ff_arr[il] % nr) {
+            err = "muse-glimmer tp: layer " + std::to_string(il) + " n_ff does not divide by cards";
+            return false;
+        }
+        hp.n_head_arr[il]    /= nr;
+        hp.n_head_kv_arr[il] /= nr;
+        hp.n_ff_arr[il]      /= nr;
+    }
+    return true;
+}
+
 void fix_nb(ggml_tensor * t) {
     t->nb[0] = ggml_type_size(t->type);
     t->nb[1] = ggml_row_size(t->type, t->ne[0]);
@@ -529,6 +598,236 @@ void llama_tp_erase_output_source(const ggml_tensor * output) {
     }
     std::lock_guard<std::mutex> lk(g_tp_out_src_mu);
     g_tp_out_src.erase(output);
+}
+
+bool llama_tp_pre_alloc(llama_model_base & model, llama_model_loader & ml,
+                        int rank, int nranks, bool & did_pre_slice, std::string & err) {
+    did_pre_slice = false;
+    if (model.arch != LLM_ARCH_MUSE_GLIMMER) {
+        return true;
+    }
+    if (getenv("LLAMA_TP_NO_SLICE")) {
+        g_tp_nranks = nranks;
+        return true;
+    }
+    if (nranks <= 1 || rank < 0 || rank >= nranks) {
+        err = "tp: invalid rank";
+        return false;
+    }
+    g_tp_nranks = nranks;
+
+    llama_hparams & hp = model.hparams;
+    const auto & tmap = llama_internal_get_tensor_map((const llama_model *) &model);
+
+    // Validate hparams divisibility upfront before mutating any tensor dimensions.
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+        if (hp.n_head(il) % nranks || hp.n_head_kv(il) % nranks || hp.n_ff(il) % nranks) {
+            err = "muse-glimmer tp: layer " + std::to_string(il) + " dimensions do not divide evenly by " + std::to_string(nranks);
+            return false;
+        }
+    }
+
+    ggml_tensor * t_out  = nullptr;
+    ggml_tensor * t_embd = nullptr;
+    for (const auto & kv : tmap) {
+        if (kv.first == "output.weight") {
+            t_out = kv.second;
+        } else if (kv.first == "token_embd.weight") {
+            t_embd = kv.second;
+        }
+    }
+
+    // Vocab-split output.weight before buffer allocation
+    if (llama_tp_vocab_split_on() && t_out && t_out != t_embd && t_out->ne[1] >= 1024 && (t_out->ne[1] % nranks == 0)) {
+        const auto wit_out = ml.weights_map.find("output.weight");
+        if (wit_out != ml.weights_map.end()) {
+            const int64_t full_v = t_out->ne[1];
+            const int64_t half_v = full_v / nranks;
+            const size_t  rb_out = (size_t) row_bytes_of(t_out);
+            const int     ty_out = (int) t_out->type;
+            if (rank == 0 && !ml.no_alloc &&
+                    wit_out->second.idx < ml.file_paths.size() && !ml.file_paths[wit_out->second.idx].empty()) {
+                tp_record_output_source(t_out, ml.file_paths[wit_out->second.idx],
+                        wit_out->second.offs, full_v, ty_out, rb_out);
+            }
+            t_out->ne[1] = half_v;
+            fix_nb(t_out);
+            if (!ml.no_alloc) {
+                fprintf(stderr, "tp: rank %d pre-sliced output.weight rows [%lld, %lld) (%lld/%lld)\n",
+                        rank, (long long)(rank * half_v), (long long)((rank + 1) * half_v),
+                        (long long) half_v, (long long) full_v);
+            }
+        }
+    }
+
+    for (auto & [name, t] : tmap) {
+        if (!t || name == "output.weight") {
+            continue;
+        }
+        int il = -1;
+        if (sscanf(name.c_str(), "blk.%d.", &il) != 1 || il < 0 || (uint32_t) il >= hp.n_layer()) {
+            continue;
+        }
+        if (ml.weights_map.find(name) == ml.weights_map.end()) {
+            continue;
+        }
+        Mode mode = NONE;
+        int64_t full_axis = 0;
+        std::vector<Range> ranges = ranges_for_muse_glimmer(name, il, hp, rank, nranks, mode, full_axis);
+        if (mode == NONE || ranges.size() != 1) {
+            continue;
+        }
+        const int64_t axis = (mode == ROWS) ? t->ne[1] : t->ne[0];
+        if (axis != full_axis) {
+            err = "tp: " + name + " axis " + std::to_string(axis) + " != expected " + std::to_string(full_axis);
+            return false;
+        }
+        if (mode == ROWS) {
+            t->ne[1] = ranges[0].count;
+            fix_nb(t);
+        } else {
+            const int64_t blk = ggml_blck_size(t->type);
+            if ((ranges[0].begin % blk) != 0 || (ranges[0].count % blk) != 0) {
+                err = "tp: " + name + " column slice [" + std::to_string(ranges[0].begin) + ", +" +
+                      std::to_string(ranges[0].count) + ") is not aligned to quant block size " + std::to_string(blk);
+                return false;
+            }
+            t->ne[0] = ranges[0].count;
+            fix_nb(t);
+        }
+    }
+
+    if (ml.no_alloc) {
+        if (!localize_muse_glimmer(hp, nranks, err)) {
+            return false;
+        }
+    }
+
+    did_pre_slice = true;
+    return true;
+}
+
+bool llama_tp_load_sliced_data(llama_model_base & model, llama_model_loader & ml,
+                               const std::vector<std::pair<ggml_context *, std::vector<ggml_backend_buffer *>>> & ctx_bufs,
+                               int rank, int nranks,
+                               bool (*progress_callback)(float progress, void * user_data),
+                               void * progress_callback_user_data,
+                               std::string & err) {
+    if (model.arch != LLM_ARCH_MUSE_GLIMMER) {
+        err = "tp: llama_tp_load_sliced_data only supports muse-glimmer";
+        return false;
+    }
+    llama_hparams & hp = model.hparams;
+
+    // Count total bytes to load for progress reporting
+    size_t total_bytes = 0;
+    for (const auto & [ctx, _] : ctx_bufs) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            total_bytes += ggml_nbytes(t);
+        }
+    }
+
+    const size_t kChunkBytes = 16u * 1024u * 1024u;
+    std::vector<uint8_t> read_buf;
+    std::vector<uint8_t> pack_buf;
+    size_t loaded_bytes = 0;
+
+    for (const auto & [ctx, _] : ctx_bufs) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            const auto wit = ml.weights_map.find(name);
+            if (wit == ml.weights_map.end()) {
+                continue;
+            }
+            const auto & w = wit->second;
+            auto & file = ml.files[w.idx];
+
+            Mode mode = NONE;
+            int64_t full_axis = 0;
+            std::vector<Range> ranges;
+
+            if (name == "output.weight" && llama_tp_vocab_split_on()) {
+                const int64_t full_v = (int64_t) w.tensor->ne[1];
+                if (t->ne[1] * nranks == full_v) {
+                    const int64_t half_v = full_v / nranks;
+                    mode = ROWS;
+                    full_axis = full_v;
+                    ranges = { { rank * half_v, half_v } };
+                }
+            } else {
+                int il = -1;
+                if (sscanf(name.c_str(), "blk.%d.", &il) == 1 && il >= 0 && (uint32_t) il < hp.n_layer()) {
+                    ranges = ranges_for_muse_glimmer(name, il, hp, rank, nranks, mode, full_axis);
+                }
+            }
+
+            if (mode == NONE) {
+                const size_t nb = ggml_nbytes(t);
+                if (read_buf.size() < nb) {
+                    read_buf.resize(nb);
+                }
+                file->seek(w.offs, SEEK_SET);
+                file->read_raw_unsafe(read_buf.data(), nb);
+                ggml_backend_tensor_set(t, read_buf.data(), 0, nb);
+                loaded_bytes += nb;
+            } else if (mode == ROWS) {
+                const int64_t rb = row_bytes_of(t);
+                const size_t dst_bytes = (size_t) ranges[0].count * (size_t) rb;
+                const size_t src_off   = w.offs + (size_t) ranges[0].begin * (size_t) rb;
+                const int64_t chunk_rows = std::max<int64_t>(1, (int64_t) (kChunkBytes / std::max<size_t>(1, (size_t) rb)));
+                for (int64_t r0 = 0; r0 < ranges[0].count; r0 += chunk_rows) {
+                    const int64_t nr_cur = std::min<int64_t>(chunk_rows, ranges[0].count - r0);
+                    const size_t  cb     = (size_t) nr_cur * (size_t) rb;
+                    if (read_buf.size() < cb) {
+                        read_buf.resize(cb);
+                    }
+                    file->seek(src_off + (size_t) r0 * (size_t) rb, SEEK_SET);
+                    file->read_raw_unsafe(read_buf.data(), cb);
+                    ggml_backend_tensor_set(t, read_buf.data(), (size_t) r0 * (size_t) rb, cb);
+                }
+                loaded_bytes += dst_bytes;
+            } else {
+                // COLS slice: stream row chunks from disk, extract [begin, begin+count) per row
+                const int64_t blk     = ggml_blck_size(t->type);
+                const int64_t ts      = ggml_type_size(t->type);
+                const int64_t ne1     = t->ne[1];
+                const size_t  rb_full = (size_t) (full_axis / blk) * (size_t) ts;
+                const size_t  rb_dst  = (size_t) (ranges[0].count / blk) * (size_t) ts;
+                const size_t  col_off = (size_t) (ranges[0].begin / blk) * (size_t) ts;
+                const int64_t chunk_rows = std::max<int64_t>(1, (int64_t) (kChunkBytes / std::max<size_t>(1, rb_full)));
+                for (int64_t r0 = 0; r0 < ne1; r0 += chunk_rows) {
+                    const int64_t nr_cur = std::min<int64_t>(chunk_rows, ne1 - r0);
+                    const size_t  in_b   = (size_t) nr_cur * rb_full;
+                    const size_t  out_b  = (size_t) nr_cur * rb_dst;
+                    if (read_buf.size() < in_b) {
+                        read_buf.resize(in_b);
+                    }
+                    if (pack_buf.size() < out_b) {
+                        pack_buf.resize(out_b);
+                    }
+                    file->seek(w.offs + (size_t) r0 * rb_full, SEEK_SET);
+                    file->read_raw_unsafe(read_buf.data(), in_b);
+                    for (int64_t i = 0; i < nr_cur; ++i) {
+                        memcpy(pack_buf.data() + (size_t) i * rb_dst,
+                               read_buf.data() + (size_t) i * rb_full + col_off,
+                               rb_dst);
+                    }
+                    ggml_backend_tensor_set(t, pack_buf.data(), (size_t) r0 * rb_dst, out_b);
+                }
+                loaded_bytes += (size_t) ne1 * rb_dst;
+            }
+
+            if (progress_callback && total_bytes > 0) {
+                const float p = std::min(1.0f, (float) loaded_bytes / (float) total_bytes);
+                if (!progress_callback(p, progress_callback_user_data)) {
+                    err = "tp: load cancelled by progress callback";
+                    return false;
+                }
+            }
+        }
+    }
+
+    return localize_muse_glimmer(hp, nranks, err);
 }
 
 bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,

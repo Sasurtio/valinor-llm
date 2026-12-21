@@ -2,6 +2,7 @@
 // Niko1221 and the Strata contributors, https://github.com/Niko1221/Strata, engine/src/kernels/cuda/dflash2.cu at be0c00879):
 // unchanged but for the includes (dflash2-strata.cuh).
 #include "dflash2-strata.cuh"
+#include "ggml-dev-config.h"
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
 
 
@@ -1988,8 +1989,8 @@ __global__ void conv_quant_kernel(const float* x_, const float* dyn_, int dyn_st
 }
 
 // h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization.
-// One block of 1024 threads per row: a warp owns whole 32-blocks (96 of them for 3072), so the quantization needs no exchange.
-template <int K_CONV>
+// One block of 1024 threads per row: a warp owns whole 32-blocks (96 of them for 3072, 208 for 6656), so the quantization needs no exchange.
+template <int K_CONV, int MAX_J>
 __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, const float* dyn_, int dyn_stride, const float* base,
                                                               float* h_, const float* gamma, float* xn_, int H, int group,
                                                               float eps, int8_t* xq_, float* xd_) {
@@ -2001,10 +2002,10 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
     const int groups = H / group, nb = H / 32;
     __shared__ float red[32];
     pdl_wait();
-    float v[3];
+    float v[MAX_J];
     float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < MAX_J; ++j) {
         const int blk = warp + j * 32;
         v[j] = 0.0f;
         if (blk < nb) {
@@ -2029,7 +2030,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
     const float scale = rsqrtf(tot / (float) H + eps);
     pdl_trigger();
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < MAX_J; ++j) {
         const int blk = warp + j * 32;
         if (blk < nb) {
             const int c = blk * 32 + lane;
@@ -2828,11 +2829,19 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int k_conv) {
-    if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
+    if (H > 8 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
     if (k_conv == 2) {
-        launch_pdl(conv_rms_quant_kernel<2>, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+        if (H <= 3 * 1024) {
+            launch_pdl((conv_rms_quant_kernel<2, 3>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+        } else {
+            launch_pdl((conv_rms_quant_kernel<2, 8>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+        }
     } else if (k_conv == 4) {
-        launch_pdl(conv_rms_quant_kernel<4>, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+        if (H <= 3 * 1024) {
+            launch_pdl((conv_rms_quant_kernel<4, 3>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+        } else {
+            launch_pdl((conv_rms_quant_kernel<4, 8>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+        }
     } else {
         throw std::invalid_argument("df2_conv_rms_quant: unsupported k_conv");
     }
@@ -3112,7 +3121,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     (void) prefer_tc;
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
-        static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
+        GGML_DEV_ENV_INT(tune4, "STRATA_DF2_GEMM4", 0);   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
         int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
 #define DF2_ROWS4_CASE(V, W, R, U) case V: launch_pdl(gemm4_rows_kernel<W, R, U>, dim3((rows / 8) * (8 / R) / W), dim3(W * 32), 0, st, segs, xqp, xd, n_in, ncols); break;
         switch (v4) {
@@ -3160,7 +3169,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         check("gemm4");
         return;
     }
-    static const int tune = [] { const char* e = std::getenv("STRATA_DF2_GEMM"); return e ? std::atoi(e) : 1; }();   // 1 (default): auto table by matrix size, bitwise the same results; 0: legacy 8 rows a warp (gemm8_kernel); 2..26: force that variant for every matrix
+    GGML_DEV_ENV_INT(tune, "STRATA_DF2_GEMM", 1);   // 1 (default): auto table by matrix size, bitwise the same results; 0: legacy 8 rows a warp (gemm8_kernel); 2..26: force that variant for every matrix
     const int variant = g_gemm_variant != 0       ? g_gemm_variant
                         : tune == 0               ? (rows % 32 == 0 ? 1 : 2)
                         : tune >= 2 && tune <= 26 ? tune

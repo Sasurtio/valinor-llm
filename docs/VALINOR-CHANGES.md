@@ -6,12 +6,36 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-20 — Muse-Glimmer-1.5-30B Full Support (All Quants, Zero-Bloat TP=2, Native GPU DFlash2, Vision & Autopilot)
+
+- **Model graph, NVFP4 scale fix, & `inkling2` tokenizer (`src/models/muse-glimmer.cpp`, `src/llama-vocab.cpp`, `src/llama-graph.{h,cpp}`, `src/models/dflash.cpp`):**
+  - Fixed silent NVFP4 corruption in `src/models/muse-glimmer.cpp` by wiring `wqkv_gate_s`, `ffn_up_s`, `ffn_gate_s`, and `ffn_down_s` into `build_lora_mm` / `build_ffn`.
+  - Ported early last-layer token cropping (`inp_out_ids`, upstream `#33734`), `rope_pattern = is_swa_impl`, `LLM_FFN_GELU_ERF` (upstream `#34431`), and `llama_tp_wrap` TP allreduce points after `wo` and `build_ffn`.
+  - Added `inkling2` pre-tokenizer (`LLAMA_VOCAB_PRE_TYPE_GPT4O`, `special_bos_id = LLAMA_TOKEN_NULL`, `ignore_merges = true`) and `<|eot|>` EOT/EOG handling in `src/llama-vocab.cpp`.
+- **Zero-bloat load-time 2-GPU Tensor Parallel (`src/llama-tp.{h,cpp}`, `src/llama-model.cpp`, `src/llama-context.cpp`):**
+  - Added `ranges_for_muse_glimmer`, `localize_muse_glimmer`, `llama_tp_pre_alloc()`, and `llama_tp_load_sliced_data()`: slices Q/K/V/O, FFN gate/up/down, and `output.weight` (`101,024` rows/rank) **before** VRAM allocation and streams sliced data directly from GGUF in 16 MiB chunks, keeping peak VRAM at 1.0× sliced size (allowing `UD-Q5_K_L/XL`, `UD-Q6_K_XL`, and `Q8_0` to load onto 2× 20 GiB RX 7900 XT without OOMing). Supports exact `vtopk` vocab split and `LLAMA_TP_SAME_GPU=1`.
+- **Native GPU DFlash2 (`N=6656` + `NVFP4`) (`ggml/src/ggml-cuda/dflash2*.{cu,cuh}`, `common/speculative.cpp`):**
+  - Templated `conv_rms_quant_kernel<K_CONV, MAX_J>` (`MAX_J=3` for `H<=3072`, `MAX_J=8` for `H<=8192`) and lifted the `N <= 3072` guard to `8192`.
+  - Added `df2_read_scalar_f32()` and NVFP4 `.scale` folding into weight & target `output.weight` conversion so all 4 DFlash2 quants (`Q4_K_M`, `NVFP4`, `Q8_0`, `BF16`) and NVFP4 targets run natively on GPU.
+- **Muse Glimmer 1.5 Vision (`tools/mtmd/clip*.{h,cpp}`, `tools/mtmd/models/muse-glimmer.cpp`, `tools/mtmd/mtmd.cpp`, `gguf-py/gguf/constants.py`, `conversion/muse_glimmer.py`):**
+  - Ported `PROJECTOR_TYPE_MUSE_GLIMMER_1_5` (`"muse-glimmer-1.5"`, upstream `#35153` + `#35195`): BF16 accumulation, row-major `ij` position encoding, and exact `pt=2` split temporal Conv3d (`v.patch_embd.weight` + `v.patch_embd.weight.1`).
+- **Valinor Autopilot & Win32 Launcher (`common/valinor-autopilot.{h,cpp}`, `tests/test-valinor-autopilot.cpp`, `tools/valinor-launcher/valinor-launcher.cpp`):**
+  - Added `muse-glimmer` to Autopilot with dense TP VRAM fit checks (`DENSE_VRAM` / `DENSE_PARTIAL`), `--mmproj` VRAM tracking, DFlash2 `n_max=7` + `LLAMA_DFLASH_NT=1` + automatic `HEAD_Q4`/`WEIGHT_Q4` when GPU0 headroom is tight, and automatic `LLAMA_TP_VOCAB_SPLIT=0` when `--parallel > 1` or `LLAMA_DFLASH_NATIVE=0` runs ggml DFlash under TP=2.
+  - Prevented Win32 launcher from auto-attaching Qwen4's `en-fr.bin` draft vocab to `muse-glimmer`.
+- **Verified on x399 (2× RX 7900 XT `gfx1100`, ROCm 10.2):**
+  - `test-valinor-autopilot` passed; `test-llama-archs -a muse-glimmer` 4/4 passed (`NMSE 4.15e-09`); `test-backend-ops` NVFP4 `MUL_MAT` 48/48 passed on `ROCm0`.
+  - Live zero-flag Autopilot decode speeds (2× 7900 XT TP=2 + Native GPU DFlash2): `UD-IQ2_XXS` **`107.6–125.9 tok/s`**, `UD-Q4_K_XL` **`99.1–137.2 tok/s`** (**3.33×** vs `29.8 tok/s` stock ggml DFlash; **2.59×** vs `38.3 tok/s` 1× GPU), `NVFP4` + `dflash-NVFP4` **`89.2–112.7 tok/s`** (`100.0%` accept on primes, `82.9%` on code), `UD-Q5_K_L` (`18.41 GiB`) **`83.8–100.6 tok/s`** (`9.89 / 9.92 GiB` pure TP=2). Vision (`mmproj-Q4_K_M`), ATEM tool calls, `reasoning_effort`, `--cache-ram` (`2472/2484` hit), `--parallel 2 --kv-unified`, and `LLAMA_TP_SAME_GPU=1` all verified.
+
+---
+
 ## 2026-12-20 — Autopilot Override Visibility & Linux `PARTIAL_ARENA` Margin Polish
 
 - **Reflect explicit user overrides in `[valinor-auto] plan:` and dry-run output (`common/valinor-autopilot.{h,cpp}`):**
   - Explicit `GGML_CUDA_MOE_ARENA_MARGIN_MB`, `GGML_CUDA_MOE_CACHE_RESERVE_MB`, `GGML_TP_EXPERT_PCT0`, `-c`, `-b`/`-ub`, `--cache-ram`, and `--moe-tail-skip` values now feed directly into Autopilot's downstream calculations (`ram_room_mib`, `cache_ram_mib`, `slab0`/`slab1`) and render with `[user]` tags in the startup banner (plus `[user env kept]` lines in `--valinor-auto-dry-run`).
 - **Safer Linux `PARTIAL_ARENA` host RAM margin (`common/valinor-autopilot.cpp`):**
   - When experts still spill into Linux `PARTIAL_ARENA` (after the `PIN_ALL` rescue nudge), raise the proportional OS/runtime safety margin from `8.5%` to `11%` (with a `6144 MiB` floor at ≥ 48 GiB available RAM, e.g., `4608 → 6144 MiB` on a 64 GB desktop running Qwen3.8 IQ3_KS) to give Ubuntu + KFD page tables + mmap'd PLE + long-prompt buffers extra headroom. Zero behavior change for `PIN_ALL` or Windows configs.
+
+---
 
 ## 2026-12-20 — Rebrand Project to Valinor (`chaples55/valinor-llm`)
 

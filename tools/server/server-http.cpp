@@ -238,14 +238,21 @@ bool server_http_context::init_listener(const common_params & params) {
     // Middlewares
     //
 
-    // Frontend paths - all embedded UI assets
+    // Frontend paths - all embedded UI assets plus clean tab routes
     static const std::unordered_set<std::string> frontend_paths = []() {
-        std::unordered_set<std::string> paths { "/" };
+        std::unordered_set<std::string> paths { "/", "/stats", "/chat", "/settings", "/sw.js" };
         for (const llama_ui_asset & a : llama_ui_get_assets()) {
             paths.insert("/" + a.name);
         }
         return paths;
     }();
+
+    // Monitor endpoints allowed while the model is still loading (still gated by API key middleware)
+    static const std::unordered_set<std::string> loading_allowed_paths {
+        "/api/snapshot",
+        "/api/stream",
+        "/api/health",
+    };
 
     // Public endpoints - API routes plus all embedded UI assets
     static const std::unordered_set<std::string> get_public_endpoints = []() {
@@ -306,8 +313,8 @@ bool server_http_context::init_listener(const common_params & params) {
 
     auto middleware_server_state = [this](const httplib::Request & req, httplib::Response & res) {
         if (!is_ready.load()) {
-            if (frontend_paths.count(req.path)) {
-                return true; // frontend asset, allow it to load and show "loading"
+            if (frontend_paths.count(req.path) || loading_allowed_paths.count(req.path)) {
+                return true; // frontend asset or monitor status, allow it to load and show "loading"
             }
             // no endpoints are allowed to be accessed when the server is not ready
             // this is to prevent any data races or inconsistent states
@@ -443,18 +450,34 @@ bool server_http_context::init_listener(const common_params & params) {
                 };
             };
 
-            // main index file -- revalidated, so a new build is picked up on the next load
-            srv->Get(params.api_prefix + "/",           serve_asset_cached("index.html", true, cache_revalidate));
-            srv->Get(params.api_prefix + "/index.html", serve_asset_cached("index.html", true, cache_revalidate));
+            // main index file and clean tab routes -- revalidated, so a new build is picked up on the next load
+            srv->Get(params.api_prefix + "/",           serve_asset_cached("index.html", false, cache_revalidate));
+            srv->Get(params.api_prefix + "/index.html", serve_asset_cached("index.html", false, cache_revalidate));
+            if (llama_ui_find_asset("stats.html")) {
+                srv->Get(params.api_prefix + "/stats",    serve_asset_cached("stats.html", false, cache_revalidate));
+            }
+            if (llama_ui_find_asset("chat.html")) {
+                srv->Get(params.api_prefix + "/chat",     serve_asset_cached("chat.html", false, cache_revalidate));
+            }
+            if (llama_ui_find_asset("settings.html")) {
+                srv->Get(params.api_prefix + "/settings", serve_asset_cached("settings.html", false, cache_revalidate));
+            }
 
             // All remaining assets registered directly from the embedded asset table.
-            // PWA revalidation files (sw.js, manifest, version.json) use no-cache;
+            // Revalidation files (HTML, CSS, JS, sw.js, manifest) use no-cache;
             // everything else is immutable.
             static const std::unordered_set<std::string> no_cache_names = {
                 "sw.js",
                 "manifest.webmanifest",
                 "_app/version.json",
-                "build.json"
+                "build.json",
+                "stats.html",
+                "chat.html",
+                "settings.html",
+                "style.css",
+                "common.js",
+                "chat.js",
+                "favicon.svg"
             };
 
             for (const auto & a : llama_ui_get_assets()) {
@@ -471,9 +494,15 @@ bool server_http_context::init_listener(const common_params & params) {
         }
     }
 
-    // a browser that used the built-in UI keeps its service worker, so it shows the old UI even after the UI is replaced or disabled
-    // answer the worker's update check with a worker that removes itself; a sw.js in public_path is served first
-    if (!params.ui || !params.public_path.empty()) {
+    // a browser that used the old built-in PWA UI keeps its service worker, so it shows the old UI even after
+    // the UI is replaced or disabled; answer the worker's update check with a worker that removes itself
+    const bool has_embedded_sw =
+#if defined(LLAMA_UI_HAS_ASSETS)
+        (llama_ui_find_asset("sw.js") != nullptr);
+#else
+        false;
+#endif
+    if (!params.ui || !params.public_path.empty() || !has_embedded_sw) {
         srv->Get(params.api_prefix + "/sw.js", [](const httplib::Request &, httplib::Response & res) {
             static constexpr const char * sw_remove_js = R"(
 self.addEventListener('install', () => self.skipWaiting());
@@ -682,7 +711,8 @@ void server_http_context::get(const std::string & path, const server_http_contex
             build_query_string(req),
             req.body,
             {},
-            req.is_connection_closed
+            req.is_connection_closed,
+            req.remote_addr
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
@@ -733,7 +763,8 @@ void server_http_context::post(const std::string & path, const server_http_conte
             build_query_string(req),
             body,
             std::move(files),
-            req.is_connection_closed
+            req.is_connection_closed,
+            req.remote_addr
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
@@ -754,7 +785,8 @@ void server_http_context::del(const std::string & path, const server_http_contex
             build_query_string(req),
             req.body,
             {},
-            req.is_connection_closed
+            req.is_connection_closed,
+            req.remote_addr
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
@@ -914,6 +946,7 @@ void server_http_context::register_gcp_compat() const {
                         payload.dump(),
                         {},
                         req.should_stop,
+                        req.remote_addr,
                     };
 
                     server_http_res_ptr internal_res = handlers.at(dispatch_path)(internal_req);

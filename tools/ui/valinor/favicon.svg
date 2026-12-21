@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Valinor emblem: obsidian forest medallion ringed in antique gold with an elven emerald & gold star -->
+  <defs>
+    <linearGradient id="goldRing" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="50%" stop-color="#d9a441"/>
+      <stop offset="100%" stop-color="#855814"/>
+    </linearGradient>
+    <linearGradient id="emeraldStar" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="55%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#f3d27a"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.45"/>
+      <stop offset="60%" stop-color="#d9a441" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#060d09" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <circle cx="32" cy="32" r="30" fill="#060d09" stroke="url(#goldRing)" stroke-width="2.6"/>
+  <circle cx="32" cy="32" r="24.5" fill="none" stroke="#34d399" stroke-opacity="0.28" stroke-width="1"/>
+  <circle cx="32" cy="32" r="22" fill="url(#halo)"/>
+  <!-- Eight-pointed star of Valinor -->
+  <path d="M32 10 L35.8 25.5 L48 16 L38.5 28.2 L54 32 L38.5 35.8 L48 48 L35.8 38.5 L32 54 L28.2 38.5 L16 48 L25.5 35.8 L10 32 L25.5 28.2 L16 16 L28.2 25.5 Z"
+        fill="url(#emeraldStar)"/>
+  <circle cx="32" cy="32" r="4.2" fill="#060d09" stroke="#f3d27a" stroke-width="1.8"/>
+  <circle cx="32" cy="32" r="1.7" fill="#fef08a"/>
+</svg>

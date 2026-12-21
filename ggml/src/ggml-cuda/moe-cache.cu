@@ -3377,7 +3377,7 @@ static bool moe_cache_remap_range(uintptr_t ib, uintptr_t ie) {
         unsigned long long start = 0, end = 0, offset = 0;
         char path[4096] = {};
         if (sscanf(line, "%llx-%llx %*s %llx %*s %*s %4095[^\n]", &start, &end, &offset, path) < 4 ||
-            path[0] != '/' || ib < start || ie > end) {
+            path[0] != '/' || strncmp(path, "/memfd:", 7) == 0 || ib < start || ie > end) {
             continue;
         }
         const int fd = open(path, O_RDONLY);
@@ -3542,7 +3542,8 @@ static size_t moe_cache_pin_load_direct(moe_cache_device & device, const std::ve
         while (maps && fgets(line, sizeof(line), maps)) {
             unsigned long long start = 0, end = 0, offset = 0;
             char path[4096] = {};
-            if (sscanf(line, "%llx-%llx %*s %llx %*s %*s %4095[^\n]", &start, &end, &offset, path) == 4 && path[0] == '/') {
+            if (sscanf(line, "%llx-%llx %*s %llx %*s %*s %4095[^\n]", &start, &end, &offset, path) == 4 &&
+                path[0] == '/' && strncmp(path, "/memfd:", 7) != 0) {
                 maps_.push_back({(uintptr_t) start, (uintptr_t) end, (uint64_t) offset, path});
             }
         }
@@ -3944,7 +3945,8 @@ static void moe_arena_open_files(moe_cache_device & device) {
     while (maps && fgets(line, sizeof(line), maps)) {
         unsigned long long start = 0, end = 0, offset = 0;
         char path[4096] = {};
-        if (sscanf(line, "%llx-%llx %*s %llx %*s %*s %4095[^\n]", &start, &end, &offset, path) < 4 || path[0] != '/') {
+        if (sscanf(line, "%llx-%llx %*s %llx %*s %*s %4095[^\n]", &start, &end, &offset, path) < 4 ||
+            path[0] != '/' || strncmp(path, "/memfd:", 7) == 0) {
             continue;
         }
         bool known = false;
@@ -4499,6 +4501,57 @@ static bool g_tp_host_claimed = false;
 static bool g_tp_host_done = false;
 static int g_tp_host_shares = 0;
 
+// Returns true on Linux when every seen expert tensor already resides inside a valinor-memd memfd mapping.
+// In that case the experts are already RAM-resident (0 incremental host RAM needed), so we skip O_DIRECT
+// direct-load and arena allocation and register the memfd ranges in-place.
+static bool moe_cache_experts_memfd_backed(const moe_cache_device & device) {
+#if defined(__linux__)
+    if (device.seen_tensors.empty()) {
+        return false;
+    }
+    const char * sock = getenv("VALINOR_MEMD_SOCK");
+    if (!sock || sock[0] == '\0') {
+        return false;
+    }
+    FILE * maps = fopen("/proc/self/maps", "r");
+    if (!maps) {
+        return false;
+    }
+    std::vector<std::pair<uintptr_t, uintptr_t>> memfd_ranges;
+    char line[4096];
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long long start = 0, end = 0;
+        char path[4096] = {};
+        if (sscanf(line, "%llx-%llx %*s %*llx %*s %*s %4095[^\n]", &start, &end, path) == 3 &&
+            strncmp(path, "/memfd:valinor-gguf:", 20) == 0) {
+            memfd_ranges.push_back({(uintptr_t) start, (uintptr_t) end});
+        }
+    }
+    fclose(maps);
+    if (memfd_ranges.empty()) {
+        return false;
+    }
+    for (const auto & t : device.seen_tensors) {
+        const uintptr_t b = (uintptr_t) t.first;
+        const uintptr_t e = b + t.second.bytes;
+        bool covered = false;
+        for (const auto & r : memfd_ranges) {
+            if (b >= r.first && e <= r.second) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            return false;
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(device);
+    return false;
+#endif
+}
+
 static void moe_cache_build_pending(
         moe_cache_session & session, moe_cache_device & device) {
     // the complete layers, grouped by expert shape
@@ -4555,12 +4608,20 @@ static void moe_cache_build_pending(
         }
     }
     if (!share_host) {
-        const char * d = getenv("GGML_CUDA_MOE_PIN_DIRECT");
-        device.pin_direct = d && atoi(d) != 0;
-        if (moe_cache_arena_mb() == SIZE_MAX && moe_cache_pin_enabled()) {
-            device.pin_direct = moe_cache_experts_fit(session, device) != MOE_RAM_ARENA;
-            device.arena_off = device.pin_direct;
-            device.pin_off = !device.pin_direct;
+        if (moe_cache_experts_memfd_backed(device)) {
+            device.pin_direct = false;
+            device.arena_off  = true;
+            device.pin_off    = !moe_cache_pin_enabled();
+            MOE_CACHE_LOG("[moe-cache] CUDA%d: experts backed by valinor-memd (already RAM-resident) — skipping O_DIRECT/arena, registering in-place\n",
+                    device.physical);
+        } else {
+            const char * d = getenv("GGML_CUDA_MOE_PIN_DIRECT");
+            device.pin_direct = d && atoi(d) != 0;
+            if (moe_cache_arena_mb() == SIZE_MAX && moe_cache_pin_enabled()) {
+                device.pin_direct = moe_cache_experts_fit(session, device) != MOE_RAM_ARENA;
+                device.arena_off = device.pin_direct;
+                device.pin_off = !device.pin_direct;
+            }
         }
     }
     if (share_host) {
@@ -9132,7 +9193,7 @@ static bool moe_guest_fast_on() {
     return moe_guest_fast_mode() != 0;
 }
 static bool moe_shadow_patch_on() {
-    static const bool on = !getenv("GGML_CUDA_MOE_SHADOW_PATCH") || atoi(getenv("GGML_CUDA_MOE_SHADOW_PATCH")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_MOE_SHADOW_PATCH", true);
     return on;
 }
 // WP 6.1: Smooth 3-phase non-stalling async expert swaps (default OFF during staging).
@@ -10123,7 +10184,7 @@ static __device__ void moe_group_list(const uint64_t * up, int rows, int32_t * g
 // RX 7900 XT, 20 Nov.: replay 19k T=3 20.120 against 20.244 ms per pass (-0.6 %, 8 pairs of 8); tg-bench MTP step equal
 // (22.58 against 22.55 ms, 4 + 4, the two pairs of runs in opposite directions)
 static bool moe_host_list() {
-    static const bool on = !getenv("GGML_CUDA_MOE_HOST_LIST") || atoi(getenv("GGML_CUDA_MOE_HOST_LIST")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_MOE_HOST_LIST", true);
     return on;
 }
 // the plan (n_plan words) and, from the host (list), its chunk list up to the entries of rows = n_plan / 3 chunks, by 16
@@ -11251,7 +11312,7 @@ static void moe_hosted_admit_deferred(moe_hosted_state & st, moe_hosted_layer & 
     }
     const bool pending = !std::all_of(device.queue.begin(), device.queue.end(),
                                       [](const moe_cache_job & j) { return j.rewarm; });
-    static const bool dev_throttle = !getenv("GGML_CUDA_MOE4_THROTTLE") || atoi(getenv("GGML_CUDA_MOE4_THROTTLE")) != 0;
+    GGML_DEV_ENV_BOOL(dev_throttle, "GGML_CUDA_MOE4_THROTTLE", true);
     if (layer.layer_number == device.main_last && device.moe4 && dev_throttle && pending) {
         // MOE4 with the cache: the pass's first plan does not wait for these admissions as the hosted kernels' does
         // (moe_hosted_plan; that wait throttled them to the fills); the previous pass's still copying, this pass admits
@@ -12521,7 +12582,7 @@ static void moe_split_calibrate(moe_hosted_state * st, const int32_t * ids, int 
 // queued for prefetch (at least PREGATE_PF_T predictions, default 2; not for the layers in
 // PREGATE_SKIP, default the poorly predicted 1,2,3,15,18,23,31,32,39), and the prefetch window opens
 static void moe_hosted_pregate(moe_hosted_state * st, uint32_t slot, moe_hosted_layer * layer, uint32_t seq) {
-    static const int pf_t = getenv("GGML_CUDA_MOE_PREGATE_PF_T") ? atoi(getenv("GGML_CUDA_MOE_PREGATE_PF_T")) : 2;
+    GGML_DEV_ENV_INT(pf_t, "GGML_CUDA_MOE_PREGATE_PF_T", 2);
     static const std::vector<int> skip = [] {
         std::vector<int> v;
         const char * e = getenv("GGML_CUDA_MOE_PREGATE_SKIP");
@@ -12773,14 +12834,14 @@ static void moe_tl_account(moe_hosted_state * st, uint32_t seq) {
 // the activations to the host as F32 too (GGML_CUDA_MOE_HOSTED_F32=1), not only as q8_0 blocks: ~30 KB more over PCIe per
 // layer of 3 tokens, which the system fence before the publication waits for
 static bool moe_hosted_act_f32() {
-    static const bool on = getenv("GGML_CUDA_MOE_HOSTED_F32") && atoi(getenv("GGML_CUDA_MOE_HOSTED_F32")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_MOE_HOSTED_F32", false);
     return on;
 }
 
 // TAIL_SKIP was fitted on small passes (decode and MTP checks); on a prompt block its per-row loop is quadratic and it
 // almost never skips anything: it stands aside above this many tokens (GGML_CUDA_MOE_SMALL_PASS_MAX)
 static int moe_small_pass_max() {
-    static const int v = getenv("GGML_CUDA_MOE_SMALL_PASS_MAX") ? atoi(getenv("GGML_CUDA_MOE_SMALL_PASS_MAX")) : 16;
+    GGML_DEV_ENV_INT(v, "GGML_CUDA_MOE_SMALL_PASS_MAX", 16);
     return v;
 }
 
@@ -13129,7 +13190,7 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
         }
     }
     // DIAGNOSTIC GGML_CUDA_MOE_PLAN_TAIL=0: the plan's bookkeeping right after it, before the CPU rows (as before 18 Nov.)
-    static const bool tail_late = !getenv("GGML_CUDA_MOE_PLAN_TAIL") || atoi(getenv("GGML_CUDA_MOE_PLAN_TAIL")) != 0;
+    GGML_DEV_ENV_BOOL(tail_late, "GGML_CUDA_MOE_PLAN_TAIL", true);
     if (!tail_late) {
         moe_hosted_plan_tail(*st);
     }
@@ -18122,10 +18183,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     if (!ungated && !side4 && moe_mall_prefetch_bytes() > 0) {
         g_hosted_pending.warm = moe_warm_collect(ctx, cgraph, i, down, rows, layer->d_expect + 1);
     }
-    static const bool skip_merge_on = !getenv("GGML_CUDA_MOE_SKIP_RESIDENT_MERGE") ||
-            atoi(getenv("GGML_CUDA_MOE_SKIP_RESIDENT_MERGE")) != 0;
-    static const bool fuse_merge_on = !getenv("GGML_CUDA_MOE_FUSE_MERGE_REDUCE") ||
-            atoi(getenv("GGML_CUDA_MOE_FUSE_MERGE_REDUCE")) != 0;
+    GGML_DEV_ENV_BOOL(skip_merge_on, "GGML_CUDA_MOE_SKIP_RESIDENT_MERGE", true);
+    GGML_DEV_ENV_BOOL(fuse_merge_on, "GGML_CUDA_MOE_FUSE_MERGE_REDUCE", true);
     const bool merge_common_ok = gpu_fast && !is_guest &&
             !split_on && !cards && !sg.x && !side && !side4 && !side5_active &&
             !want_guest_renorm_w && g_hosted_pending.warm.nblocks == 0;

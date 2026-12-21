@@ -57,7 +57,7 @@ On Linux, Valinor automatically detects your AMD GPUs, free VRAM, available syst
 - **1 GPU vs 2-GPU TP:** Automatically enables **2-GPU Tensor Parallel (`LLAMA_TP=1`)** when two free compatible AMD GPUs are present, and falls back cleanly to single-GPU mode when only one GPU is free (including inside 1-GPU LXC containers).
 - **Symmetric & mixed VRAM cards:** Works on 1× or 2× **RX 7900 XT**, **RX 7900 XTX**, or mixed **7900 XT + 7900 XTX** (places the larger-VRAM card on rank 0 and balances the expert cache split automatically).
 - **RAM-safe sizing (16 GB – 256+ GB, including 24 / 48 / 80 / 96 / 192 GB):** Continuously scales host expert arena margins and `--cache-ram` automatically so unusual or smaller RAM capacities never starve the expert cache or thrash SSD.
-- **Model & drafter detection:** Auto-configures `Qwen3.8-Flash-Next`, `Agnes`, `Qwen4-35B-A3B`, and `NemoChonk-Nano-95B`, detects DFlash2 / DSpine / DSpine2 / MTP drafters, and picks up companion `moe-cache-ranking*.bin` and `nemochonk-en65k.bin` files in the model folder.
+- **Model & drafter detection:** Auto-configures `Qwen3.8-Flash-Next`, `Agnes`, `Qwen4-35B-A3B`, `NemoChonk-Nano-95B`, and `Muse-Glimmer-1.5-30B` (all quants including `NVFP4`, `UD-Q*`, `UD-IQ*`, `Q8_0`, `BF16`), detects DFlash2 / DSpine / DSpine2 / MTP drafters, and picks up companion `moe-cache-ranking*.bin` and `nemochonk-en65k.bin` files in the model folder.
 - **Easy overrides:** Any explicit CLI flag or environment variable takes precedence over Autopilot (`CLI > env > Autopilot > default`). Pass `--valinor-auto off` (or `VALINOR_AUTO=0`) to disable it completely, or `LLAMA_TP=0` / `HIP_VISIBLE_DEVICES=0` to force single-GPU mode.
 
 See [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) for the full GPU/RAM matrix, Linux host tuning tips (`ulimit -l`, `vm.compact_unevictable_allowed=0`), and every override flag.
@@ -98,10 +98,11 @@ build\bin\llama-server.exe -m C:\models\model.gguf [-md C:\models\draft.gguf]
 
 ## Supported Models
 
-Valinor is tuned for three MoE model families (other models still run via standard `llama.cpp`):
+Valinor is tuned for four model families (other models still run via standard `llama.cpp`):
 
 | Model | Recommended Quants | Context | Recommended Drafter |
 |---|---|---:|---|
+| **[Muse-Glimmer-1.5-30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)** (30B Dense + Vision) | All quants: `UD-Q4_K_XL` (`14.6 GB`), `NVFP4` (`15.2 GB`), `UD-Q5_K_L`/`XL` (`18.4–20.3 GB`), `Q8_0` (`27.6 GB`), `UD-IQ2_XXS` (`10.0 GB`), `BF16` (`51.9 GB`) | 262k (up to 1M) | [DFlash2](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) (`Q4_K_M`, `NVFP4`, `Q8_0`, `BF16`) + Vision `--mmproj` |
 | **[NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** | `IQ3_XXS` (`36.5 GiB`) / `MXFP4_MOE` (`51.0 GiB`) | 262k | [DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2), DSpine, or MTP |
 | **Qwen3.8-Flash-Next (125B MoE)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (`101.8 GiB`, rec.) / [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF) (`89.0 GiB`) / [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF) (`97.4 GiB`) | 262k | DFlash2 `Q8_0-FR65k` or MTP |
 | **Qwen4-35B-A3B** | [Avalon hybrid 5-bit](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF) (`~39 GiB`) or stock GGUFs | 262k | DFlash2 (`en-fr.bin`), DSpine2, or MTP |

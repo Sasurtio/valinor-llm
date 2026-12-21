@@ -84,20 +84,20 @@ Valinor keeps dense weights and the hot MoE expert cache in VRAM, and holds cold
 
 ## Model & Drafter Defaults Applied Automatically
 
-Autopilot only activates for Valinor MoE architectures (`qwen4exp` and `nemochonk`). All other GGUF architectures (`llama`, `qwen2`, `qwen3`, `deepseek2`, etc.) are left completely untouched.
+Autopilot activates for Valinor supported architectures (`qwen4exp`, `nemochonk`, and `muse-glimmer`). All other GGUF architectures (`llama`, `qwen2`, `qwen3`, `deepseek2`, etc.) are left completely untouched.
 
-| Setting | `qwen4exp` (Qwen3.8 / Agnes / Qwen4-35B) | `nemochonk` (NemoChonk-Nano) |
-|---|---|---|
-| Offload & MoE | `-ngl 99` | `-ngl 99 -cmoe`, `LLAMA_TP_EXPERT_VRAM=0` |
-| Attention & KV | `-fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1` | `-fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1` |
-| Batch (`-b / -ub`) | `32768` (20+ GiB, ≥48 GB RAM) / `16384` (16 GiB TP=2) / `8192` (16 GiB 1× or partial) / `4096` (12 GiB) / `2048` (8 GiB) | `2048 / 2048` (`4096 / 4096` on 20+ GiB with MXFP4 & ≥ 16 GiB RAM headroom) |
-| VRAM Reserve | `GGML_CUDA_MOE_CACHE_RESERVE_MB=1024` (`1280` Win ≤12 GiB, `1536` Strix Halo) | `GGML_CUDA_MOE_CACHE_RESERVE_MB=768` (`1280` Win ≤12 GiB, `1536` Strix Halo) |
-| Tail Skip | `--moe-tail-skip 5` (512-expert Qwen3.8 only) | Default (`7`) |
-| RDNA Kernels | Linux Navi 31 (`gfx1100`): `GGML_CUDA_MOE_SHEXP_STREAM=5`, `GPU_MAX_HW_QUEUES=3`; all other GPUs & Windows: `SHEXP_STREAM=0`. Always: `GGML_CUDA_QWEN4_HC_DP4A=1`, `GGML_CUDA_QWEN4_HC_REPACK=3`, `GGML_CUDA_MMQ_J_MAX=64`, `GGML_CUDA_RDNA_HEAD=1` | `GGML_CUDA_MOE_SHEXP_STREAM=0`, `GGML_CUDA_RDNA_HEAD=1` |
-| **DFlash2 / DSpine** (`-md`) | `--spec-type draft-dflash --spec-draft-n-max 7` (causal Qwen4-35B) or `6` (non-causal) `--spec-draft-p-min 0.0 -ubd 256 -ctkd q8_0 -ctvd q8_0`, `LLAMA_DFLASH_NT=1` | `--spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-n-min 1 --spec-draft-p-min 0.0`, `LLAMA_DFLASH_HEAD_Q4=1`, `LLAMA_DFLASH_CONF=0.20`, `LLAMA_DFLASH_FULL_WINDOW=4096` + auto `nemochonk-en65k.bin` |
-| **DSpine2** (`-md`) | `--spec-type draft-dspine2 --spec-draft-n-max 7 --spec-draft-p-min 0.0` | Same |
-| **MTP** (`-md`) | `--spec-type draft-mtp --spec-draft-n-max 4 -ubd 256 -ctkd q8_0 -ctvd q8_0`, `LLAMA_MTP_WINDOW=4096` | `--spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-n-min 1 --spec-draft-p-min 0.0 -ubd 256`, `LLAMA_MTP_WINDOW=4096` + auto `nemochonk-en65k.bin` |
-| Companion files | Auto-detects `moe-cache-ranking*.bin` in the model directory (validated against `n_layers` & `n_experts`) | Same + auto-detects `nemochonk-en65k.bin` beside draft/model |
+| Setting | `qwen4exp` (Qwen3.8 / Agnes / Qwen4-35B) | `nemochonk` (NemoChonk-Nano) | `muse-glimmer` (Muse-Glimmer-1.5-30B, Dense) |
+|---|---|---|---|
+| Offload & MoE | `-ngl 99` | `-ngl 99 -cmoe`, `LLAMA_TP_EXPERT_VRAM=0` | `-ngl 99` when weights fit in VRAM (`DENSE_VRAM`, zero-bloat load-time TP=2), or `-ngl` auto partial offload (`DENSE_PARTIAL`) when a large quant (`BF16`/`Q8_0`) exceeds free VRAM; no MoE flags |
+| Attention & KV | `-fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1` | `-fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1` | `-fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1` |
+| Batch (`-b / -ub`) | `32768` (20+ GiB, ≥48 GB RAM) / `16384` (16 GiB TP=2) / `8192` (16 GiB 1× or partial) / `4096` (12 GiB) / `2048` (8 GiB) | `2048 / 2048` (`4096 / 4096` on 20+ GiB with MXFP4 & ≥ 16 GiB RAM headroom) | `4096 / 4096` (≥ 2.5 GiB post-weight/draft/mmproj headroom), scaling smoothly to `2048` / `1024` on tighter single-GPU configs |
+| VRAM Reserve | `GGML_CUDA_MOE_CACHE_RESERVE_MB=1024` (`1280` Win ≤12 GiB, `1536` Strix Halo) | `GGML_CUDA_MOE_CACHE_RESERVE_MB=768` (`1280` Win ≤12 GiB, `1536` Strix Halo) | Not applicable (dense model; no `moe-cache` env vars emitted) |
+| Tail Skip | `--moe-tail-skip 5` (512-expert Qwen3.8 only) | Default (`7`) | Not applicable |
+| RDNA Kernels | Linux Navi 31 (`gfx1100`): `GGML_CUDA_MOE_SHEXP_STREAM=5`, `GPU_MAX_HW_QUEUES=3`; all other GPUs & Windows: `SHEXP_STREAM=0`. Always: `GGML_CUDA_QWEN4_HC_DP4A=1`, `GGML_CUDA_QWEN4_HC_REPACK=3`, `GGML_CUDA_MMQ_J_MAX=64`, `GGML_CUDA_RDNA_HEAD=1` | `GGML_CUDA_MOE_SHEXP_STREAM=0`, `GGML_CUDA_RDNA_HEAD=1` | `GGML_CUDA_RDNA_HEAD=1` (and `LLAMA_TP_VOCAB_SPLIT=0` automatically when `--parallel > 1` or `LLAMA_DFLASH_NATIVE=0` runs ggml DFlash under TP=2) |
+| **DFlash2 / DSpine** (`-md`) | `--spec-type draft-dflash --spec-draft-n-max 7` (causal Qwen4-35B) or `6` (non-causal) `--spec-draft-p-min 0.0 -ubd 256 -ctkd q8_0 -ctvd q8_0`, `LLAMA_DFLASH_NT=1` | `--spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-n-min 1 --spec-draft-p-min 0.0`, `LLAMA_DFLASH_HEAD_Q4=1`, `LLAMA_DFLASH_CONF=0.20`, `LLAMA_DFLASH_FULL_WINDOW=4096` + auto `nemochonk-en65k.bin` | `--spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-p-min 0.0 -ubd 256 -ctkd q8_0 -ctvd q8_0`, `LLAMA_DFLASH_NT=1`; auto-enables `LLAMA_DFLASH_HEAD_Q4=1` / `LLAMA_DFLASH_WEIGHT_Q4=1` when GPU0 post-weight headroom is tight (saves ~2.0 GiB with zero speed loss) |
+| **DSpine2** (`-md`) | `--spec-type draft-dspine2 --spec-draft-n-max 7 --spec-draft-p-min 0.0` | Same | N/A |
+| **MTP** (`-md`) | `--spec-type draft-mtp --spec-draft-n-max 4 -ubd 256 -ctkd q8_0 -ctvd q8_0`, `LLAMA_MTP_WINDOW=4096` | `--spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-n-min 1 --spec-draft-p-min 0.0 -ubd 256`, `LLAMA_MTP_WINDOW=4096` + auto `nemochonk-en65k.bin` | `--spec-type draft-mtp --spec-draft-n-max 7 -ubd 256 -ctkd q8_0 -ctvd q8_0` |
+| Companion files | Auto-detects `moe-cache-ranking*.bin` in the model directory (validated against `n_layers` & `n_experts`) | Same + auto-detects `nemochonk-en65k.bin` beside draft/model | Tracks `--mmproj` VRAM footprint automatically |
 
 ---
 

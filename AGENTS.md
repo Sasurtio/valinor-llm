@@ -51,7 +51,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 ```
 
 - **Precedence:** `Explicit CLI flag` > `Explicit env var` > `Valinor Autopilot` > `C++ default`.
-- **Scope:** Linux and Windows AMD GPUs; activates only for GGUF architectures `qwen4exp` and `nemochonk`. No-op on NVIDIA or other architectures.
+- **Scope:** Linux and Windows AMD GPUs; activates only for GGUF architectures `qwen4exp`, `nemochonk`, and `muse-glimmer`. No-op on NVIDIA or other architectures.
 - **GPU detection:** Pre-HIP Linux KFD + DRM sysfs probe (`/dev/dri/renderD*` access checked, LXC-safe) or Windows `DXGI` + `D3DKMT` local-VRAM probe; supports RDNA2/RDNA3/RDNA3.5 (Strix Halo unified)/RDNA4 across 8–48 GiB tiers, skips small iGPUs and busy GPUs.
   - 2 free compatible GPUs -> auto `LLAMA_TP=1`, auto `GGML_TP_EXPERT_PCT0` (~47-48 symmetric w/ draft; auto-proportioned on mixed VRAM pairs with larger card auto-ordered to rank 0 when `HIP_VISIBLE_DEVICES` is unset).
   - 1 free GPU -> auto single-GPU (or opt-in `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` virtual-rank TP validation mode).
@@ -67,6 +67,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 
 | Arch | Models | Companion Files (Auto-Discovered) | Drafters (`-md`, Auto-Detected) |
 |---|---|---|---|
+| `muse-glimmer` | Muse-Glimmer-1.5-30B (all quants: `UD-IQ2_XXS`..`BF16` & `NVFP4`, dense + Vision `--mmproj`) | — (no MoE / no draft vocab needed) | `draft-dflash` (rec., `Q4_K_M`/`NVFP4`/`Q8_0`/`BF16`) |
 | `nemochonk` | NemoChonk-Nano-95B (`IQ3_XXS` 36.5 GiB, `MXFP4_MOE` 51.0 GiB) | `moe-cache-ranking*.bin`, `nemochonk-en65k.bin` | `draft-dflash` (rec.), DSpine, `draft-mtp` |
 | `qwen4exp` | Qwen3.8-Flash-Next 125B (`IQ3_KS` 89 GiB, `FloorFix IQ4_KS` 97.4 GiB, `Agnes IQ4_XS` 101.8 GiB) | `moe-cache-ranking*.bin` | `draft-dflash` (rec.), `draft-mtp` |
 | `qwen4exp` | Qwen4-35B-A3B (`IQ4K` ~39 GiB, stock GGUFs) | `moe-cache-ranking*.bin`, `data/draft-vocab/en-fr.bin` | `draft-dflash` (rec.), `draft-dspine2`, `draft-mtp` |
@@ -100,5 +101,5 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 - Tensor Parallel: `src/llama-tp.cpp`, `src/llama-context.cpp`, `src/llama-model.cpp`, `ggml/src/ggml-cuda/tp-add-peer.cu`
 - MoE Cache & Arena: `ggml/src/ggml-cuda/moe-cache.{cu,cuh}`, `ggml/src/ggml-cuda/moe-cache-nemochonk.{cu,cuh}`, `ggml/src/ggml-cpu/nemochonk-moe-cpu.h`
 - Speculative Decoding: `common/speculative.cpp`, `ggml/src/ggml-cuda/dflash2*.{cu,cuh}`, `ggml/src/ggml-cuda/dspine2*.{cu,cuh}`
-- Model Graphs: `src/models/qwen4exp.cpp`, `src/models/nemochonk.cpp`
+- Model Graphs: `src/models/qwen4exp.cpp`, `src/models/nemochonk.cpp`, `src/models/muse-glimmer.cpp`
 - RDNA3 Kernels: `ggml/src/ggml-cuda/qwen4-hc.cu`, `ggml/src/ggml-cuda/moe-f16.cu`, `ggml/src/ggml-cuda/mmvq.cu`, `ggml/src/ggml-cuda/mmq.cu`

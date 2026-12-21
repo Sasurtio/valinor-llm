@@ -426,3 +426,4 @@ if (TARGET gguf-model-data)
 endif()
 
 llama_build_and_test(test-valinor-autopilot.cpp)
+llama_build_and_test(test-dev-reconfigure.cpp)

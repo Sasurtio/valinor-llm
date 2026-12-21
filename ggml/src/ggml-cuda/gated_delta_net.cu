@@ -1348,7 +1348,7 @@ k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
 }
 
 bool ggml_cuda_gdp_fused_decode_enabled() {
-    static const bool on = getenv("GGML_CUDA_GDP_FUSED_DECODE") && atoi(getenv("GGML_CUDA_GDP_FUSED_DECODE")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_GDP_FUSED_DECODE", false);
     return on;
 }
 

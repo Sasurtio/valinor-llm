@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <optional>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -30,6 +31,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_DEV_RECONFIGURE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -209,6 +211,25 @@ struct server_task {
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
 
+    // used by SERVER_TASK_TYPE_DEV_RECONFIGURE (opt-in via VALINOR_DEV_RECONFIGURE=1)
+    struct dev_reconfigure_params {
+        bool query_only         = false;
+        bool reset_graphs       = true;
+        bool clear_kv           = false;
+        bool clear_prompt_cache = false;
+        bool reset_metrics      = false;
+        bool wait               = true;
+        // value == std::nullopt means unsetenv(key)
+        std::map<std::string, std::optional<std::string>> env;
+    };
+    dev_reconfigure_params dev_reconfigure;
+
+    // client attribution metadata for the built-in Valinor monitor
+    std::string client_ip;
+    std::string client_via;
+    std::string client_site;
+    std::string client_country;
+
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
@@ -283,6 +304,10 @@ struct server_task {
         copy.type      = type;
         copy.tokens    = tokens.clone();
         copy.id_slot   = -1; // child tasks cannot specify slot
+        copy.client_ip      = client_ip;
+        copy.client_via     = client_via;
+        copy.client_site    = client_site;
+        copy.client_country = client_country;
 
         // use different sampling seed for each child
         // note: https://github.com/ggml-org/llama.cpp/pull/18700#discussion_r2675115723
@@ -630,6 +655,11 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
+};
+
+struct server_task_result_dev_reconfigure : server_task_result {
+    json data;
+    virtual json to_json() override { return data; }
 };
 
 struct server_prompt {

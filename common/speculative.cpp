@@ -1512,9 +1512,29 @@ static bool df2_try_bind_gpu_tok_embd(void * d, int dev_idx, const llama_model *
     return true;
 }
 
+static float df2_read_scalar_f32(const ggml_tensor * t, float default_val = 1.0f) {
+    if (!t || !t->buffer || ggml_nelements(t) != 1) {
+        return default_val;
+    }
+    if (t->type == GGML_TYPE_F32) {
+        float v = default_val;
+        ggml_backend_tensor_get(t, &v, 0, sizeof(float));
+        return v;
+    }
+    const auto * tr = ggml_get_type_traits(t->type);
+    if (!tr || !tr->to_float) {
+        return default_val;
+    }
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    float v = default_val;
+    tr->to_float(raw.data(), &v, 1);
+    return v;
+}
+
 static bool df2_convert_rows_to_q(const uint8_t * src, ggml_type src_type, size_t src_rb, int64_t rows, int64_t cols,
-                                  ggml_type dst_type, std::vector<uint8_t> & out) {
-    if (src_type == dst_type) {
+                                  ggml_type dst_type, std::vector<uint8_t> & out, float scale = 1.0f) {
+    if (src_type == dst_type && scale == 1.0f) {
         out.assign(src, src + (size_t) rows * src_rb);
         return true;
     }
@@ -1531,10 +1551,19 @@ static bool df2_convert_rows_to_q(const uint8_t * src, ggml_type src_type, size_
     std::vector<float> tmp((size_t) cols);
     for (int64_t r = 0; r < rows; ++r) {
         const float * fptr = nullptr;
-        if (src_type == GGML_TYPE_F32) {
+        if (src_type == GGML_TYPE_F32 && scale == 1.0f) {
             fptr = reinterpret_cast<const float *>(src + (size_t) r * src_rb);
         } else {
-            tr_src->to_float(src + (size_t) r * src_rb, tmp.data(), cols);
+            if (src_type == GGML_TYPE_F32) {
+                memcpy(tmp.data(), src + (size_t) r * src_rb, (size_t) cols * sizeof(float));
+            } else {
+                tr_src->to_float(src + (size_t) r * src_rb, tmp.data(), cols);
+            }
+            if (scale != 1.0f) {
+                for (int64_t c = 0; c < cols; ++c) {
+                    tmp[(size_t) c] *= scale;
+                }
+            }
             fptr = tmp.data();
         }
         tr_dst->from_float_ref(fptr, out.data() + (size_t) r * dst_rb, cols);
@@ -1562,26 +1591,28 @@ static bool df2_read_tensor_as_f32(const ggml_tensor * t, std::vector<uint8_t> &
     return true;
 }
 
-static bool df2_read_matrix_tensor(const ggml_tensor * t, bool force_q4, std::vector<uint8_t> & out, int32_t & out_fmt) {
+static bool df2_read_matrix_tensor(const ggml_tensor * t, bool force_q4, std::vector<uint8_t> & out, int32_t & out_fmt,
+                                   const ggml_tensor * t_scale = nullptr) {
     if (!t || !t->buffer) {
         return false;
     }
+    const float scale = df2_read_scalar_f32(t_scale, 1.0f);
     const int64_t cols = t->ne[0];
     const int64_t rows = t->ne[1];
     std::vector<uint8_t> raw(ggml_nbytes(t));
     ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
-    if (!force_q4 && t->type == GGML_TYPE_Q8_0) {
+    if (scale == 1.0f && !force_q4 && t->type == GGML_TYPE_Q8_0) {
         out = std::move(raw);
         out_fmt = DF2_C_FMT_Q8_0;
         return true;
     }
-    if (t->type == GGML_TYPE_Q4_0) {
+    if (scale == 1.0f && t->type == GGML_TYPE_Q4_0) {
         out = std::move(raw);
         out_fmt = DF2_C_FMT_Q4_0;
         return true;
     }
     const ggml_type dst_type = force_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
-    if (!df2_convert_rows_to_q(raw.data(), t->type, t->nb[1], rows, cols, dst_type, out)) {
+    if (!df2_convert_rows_to_q(raw.data(), t->type, t->nb[1], rows, cols, dst_type, out, scale)) {
         return false;
     }
     out_fmt = force_q4 ? DF2_C_FMT_Q4_0 : DF2_C_FMT_Q8_0;
@@ -1706,10 +1737,9 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     if (is_dspine ? (block_size != 8) : (block_size != 8 && block_size != 16)) {
         return nullptr;
     }
-    // Reject exotic features not modeled by dflash2.cu (fc scales, post norms, attention sinks, shared KV)
-    if (llama_model_get_tensor_by_name(model_dft, "fc.scale") ||
-        llama_model_get_tensor_by_name(model_dft, "fc.input_scale") ||
-        llama_model_get_tensor_by_name(model_dft, "blk.0.attn_post_norm.weight") ||
+    // Reject exotic features not modeled by dflash2.cu (post norms, attention sinks, out scale, shared KV).
+    // Note: scalar weight scales (*.scale, e.g. NVFP4) are folded directly during Q8_0/Q4_0 packing below.
+    if (llama_model_get_tensor_by_name(model_dft, "blk.0.attn_post_norm.weight") ||
         llama_model_get_tensor_by_name(model_dft, "blk.0.ffn_post_norm.weight") ||
         llama_model_get_tensor_by_name(model_dft, "blk.0.attn_sinks.weight") ||
         llama_model_get_tensor_by_name(model_dft, "blk.0.out_scale.weight")) {
@@ -1789,7 +1819,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         }
     }
     if (N != llama_model_n_embd(model_tgt) || window <= 0 || window > 16384 || window_full <= 0 || window_full > 16384 ||
-        N < 512 || N > 3072 || N % 512 != 0 || I % 512 != 0 ||
+        N < 512 || N > 8192 || N % 512 != 0 || I % 512 != 0 ||
         L < 1 || L > 8 || NKV < 1 || NH < NKV || NH % NKV != 0) {
         return nullptr;
     }
@@ -1888,13 +1918,13 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         owned.push_back(std::move(o));
         return true;
     };
-    auto add_mat = [&](const char * canon, const ggml_tensor * t) -> bool {
+    auto add_mat = [&](const char * canon, const ggml_tensor * t, const ggml_tensor * t_scale = nullptr) -> bool {
         if (!t) { return false; }
         OwnedTensor o;
         o.name = canon;
         o.cols = t->ne[0];
         o.rows = t->ne[1];
-        if (!df2_read_matrix_tensor(t, force_w_q4, o.data, o.fmt)) { return false; }
+        if (!df2_read_matrix_tensor(t, force_w_q4, o.data, o.fmt, t_scale)) { return false; }
         owned.push_back(std::move(o));
         return true;
     };
@@ -1930,7 +1960,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         return true;
     };
 
-    if (!add_mat("fc.weight", t_fc) ||
+    if (!add_mat("fc.weight", t_fc, llama_model_get_tensor_by_name(model_dft, "fc.scale")) ||
         !add_f32("hidden_norm.weight", t_hnorm) ||
         !add_f32("norm.weight", t_norm)) {
         return nullptr;
@@ -1956,15 +1986,15 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         const std::string cp = "layers." + std::to_string(l) + ".";
         if (!add_f32((cp + "input_layernorm.weight").c_str(),          llama_model_get_tensor_by_name(model_dft, (gp + "attn_norm.weight").c_str())) ||
             !add_f32((cp + "post_attention_layernorm.weight").c_str(), llama_model_get_tensor_by_name(model_dft, (gp + "ffn_norm.weight").c_str())) ||
-            !add_mat((cp + "self_attn.q_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_q.weight").c_str())) ||
-            !add_mat((cp + "self_attn.k_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_k.weight").c_str())) ||
-            !add_mat((cp + "self_attn.v_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_v.weight").c_str())) ||
-            !add_mat((cp + "self_attn.o_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_output.weight").c_str())) ||
+            !add_mat((cp + "self_attn.q_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_q.weight").c_str()),      llama_model_get_tensor_by_name(model_dft, (gp + "attn_q.scale").c_str())) ||
+            !add_mat((cp + "self_attn.k_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_k.weight").c_str()),      llama_model_get_tensor_by_name(model_dft, (gp + "attn_k.scale").c_str())) ||
+            !add_mat((cp + "self_attn.v_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_v.weight").c_str()),      llama_model_get_tensor_by_name(model_dft, (gp + "attn_v.scale").c_str())) ||
+            !add_mat((cp + "self_attn.o_proj.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_output.weight").c_str()), llama_model_get_tensor_by_name(model_dft, (gp + "attn_output.scale").c_str())) ||
             !add_f32((cp + "self_attn.q_norm.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_q_norm.weight").c_str())) ||
             !add_f32((cp + "self_attn.k_norm.weight").c_str(),         llama_model_get_tensor_by_name(model_dft, (gp + "attn_k_norm.weight").c_str())) ||
-            !add_mat((cp + "mlp.gate_proj.weight").c_str(),            llama_model_get_tensor_by_name(model_dft, (gp + "ffn_gate.weight").c_str())) ||
-            !add_mat((cp + "mlp.up_proj.weight").c_str(),              llama_model_get_tensor_by_name(model_dft, (gp + "ffn_up.weight").c_str())) ||
-            !add_mat((cp + "mlp.down_proj.weight").c_str(),            llama_model_get_tensor_by_name(model_dft, (gp + "ffn_down.weight").c_str()))) {
+            !add_mat((cp + "mlp.gate_proj.weight").c_str(),            llama_model_get_tensor_by_name(model_dft, (gp + "ffn_gate.weight").c_str()),    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_gate.scale").c_str())) ||
+            !add_mat((cp + "mlp.up_proj.weight").c_str(),              llama_model_get_tensor_by_name(model_dft, (gp + "ffn_up.weight").c_str()),      llama_model_get_tensor_by_name(model_dft, (gp + "ffn_up.scale").c_str())) ||
+            !add_mat((cp + "mlp.down_proj.weight").c_str(),            llama_model_get_tensor_by_name(model_dft, (gp + "ffn_down.weight").c_str()),    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_down.scale").c_str()))) {
             return nullptr;
         }
         if (is_dspine) {
@@ -2063,17 +2093,22 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         }
     }
 
+    const ggml_tensor * head_scale_t = (dft_out && (dft_out->ne[1] == n_vocab_full || (dft_d2t && dft_out->ne[1] == dft_d2t->ne[0])))
+        ? llama_model_get_tensor_by_name(model_dft, "output.scale")
+        : llama_model_get_tensor_by_name(model_tgt, "output.scale");
+    const float head_scale = df2_read_scalar_f32(head_scale_t, 1.0f);
+
     int32_t head_fmt = DF2_C_FMT_Q8_0;
     std::vector<uint8_t> head_q;
-    if (!force_h_q4 && head_src_type == GGML_TYPE_Q8_0) {
+    if (head_scale == 1.0f && !force_h_q4 && head_src_type == GGML_TYPE_Q8_0) {
         head_q   = std::move(head_raw);
         head_fmt = DF2_C_FMT_Q8_0;
-    } else if (head_src_type == GGML_TYPE_Q4_0) {
+    } else if (head_scale == 1.0f && head_src_type == GGML_TYPE_Q4_0) {
         head_q   = std::move(head_raw);
         head_fmt = DF2_C_FMT_Q4_0;
     } else {
         const ggml_type dst_t = force_h_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
-        if (!df2_convert_rows_to_q(head_raw.data(), head_src_type, head_src_rb, n_head_rows, N, dst_t, head_q)) {
+        if (!df2_convert_rows_to_q(head_raw.data(), head_src_type, head_src_rb, n_head_rows, N, dst_t, head_q, head_scale)) {
             return nullptr;
         }
         head_fmt = force_h_q4 ? DF2_C_FMT_Q4_0 : DF2_C_FMT_Q8_0;

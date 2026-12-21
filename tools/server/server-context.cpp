@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
+#include "server-monitor.h"
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-schema.h"
@@ -433,6 +434,7 @@ struct server_slot {
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
+    int64_t t_mon_last = 0;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
@@ -1021,6 +1023,53 @@ public:
 
     server_state_callback_t callback_state = [](server_state, json) -> void {};
 
+    valinor_monitor * monitor = nullptr;
+    int64_t t_mon_metrics_last = 0;
+
+    void monitor_get_moe_totals(uint64_t & hits, uint64_t & probes) const {
+        hits = 0;
+        probes = 0;
+        if (!ctx_tgt) return;
+        llama_memory_report rep = llama_get_memory_report(ctx_tgt);
+        for (int i = 0; i < rep.moe.n_devices; ++i) {
+            hits   += rep.moe.devices[i].hits;
+            probes += rep.moe.devices[i].hits + rep.moe.devices[i].misses;
+        }
+    }
+
+    void monitor_push_metrics(bool force = false) {
+        if (!monitor || !ctx_tgt) return;
+        const int64_t now_us = ggml_time_us();
+        if (!force && (!monitor->has_active_watchers() || (now_us - t_mon_metrics_last) < 1500000)) {
+            return;
+        }
+        t_mon_metrics_last = now_us;
+        server_prompt_cache_stats pstats{};
+        if (prompt_cache) {
+            pstats = prompt_cache->get_stats();
+        }
+        monitor->update_metrics(metrics, llama_get_memory_report(ctx_tgt), pstats);
+    }
+
+    void monitor_notify_decode(server_slot & slot) {
+        if (!monitor || !slot.task) return;
+        const int64_t now_us = ggml_time_us();
+        if (slot.stats.n_gen > 1 && (now_us - slot.t_mon_last) < 100000) {
+            return;
+        }
+        slot.t_mon_last = now_us;
+        server_monitor_slot_progress ev;
+        ev.slot_id          = slot.id;
+        ev.task_id          = slot.task->id;
+        ev.is_decode        = true;
+        ev.prompt_total     = slot.task->n_tokens();
+        ev.cached_tokens    = (int32_t) slot.stats.n_prompt_cached;
+        ev.prompt_processed = (int32_t) slot.stats.n_prompt_processed;
+        ev.n_decoded        = (int32_t) slot.stats.n_gen;
+        ev.kv_used          = slot.prompt.n_tokens();
+        monitor->on_slot_progress(ev);
+    }
+
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
@@ -1157,6 +1206,9 @@ private:
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
+
+    // Tracked env keys touched by POST /dev/reconfigure (opt-in dev feature)
+    std::set<std::string> dev_reconfigure_env_keys;
 
     bool sleeping = false;
 
@@ -1600,6 +1652,28 @@ private:
                 // flush the generated token stats before reset()
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
+                }
+                if (monitor && slot.task && !slot.task->is_child() &&
+                    (slot.task->type == SERVER_TASK_TYPE_COMPLETION || slot.task->type == SERVER_TASK_TYPE_INFILL)) {
+                    server_monitor_slot_finish ev;
+                    ev.slot_id           = slot.id;
+                    ev.task_id           = slot.task->id;
+                    ev.prompt_total      = slot.task->n_tokens();
+                    ev.reused            = (int32_t) slot.stats.n_prompt_cached;
+                    ev.prompt_n          = (int32_t) slot.stats.n_prompt_processed;
+                    ev.prompt_ms         = slot.stats.t_prompt_ms();
+                    ev.has_prompt_timing = slot.stats.n_prompt_processed > 0;
+                    ev.gen_n             = (int32_t) slot.stats.n_gen;
+                    ev.gen_ms            = slot.stats.t_gen_ms();
+                    ev.has_gen_timing    = slot.stats.n_gen > 0;
+                    ev.draft_generated   = (int32_t) slot.stats.n_draft_tokens;
+                    ev.draft_accepted    = (int32_t) slot.stats.n_draft_accepted;
+                    ev.n_tokens          = slot.prompt.n_tokens();
+                    ev.truncated         = slot.truncated;
+                    ev.cancelled         = (slot.stats.n_gen == 0 && slot.stats.n_prompt_processed == 0);
+                    monitor_get_moe_totals(ev.moe_hits_now, ev.moe_probes_now);
+                    monitor->on_slot_finish(ev);
+                    monitor_push_metrics(true);
                 }
                 // the next checkpoint's buffer, once an answer is done: with one slot nothing is generated then
                 ckpt_spare.prepare();
@@ -3462,6 +3536,151 @@ private:
                     res->id = task.id;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_DEV_RECONFIGURE:
+                {
+                    const auto & cfg = task.dev_reconfigure;
+                    int busy_slots = 0;
+                    for (const auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            busy_slots++;
+                        }
+                    }
+
+                    auto snapshot_env = [&]() -> json {
+                        static const char * k_known_env[] = {
+                            "GGML_CUDA_DISABLE_GRAPHS",
+                            "GGML_CUDA_DISABLE_FUSION",
+                            "GGML_CUDA_WRES_FUSE",
+                            "GGML_CUDA_SOFTCAP_RELU_SQR",
+                            "GGML_CUDA_MOE_ROUTER",
+                            "GGML_CUDA_HC_POST_NORM",
+                            "GGML_CUDA_DENSE_F16",
+                            "GGML_CUDA_DENSE_F16_BF16",
+                            "GGML_CUDA_DENSE_F16_MIN_ROWS",
+                            "GGML_CUDA_DENSE_F16_MIN_TOKENS",
+                            "GGML_CUDA_MOE_SHADOW_PATCH",
+                            "GGML_CUDA_MOE_HOST_LIST",
+                            "GGML_CUDA_MOE4_THROTTLE",
+                            "GGML_CUDA_MOE_HOSTED_F32",
+                            "GGML_CUDA_MOE_SMALL_PASS_MAX",
+                            "GGML_CUDA_MOE_PLAN_TAIL",
+                            "GGML_CUDA_MOE_PREGATE_PF_T",
+                            "STRATA_DF2_GEMM",
+                            "STRATA_DF2_GEMM4",
+                        };
+                        std::set<std::string> keys = dev_reconfigure_env_keys;
+                        for (const char * k : k_known_env) {
+                            keys.insert(k);
+                        }
+                        json env_obj = json::object();
+                        for (const auto & k : keys) {
+                            const char * v = std::getenv(k.c_str());
+                            if (v != nullptr) {
+                                env_obj[k] = std::string(v);
+                            } else {
+                                env_obj[k] = nullptr;
+                            }
+                        }
+                        return env_obj;
+                    };
+
+                    if (cfg.query_only) {
+                        auto res = std::make_unique<server_task_result_dev_reconfigure>();
+                        res->id   = task.id;
+                        res->data = json {
+                            { "ok",         true },
+                            { "epoch",      ggml_dev_config_epoch() },
+                            { "busy_slots", busy_slots },
+                            { "n_slots",    (int) slots.size() },
+                            { "env",        snapshot_env() },
+                        };
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
+                    if (busy_slots > 0) {
+                        if (cfg.wait) {
+                            SRV_DBG("dev_reconfigure: %d slot(s) busy, deferring task id=%d\n", busy_slots, task.id);
+                            queue_tasks.defer(std::move(task));
+                        } else {
+                            send_error(task, "server has active slots; retry with wait=true or wait for idle", ERROR_TYPE_UNAVAILABLE);
+                        }
+                        break;
+                    }
+
+                    const int64_t t0 = ggml_time_us();
+                    json applied = json::object();
+                    for (const auto & [k, v_opt] : cfg.env) {
+                        if (k.empty() || k.find('=') != std::string::npos) {
+                            continue;
+                        }
+#if defined(_WIN32)
+                        if (v_opt.has_value()) {
+                            _putenv_s(k.c_str(), v_opt->c_str());
+                            applied[k] = *v_opt;
+                        } else {
+                            _putenv_s(k.c_str(), "");
+                            applied[k] = nullptr;
+                        }
+#else
+                        if (v_opt.has_value()) {
+                            setenv(k.c_str(), v_opt->c_str(), 1);
+                            applied[k] = *v_opt;
+                        } else {
+                            unsetenv(k.c_str());
+                            applied[k] = nullptr;
+                        }
+#endif
+                        dev_reconfigure_env_keys.insert(k);
+                    }
+
+                    const uint64_t new_epoch = ggml_dev_config_bump_epoch();
+
+                    if (cfg.clear_kv) {
+                        for (auto & slot : slots) {
+                            slot.prompt_clear();
+                        }
+                    }
+
+                    bool prompt_cache_cleared = false;
+                    if (cfg.clear_prompt_cache && prompt_cache) {
+                        prompt_cache->states.clear();
+                        prompt_cache_cleared = true;
+                    }
+
+                    int graphs_cleared = 0;
+                    if (cfg.reset_graphs) {
+                        if (ctx_tgt) {
+                            graphs_cleared += llama_dev_reset_graphs(ctx_tgt);
+                        }
+                        if (ctx_dft) {
+                            graphs_cleared += llama_dev_reset_graphs(ctx_dft);
+                        }
+                    }
+
+                    if (cfg.reset_metrics) {
+                        metrics.reset_bucket();
+                    }
+
+                    const double elapsed_ms = (ggml_time_us() - t0) / 1000.0;
+                    SRV_INF("[dev-reconfigure] epoch=%llu env_updates=%zu graphs_cleared=%d clear_kv=%d clear_prompt_cache=%d elapsed=%.2f ms\n",
+                            (unsigned long long) new_epoch, applied.size(), graphs_cleared,
+                            (int) cfg.clear_kv, (int) prompt_cache_cleared, elapsed_ms);
+
+                    auto res = std::make_unique<server_task_result_dev_reconfigure>();
+                    res->id   = task.id;
+                    res->data = json {
+                        { "ok",                   true },
+                        { "epoch",                new_epoch },
+                        { "applied_env",          applied },
+                        { "graphs_cleared",       graphs_cleared },
+                        { "kv_cleared",           cfg.clear_kv },
+                        { "prompt_cache_cleared", prompt_cache_cleared },
+                        { "metrics_reset",        cfg.reset_metrics },
+                        { "elapsed_ms",           elapsed_ms },
+                    };
+                    queue_results.send(std::move(res));
+                } break;
         }
 
         return true;
@@ -3559,6 +3778,7 @@ private:
                 SRV_TRC("%s", "all slots are idle\n");
 
                 metrics_flush_idle();
+                monitor_push_metrics(false);
 
                 return; // skip further processing
 
@@ -4213,6 +4433,21 @@ private:
                         slot.stats.n_prompt_processed = 0;
 
                         metrics.add_prompt_cached(n_past);
+
+                        if (monitor && slot.task && !slot.task->is_child() &&
+                            (slot.task->type == SERVER_TASK_TYPE_COMPLETION || slot.task->type == SERVER_TASK_TYPE_INFILL)) {
+                            server_monitor_slot_start ev;
+                            ev.slot_id        = slot.id;
+                            ev.task_id        = slot.task->id;
+                            ev.prompt_total   = slot.task->n_tokens();
+                            ev.cached_tokens  = n_past;
+                            ev.client.client  = slot.task->client_ip;
+                            ev.client.via     = slot.task->client_via;
+                            ev.client.site    = slot.task->client_site;
+                            ev.client.country = slot.task->client_country;
+                            monitor_get_moe_totals(ev.moe_hits, ev.moe_probes);
+                            monitor->on_slot_start(ev);
+                        }
 
                         slot.prompt.tokens.keep_first(n_past);
 
@@ -4995,6 +5230,8 @@ private:
             }
 
             slot.print_timings_tg();
+            monitor_notify_decode(slot);
+            monitor_push_metrics(false);
         });
 
         // speculative decoding - main model sample and accept
@@ -5156,6 +5393,8 @@ private:
 
             if (g_spec_timing.on) g_spec_timing.add_x(3, ot0);
             slot.print_timings_tg();
+            monitor_notify_decode(slot);
+            monitor_push_metrics(false);
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
@@ -5245,12 +5484,34 @@ private:
         // advance the prompt timing of the slots that had tokens in this batch
         // note: a second pass, it must run after the sync to reflect the compute
         const int64_t t_now = ggml_time_us();
+        std::set<int> prompt_slots;
         for (int i = off; i < off + n_tokens; ++i) {
             const auto & t = batch.tokens[i];
             auto & slot = slots[t.id_slot];
             if (t.is_prompt && slot.stats.is_set()) {
                 slot.stats.set_prompt_last(t_now);
+                prompt_slots.insert(slot.id);
             }
+        }
+        if (monitor && !prompt_slots.empty()) {
+            for (int sid : prompt_slots) {
+                const auto & slot = slots[sid];
+                if (!slot.task || slot.task->is_child()) continue;
+                server_monitor_slot_progress ev;
+                ev.slot_id          = slot.id;
+                ev.task_id          = slot.task->id;
+                ev.is_decode        = false;
+                ev.prompt_total     = slot.task->n_tokens();
+                ev.cached_tokens    = (int32_t) slot.stats.n_prompt_cached;
+                ev.prompt_processed = (int32_t) slot.stats.n_prompt_processed;
+                ev.chunk_end        = std::max<int32_t>(0, slot.prompt.n_tokens() - (int32_t) slot.stats.n_prompt_cached);
+                ev.n_decoded        = (int32_t) slot.stats.n_gen;
+                ev.kv_used          = slot.prompt.n_tokens();
+                ev.chunk_rate_tps   = slot.stats.n_prompt_tps();
+                ev.chunk_completed  = (ev.chunk_rate_tps > 0.0);
+                monitor->on_slot_progress(ev);
+            }
+            monitor_push_metrics(false);
         }
     }
 
@@ -5390,6 +5651,59 @@ void server_context::set_state_callback(server_state_callback_t callback) {
     impl->callback_state = std::move(callback);
 }
 
+void server_context::set_monitor(valinor_monitor * monitor) {
+    impl->monitor = monitor;
+    if (monitor && impl->ctx_tgt) {
+        impl->monitor_push_metrics(true);
+    }
+}
+
+server_monitor_runtime_info server_context::get_monitor_runtime_info() const {
+    server_monitor_runtime_info info;
+    info.model_name    = impl->model_name;
+    info.model_path    = impl->params_base.model.path;
+    info.n_ctx         = impl->n_ctx_slot();
+    info.n_parallel    = (int32_t) impl->slots.size();
+    info.has_vision    = impl->mctx != nullptr && impl->chat_params.allow_image;
+    info.cache_ram_mib = impl->params_base.cache_ram_mib;
+    info.build_info    = std::string(llama_build_info());
+
+    // Speculative drafter label
+    if (impl->spec) {
+        std::string sn = common_speculative_type_name_str(impl->params_base.speculative.types);
+        if (sn.empty() || sn == "none") {
+            info.drafter = "Speculative";
+        } else {
+            info.drafter = sn;
+        }
+    }
+
+    // GPU names and topology
+    int n_gpu = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            n_gpu++;
+            const char * desc = ggml_backend_dev_description(dev);
+            info.gpu_names.emplace_back(desc && desc[0] ? desc : ggml_backend_dev_name(dev));
+        }
+    }
+    const char * tp_env = std::getenv("LLAMA_TP");
+    const bool tp_on = tp_env && tp_env[0] && std::strcmp(tp_env, "0") != 0;
+    if (tp_on && n_gpu >= 2) {
+        info.topology = std::to_string(n_gpu) + "x GPU Tensor Parallel";
+    } else if (tp_on) {
+        info.topology = "Tensor Parallel";
+    } else if (n_gpu > 1) {
+        info.topology = std::to_string(n_gpu) + "x GPU";
+    } else if (n_gpu == 1) {
+        info.topology = "Single GPU";
+    } else {
+        info.topology = "CPU";
+    }
+    return info;
+}
+
 //
 // server_routes
 //
@@ -5463,6 +5777,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.res_type          = res_type;
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
+
+            if (monitor) {
+                auto ci = monitor->resolve_client(req);
+                task.client_ip      = std::move(ci.client);
+                task.client_via     = std::move(ci.via);
+                task.client_site    = std::move(ci.site);
+                task.client_country = std::move(ci.country);
+            }
 
             // prepare child tasks
             if (task.params.n_cmpl > 1) {
@@ -6539,6 +6861,92 @@ void server_routes::init_routes() {
         }
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_dev_reconfigure = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_DEV_RECONFIGURE);
+            task.id = rd.get_new_id();
+            task.dev_reconfigure.query_only = true;
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        GGML_ASSERT(dynamic_cast<server_task_result_dev_reconfigure*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_dev_reconfigure = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body = json::object();
+        if (!req.body.empty()) {
+            body = json::parse(req.body);
+            if (!body.is_object()) {
+                res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+
+        server_task task(SERVER_TASK_TYPE_DEV_RECONFIGURE);
+        task.dev_reconfigure.query_only         = false;
+        task.dev_reconfigure.reset_graphs       = json_value(body, "reset_graphs",       true);
+        task.dev_reconfigure.clear_kv           = json_value(body, "clear_kv",           false);
+        task.dev_reconfigure.clear_prompt_cache = json_value(body, "clear_prompt_cache", false);
+        task.dev_reconfigure.reset_metrics      = json_value(body, "reset_metrics",      false);
+        task.dev_reconfigure.wait               = json_value(body, "wait",               true);
+
+        if (body.contains("env")) {
+            if (!body.at("env").is_object()) {
+                res->error(format_error_response("'env' must be a JSON object mapping key -> string|null", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            for (const auto & [k, v] : body.at("env").items()) {
+                if (k.empty() || k.find('=') != std::string::npos) {
+                    res->error(format_error_response("Invalid env var name: " + k, ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                if (v.is_null()) {
+                    task.dev_reconfigure.env[k] = std::nullopt;
+                } else if (v.is_string()) {
+                    task.dev_reconfigure.env[k] = v.get<std::string>();
+                } else if (v.is_boolean()) {
+                    task.dev_reconfigure.env[k] = v.get<bool>() ? "1" : "0";
+                } else if (v.is_number_integer()) {
+                    task.dev_reconfigure.env[k] = std::to_string(v.get<int64_t>());
+                } else {
+                    res->error(format_error_response("Env value for '" + k + "' must be string, integer, bool, or null", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+        }
+
+        auto & rd = res->rd;
+        task.id = rd.get_new_id();
+        rd.post_task(std::move(task));
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        GGML_ASSERT(dynamic_cast<server_task_result_dev_reconfigure*>(result.get()) != nullptr);
         res->ok(result->to_json());
         return res;
     };

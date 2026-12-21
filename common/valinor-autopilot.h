@@ -72,6 +72,9 @@ struct valinor_model_snapshot {
     valinor_draft_kind draft_kind   = VALINOR_DRAFT_NONE;
     uint64_t          draft_bytes  = 0;
 
+    std::string       mmproj_path;
+    uint64_t          mmproj_bytes = 0;
+
     std::string       discovered_ranking_path;
     std::string       discovered_draft_vocab_path;
 };
@@ -83,6 +86,8 @@ struct valinor_user_overrides {
 
     std::string model_path;
     std::string draft_path;
+    std::string mmproj_path;
+    bool        mmproj_no_offload       = false;
 
     bool        tp_explicit             = false;
     bool        tp_value                = false;
@@ -102,10 +107,12 @@ struct valinor_user_overrides {
     bool        ctk_explicit            = false;
     bool        ctv_explicit            = false;
     bool        parallel_explicit       = false;
+    int32_t     parallel_value          = 1;
     bool        jinja_explicit          = false;
     bool        cache_ram_explicit      = false;
     int32_t     cache_ram_value         = 0;
     bool        ctx_checkpoints_explicit  = false;
+    int32_t     ctx_checkpoints_value     = -1;
     bool        park_checkpoints_explicit = false;
     bool        moe_tail_skip_explicit  = false;
     int32_t     moe_tail_skip_value     = -1;
@@ -129,6 +136,8 @@ struct valinor_user_overrides {
     bool        shexp_stream_env_explicit = false;
     bool        hw_queues_env_explicit  = false;
     bool        dflash_env_explicit     = false;
+    bool        dflash_native_off       = false;
+    bool        tp_vocab_split_env_explicit = false;
 
     // WP 7.1: opt-in VALINOR_NEXTGEN_PERF=1 profile toggle (default OFF during staging until live A-B-A sign-off).
     bool        nextgen_perf_enabled    = false;
@@ -156,6 +165,7 @@ struct valinor_plan {
     int32_t     cache_ram_mib           = 0;
     bool        cache_ram_from_user     = false;
     int32_t     ctx_checkpoints         = 8;
+    bool        ctx_checkpoints_from_user = false;
     int32_t     park_checkpoints        = 2;
 
     int32_t     n_ctx                   = 0;

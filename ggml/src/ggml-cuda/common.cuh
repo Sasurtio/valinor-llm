@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-dev-config.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
 
@@ -1518,7 +1519,7 @@ struct ggml_cuda_graph {
     std::vector<std::pair<void *, size_t>> rescue_mem;
 
     bool is_enabled() const {
-        static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
+        GGML_DEV_ENV_SET(disable_cuda_graphs_due_to_env, "GGML_CUDA_DISABLE_GRAPHS");
         return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env);
     }
 #endif

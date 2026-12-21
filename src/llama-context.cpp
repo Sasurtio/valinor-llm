@@ -206,7 +206,7 @@ llama_context::llama_context(
     int32_t stage_b = 0;
     {
         static const bool stages_on = !getenv("LLAMA_STAGES") || atoi(getenv("LLAMA_STAGES")) != 0;
-        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK)) {
+        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER)) {
             LLAMA_LOG_WARN("%s: dual-GPU layout: mode=tensor-parallel(rank2), all layers on both GPUs\n", __func__);
         }
         if (stages_on && !tp_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -634,7 +634,7 @@ llama_context::llama_context(
         }
         const bool tp_is_mtp = (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && llama_tp_draft_on() &&
                                 llama_tp_draft_model_path() && llama_tp_draft_model_path()[0] != '\0');
-        if (tp_on && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
+        if (tp_on && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER) && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
                 (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT || tp_is_mtp)) {
             llama_context_params pr = params_orig;
             pr.tp_child     = 1;
@@ -6170,8 +6170,18 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     // way before every request: ~2 000 entries moved and ~2 100 evicted each time, 34 ms, with a context of 409 600
     // cells of which 90 000 in use). LLAMA_STATE_PARTIAL_KEEP_LENT=0: taken back as for a full restoration
     static const bool keep_lent = !getenv("LLAMA_STATE_PARTIAL_KEEP_LENT") || atoi(getenv("LLAMA_STATE_PARTIAL_KEEP_LENT")) != 0;
+    const auto is_hybrid_memory = [](const llama_memory_i * mem) -> bool {
+        if (dynamic_cast<const llama_memory_hybrid *>(mem) != nullptr) {
+            return true;
+        }
+        if (const auto * pair = dynamic_cast<const llama_memory_stage_pair *>(mem)) {
+            return dynamic_cast<const llama_memory_hybrid *>(pair->own.get()) != nullptr &&
+                   dynamic_cast<const llama_memory_hybrid *>(pair->first) != nullptr;
+        }
+        return false;
+    };
     const bool recr_only = keep_lent && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
-                           dynamic_cast<llama_memory_hybrid *>(memory.get()) != nullptr;
+                           is_hybrid_memory(memory.get());
     if (!recr_only) {
         kv_release_all();   // see state_read_data
     }
@@ -7729,4 +7739,26 @@ llama_memory_report llama_get_memory_report(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+int llama_context::dev_reset_graphs() {
+    synchronize();
+    int cleared = 0;
+    for (auto & b : backends) {
+        if (ggml_backend_is_cuda(b.get())) {
+            cleared += ggml_backend_cuda_reset_graphs(b.get());
+        }
+    }
+    reset_graph_results();
+    if (tp_rank1) {
+        cleared += tp_rank1->dev_reset_graphs();
+    }
+    if (stage_first) {
+        cleared += stage_first->dev_reset_graphs();
+    }
+    return cleared;
+}
+
+int llama_dev_reset_graphs(struct llama_context * ctx) {
+    return ctx ? ctx->dev_reset_graphs() : 0;
 }

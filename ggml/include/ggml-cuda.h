@@ -102,6 +102,9 @@ GGML_BACKEND_API const ggml_cuda_gumbel_row * ggml_backend_cuda_gumbel_sample_as
         ggml_backend_t backend, const struct ggml_tensor * t,
         int32_t n_rows, int32_t id_off,
         float temp, float min_p, uint64_t seed, int64_t pos_base);
+
+// Synchronize and clear all captured CUDA/HIP graphs on this backend (returns number of captured graphs cleared).
+GGML_BACKEND_API int ggml_backend_cuda_reset_graphs(ggml_backend_t backend);
 #ifdef __cplusplus
 }
 #endif

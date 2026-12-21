@@ -13,6 +13,14 @@
   let modelDisplay = 'local-model';
   let abortCtrl = null;
   let isStreaming = false;
+  let stickChat = true;
+  let stickThink = true;
+  let userToggledThink = false;
+  let autoCollapsedThink = false;
+  let lastRenderedReasoning = '';
+  let lastRenderedContent = '';
+
+  const isNearBottom = (el, px = 40) => !el || (el.scrollHeight - el.scrollTop - el.clientHeight) <= px;
 
   const defaultParams = () => ({
     system: '',
@@ -179,9 +187,9 @@
     let r = reasoning || '';
     let c = content || '';
     if (!r && c.includes('<think>')) {
-      const m = c.match(/^<think>([\s\S]*?)(?:<\/think>|$)([\s\S]*)$/);
+      const m = c.match(/^\s*<think>([\s\S]*?)(?:<\/think>|$)([\s\S]*)$/);
       if (m) {
-        r = m[1].trim();
+        r = m[1].trimStart();
         c = m[2].replace(/^\s+/, '');
       }
     }
@@ -210,9 +218,10 @@
     return bits.join(' · ');
   }
 
-  function renderMessages() {
+  function renderMessages(forceScroll = true) {
     const c = getActive();
     const el = $('messages');
+    const prevTop = el.scrollTop;
     if (!c || !c.messages.length) {
       el.innerHTML =
         '<div class="welcome">' +
@@ -231,19 +240,27 @@
       let body = '';
       if (isUser) {
         body = imgs + '<p>' + esc(m.content).replace(/\n/g, '<br>') + '</p>';
+      } else if (m.streaming) {
+        // Stable DOM shell updated in-place during streaming so scroll position & <details> state are never lost
+        body =
+          '<details class="think" id="stream-think" hidden>' +
+            '<summary><span id="stream-think-lbl">Thinking…</span><span class="m">toggle</span></summary>' +
+            '<div class="think-body" id="stream-think-body"></div>' +
+          '</details>' +
+          '<div class="stream-content" id="stream-content"><span class="m">…</span></div>';
       } else {
         const parts = splitThinkTags(m.content, m.reasoning);
-        const thinkOpen = m.streaming && !parts.content ? ' open' : '';
+        const thinkOpen = m._keepThinkOpen ? ' open' : '';
         if (parts.reasoning) {
-          const thinkLabel = m.streaming && !parts.content ? 'Thinking…' : 'Reasoning' + (num(m.think_s) ? ' (' + m.think_s.toFixed(1) + ' s)' : '');
+          const thinkLabel = 'Reasoning' + (num(m.think_s) ? ' (' + m.think_s.toFixed(1) + ' s)' : '');
           body += '<details class="think"' + thinkOpen + '><summary><span>' + esc(thinkLabel) + '</span><span class="m">toggle</span></summary>' +
                   '<div class="think-body">' + esc(parts.reasoning) + '</div></details>';
         }
-        body += parts.content ? renderMarkdown(parts.content) : (m.streaming ? '<span class="m">…</span>' : '<span class="m">(empty response)</span>');
+        body += parts.content ? renderMarkdown(parts.content) : '<span class="m">(empty response)</span>';
       }
       const isLastAssistant = !isUser && idx === c.messages.length - 1;
       const foot = !isUser
-        ? '<div class="msg-foot"><div class="msg-stats">' + statsHtml(m.stats) + '</div>' +
+        ? '<div class="msg-foot"><div class="msg-stats"' + (m.streaming ? ' id="stream-stats"' : '') + '>' + statsHtml(m.stats) + '</div>' +
           '<div class="msg-acts">' +
           '<button type="button" data-copy-msg="' + idx + '">Copy</button>' +
           (isLastAssistant && !isStreaming ? '<button type="button" data-regen="1">Regenerate</button>' : '') +
@@ -253,7 +270,70 @@
         '<div class="msg-role">' + (isUser ? 'You' : esc(modelDisplay)) + '</div>' +
         '<div class="bubble">' + body + '</div>' + foot + '</div>';
     }).join('');
-    el.scrollTop = el.scrollHeight;
+
+    const tb = $('stream-think-body');
+    const td = $('stream-think');
+    if (tb && td) {
+      tb.addEventListener('scroll', () => {
+        stickThink = isNearBottom(tb, 36);
+      }, { passive: true });
+      const sum = td.querySelector('summary');
+      if (sum) {
+        sum.addEventListener('click', () => { userToggledThink = true; });
+      }
+    }
+
+    if (forceScroll && stickChat) {
+      el.scrollTop = el.scrollHeight;
+    } else if (!forceScroll) {
+      el.scrollTop = prevTop;
+    }
+  }
+
+  function updateStreamingBubble(assistantMsg) {
+    const td = $('stream-think');
+    const lbl = $('stream-think-lbl');
+    const tb = $('stream-think-body');
+    const ce = $('stream-content');
+    const se = $('stream-stats');
+    if (!ce) return;
+
+    const parts = splitThinkTags(assistantMsg.content, assistantMsg.reasoning);
+
+    if (parts.reasoning && td && tb && lbl) {
+      if (td.hidden) {
+        td.hidden = false;
+        if (!userToggledThink) {
+          td.open = true;
+          stickThink = true;
+        }
+      }
+      lbl.textContent = parts.content
+        ? 'Reasoning' + (num(assistantMsg.think_s) ? ' (' + assistantMsg.think_s.toFixed(1) + ' s)' : '')
+        : 'Thinking…';
+      if (parts.reasoning !== lastRenderedReasoning) {
+        lastRenderedReasoning = parts.reasoning;
+        tb.textContent = parts.reasoning;
+        if (stickThink && td.open) {
+          tb.scrollTop = tb.scrollHeight;
+        }
+      }
+      if (parts.content && !userToggledThink && !autoCollapsedThink) {
+        autoCollapsedThink = true;
+        td.open = false;
+      }
+    }
+
+    if (parts.content !== lastRenderedContent) {
+      lastRenderedContent = parts.content;
+      ce.innerHTML = parts.content ? renderMarkdown(parts.content) : '<span class="m">…</span>';
+    }
+    if (se) se.innerHTML = statsHtml(assistantMsg.stats);
+
+    const el = $('messages');
+    if (stickChat) {
+      el.scrollTop = el.scrollHeight;
+    }
   }
 
   function renderAttachments() {
@@ -293,11 +373,17 @@
     conv.messages.push(assistantMsg);
     conv.updated = Date.now();
     isStreaming = true;
+    stickChat = true;
+    stickThink = true;
+    userToggledThink = false;
+    autoCollapsedThink = false;
+    lastRenderedReasoning = '';
+    lastRenderedContent = '';
     $('btn-send').hidden = true;
     $('btn-stop').hidden = false;
     $('live-readout').textContent = 'Prefilling…';
     renderSidebar();
-    renderMessages();
+    renderMessages(true);
 
     const body = {
       model: modelId,
@@ -388,7 +474,7 @@
               const dt = (now - tFirst) / 1000;
               if (dt > 0.25) $('live-readout').textContent = 'Streaming · TTFT ' + secs((tFirst - t0) / 1000) + ' · ~' + f1(chunks / dt) + ' tok/s';
             }
-            renderMessages();
+            updateStreamingBubble(assistantMsg);
           }
         }
       }
@@ -406,7 +492,12 @@
         assistantMsg.content += (assistantMsg.content ? '\n\n' : '') + '**Error:** ' + e.message;
       }
     } finally {
+      const td = $('stream-think');
+      const tb = $('stream-think-body');
+      const keepOpen = !!(td && !td.hidden && td.open);
+      const savedThinkScroll = tb ? tb.scrollTop : 0;
       assistantMsg.streaming = false;
+      assistantMsg._keepThinkOpen = keepOpen;
       isStreaming = false;
       abortCtrl = null;
       $('btn-send').hidden = false;
@@ -417,7 +508,12 @@
       conv.updated = Date.now();
       saveConvs();
       renderSidebar();
-      renderMessages();
+      renderMessages(stickChat);
+      if (keepOpen) {
+        const bodies = $('messages').querySelectorAll('details.think .think-body');
+        if (bodies.length) bodies[bodies.length - 1].scrollTop = savedThinkScroll;
+      }
+      delete assistantMsg._keepThinkOpen;
     }
   }
 
@@ -565,6 +661,10 @@
     if (e.dataTransfer && e.dataTransfer.files.length) addImageFiles(e.dataTransfer.files);
   });
 
+  $('messages').addEventListener('scroll', () => {
+    stickChat = isNearBottom($('messages'), 44);
+  }, { passive: true });
+
   $('messages').addEventListener('click', e => {
     const cc = e.target.closest('.copy-code');
     if (cc) {
@@ -604,7 +704,7 @@
       $('chat-model').textContent = modelDisplay;
       $('vision-badge').hidden = !hasVision;
       $('btn-img').hidden = !hasVision;
-      renderMessages();
+      if (!isStreaming) renderMessages(false);
     }
   }
 

@@ -719,6 +719,11 @@ struct common_params {
     bool ui_mcp_proxy = false;
     std::string ui_config_json;
 
+    // Built-in Valinor monitor configs
+    std::string monitor_data_dir = "";           // empty = OS default state dir; "off"/"none" = in-memory only
+    bool monitor_hw     = true;
+    bool monitor_hw_set = false;
+
     // "advanced" endpoints are disabled by default for better security
     bool endpoint_slots   = true;
     bool endpoint_props   = false; // only control POST requests, not GET

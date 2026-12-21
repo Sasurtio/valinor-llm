@@ -12,6 +12,8 @@
 #include <set>
 
 struct server_context_impl; // private implementation
+class valinor_monitor;
+struct server_monitor_runtime_info;
 
 struct server_context_meta {
     std::string build_info;
@@ -111,6 +113,10 @@ struct server_context {
 
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);
+
+    // attach built-in Valinor monitor for in-process live telemetry
+    void set_monitor(valinor_monitor * monitor);
+    server_monitor_runtime_info get_monitor_runtime_info() const;
 };
 
 
@@ -160,6 +166,10 @@ struct server_routes {
     // to be used in router mode
     json get_model_info() const;
 
+    void set_monitor(valinor_monitor * mon) {
+        monitor = mon;
+    }
+
 private:
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
@@ -179,6 +189,7 @@ private:
 
     const common_params & params;
     server_context_impl & ctx_server;
+    valinor_monitor * monitor = nullptr;
 
     server_queue & queue_tasks;
     server_response & queue_results;

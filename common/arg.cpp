@@ -3559,6 +3559,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_UI_MCP_PROXY"));
     add_opt(common_arg(
+        {"--monitor-data-dir"}, "PATH",
+        "directory for built-in Valinor Monitor settings and long-term telemetry (default: OS state dir; 'off' for in-memory only)",
+        [](common_params & params, const std::string & value) {
+            params.monitor_data_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("VALINOR_MONITOR_DATA_DIR"));
+    add_opt(common_arg(
+        {"--monitor-hw"},
+        {"--no-monitor-hw"},
+        "enable/disable built-in Valinor Monitor hardware telemetry (default: enabled)",
+        [](common_params & params, bool value) {
+            params.monitor_hw     = value;
+            params.monitor_hw_set = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("VALINOR_MONITOR_HW"));
+    add_opt(common_arg(
         {"--tools"}, "TOOL1,TOOL2,...",
         "experimental: whether to enable built-in tools for AI agents - do not enable in untrusted environments (default: no tools)\n"
         "specify \"all\" to enable all tools\n"

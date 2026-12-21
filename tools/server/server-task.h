@@ -209,6 +209,12 @@ struct server_task {
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
 
+    // client attribution metadata for the built-in Valinor monitor
+    std::string client_ip;
+    std::string client_via;
+    std::string client_site;
+    std::string client_country;
+
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
@@ -283,6 +289,10 @@ struct server_task {
         copy.type      = type;
         copy.tokens    = tokens.clone();
         copy.id_slot   = -1; // child tasks cannot specify slot
+        copy.client_ip      = client_ip;
+        copy.client_via     = client_via;
+        copy.client_site    = client_site;
+        copy.client_country = client_country;
 
         // use different sampling seed for each child
         // note: https://github.com/ggml-org/llama.cpp/pull/18700#discussion_r2675115723

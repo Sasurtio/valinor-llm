@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valinor · Settings</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<style>
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--gap);align-items:start}
+.col{display:grid;gap:var(--gap);align-content:start}
+.field{display:grid;grid-template-columns:minmax(0,1fr) 210px;gap:6px 18px;align-items:center;padding:14px 0;border-top:1px solid var(--line)}
+.field:first-of-type{border-top:0;padding-top:0}
+.field label{font-weight:650;font-size:.96rem}
+.field p{grid-column:1/-1;margin:0;font-size:.86rem;color:var(--mute)}
+.field .tagline{font-size:.78rem;font-weight:600;color:var(--pre);margin-left:6px}
+.field .tagline.lock{color:var(--mute)}
+input[type=text],input[type=number],input[type=password]{
+  width:100%;font:500 .95rem var(--sans);color:var(--ink);background:var(--sunk);
+  border:1px solid var(--line);border-radius:10px;padding:0 14px;min-height:44px;
+}
+input:focus-visible{outline:2px solid var(--dec);outline-offset:1px;border-color:transparent}
+input[disabled]{opacity:.55}
+input.bad{border-color:var(--hot)}
+.switch{justify-self:end;position:relative;width:54px;height:32px}
+.switch input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.switch span{position:absolute;inset:0;border-radius:16px;background:var(--sunk);border:1px solid var(--line);transition:background .15s}
+.switch span::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:var(--mute);transition:transform .15s,background .15s}
+.switch input:checked+span{background:color-mix(in srgb,var(--dec) 35%,var(--sunk));border-color:rgba(52,211,153,.5)}
+.switch input:checked+span::after{transform:translateX(22px);background:var(--ink)}
+.switch input:focus-visible+span{outline:2px solid var(--dec);outline-offset:2px}
+.actions{position:sticky;bottom:0;z-index:2;background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(6px);border-top:1px solid var(--line)}
+.actions .band{display:flex;flex-wrap:wrap;align-items:center;gap:12px 16px;padding-top:14px;padding-bottom:14px}
+.actions .note{flex:1 1 280px}
+#names td{vertical-align:middle}
+#names td:nth-child(2){width:45%}
+#names input{min-height:40px}
+.ro{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px 16px;margin:14px 0 0}
+.ro div{background:var(--sunk);border:1px solid var(--line);border-radius:11px;padding:12px 14px}
+.ro dt{font-size:.78rem;text-transform:uppercase;letter-spacing:.05em;color:var(--mute)}
+.ro dd{margin:4px 0 0;font:500 .92rem var(--mono);color:var(--ink);overflow-wrap:anywhere}
+.small{min-height:40px;padding:0 14px;font-size:.88rem}
+.key-row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.key-row input{flex:1 1 240px;font-family:var(--mono)}
+@media(max-width:960px){.cols{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:560px){.field{grid-template-columns:minmax(0,1fr)}.switch{justify-self:start}}
+</style>
+</head>
+<body>
+<div class="band top">
+  <a class="brand" href="./" id="brand"></a>
+  <nav class="tabs" aria-label="Pages"><a href="./">Live</a><a href="stats">Long-term</a><a href="chat">Chat</a><a href="settings" aria-current="page">Settings</a></nav>
+  <div class="meta" id="meta">Connecting…</div>
+  <span class="pill" id="pill"><i></i><span id="pillt">Connecting</span></span>
+</div>
+
+<div class="band" style="padding-top:14px">
+  <div class="cols">
+    <div class="col" id="col-left">
+      <div id="groups-left" style="display:grid;gap:var(--gap)"><div class="panel note">Loading settings…</div></div>
+      <section class="panel" id="clients">
+        <h2>Client names &amp; proxies</h2>
+        <div class="note" style="margin-bottom:10px">Requests are attributed to the connecting IP address (or forwarded IP for trusted proxies). Names apply to past requests too.</div>
+        <div id="dns"></div>
+        <div id="proxies"></div>
+        <div class="scroll" style="margin-top:10px"><table id="names">
+          <thead><tr><th>Address</th><th>Name</th><th>Requests</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap">
+          <input type="text" id="newip" placeholder="IP address, e.g. 10.0.0.50" style="flex:1 1 200px" aria-label="New client address">
+          <button type="button" id="addip" class="small">Add address</button>
+        </div>
+      </section>
+    </div>
+
+    <div class="col" id="col-right">
+      <div id="groups-right" style="display:grid;gap:var(--gap)"></div>
+      <section class="panel">
+        <h2>Browser API Key</h2>
+        <div class="note">If Valinor was started with <code>--api-key</code>, save your key here. Stored only in this browser's <code>localStorage</code> and sent via <code>Authorization: Bearer</code>.</div>
+        <div class="key-row">
+          <input type="password" id="apikey" placeholder="Enter API key…" autocomplete="off">
+          <button type="button" id="savekey" class="small primary">Save key</button>
+          <button type="button" id="clearkey" class="small">Clear</button>
+        </div>
+        <div class="note" id="keystatus" style="margin-top:8px"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Valinor runtime info</h2>
+        <div class="note">Active server configuration (read-only).</div>
+        <dl class="ro" id="ro"></dl>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div class="actions">
+  <div class="band">
+    <span class="note" id="status">No changes.</span>
+    <button type="button" id="reset">Discard changes</button>
+    <button type="button" id="save" class="primary">Save</button>
+  </div>
+</div>
+
+<script src="common.js"></script>
+<script>
+{
+renderBrand('brand');
+
+let S = null, draft = {}, names = {};
+
+function initKeyUi() {
+  const k = getApiKey();
+  $('apikey').value = k;
+  $('keystatus').textContent = k ? 'API key is saved in this browser.' : 'No API key saved in this browser.';
+}
+$('savekey').addEventListener('click', async () => {
+  const val = $('apikey').value.trim();
+  setApiKey(val);
+  $('keystatus').textContent = val ? 'Saved. Re-checking connection…' : 'Cleared.';
+  await pageHeader();
+  await load();
+});
+$('clearkey').addEventListener('click', async () => {
+  setApiKey('');
+  initKeyUi();
+  await pageHeader();
+  await load();
+});
+
+async function load() {
+  try {
+    S = await (await apiFetch('api/settings')).json();
+    draft = {};
+    names = { ...value('client_names') };
+    render();
+  } catch (e) {
+    $('groups-left').innerHTML = '<div class="panel note">' + (e && e.status === 401 ? 'Enter the server API key to view and edit settings.' : 'Could not load settings.') + '</div>';
+    $('groups-right').innerHTML = '';
+  }
+}
+const field = k => S.fields.find(f => f.key === k);
+const value = k => k in draft ? draft[k] : field(k).value;
+
+function input(f) {
+  const id = 'f_' + f.key, dis = f.locked ? ' disabled' : '', raw = value(f.key), v = Array.isArray(raw) ? raw.join(', ') : raw;
+  if (f.type === 'bool') return '<span class="switch"><input type="checkbox" id="' + id + '" data-k="' + f.key + '"' + (v ? ' checked' : '') + dis + '><span></span></span>';
+  const isNum = f.type === 'int' || f.type === 'float';
+  return '<input id="' + id + '" data-k="' + f.key + '" type="' + (isNum ? 'number' : 'text') + '"' +
+    (isNum ? ' inputmode="decimal" min="' + f.min + '" max="' + f.max + '" step="' + (f.type === 'int' ? 1 : 'any') + '"' : ' spellcheck="false" autocomplete="off"') +
+    ' value="' + esc(v) + '"' + dis + '>';
+}
+
+function renderGroup(g) {
+  const fs = S.fields.filter(f => f.group === g.key);
+  return '<section class="panel"><h2>' + esc(g.label) + '</h2>' + fs.map(f =>
+    '<div class="field"><label for="f_' + f.key + '">' + esc(f.label) +
+    (f.locked ? '<span class="tagline lock">set on command line</span>' : '') + '</label>' + input(f) +
+    '<p>' + esc(f.help) + (f.default !== '' && typeof f.default !== 'object' ? ' Default ' + esc(f.type === 'bool' ? (f.default ? 'on' : 'off') : f.default) + '.' : '') +
+    (f.key === 'retention_days' && S.store ? ' ' + storeLine() : '') + '</p></div>').join('') + '</section>';
+}
+
+function render() {
+  const leftKeys = new Set(['polling', 'view']);
+  const rightKeys = new Set(['history', 'hardware']);
+  $('groups-left').innerHTML = S.groups.filter(g => leftKeys.has(g.key)).map(renderGroup).join('');
+  $('groups-right').innerHTML = S.groups.filter(g => rightKeys.has(g.key)).map(renderGroup).join('');
+
+  const dns = field('resolve_dns');
+  $('dns').innerHTML = '<div class="field"><label for="f_resolve_dns">' + esc(dns.label) + '</label>' + input(dns) + '<p>' + esc(dns.help) + '</p></div>';
+  const px = field('proxies');
+  $('proxies').innerHTML = '<div class="field"><label for="f_proxies">' + esc(px.label) + '</label>' + input(px) + '<p>' + esc(px.help) + ' Separate IP addresses with commas.</p></div>';
+  $('names').querySelector('tbody').innerHTML = nameRows();
+
+  const i = S.info || {};
+  $('ro').innerHTML = [
+    ['Model', i.model ? model(i.model) : '–'],
+    ['Context', num(i.n_ctx) ? Math.round(i.n_ctx / 1024) + 'K (' + fmt(i.n_ctx) + ')' : '–'],
+    ['Topology', i.topology || '–'],
+    ['Drafter', i.drafter || 'None'],
+    ['Parallel slots', num(i.n_parallel) ? i.n_parallel : '–'],
+    ['Vision (mmproj)', i.vision || 'Disabled'],
+    ['Prompt cache RAM', num(i.cache_ram_mib) ? (i.cache_ram_mib > 0 ? i.cache_ram_mib + ' MiB' : 'Disabled') : '–'],
+    ['Data directory', i.data_dir || '–'],
+    ['PID', num(i.pid) ? i.pid : '–'],
+    ['Build', i.build || '–']
+  ].map(r => '<div><dt>' + r[0] + '</dt><dd>' + esc(r[1]) + '</dd></div>').join('');
+  status();
+}
+
+function storeLine() {
+  const s = S.store;
+  return 'Log holds ' + fmt(s.rows) + ' requests' + (s.first ? ' from ' + day(s.first) : '') +
+    (s.rollup_days ? ' plus ' + fmt(s.rollup_days) + ' rolled-up days' : '') +
+    (num(s.bytes) ? ', ' + (s.bytes / 1e6).toFixed(2) + ' MB on disk' : ' (in-memory only)') + '.';
+}
+
+function nameRows() {
+  const seen = new Map((S.seen_clients || []).map(c => [c.ip, c]));
+  Object.keys(names).forEach(ip => { if (!seen.has(ip)) seen.set(ip, { ip, requests: 0 }); });
+  if (!seen.size) return '<tr><td colspan="4" class="empty">No client addresses recorded yet. They appear here after the first request.</td></tr>';
+  return [...seen.values()].map(c =>
+    '<tr><td>' + viaTag(c) + esc(c.ip) + (c.name && !names[c.ip] ? '<div class="m" style="font-size:12px">' + esc(c.name) + '</div>' : '') +
+    '</td><td><input type="text" data-ip="' + esc(c.ip) + '" value="' + esc(names[c.ip] || '') + '" placeholder="' + esc(c.name || 'Friendly name') + '" maxlength="40" aria-label="Name for ' + esc(c.ip) + '"></td><td>' +
+    fmt(c.requests) + '</td><td>' + (names[c.ip] ? '<button type="button" class="small" data-del="' + esc(c.ip) + '">Clear</button>' : '') + '</td></tr>').join('');
+}
+
+function changed() {
+  const d = { ...draft }, cur = field('client_names').value;
+  const clean = Object.fromEntries(Object.entries(names).filter(([, v]) => v.trim()).map(([k, v]) => [k, v.trim()]));
+  if (JSON.stringify(Object.entries(clean).sort()) !== JSON.stringify(Object.entries(cur).sort())) d.client_names = clean;
+  for (const k of Object.keys(d)) if (k !== 'client_names' && JSON.stringify(d[k]) === JSON.stringify(field(k).value)) delete d[k];
+  return d;
+}
+
+function status(msg) {
+  if (!S) return;
+  const d = changed(), n = Object.keys(d).length;
+  $('save').disabled = !n;
+  $('reset').disabled = !n;
+  $('status').textContent = msg || (n ? n + ' unsaved change' + (n > 1 ? 's' : '') + '. All changes apply live.' : 'No changes.');
+}
+
+document.addEventListener('input', e => {
+  const t = e.target;
+  if (t.dataset.ip) { names[t.dataset.ip] = t.value; return status(); }
+  const k = t.dataset.k;
+  if (!k || !S) return;
+  const f = field(k);
+  let v = t.type === 'checkbox' ? t.checked : t.value;
+  if (f.type === 'int' || f.type === 'float') {
+    const x = Number(v), ok = v !== '' && isFinite(x) && x >= f.min && x <= f.max && (f.type === 'float' || Number.isInteger(x));
+    t.classList.toggle('bad', !ok);
+    t.setAttribute('aria-invalid', !ok);
+    if (!ok) { status(f.label + ' must be ' + (f.type === 'int' ? 'a whole number ' : '') + 'between ' + f.min + ' and ' + f.max + '.'); $('save').disabled = true; return; }
+    v = x;
+  }
+  if (f.type === 'ips') {
+    v = t.value.split(/[\s,]+/).filter(Boolean);
+    const ok = v.every(a => /^[0-9a-fA-F:.]+$/.test(a));
+    t.classList.toggle('bad', !ok);
+    t.setAttribute('aria-invalid', !ok);
+    if (!ok) { status(f.label + ': enter IPv4 or IPv6 addresses separated by commas.'); $('save').disabled = true; return; }
+    v = [...new Set(v)].sort();
+  }
+  draft[k] = v;
+  status();
+});
+
+document.addEventListener('click', e => {
+  const del = e.target.closest('[data-del]');
+  if (del) { delete names[del.dataset.del]; $('names').querySelector('tbody').innerHTML = nameRows(); status(); }
+});
+$('addip').addEventListener('click', () => {
+  const ip = $('newip').value.trim();
+  if (!/^[0-9a-fA-F:.]+$/.test(ip)) { status('Enter a valid IPv4 or IPv6 address.'); return; }
+  if (!(ip in names)) names[ip] = '';
+  $('newip').value = '';
+  $('names').querySelector('tbody').innerHTML = nameRows();
+  const inp = document.querySelector('[data-ip="' + CSS.escape(ip) + '"]');
+  if (inp) inp.focus();
+});
+$('reset').addEventListener('click', () => { draft = {}; names = { ...field('client_names').value }; render(); });
+$('save').addEventListener('click', async () => {
+  const d = changed();
+  $('save').disabled = true;
+  status('Saving…');
+  try {
+    const r = await apiFetch('api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) });
+    const j = await r.json();
+    if (!r.ok) { status('Not saved: ' + (j.error || r.status)); $('save').disabled = false; return; }
+    S = j; draft = {}; names = { ...field('client_names').value }; render();
+    status(j.changed && j.changed.length ? 'Saved and applied live.' : 'Nothing changed.');
+  } catch (e) {
+    status('Not saved: server did not answer.');
+    $('save').disabled = false;
+  }
+});
+
+initKeyUi();
+pageHeader();
+load();
+window.addEventListener('valinor-auth-updated', () => { initKeyUi(); pageHeader(); load(); });
+}
+</script>
+</body>
+</html>

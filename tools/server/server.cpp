@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include "server-http.h"
 #include "server-models.h"
+#include "server-monitor.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
@@ -210,12 +211,18 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
     // struct that contains llama context and inference
     server_context ctx_server;
 
+    // built-in Valinor monitor (live telemetry, request log, long-term stats, hardware)
+    valinor_monitor monitor;
+    monitor.init(params);
+    ctx_server.set_monitor(&monitor);
+
     //
     // Router
     //
 
     // register API routes
     server_routes routes(params, ctx_server);
+    routes.set_monitor(&monitor);
     server_tools tools;
 
     std::optional<server_models_routes> models_routes{};
@@ -315,6 +322,9 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
+
+    // Built-in Valinor Monitor API routes (/api/snapshot, /api/stream, /api/requests, /api/summary, /api/stats, /api/settings, /api/health)
+    monitor.register_routes(ctx_http);
 
     // resumable streaming: a child binds the local session factories, the router binds
     // proxies that resolve the owning child, see server-stream.h
@@ -434,8 +444,9 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
     if (is_router_server) {
         SRV_INF("%s", "starting server in router mode. models will be automatically loaded on-demand\n");
 
-        clean_up = [&models_routes, &mcp_mgr]() {
+        clean_up = [&models_routes, &mcp_mgr, &monitor]() {
             SRV_INF("%s: cleaning up before exit...\n", __func__);
+            monitor.stop();
             // stop the session GC first, it finalizes live sessions and wakes pending readers
             server_stream_session_manager_stop();
             if (models_routes.has_value()) {
@@ -451,6 +462,7 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
             SRV_ERR("%s", "exiting due to HTTP server error\n");
             return 1;
         }
+        monitor.set_router_mode(std::string(llama_build_info()));
         ctx_http.is_ready.store(true);
 
         shutdown_handler = [&](int) {
@@ -474,8 +486,9 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
 
     } else {
         // setup clean up function, to be called before exit
-        clean_up = [&ctx_http, &ctx_server, &mcp_mgr]() {
+        clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &monitor]() {
             SRV_INF("%s: cleaning up before exit...\n", __func__);
+            monitor.stop();
             // stop the session GC first, it finalizes live sessions and wakes pending readers
             server_stream_session_manager_stop();
             ctx_http.stop();
@@ -485,6 +498,7 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         };
 
         // start the HTTP server before loading the model to be able to serve /health requests
+        monitor.set_loading(params.model.get_name(), params.model.path);
         if (!ctx_http.start()) {
             clean_up();
             SRV_ERR("%s", "exiting due to HTTP server error\n");
@@ -506,6 +520,8 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         }
 
         routes.update_meta(ctx_server);
+        monitor.set_ready(ctx_server.get_monitor_runtime_info());
+        ctx_server.set_monitor(&monitor); // push initial metrics snapshot
         ctx_http.is_ready.store(true);
 
         SRV_INF("%s", "model loaded\n");

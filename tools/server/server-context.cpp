@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
+#include "server-monitor.h"
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-schema.h"
@@ -433,6 +434,7 @@ struct server_slot {
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
+    int64_t t_mon_last = 0;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
@@ -1021,6 +1023,53 @@ public:
 
     server_state_callback_t callback_state = [](server_state, json) -> void {};
 
+    valinor_monitor * monitor = nullptr;
+    int64_t t_mon_metrics_last = 0;
+
+    void monitor_get_moe_totals(uint64_t & hits, uint64_t & probes) const {
+        hits = 0;
+        probes = 0;
+        if (!ctx_tgt) return;
+        llama_memory_report rep = llama_get_memory_report(ctx_tgt);
+        for (int i = 0; i < rep.moe.n_devices; ++i) {
+            hits   += rep.moe.devices[i].hits;
+            probes += rep.moe.devices[i].hits + rep.moe.devices[i].misses;
+        }
+    }
+
+    void monitor_push_metrics(bool force = false) {
+        if (!monitor || !ctx_tgt) return;
+        const int64_t now_us = ggml_time_us();
+        if (!force && (!monitor->has_active_watchers() || (now_us - t_mon_metrics_last) < 1500000)) {
+            return;
+        }
+        t_mon_metrics_last = now_us;
+        server_prompt_cache_stats pstats{};
+        if (prompt_cache) {
+            pstats = prompt_cache->get_stats();
+        }
+        monitor->update_metrics(metrics, llama_get_memory_report(ctx_tgt), pstats);
+    }
+
+    void monitor_notify_decode(server_slot & slot) {
+        if (!monitor || !slot.task) return;
+        const int64_t now_us = ggml_time_us();
+        if (slot.stats.n_gen > 1 && (now_us - slot.t_mon_last) < 100000) {
+            return;
+        }
+        slot.t_mon_last = now_us;
+        server_monitor_slot_progress ev;
+        ev.slot_id          = slot.id;
+        ev.task_id          = slot.task->id;
+        ev.is_decode        = true;
+        ev.prompt_total     = slot.task->n_tokens();
+        ev.cached_tokens    = (int32_t) slot.stats.n_prompt_cached;
+        ev.prompt_processed = (int32_t) slot.stats.n_prompt_processed;
+        ev.n_decoded        = (int32_t) slot.stats.n_gen;
+        ev.kv_used          = slot.prompt.n_tokens();
+        monitor->on_slot_progress(ev);
+    }
+
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
@@ -1600,6 +1649,28 @@ private:
                 // flush the generated token stats before reset()
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
+                }
+                if (monitor && slot.task && !slot.task->is_child() &&
+                    (slot.task->type == SERVER_TASK_TYPE_COMPLETION || slot.task->type == SERVER_TASK_TYPE_INFILL)) {
+                    server_monitor_slot_finish ev;
+                    ev.slot_id           = slot.id;
+                    ev.task_id           = slot.task->id;
+                    ev.prompt_total      = slot.task->n_tokens();
+                    ev.reused            = (int32_t) slot.stats.n_prompt_cached;
+                    ev.prompt_n          = (int32_t) slot.stats.n_prompt_processed;
+                    ev.prompt_ms         = slot.stats.t_prompt_ms();
+                    ev.has_prompt_timing = slot.stats.n_prompt_processed > 0;
+                    ev.gen_n             = (int32_t) slot.stats.n_gen;
+                    ev.gen_ms            = slot.stats.t_gen_ms();
+                    ev.has_gen_timing    = slot.stats.n_gen > 0;
+                    ev.draft_generated   = (int32_t) slot.stats.n_draft_tokens;
+                    ev.draft_accepted    = (int32_t) slot.stats.n_draft_accepted;
+                    ev.n_tokens          = slot.prompt.n_tokens();
+                    ev.truncated         = slot.truncated;
+                    ev.cancelled         = (slot.stats.n_gen == 0 && slot.stats.n_prompt_processed == 0);
+                    monitor_get_moe_totals(ev.moe_hits_now, ev.moe_probes_now);
+                    monitor->on_slot_finish(ev);
+                    monitor_push_metrics(true);
                 }
                 // the next checkpoint's buffer, once an answer is done: with one slot nothing is generated then
                 ckpt_spare.prepare();
@@ -3559,6 +3630,7 @@ private:
                 SRV_TRC("%s", "all slots are idle\n");
 
                 metrics_flush_idle();
+                monitor_push_metrics(false);
 
                 return; // skip further processing
 
@@ -4213,6 +4285,21 @@ private:
                         slot.stats.n_prompt_processed = 0;
 
                         metrics.add_prompt_cached(n_past);
+
+                        if (monitor && slot.task && !slot.task->is_child() &&
+                            (slot.task->type == SERVER_TASK_TYPE_COMPLETION || slot.task->type == SERVER_TASK_TYPE_INFILL)) {
+                            server_monitor_slot_start ev;
+                            ev.slot_id        = slot.id;
+                            ev.task_id        = slot.task->id;
+                            ev.prompt_total   = slot.task->n_tokens();
+                            ev.cached_tokens  = n_past;
+                            ev.client.client  = slot.task->client_ip;
+                            ev.client.via     = slot.task->client_via;
+                            ev.client.site    = slot.task->client_site;
+                            ev.client.country = slot.task->client_country;
+                            monitor_get_moe_totals(ev.moe_hits, ev.moe_probes);
+                            monitor->on_slot_start(ev);
+                        }
 
                         slot.prompt.tokens.keep_first(n_past);
 
@@ -4955,6 +5042,8 @@ private:
             }
 
             slot.print_timings_tg();
+            monitor_notify_decode(slot);
+            monitor_push_metrics(false);
         });
 
         // speculative decoding - main model sample and accept
@@ -5116,6 +5205,8 @@ private:
 
             if (g_spec_timing.on) g_spec_timing.add_x(3, ot0);
             slot.print_timings_tg();
+            monitor_notify_decode(slot);
+            monitor_push_metrics(false);
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
@@ -5205,12 +5296,34 @@ private:
         // advance the prompt timing of the slots that had tokens in this batch
         // note: a second pass, it must run after the sync to reflect the compute
         const int64_t t_now = ggml_time_us();
+        std::set<int> prompt_slots;
         for (int i = off; i < off + n_tokens; ++i) {
             const auto & t = batch.tokens[i];
             auto & slot = slots[t.id_slot];
             if (t.is_prompt && slot.stats.is_set()) {
                 slot.stats.set_prompt_last(t_now);
+                prompt_slots.insert(slot.id);
             }
+        }
+        if (monitor && !prompt_slots.empty()) {
+            for (int sid : prompt_slots) {
+                const auto & slot = slots[sid];
+                if (!slot.task || slot.task->is_child()) continue;
+                server_monitor_slot_progress ev;
+                ev.slot_id          = slot.id;
+                ev.task_id          = slot.task->id;
+                ev.is_decode        = false;
+                ev.prompt_total     = slot.task->n_tokens();
+                ev.cached_tokens    = (int32_t) slot.stats.n_prompt_cached;
+                ev.prompt_processed = (int32_t) slot.stats.n_prompt_processed;
+                ev.chunk_end        = std::max<int32_t>(0, slot.prompt.n_tokens() - (int32_t) slot.stats.n_prompt_cached);
+                ev.n_decoded        = (int32_t) slot.stats.n_gen;
+                ev.kv_used          = slot.prompt.n_tokens();
+                ev.chunk_rate_tps   = slot.stats.n_prompt_tps();
+                ev.chunk_completed  = (ev.chunk_rate_tps > 0.0);
+                monitor->on_slot_progress(ev);
+            }
+            monitor_push_metrics(false);
         }
     }
 
@@ -5350,6 +5463,59 @@ void server_context::set_state_callback(server_state_callback_t callback) {
     impl->callback_state = std::move(callback);
 }
 
+void server_context::set_monitor(valinor_monitor * monitor) {
+    impl->monitor = monitor;
+    if (monitor && impl->ctx_tgt) {
+        impl->monitor_push_metrics(true);
+    }
+}
+
+server_monitor_runtime_info server_context::get_monitor_runtime_info() const {
+    server_monitor_runtime_info info;
+    info.model_name    = impl->model_name;
+    info.model_path    = impl->params_base.model.path;
+    info.n_ctx         = impl->n_ctx_slot();
+    info.n_parallel    = (int32_t) impl->slots.size();
+    info.has_vision    = impl->mctx != nullptr && impl->chat_params.allow_image;
+    info.cache_ram_mib = impl->params_base.cache_ram_mib;
+    info.build_info    = std::string(llama_build_info());
+
+    // Speculative drafter label
+    if (impl->spec) {
+        std::string sn = common_speculative_type_name_str(impl->params_base.speculative.types);
+        if (sn.empty() || sn == "none") {
+            info.drafter = "Speculative";
+        } else {
+            info.drafter = sn;
+        }
+    }
+
+    // GPU names and topology
+    int n_gpu = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            n_gpu++;
+            const char * desc = ggml_backend_dev_description(dev);
+            info.gpu_names.emplace_back(desc && desc[0] ? desc : ggml_backend_dev_name(dev));
+        }
+    }
+    const char * tp_env = std::getenv("LLAMA_TP");
+    const bool tp_on = tp_env && tp_env[0] && std::strcmp(tp_env, "0") != 0;
+    if (tp_on && n_gpu >= 2) {
+        info.topology = std::to_string(n_gpu) + "x GPU Tensor Parallel";
+    } else if (tp_on) {
+        info.topology = "Tensor Parallel";
+    } else if (n_gpu > 1) {
+        info.topology = std::to_string(n_gpu) + "x GPU";
+    } else if (n_gpu == 1) {
+        info.topology = "Single GPU";
+    } else {
+        info.topology = "CPU";
+    }
+    return info;
+}
+
 //
 // server_routes
 //
@@ -5423,6 +5589,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.res_type          = res_type;
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
+
+            if (monitor) {
+                auto ci = monitor->resolve_client(req);
+                task.client_ip      = std::move(ci.client);
+                task.client_via     = std::move(ci.via);
+                task.client_site    = std::move(ci.site);
+                task.client_country = std::move(ci.country);
+            }
 
             // prepare child tasks
             if (task.params.n_cmpl > 1) {

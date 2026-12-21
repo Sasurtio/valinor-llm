@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valinor · Long-term</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<style>
+.ctl{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px 20px}
+.ctl .note{flex:1 1 320px}
+.split{height:26px;border-radius:9px}
+.split span{position:relative}
+.types{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px 20px;margin-top:16px}
+.types div{font-size:.88rem;color:var(--mute);border-left:3px solid var(--c);padding-left:12px}
+.types b{display:block;font-size:clamp(22px,1.2vw + 12px,32px);font-weight:750;color:var(--ink);margin:2px 0}
+.types small{font-size:.86rem}
+.fig{position:relative;height:clamp(350px,34vh,500px)}
+.fig.short{height:clamp(220px,22vh,320px)}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--gap)}
+.perf td:first-child{color:var(--ink)}
+.share{display:inline-block;width:84px;height:10px;border-radius:5px;background:var(--sunk);border:1px solid var(--line);vertical-align:middle;margin-left:10px;overflow:hidden}
+.share i{display:block;height:100%;background:var(--dec-g)}
+#clients td:first-child{max-width:300px;overflow:hidden;text-overflow:ellipsis}
+.tip{position:absolute;pointer-events:none;background:var(--sunk);border:1px solid var(--line-gold);border-radius:10px;padding:9px 13px;font-size:.88rem;white-space:nowrap;display:none;z-index:2;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+.tip b{color:var(--ink)}
+@media(max-width:1100px){.two{grid-template-columns:minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<div class="band top">
+  <a class="brand" href="./" id="brand"></a>
+  <nav class="tabs" aria-label="Pages"><a href="./">Live</a><a href="stats" aria-current="page">Long-term</a><a href="chat">Chat</a><a href="settings">Settings</a></nav>
+  <div class="meta" id="meta">Connecting…</div>
+  <span class="pill" id="pill"><i></i><span id="pillt">Connecting</span></span>
+</div>
+
+<div class="band" style="padding-top:12px">
+  <div class="ctl">
+    <div class="seg" id="ranges" role="group" aria-label="Time range"></div>
+    <div class="note" id="kept"></div>
+  </div>
+</div>
+
+<div class="band" style="padding-top:0">
+  <div class="kpis" id="kpis"></div>
+</div>
+
+<div class="band" style="padding-top:0">
+  <section class="panel">
+    <h2>Tokens by type<small id="tokcap"></small></h2>
+    <div class="bar split" id="split"></div>
+    <div class="types" id="types"></div>
+  </section>
+</div>
+
+<div class="band" style="padding-top:0">
+  <section class="panel">
+    <h2>Over time<small id="sercap"></small></h2>
+    <div class="fig" id="serfig"><svg id="series" role="img" aria-label="Tokens per period: reused, prefilled and generated"></svg><div class="tip" id="tip"></div></div>
+  </section>
+</div>
+
+<div class="band" style="padding-top:0">
+  <section class="panel">
+    <h2>By client<small>who sent the requests</small></h2>
+    <div class="scroll"><table id="clients">
+      <thead><tr><th>Client</th><th>Requests</th><th>Share of tokens</th><th>Reused</th><th>Prefilled</th><th>Generated</th><th>Cache reuse</th><th>Decode tok/s</th><th>Prefill tok/s</th><th>TTFT p50</th><th>Busy</th><th>Last seen</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <div class="note" id="clnote" style="margin-top:10px"></div>
+  </section>
+</div>
+
+<div class="band two" style="padding-top:0">
+  <section class="panel">
+    <h2>Performance<small>per request</small></h2>
+    <div class="scroll"><table class="perf" id="perf">
+      <thead><tr><th>Measure</th><th>Average</th><th>p10</th><th>Median</th><th>p90</th><th>Requests</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <div class="rows" id="ratios" style="margin-top:16px"></div>
+  </section>
+  <section class="panel">
+    <h2>Speed over time<small id="spdcap"></small></h2>
+    <div class="fig" id="spdfig"><svg id="speed" role="img" aria-label="Average decode and prefill speed per period"></svg></div>
+  </section>
+</div>
+
+<div class="band" style="padding-top:0">
+  <section class="panel">
+    <h2>Time of day<small>requests and busy time by hour, local time</small></h2>
+    <div class="fig short"><svg id="hours" role="img" aria-label="Requests by hour of day"></svg></div>
+  </section>
+</div>
+
+<script src="common.js"></script>
+<script>
+{
+renderBrand('brand');
+
+const RANGES = [['24h', '24 h'], ['7d', '7 days'], ['30d', '30 days'], ['90d', '90 days'], ['1y', '1 year'], ['all', 'All']];
+let range = new URLSearchParams(location.search).get('range') || localStorage.getItem('valinor-range') || '7d', D = null, drafterName = 'Speculative';
+if (!RANGES.some(r => r[0] === range)) range = '7d';
+
+function ranges() {
+  $('ranges').innerHTML = RANGES.map(r => '<button type="button" data-r="' + r[0] + '" aria-pressed="' + (r[0] === range) + '">' + r[1] + '</button>').join('');
+}
+$('ranges').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  range = b.dataset.r;
+  localStorage.setItem('valinor-range', range);
+  ranges();
+  load();
+});
+
+async function load() {
+  try {
+    D = await (await apiFetch('api/stats?range=' + encodeURIComponent(range))).json();
+    render();
+  } catch (e) {
+    $('kept').textContent = e && e.status === 401 ? 'API key required.' : 'Could not load statistics.';
+  }
+}
+
+function kpi(label, val, unit, sub) {
+  return '<div class="panel kpi"><div>' + label + '</div><b>' + val + (unit ? '<small>' + unit + '</small>' : '') + '</b>' + (sub ? '<p>' + sub + '</p>' : '') + '</div>';
+}
+
+function render() {
+  const t = D.totals, k = t.tokens, e = D.energy, period = D.now - D.since, kept = D.kept;
+  $('kept').textContent = 'From ' + day(D.since) + ' · ' + fmt(kept.raw_requests) + ' requests in log' +
+    (kept.rollup_days ? ', plus ' + kept.rollup_days + ' days of daily totals (rows older than ' + kept.retention_days + ' days)' : '') + '.';
+  $('kpis').innerHTML = [
+    kpi('Requests', fmt(t.requests), '', fmt(t.cancelled) + ' cancelled · ' + fmt(t.truncated) + ' truncated'),
+    kpi('Tokens processed', big(k.prompt + k.generated), '', big(k.prompt) + ' prompt · ' + big(k.generated) + ' out'),
+    kpi('Cache reuse', pc(t.reuse_ratio), '', 'of prompt tokens came from KV/prompt cache'),
+    kpi('Decode', f1(t.decode_tps), 'tok/s', 'average, weighted by tokens'),
+    kpi('Prefill', fmt(t.prefill_tps), 'tok/s', t.prefill_tps_big ? 'prompts with ≥ ' + big(kept.big_prompt) + ' new tokens' : 'all prompts'),
+    kpi('Busy', pc(D.utilisation), '', dur(t.busy_s) + ' of ' + dur(period))
+  ].join('');
+
+  const acc = Math.min(k.draft_accepted || 0, k.generated || 0), main = (k.generated || 0) - acc, all = (k.prompt || 0) + (k.generated || 0);
+  const parts = [
+    ['Reused from cache', k.reused, 'var(--reuse)', 'var(--reuse-hi)', 'Prompt tokens served from KV or RAM prompt cache'],
+    ['Prefilled', k.prefilled, 'var(--pre-g)', 'var(--pre)', 'New prompt tokens processed by the model'],
+    ['Generated by target', main, 'var(--dec-g)', 'var(--dec)', 'Output tokens sampled directly from the target model'],
+    ['Accepted drafts (' + drafterName + ')', acc, 'var(--aqua-g)', 'var(--aqua)', 'Output tokens proposed by the drafter and accepted by the target']
+  ];
+  $('tokcap').textContent = big(all) + ' tokens total';
+  $('split').innerHTML = all ? parts.map(p => '<span title="' + esc(p[0]) + ': ' + fmt(p[1]) + '" style="width:' + (p[1] / all * 100) + '%;background:' + p[2] + '"></span>').join('') : '';
+  $('types').innerHTML = parts.map(p => '<div style="--c:' + p[3] + '" title="' + esc(p[4]) + '">' + esc(p[0]) + '<b>' + big(p[1]) + '</b><small>' + (all ? pc(p[1] / all) : '–') + ' · ' + fmt(p[1]) + '</small></div>').join('') +
+    '<div style="--c:var(--line)" title="Draft tokens rejected by verification">Drafts rejected<b>' + big((k.drafted || 0) - (k.draft_accepted || 0)) + '</b><small>' + pc0(t.draft_acceptance) + ' of ' + big(k.drafted) + ' drafts accepted</small></div>';
+
+  clientsTable(); perfTable(); drawSeries(); drawSpeed(); drawHours();
+}
+
+function clientsTable() {
+  const rows = D.clients.map(c => {
+    const k = c.tokens;
+    return '<tr><td title="' + esc((c.client || '') + (c.via ? ' · ' + viaText(c) : '')) + '">' + viaTag(c) + client(c.client, c.name) +
+      '</td><td>' + fmt(c.requests) + '</td><td>' + pc(c.share) + '<span class="share"><i style="width:' + ((c.share || 0) * 100) + '%"></i></span></td><td>' +
+      big(k.reused) + '</td><td>' + big(k.prefilled) + '</td><td>' + big(k.generated) + '</td><td>' + pc0(c.reuse_ratio) + '</td><td>' + f1(c.decode_tps) +
+      '</td><td>' + fmt(c.prefill_tps) + '</td><td>' + (num(c.ttft_p50) ? secs(c.ttft_p50) : '–') + '</td><td>' + dur(c.busy_s) + '</td><td>' + (c.last ? hm(c.last) : '–') + '</td></tr>';
+  });
+  document.querySelector('#clients tbody').innerHTML = rows.join('') || '<tr><td colspan="12" class="empty">No requests in this range.</td></tr>';
+  $('clnote').innerHTML = 'Clients are attributed directly from each HTTP connection' + (D.clients_since ? ', recorded since ' + esc(hm(D.clients_since)) : '') +
+    '. Reverse-proxy requests credit the forwarded client address when the proxy is listed under Trusted Proxies. <a href="settings#clients" style="color:var(--dec)">Manage names &amp; proxies in Settings</a>.';
+}
+
+function perfTable() {
+  const p = D.perf, t = D.totals;
+  const row = (label, d, f, unit) => '<tr><td>' + label + '</td>' + (d ? ['mean', 'p10', 'p50', 'p90'].map(k => '<td>' + f(d[k]) + (unit || '') + '</td>').join('') + '<td class="m">' + fmt(d.n) + '</td>' : '<td colspan="5" class="m">no data</td>') + '</tr>';
+  document.querySelector('#perf tbody').innerHTML =
+    row('Decode tok/s', p.decode_tps, f1) +
+    row('Prefill tok/s <span class="m">(≥ ' + big(D.kept.big_prompt) + ' new)</span>', p.prefill_tps, fmt) +
+    row('Time to first token', p.ttft_s, secs) +
+    row('Prompt tokens', p.prompt, big) +
+    row('New tokens prefilled', p.prefilled, big) +
+    row('Output tokens', p.output, big);
+  $('ratios').innerHTML =
+    meter('Draft acceptance (' + esc(drafterName) + ')', pc(t.draft_acceptance), t.draft_acceptance, 'var(--aqua-g)') +
+    meter('Expert cache hit ratio', pc(t.expert_hit_ratio), t.expert_hit_ratio, 'var(--dec-g)') +
+    meter('Prompt tokens reused from cache', pc(t.reuse_ratio), t.reuse_ratio, 'var(--pre-g)');
+}
+function meter(label, val, r, bg) {
+  return '<div class="row"><div class="lab"><span>' + label + '</span><b>' + val + '</b></div>' +
+    (num(r) ? '<div class="bar"><span style="width:' + Math.max(0, Math.min(100, r * 100)) + '%;background:' + bg + '"></span></div>' : '') + '</div>';
+}
+
+/* ---- charts ---- */
+const nice = v => { if (!(v > 0)) return 1; const e = Math.pow(10, Math.floor(Math.log10(v))), m = v / e; return [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(s => m <= s + 1e-9) * e; };
+const tlabel = t => D.bucket === 'hour' ? new Date(t * 1000).toLocaleTimeString(undefined, { hour: 'numeric' }) : new Date(t * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+function axisX(W, H, ml, iw, pts) {
+  if (!pts.length) return '';
+  const n = pts.length, want = Math.max(2, Math.floor(iw / 90)), step = Math.max(1, Math.ceil(n / want));
+  let o = '';
+  for (let i = 0; i < n; i += step) {
+    const x = ml + (i + .5) / n * iw;
+    o += '<text x="' + x + '" y="' + (H - 6) + '" text-anchor="middle">' + tlabel(pts[i].t) + '</text>';
+  }
+  return o;
+}
+function lanes(svg, pts, defs, fmtv) {
+  const W = svg.clientWidth, H = svg.clientHeight;
+  if (!W || !H) return;
+  const ml = 8, mr = W < 520 ? 48 : 60, mt = 22, mb = 24, gap = 26, n = Math.max(1, pts.length), lh = (H - mt - mb - gap * (defs.length - 1)) / defs.length, iw = W - ml - mr;
+  let out = '';
+  defs.forEach((d, li) => {
+    const y0 = mt + li * (lh + gap), vals = pts.map(p => p[d.key]), mx = nice(Math.max(0, ...vals.filter(num))), bw = iw / n;
+    out += '<line x1="' + ml + '" x2="' + (ml + iw) + '" y1="' + (y0 + lh) + '" y2="' + (y0 + lh) + '" stroke="var(--line)"/><line x1="' + ml + '" x2="' + (ml + iw) + '" y1="' + y0 + '" y2="' + y0 + '" stroke="var(--line)" stroke-dasharray="2 4"/>';
+    if (d.line) {
+      let path = '';
+      pts.forEach((p, i) => {
+        const v = p[d.key];
+        if (!num(v)) return;
+        const x = ml + (i + .5) * bw, y = y0 + lh - Math.min(v, mx) / mx * lh;
+        path += (path && num(pts[i - 1]?.[d.key]) ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1);
+      });
+      out += '<path d="' + path + '" fill="none" stroke="' + d.col + '" stroke-width="2" stroke-linejoin="round"/>';
+      if (n <= 60) pts.forEach((p, i) => {
+        const v = p[d.key];
+        if (num(v)) out += '<circle cx="' + (ml + (i + .5) * bw).toFixed(1) + '" cy="' + (y0 + lh - Math.min(v, mx) / mx * lh).toFixed(1) + '" r="2.5" fill="' + d.col + '"/>';
+      });
+    } else {
+      pts.forEach((p, i) => {
+        const v = p[d.key] || 0;
+        if (v <= 0) return;
+        const h = Math.max(1, v / mx * lh);
+        out += '<rect x="' + (ml + i * bw + Math.min(1, bw * .15)).toFixed(1) + '" y="' + (y0 + lh - h).toFixed(1) + '" width="' + Math.max(1, bw - Math.min(2, bw * .3)).toFixed(1) + '" height="' + h.toFixed(1) + '" rx="' + (bw > 6 ? 2 : 0) + '" fill="' + d.col + '"/>';
+      });
+    }
+    const tot = d.line ? null : vals.reduce((a, b) => a + (b || 0), 0);
+    out += '<text x="' + ml + '" y="' + (y0 - 7) + '" style="fill:var(--ink);font-weight:600">' + d.name + (tot != null ? '  ' + big(tot) : '') + '</text>' +
+      '<text x="' + (W - 4) + '" y="' + (y0 + 4) + '" text-anchor="end">' + (fmtv || big)(mx) + '</text><text x="' + (W - 4) + '" y="' + (y0 + lh) + '" text-anchor="end">0</text>';
+  });
+  out += axisX(W, H, ml, iw, pts);
+  svg.innerHTML = out;
+  svg._geo = { ml, iw, n: pts.length };
+}
+function drawSeries() {
+  if (!D) return;
+  const per = D.bucket === 'hour' ? 'hour' : 'day';
+  $('sercap').textContent = 'tokens per ' + per + ', each row on its own scale';
+  lanes($('series'), D.series, [
+    { key: 'reused', name: 'Reused from cache', col: 'var(--reuse-hi)' },
+    { key: 'prefilled', name: 'Prefilled', col: 'var(--pre)' },
+    { key: 'generated', name: 'Generated', col: 'var(--dec)' },
+    { key: 'requests', name: 'Requests', col: 'var(--aqua)' }
+  ]);
+}
+function drawSpeed() {
+  if (!D) return;
+  $('spdcap').textContent = 'average per ' + (D.bucket === 'hour' ? 'hour' : 'day');
+  lanes($('speed'), D.series, [
+    { key: 'decode_tps', name: 'Decode tok/s', col: 'var(--dec)', line: true },
+    { key: 'prefill_tps', name: 'Prefill tok/s', col: 'var(--pre)', line: true }
+  ], fmt);
+}
+function drawHours() {
+  if (!D) return;
+  const svg = $('hours'), W = svg.clientWidth, H = svg.clientHeight;
+  if (!W || !H) return;
+  const ml = 8, mr = W < 520 ? 48 : 60, mt = 22, mb = 24, iw = W - ml - mr, lh = H - mt - mb, hs = D.hours, mx = nice(Math.max(1, ...hs.map(h => h.requests))), bw = iw / 24;
+  let out = '<line x1="' + ml + '" x2="' + (ml + iw) + '" y1="' + (mt + lh) + '" y2="' + (mt + lh) + '" stroke="var(--line)"/>';
+  const bmax = Math.max(1, ...hs.map(h => h.busy_s));
+  hs.forEach((h, i) => {
+    const x = ml + i * bw, hh = h.requests / mx * lh;
+    if (h.requests) out += '<rect x="' + (x + 2).toFixed(1) + '" y="' + (mt + lh - hh).toFixed(1) + '" width="' + (bw - 4).toFixed(1) + '" height="' + hh.toFixed(1) + '" rx="2" fill="var(--dec)" fill-opacity="' + (.35 + .65 * h.busy_s / bmax).toFixed(2) + '"><title>' + String(i).padStart(2, '0') + ':00 · ' + fmt(h.requests) + ' requests · ' + dur(h.busy_s) + ' busy · ' + big(h.generated) + ' tokens out</title></rect>';
+    if (i % (W < 520 ? 6 : 3) === 0) out += '<text x="' + (x + bw / 2) + '" y="' + (H - 6) + '" text-anchor="middle">' + String(i).padStart(2, '0') + ':00</text>';
+  });
+  out += '<text x="' + ml + '" y="' + (mt - 7) + '" style="fill:var(--ink);font-weight:600">Requests by hour <tspan style="fill:var(--mute);font-weight:400">· dimmer = less busy time</tspan></text><text x="' + (W - 4) + '" y="' + (mt + 4) + '" text-anchor="end">' + fmt(mx) + '</text><text x="' + (W - 4) + '" y="' + (mt + lh) + '" text-anchor="end">0</text>';
+  svg.innerHTML = out;
+}
+
+$('serfig').addEventListener('mousemove', e => {
+  const g = $('series')._geo, tip = $('tip');
+  if (!g || !g.n || !D) return;
+  const r = $('serfig').getBoundingClientRect(), x = e.clientX - r.left, i = Math.floor((x - g.ml) / g.iw * g.n);
+  if (i < 0 || i >= g.n) { tip.style.display = 'none'; return; }
+  const p = D.series[i], when = D.bucket === 'hour' ? new Date(p.t * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric' }) : day(p.t);
+  tip.innerHTML = '<b>' + when + '</b><br>' + fmt(p.requests) + ' requests · busy ' + dur(p.busy_s) + '<br>Reused <b>' + big(p.reused) + '</b> · prefilled <b>' + big(p.prefilled) + '</b> · generated <b>' + big(p.generated) + '</b>' +
+    (num(p.decode_tps) ? '<br>Decode <b>' + f1(p.decode_tps) + '</b> tok/s' + (num(p.prefill_tps) ? ' · prefill <b>' + fmt(p.prefill_tps) + '</b> tok/s' : '') : '') +
+    (p.wh ? '<br>GPU energy <b>' + f1(p.wh) + ' Wh</b>' : '');
+  tip.style.display = 'block';
+  const tw = tip.offsetWidth;
+  tip.style.left = Math.max(0, Math.min(r.width - tw, x + 14)) + 'px';
+  tip.style.top = '8px';
+});
+$('serfig').addEventListener('mouseleave', () => { $('tip').style.display = 'none'; });
+const ro = new ResizeObserver(() => { drawSeries(); drawSpeed(); drawHours(); });
+['series', 'speed', 'hours'].forEach(i => ro.observe($(i)));
+
+async function refresh() {
+  const snap = await pageHeader();
+  if (snap && snap.server && snap.server.drafter) drafterName = snap.server.drafter;
+  await load();
+}
+ranges();
+refresh();
+window.addEventListener('valinor-auth-updated', refresh);
+setInterval(refresh, 30000);
+}
+</script>
+</body>
+</html>

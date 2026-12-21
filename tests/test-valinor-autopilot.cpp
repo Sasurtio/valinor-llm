@@ -144,8 +144,8 @@ static void test_dual_7900xt_128gb_qwen38_dflash2() {
     CHECK(plan.spec_n_max == 6);
     CHECK(find_env(plan, "LLAMA_TP") == "1");
     CHECK(find_env(plan, "GGML_TP_FP16") == "1");
-    CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "5");
-    CHECK(find_env(plan, "GPU_MAX_HW_QUEUES") == "3");
+    CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+    CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
     CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
 }
 
@@ -784,8 +784,8 @@ static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
         CHECK(plan.use_tp);
         CHECK(plan.set_hip_visible && plan.hip_visible_value == "1,0");
         CHECK(plan.tp_expert_pct0 >= 57 && plan.tp_expert_pct0 <= 65);
-        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "5");
-        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES") == "3");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
     }
     // 7) RDNA2 PRO W6800 (32 GB, gfx1030): ctx=262144, SHEXP_STREAM=0
     {
@@ -943,8 +943,8 @@ static void test_user_override_reflection_and_partial_arena_margin() {
         CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
         // Other Autopilot settings stay intact
         CHECK(find_env(plan, "LLAMA_TP") == "1");
-        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "5");
-        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES") == "3");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
 
         const std::string compact = valinor_format_plan_summary(plan, false);
         CHECK(compact.find("45/55 [user]") != std::string::npos);
@@ -1108,6 +1108,9 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR") == "1");
         CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR").empty());
         CHECK(find_env(plan, "GGML_TP_PREFILL_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN").empty());
+        CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
     }
 }

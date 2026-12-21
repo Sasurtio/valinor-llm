@@ -34,6 +34,13 @@ struct ggml_cuda_tp_xargs {
     int           n_max;
     int           self_idx;
     unsigned long long wait_ticks;
+    // Direct HIP BAR1 P2P decode exchange (when use_p2p != 0; wire-compatible with tp_exchange_spin_1blk_p2p_kernel)
+    uint32_t    * p2p_my_mine;
+    uint32_t    * p2p_my_seq;
+    uint32_t    * p2p_peer_seq;
+    const void  * p2p_my_pay;
+    void        * p2p_peer_pay;
+    int           use_p2p;
 };
 // true (and the arguments) when this exchange would run as the captured FP16 single-block kernel, the only form
 // that may be fused

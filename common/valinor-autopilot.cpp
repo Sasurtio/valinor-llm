@@ -1792,22 +1792,10 @@ valinor_plan valinor_compute_plan(
         add_env("GGML_CUDA_QWEN4_HC_DP4A", "1");
         add_env("GGML_CUDA_QWEN4_HC_REPACK", "3");
         add_env("GGML_CUDA_MMQ_J_MAX", "64");
-        // Shared-expert side-stream overlap + 3 HW queues is proven only on Linux ROCm KFD Navi 31 (gfx1100).
-        // On Windows WDDM, RDNA4 (gfx120x), RDNA3 Navi 32/33 (gfx1101/1102), RDNA3.5 Strix Halo (gfx1151),
-        // RDNA2 (gfx103x), and same-GPU TP, keep the side stream disabled for queue safety and throughput.
-        const bool safe_linux_navi31 = !hw.is_windows && !plan.same_gpu_tp && !gpu0.is_unified &&
-                                       active_arch == VALINOR_GPU_RDNA3 && gpu0.gfx_target_version == 110000;
-        if (safe_linux_navi31) {
-            if (!ov.shexp_stream_env_explicit) {
-                add_env("GGML_CUDA_MOE_SHEXP_STREAM", "5");
-            }
-            if (!ov.hw_queues_env_explicit) {
-                add_env("GPU_MAX_HW_QUEUES", "3");
-            }
-        } else {
-            if (!ov.shexp_stream_env_explicit) {
-                add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
-            }
+        // Keep shared-expert side-stream off by default: on ROCm 10.2 with HIP Graph capture + TP=2,
+        // SHEXP_STREAM=5 + GPU_MAX_HW_QUEUES=3 caused ~25% decode regression and intermittent HIP graph deadlocks.
+        if (!ov.shexp_stream_env_explicit) {
+            add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
         }
         if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_NT", "1");
@@ -1837,9 +1825,7 @@ valinor_plan valinor_compute_plan(
             }
             if (plan.use_tp && !plan.same_gpu_tp && !hw.is_windows) {
                 add_env("GGML_TP_PREFILL_P2P", "1");
-                if (!is_qwen4exp) {
-                    add_env("GGML_TP_DECODE_P2P", "1");
-                }
+                add_env("GGML_TP_DECODE_P2P", "1");
             }
         }
         if (is_nemochonk) {

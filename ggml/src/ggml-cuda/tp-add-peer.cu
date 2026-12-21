@@ -2212,10 +2212,23 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     static const bool force_spin = getenv("GGML_TP_FORCE_SPIN") && atoi(getenv("GGML_TP_FORCE_SPIN")) != 0;
     GGML_DEV_ENV_BOOL(p2p_dec_env, "GGML_TP_DECODE_P2P", false);
     static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
-    if (p2p_dec_env || self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) || (self_idx != 0 && self_idx != 1) ||
+    if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) || (self_idx != 0 && self_idx != 1) ||
             n_embd <= 0 || n_embd > g_tp_n_embd || n_tokens < 1 || n_tokens > 32 || n_tokens > g_tp_n_max ||
             !fp16_all || dec_q8 || !one_blk || g_tp_pay == nullptr) {
         return false;
+    }
+    bool use_p2p = false;
+    if (p2p_dec_env) {
+#if defined(GGML_USE_HIP)
+        const int max_chunks_1blk = (n_tokens * n_embd / 8 + 1023) / 1024;
+        if (!g_tp_p2p_dec_ready.load(std::memory_order_acquire) ||
+                n_embd > g_tp_p2p_dec_embd || max_chunks_1blk < 1 || max_chunks_1blk > 5) {
+            return false;
+        }
+        use_p2p = true;
+#else
+        return false;
+#endif
     }
     bool is_capturing = false;
 #if defined(GGML_USE_HIP)
@@ -2226,17 +2239,29 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     is_capturing = cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone;
 #endif
     if (!is_capturing && !force_spin) {
-        return false;   // the eager form waits on the host
+        return false;   // the eager form waits on the host (or initializes P2P on first pass)
     }
     g_tp_rank_dev[self_idx].store(ctx.device, std::memory_order_relaxed);
-    out->self       = (const float *) self->data;
-    out->dst        = (float *) dst->data;
-    out->seq        = tp_seq_ptr();
-    out->pay        = g_tp_pay;
-    out->hdr        = (uint32_t *) tp_hdr_ptr();
-    out->n_max      = (int) g_tp_n_max;
-    out->self_idx   = self_idx;
-    out->wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * tp_wall_clock_khz(ctx.device);
+    out->self         = (const float *) self->data;
+    out->dst          = (float *) dst->data;
+    out->seq          = tp_seq_ptr();
+    out->pay          = g_tp_pay;
+    out->hdr          = (uint32_t *) tp_hdr_ptr();
+    out->n_max        = (int) g_tp_n_max;
+    out->self_idx     = self_idx;
+    out->wait_ticks   = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * tp_wall_clock_khz(ctx.device);
+    out->p2p_my_mine  = use_p2p ? g_tp_p2p_dec_mine[self_idx]     : nullptr;
+    out->p2p_my_seq   = use_p2p ? g_tp_p2p_dec_seq[self_idx]      : nullptr;
+    out->p2p_peer_seq = use_p2p ? g_tp_p2p_dec_seq[1 - self_idx]  : nullptr;
+    out->p2p_my_pay   = use_p2p ? g_tp_p2p_dec_pay[self_idx]      : nullptr;
+    out->p2p_peer_pay = use_p2p ? g_tp_p2p_dec_pay[1 - self_idx]  : nullptr;
+    out->use_p2p      = use_p2p ? 1 : 0;
+    if (use_p2p) {
+        static std::atomic<bool> logged_k1_p2p{false};
+        if (!logged_k1_p2p.exchange(true)) {
+            fprintf(stderr, "[tp-peer] fused direct HIP P2P AllReduce inside qwen4-hc K1 active (n_embd=%d)\n", n_embd);
+        }
+    }
     return true;
 }
 

@@ -882,7 +882,7 @@ void ggml_cuda_q8_1_reuse_written(ggml_backend_cuda_context & ctx, const ggml_te
     const char * lo = (const char *) dst->data;
     const char * hi = lo + ggml_nbytes(dst);
     auto & r = ctx.q8_1_reuse;
-    if (r.valid && lo < r.hi && r.lo < hi) {
+    if (r.valid && !r.producer && lo < r.hi && r.lo < hi) {
         r.valid = false;
     }
     auto & o = ctx.q8_1_out;

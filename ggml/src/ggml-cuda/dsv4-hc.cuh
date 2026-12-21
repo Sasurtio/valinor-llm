@@ -31,3 +31,15 @@ void ggml_cuda_op_wres_read2_rms_norm(ggml_backend_cuda_context & ctx,
 // add(mul_mat(w [1,S], u [1,N]), mul_mat(mix [S,S], streams [S,N]))
 void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
         const ggml_tensor * mm_wu, const ggml_tensor * mm_mix, ggml_tensor * add);
+
+// WP 5.1 (GGML_CUDA_WRES_FUSE_WRITE_READ=1): fused wide-residual write (+ optional add(u1, u2))
+// followed immediately by 1 or 2 normalized stream reads on the freshly updated streams.
+// Strict load-before-store register ordering allows safe in-place streams aliasing and eliminates
+// round-trip DRAM reads with a single LDS barrier across both norms.
+// Optional dst0_q8_1 / dst1_q8_1 emit quantized Q8_1 activations for immediately following MMVQ nodes.
+void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm_wu, const ggml_tensor * mm_mix, ggml_tensor * add_streams,
+        const ggml_tensor * u1_opt, const ggml_tensor * u2_opt,
+        const ggml_tensor * mm0, const ggml_tensor * rms0, ggml_tensor * mul0,
+        const ggml_tensor * mm1_opt, const ggml_tensor * rms1_opt, ggml_tensor * mul1_opt,
+        void * dst0_q8_1 = nullptr, void * dst1_q8_1 = nullptr);

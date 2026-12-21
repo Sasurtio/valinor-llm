@@ -186,6 +186,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE,// WP 2.1: online-calibrated adaptive suffix n-gram drafter
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -417,6 +418,9 @@ struct common_params_speculative {
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                     n = std::max(n, (uint32_t) std::max(0, ngram_mod.n_max));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE:
+                    n = std::max(n, (uint32_t) (draft.n_max > 0 ? draft.n_max : 16));
                     break;
                 default:
                     break;

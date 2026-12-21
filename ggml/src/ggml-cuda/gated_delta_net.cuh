@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "ssm-conv.cuh"
 #include "ggml.h"
 
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always D, set in-kernel)
@@ -6,6 +7,47 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     float * data;        // rollback slot 0
     int64_t slot_stride; // between rollback slots (0 when K==1)
 };
+
+// Tier 2B (GGML_CUDA_GDP_FUSED_DECODE=1): single-kernel fused NemoChonk decode GDP
+// (conv+silu + qk_l2_norm + 3x Householder recurrence + replay/rollback + silu(g)*out -> RMSNorm(64) * ssm_norm).
+struct ggml_cuda_gdp_fused_decode_args {
+    const float * q_proj = nullptr;
+    const float * k_proj = nullptr;
+    const float * v_proj = nullptr;
+    const float * g_proj = nullptr;
+    const float * conv_state = nullptr;
+    const int32_t * conv_ids = nullptr;
+    int64_t conv_row_stride = 0;
+    const float * conv_w = nullptr;
+    int64_t conv_w_stride = 0;
+    ggml_cuda_ssm_conv_slots conv_slots;
+    float qk_eps   = 1e-6f;
+    float qk_scale = 1.0f;
+    const float * g_d    = nullptr;
+    const float * beta_d = nullptr;
+    int64_t sg1 = 0, sg2 = 0, sb1 = 0, sb2 = 0;
+    const float * ssm_state_in  = nullptr;
+    const int32_t * ssm_state_ids = nullptr;
+    int64_t ssm_state_row_stride = 0;
+    float * ssm_state_out = nullptr;
+    int64_t ssm_state_slot_stride = 0;
+    int K = 1;
+    float * stash = nullptr;
+    const int * ctl = nullptr;
+    int64_t stash_row = 0;
+    int64_t stash_w   = 0;
+    int replay_mode   = 0;
+    const float * ssm_norm = nullptr;
+    float norm_eps = 1e-5f;
+    float * dst = nullptr;
+    void * dst_q8_1 = nullptr;
+    int64_t q_stride = 0, k_stride = 0, v_stride = 0, g_proj_stride = 0, dst_stride = 0;
+    int64_t H = 0;
+    int64_t n_tokens = 0;
+};
+
+bool ggml_cuda_gdp_fused_decode_enabled();
+void ggml_cuda_op_gdp_fused_decode(ggml_backend_cuda_context & ctx, const ggml_cuda_gdp_fused_decode_args & args);
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 

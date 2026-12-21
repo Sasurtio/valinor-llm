@@ -48,6 +48,16 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, struct ggml_tenso
 // end of the graph). Called before every node the graph evaluation computes.
 struct ggml_tensor;
 void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const struct ggml_tensor * node);
+// 100% resident & general GPU-fast merge fusion: skip k_moe_hosted_merge when the very next reader is
+// moe_weighted_reduction, consuming either the resident mask or full hosted merge args directly.
+struct ggml_cuda_moe_hosted_merge_args;
+bool ggml_cuda_moe_hosted_is_all_resident(int device);
+bool ggml_cuda_moe_hosted_pending_is_all_resident(const struct ggml_tensor * node);
+bool ggml_cuda_moe_hosted_pending_merge_fusable(const struct ggml_tensor * node);
+const uint64_t * ggml_cuda_moe_hosted_take_resident_mask(ggml_backend_cuda_context & ctx, const struct ggml_tensor * experts);
+bool ggml_cuda_moe_hosted_take_merge_args(ggml_backend_cuda_context & ctx,
+                                          const struct ggml_tensor *  experts,
+                                          ggml_cuda_moe_hosted_merge_args & out);
 
 // Waits for the stream (or the event, if not null) like cudaStreamSynchronize / cudaEventSynchronize
 // while computing the missed experts of the hosted blocks the stream publishes meanwhile. Returns

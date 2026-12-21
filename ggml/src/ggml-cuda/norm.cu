@@ -658,7 +658,57 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
-void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, ggml_cuda_img img) {
+// Fused RMS norm * 1D weight + Q8_1 quantization (with trailing zero padding to MATRIX_ROW_PADDING)
+// 1 CTA of 256 threads (8 Wave32 waves) per row; exact parity with rms_norm_f32<256> + quantize_row_q8_1.
+static __global__ void __launch_bounds__(256)
+k_rms_norm_mul_q8_1_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ dst_q8_1,
+        const int ncols,
+        const int n_blks,
+        const int pad_blks,
+        const float eps) {
+    const int64_t row  = (int64_t) blockIdx.x;
+    const int     tid  = (int) threadIdx.x;
+    const int     wave = tid >> 5;
+    const int     lane = tid & 31;
+
+    const float * xr = x + row * ncols;
+    float *       dr = dst + row * ncols;
+
+    float tmp = 0.0f;
+    for (int col = tid; col < ncols; col += 256) {
+        const float xi = xr[col];
+        tmp += xi * xi;
+    }
+    __shared__ float s_sum[32];
+    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / (float) ncols + eps);
+
+    block_q8_1 * q8_row = dst_q8_1 + row * pad_blks;
+    for (int b = wave; b < n_blks; b += 8) {
+        const int col = b * 32 + lane;
+        const float v = (scale * xr[col]) * w[col];
+        dr[col] = v;
+        const float amax = warp_reduce_max<32>(fabsf(v));
+        const float sum  = warp_reduce_sum<32>(v);
+        const float d    = amax / 127.0f;
+        q8_row[b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
+        if (lane == 0) {
+            q8_row[b].ds = make_half2(d, sum);
+        }
+    }
+    for (int b = n_blks + wave; b < pad_blks; b += 8) {
+        q8_row[b].qs[lane] = 0;
+        if (lane == 0) {
+            q8_row[b].ds = make_half2(0.0f, 0.0f);
+        }
+    }
+}
+
+void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, ggml_cuda_img img, void * dst_q8_1) {
     const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
     float eps = 0.0f;
 
@@ -714,6 +764,17 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         x_copy.alloc(nbytes);
         ref.alloc(nbytes);
         CUDA_CHECK(cudaMemcpyAsync(x_copy.get(), rms_norm_src->data, nbytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    if (dst_q8_1 != nullptr && img.p == nullptr && ne02 == 1 && ne03 == 1 &&
+            (ne00 % QK8_1) == 0 && s01 == ne00 && mul_ncols == ne00 &&
+            mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 &&
+            ggml_is_contiguous(mul_tensor)) {
+        const int64_t padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+        k_rms_norm_mul_q8_1_f32<<<(unsigned) ne01, 256, 0, stream>>>(
+            (const float *) rms_norm_src->data, (const float *) mul_src->data, dst_d,
+            (block_q8_1 *) dst_q8_1, (int) ne00, (int) (ne00 / QK8_1), (int) (padded / QK8_1), eps);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
     rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
                           ne00, ne01, ne02, ne03,
@@ -1185,4 +1246,120 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, con
     }
     ggml_cuda_mk_direct(ctx.mk, ctx.stream());
     rms_norm_mul_sigmoid_gate_f32<block_size, false><<<blocks_num, block_size, 32 * sizeof(float), ctx.stream()>>>(a, img);
+}
+
+// NemoChonk GDP output fusion: rms_norm(x * silu(g), v=64, eps) * w (+ optional q8_1_out / f16 img).
+// Zero LDS, zero barriers: 4 Wave32 waves per CTA, 1 head (64 floats = 2 Q8_1 blocks) per wave, 2 floats/lane.
+template <bool HAS_Q8, bool HAS_IMG>
+static __global__ void __launch_bounds__(128)
+k_gdp_silu_rms_norm_mul_v64_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ g,
+        const float * __restrict__ w,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ dst_q8_1,
+        const ggml_cuda_img img,
+        const int n_heads,
+        const int n_tokens,
+        const int D,
+        const int d_blks,
+        const int pad_blks,
+        const float eps) {
+    const int wave_global = (int) blockIdx.x * 4 + ((int) threadIdx.x >> 5);
+    const int lane        = (int) threadIdx.x & 31;
+    const int total_heads = n_heads * n_tokens;
+    if (wave_global >= total_heads) {
+        return;
+    }
+    const int tok  = wave_global / n_heads;
+    const int head = wave_global - tok * n_heads;
+    const int64_t base = (int64_t) tok * D + (int64_t) head * 64;
+    const int w_off    = head * 64;
+
+    const float x0 = x[base + lane];
+    const float x1 = x[base + 32 + lane];
+    const float g0 = g[base + lane];
+    const float g1 = g[base + 32 + lane];
+    const float w0 = w[w_off + lane];
+    const float w1 = w[w_off + 32 + lane];
+
+    const float y0 = x0 * (g0 / (1.0f + expf(-g0)));
+    const float y1 = x1 * (g1 / (1.0f + expf(-g1)));
+
+    const float sq    = warp_reduce_sum<32>(y0 * y0 + y1 * y1);
+    const float scale = rsqrtf(sq * (1.0f / 64.0f) + eps);
+
+    const float r0 = (scale * y0) * w0;
+    const float r1 = (scale * y1) * w1;
+
+    dst[base + lane]      = r0;
+    dst[base + 32 + lane] = r1;
+
+    if constexpr (HAS_IMG) {
+        img.store1(base + lane,      r0);
+        img.store1(base + 32 + lane, r1);
+    }
+    if constexpr (HAS_Q8) {
+        block_q8_1 * q8_tok = dst_q8_1 + (int64_t) tok * pad_blks;
+        const int b0 = head * 2;
+        {
+            const float amax = warp_reduce_max<32>(fabsf(r0));
+            const float sum  = warp_reduce_sum<32>(r0);
+            const float d    = amax / 127.0f;
+            q8_tok[b0].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(r0 / d);
+            if (lane == 0) {
+                q8_tok[b0].ds = make_half2(d, sum);
+            }
+        }
+        {
+            const float amax = warp_reduce_max<32>(fabsf(r1));
+            const float sum  = warp_reduce_sum<32>(r1);
+            const float d    = amax / 127.0f;
+            q8_tok[b0 + 1].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(r1 / d);
+            if (lane == 0) {
+                q8_tok[b0 + 1].ds = make_half2(d, sum);
+            }
+        }
+        if (head == n_heads - 1) {
+            for (int pb = d_blks; pb < pad_blks; ++pb) {
+                q8_tok[pb].qs[lane] = 0;
+                if (lane == 0) {
+                    q8_tok[pb].ds = make_half2(0.0f, 0.0f);
+                }
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_gdp_silu_rms_norm_mul(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * x, const ggml_tensor * g, const ggml_tensor * w, ggml_tensor * dst,
+        float eps, int64_t v_dim, int64_t n_heads, void * dst_q8_1, ggml_cuda_img img) {
+    GGML_ASSERT(v_dim == 64);
+    const int64_t D        = v_dim * n_heads;
+    const int64_t n_tokens = ggml_nelements(dst) / D;
+    const int64_t padded   = GGML_PAD(D, MATRIX_ROW_PADDING);
+    const unsigned grid    = (unsigned) ((n_heads * n_tokens + 3) / 4);
+    ggml_cuda_mk_direct(ctx.mk, ctx.stream());
+    if (dst_q8_1 != nullptr && img.p == nullptr) {
+        k_gdp_silu_rms_norm_mul_v64_f32<true, false><<<grid, 128, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) g->data, (const float *) w->data, (float *) dst->data,
+            (block_q8_1 *) dst_q8_1, img, (int) n_heads, (int) n_tokens, (int) D,
+            (int) (D / QK8_1), (int) (padded / QK8_1), eps);
+    } else if (img.p != nullptr && dst_q8_1 == nullptr) {
+        k_gdp_silu_rms_norm_mul_v64_f32<false, true><<<grid, 128, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) g->data, (const float *) w->data, (float *) dst->data,
+            nullptr, img, (int) n_heads, (int) n_tokens, (int) D,
+            (int) (D / QK8_1), (int) (padded / QK8_1), eps);
+    } else if (dst_q8_1 != nullptr && img.p != nullptr) {
+        k_gdp_silu_rms_norm_mul_v64_f32<true, true><<<grid, 128, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) g->data, (const float *) w->data, (float *) dst->data,
+            (block_q8_1 *) dst_q8_1, img, (int) n_heads, (int) n_tokens, (int) D,
+            (int) (D / QK8_1), (int) (padded / QK8_1), eps);
+    } else {
+        k_gdp_silu_rms_norm_mul_v64_f32<false, false><<<grid, 128, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) g->data, (const float *) w->data, (float *) dst->data,
+            nullptr, img, (int) n_heads, (int) n_tokens, (int) D,
+            (int) (D / QK8_1), (int) (padded / QK8_1), eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }

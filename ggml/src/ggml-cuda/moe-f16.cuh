@@ -33,4 +33,5 @@ void ggml_cuda_moe_ungated_f16_run_tiles(
         int up_row_bytes, int dn_row_bytes,
         float s1, float s2,
         float * down_d, int64_t down_stride,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        bool dn_is_col = false);

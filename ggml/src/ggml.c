@@ -6741,8 +6741,9 @@ void ggml_gated_delta_net_set_replay(
     const struct ggml_tensor * k = gdn->src[1];
     const struct ggml_tensor * v = gdn->src[2];
     const struct ggml_tensor * g = gdn->src[3];
+    const struct ggml_tensor * b = gdn->src[4];
     GGML_ASSERT(v->ne[3] == 1); // one sequence
-    GGML_ASSERT(stash->ne[0] == k->ne[0]*k->ne[1] + v->ne[0]*v->ne[1] + g->ne[0]*v->ne[1] + v->ne[1]);
+    GGML_ASSERT(stash->ne[0] == k->ne[0]*k->ne[1] + v->ne[0]*v->ne[1] + g->ne[0]*g->ne[1] + b->ne[0]*b->ne[1]);
     gdn->src[6] = stash;
     gdn->src[7] = ctl;
 }

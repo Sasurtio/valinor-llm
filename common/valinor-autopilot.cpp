@@ -1101,6 +1101,7 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
     ov.hw_queues_env_explicit    = env_is_set("GPU_MAX_HW_QUEUES");
     ov.dflash_env_explicit       = env_is_set("LLAMA_DFLASH_NT") || env_is_set("LLAMA_DFLASH_HEAD_Q4") ||
                                    env_is_set("LLAMA_DFLASH_CONF") || env_is_set("LLAMA_DFLASH_FULL_WINDOW");
+    ov.nextgen_perf_enabled      = env_truthy("VALINOR_NEXTGEN_PERF", false);
 
     return ov;
 }
@@ -1632,6 +1633,50 @@ valinor_plan valinor_compute_plan(
 
     if (!ov.preload_env_explicit && !model.discovered_ranking_path.empty()) {
         add_env("GGML_CUDA_MOE_CACHE_PRELOAD", model.discovered_ranking_path);
+    }
+
+    // WP 7.1: Opt-in VALINOR_NEXTGEN_PERF=1 Autopilot profile (default OFF during staging so baseline
+    // behavior is 100% unchanged; individual env vars always override via set_env_if_unset).
+    // Only RX 9070 XT hardware-verified wins are auto-enabled here; WPs pending tuning
+    // (LLAMA_SPEC_NGRAM_HYBRID, LLAMA_MTP_SKIP_COLD, SwiGLU PREFILL_CPU_SPLIT) remain manual opt-in.
+    if (ov.nextgen_perf_enabled) {
+        if (hw.is_windows) {
+            add_env("GGML_CPU_WIN_PIN", "1");
+        }
+        const bool is_rdna3_or_4 = (active_arch == VALINOR_GPU_RDNA3 || active_arch == VALINOR_GPU_RDNA4);
+        if (is_rdna3_or_4) {
+            add_env("GGML_CUDA_EMBED_MAPPED_HOST", "1");
+            add_env("GGML_CUDA_ROUTER_F16_PAIR", "1");
+            add_env("GGML_CUDA_Q8_PLANAR", "1");
+            if (hw.is_windows) {
+                // On Linux 1x GPU where MOE_SPLIT=1 is active, throttling eviction starves GPU residency
+                // and shifts cold experts onto CPU; keep smooth-swap Windows-only where WDDM PCIe bursts hurt.
+                add_env("GGML_CUDA_MOE_SMOOTH_SWAP", "1");
+            }
+        }
+        if (is_nemochonk) {
+            add_env("GGML_MOE_SPARSE_W2", "1");
+            add_env("GGML_CUDA_NEMOCHONK_PREFILL_RING", "1");
+            add_env("GGML_CUDA_MOE_RING_PROMOTE", "1");
+            if (!plan.use_tp) {
+                // On 2x TP, both ranks contend on the single CPU thread pool and stall GPUs on cpu_tail_wait;
+                // keep concurrent CPU+ring prefill split enabled on single-GPU where the GPU owns all CPU cores.
+                add_env("GGML_CUDA_MOE_PREFILL_CPU_SPLIT", "1");
+            }
+            add_env("LLAMA_NEMOCHONK_PREFILL_HOIST", "1");
+            add_env("GGML_CUDA_WRES_FUSE_WRITE_READ", "1");
+            if (is_rdna3_or_4) {
+                add_env("GGML_CUDA_GDP_FUSED_DECODE", "1");
+            }
+            // Note: keep GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH manual opt-in (its per-token shexp grid
+            // re-reads s1/s2 T times on multi-token verify and bypasses Wave32 router deferral).
+            if (model.draft_kind != VALINOR_DRAFT_NONE) {
+                add_env("LLAMA_NEMOCHONK_GDP_REPLAY", "1");
+            }
+        }
+        if (plan.add_cpu_moe && model.expert_bytes > 0) {
+            add_env("GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW", "1");
+        }
     }
 
     return plan;

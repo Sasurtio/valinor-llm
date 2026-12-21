@@ -357,7 +357,7 @@ static __global__ void lightning_indexer_kernel_vec(
             q_shared_f[i_head_inner][i_embd] = *(const float4 *) (q_base + i_head*nbq1 + i_embd*sizeof(float4));
         }
 
-        __syncthreads();
+        ggml_lds_barrier();
 
         // phase 3 - calculate lightning indexer scores
 
@@ -388,7 +388,7 @@ static __global__ void lightning_indexer_kernel_vec(
             }
         }
 
-        __syncthreads();
+        ggml_lds_barrier();
     }
 
     // phase 4 - store outputs to shared memory
@@ -402,7 +402,7 @@ static __global__ void lightning_indexer_kernel_vec(
         }
     }
 
-    __syncthreads();
+    ggml_lds_barrier();
 
     // phase 5 - write from shared memory to VRAM in coalesced manner
 
@@ -505,7 +505,7 @@ static __global__ void lightning_indexer_kernel_tile(
     for (int h0 = 0; h0 < N_HEAD; h0 += HEADS_PER_PASS) {
         // the previous pass is fully consumed before its queries are replaced
         if (h0 > 0) {
-            __syncthreads();
+            ggml_lds_barrier();
         }
 
         // phase 3 - stage the queries of the heads of this pass, tokens past n_batch are zero
@@ -525,7 +525,7 @@ static __global__ void lightning_indexer_kernel_tile(
             q_shared[h][r][2*c4 + 1] = make_float2(v.z, v.w);
         }
 
-        __syncthreads();
+        ggml_lds_barrier();
 
         // phase 4 - float products of the widened keys for the heads of this pass
 
@@ -985,18 +985,18 @@ static __global__ void __launch_bounds__(1024) lightning_indexer_pass_smin(const
             }
         }
         s[threadIdx.x] = m;
-        __syncthreads();
+        ggml_lds_barrier();
         for (int d = 1; d < 1024; d <<= 1) {
             const int32_t o = threadIdx.x + d < 1024 ? s[threadIdx.x + d] : INT_MAX;
-            __syncthreads();
+            ggml_lds_barrier();
             s[threadIdx.x] = min(s[threadIdx.x], o);
-            __syncthreads();
+            ggml_lds_barrier();
         }
         if (p < n_pass) {
             smin[p] = min(s[threadIdx.x], carry);
         }
         carry = min(carry, s[0]);
-        __syncthreads();
+        ggml_lds_barrier();
     }
 }
 
@@ -1050,14 +1050,14 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
         vis = 0;
         s_last = -1;
     }
-    __syncthreads();
+    ggml_lds_barrier();
     if (tid < TOK && start_batch + tid < n_batch) {
         const int32_t tp = tpos[start_batch + tid];
         if (tp >= 0) {
             atomicMax(&s_last, ggml_pos_seq_pos(tp));
         }
     }
-    __syncthreads();
+    ggml_lds_barrier();
 
     li_f8 wr[TOK/16][NH];
 #pragma unroll

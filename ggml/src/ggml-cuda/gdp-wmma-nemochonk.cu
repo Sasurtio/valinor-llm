@@ -102,10 +102,10 @@ static __device__ __forceinline__ void gdp_lds_wait() {
 }
 
 static __device__ __forceinline__ void gdp_lds_barrier() {
-#ifdef GDP_WMMA_DEVICE
+#if GGML_CUDA_LDS_BARRIER && defined(GDP_WMMA_DEVICE)
     __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
-    __syncthreads();
+    ggml_lds_barrier();
 #endif
 }
 

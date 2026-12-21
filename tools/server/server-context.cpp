@@ -4689,6 +4689,29 @@ private:
             }
         }
 
+        // Inform sliding-window speculative drafters (e.g. DFlash2) how many prompt tokens remain after this
+        // ubatch when processing a pure single-slot prompt batch so non-tail ubatches skip redundant draft prefill.
+        if (spec) {
+            int32_t rem_after = 0;
+            if (!has_output && batch.view.size() > 0 && batch.tokens[off].is_prompt) {
+                const int32_t sid = batch.tokens[off].id_slot;
+                bool single_prompt = (sid >= 0 && sid < (int32_t) slots.size() && slots[sid].task != nullptr);
+                for (int i = off; single_prompt && i < off + batch.view.size(); ++i) {
+                    if (!batch.tokens[i].is_prompt || batch.tokens[i].id_slot != sid) {
+                        single_prompt = false;
+                    }
+                }
+                if (single_prompt) {
+                    const int32_t total_prompt = (int32_t) slots[sid].task->n_tokens();
+                    const int32_t last_pos     = (int32_t) batch.tokens[off + batch.view.size() - 1].pos[0] + 1;
+                    if (total_prompt > last_pos) {
+                        rem_after = total_prompt - last_pos;
+                    }
+                }
+            }
+            common_speculative_set_prompt_rem(spec.get(), rem_after);
+        }
+
         int ret = 0;
         bool spec_done = false, spec_ok = true;   // the draft's processing done early (common_speculative_process_early)
         const int64_t dt0 = ggml_time_us(); int64_t dw0 = 0, dw1 = 0;
@@ -4914,10 +4937,13 @@ private:
             const int tok_idx = slot.i_batch - off;
 
             llama_token id;
+            static const bool decode_sync_audit = getenv("LLAMA_DECODE_SYNC_AUDIT") && atoi(getenv("LLAMA_DECODE_SYNC_AUDIT")) != 0;
+            const int64_t t_sa0 = decode_sync_audit ? ggml_time_us() : 0;
             {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
+            const int64_t t_sa1 = decode_sync_audit ? ggml_time_us() : 0;
 
             slot.i_batch = -1;
 
@@ -4945,6 +4971,7 @@ private:
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
+            const int64_t t_sa2 = decode_sync_audit ? ggml_time_us() : 0;
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
                 slot.print_timings();
@@ -4952,6 +4979,19 @@ private:
                 slot.release();
 
                 return;
+            }
+            if (decode_sync_audit) {
+                const int64_t t_sa3 = ggml_time_us();
+                static int sa_srv_n = 0;
+                static double sa_srv_sample = 0.0, sa_srv_http = 0.0;
+                sa_srv_sample += (double) (t_sa1 - t_sa0);
+                sa_srv_http   += (double) (t_sa3 - t_sa2);
+                if (++sa_srv_n >= 64) {
+                    fprintf(stderr, "[decode-sync-audit] server steps=64 (us): t_sample=%.1f t_http_stream=%.1f\n",
+                            sa_srv_sample / sa_srv_n, sa_srv_http / sa_srv_n);
+                    sa_srv_n = 0;
+                    sa_srv_sample = sa_srv_http = 0.0;
+                }
             }
 
             slot.print_timings_tg();

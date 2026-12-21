@@ -23,6 +23,11 @@ struct ssm_conv_cached_args {
     // long kernel, qk_inplace (GGML_CUDA_GDN_F16): the output in FP16, a head's 128 values in the first 256 bytes of its
     // 512 (FP32) in the row, for the chunked gated delta rule, the one reader of q, k and v
     bool out_f16;
+    // optional 3-source split input (q_proj, k_proj, v_proj): elides concat(concat(q, k, 0), v, 0)
+    // when x1 != nullptr: c < ch0 -> x (local c), ch0 <= c < ch1 -> x1 (c - ch0), c >= ch1 -> x2 (c - ch1).
+    const char * x1 = nullptr; int64_t x1_nb0 = 0, x1_nb2 = 0;
+    const char * x2 = nullptr; int64_t x2_nb0 = 0, x2_nb2 = 0;
+    int64_t ch0 = 0, ch1 = 0;
 };
 
 // block (bx, s) of 128 threads, tid < 128
@@ -48,8 +53,17 @@ static __device__ __forceinline__ void ssm_conv_cached_body(const ssm_conv_cache
     for (int k = 0; k < d_conv - 1; k++) {
         win[k] = st[k];
     }
+    const char * xp = x;
+    int64_t xs0 = x_nb0, xs1 = x_nb1, xs2 = x_nb2, lc = c;
+    if (a.x1 != nullptr && c >= a.ch0) {
+        if (a.x2 != nullptr && c >= a.ch1) {
+            xp = a.x2; xs0 = a.x2_nb0; xs1 = (int64_t) sizeof(float); xs2 = a.x2_nb2; lc = c - a.ch1;
+        } else {
+            xp = a.x1; xs0 = a.x1_nb0; xs1 = (int64_t) sizeof(float); xs2 = a.x1_nb2; lc = c - a.ch0;
+        }
+    }
     for (int64_t t = 0; t < n_t; t++) {
-        win[d_conv - 1 + t] = *(const float *) (x + t * x_nb0 + c * x_nb1 + s * x_nb2);
+        win[d_conv - 1 + t] = *(const float *) (xp + t * xs0 + lc * xs1 + s * xs2);
     }
     float wc[d_conv];
 #pragma unroll

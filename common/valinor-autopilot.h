@@ -129,6 +129,9 @@ struct valinor_user_overrides {
     bool        shexp_stream_env_explicit = false;
     bool        hw_queues_env_explicit  = false;
     bool        dflash_env_explicit     = false;
+
+    // WP 7.1: opt-in VALINOR_NEXTGEN_PERF=1 profile toggle (default OFF during staging until live A-B-A sign-off).
+    bool        nextgen_perf_enabled    = false;
 };
 
 struct valinor_plan {

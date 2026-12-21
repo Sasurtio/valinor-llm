@@ -287,11 +287,11 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 // the deferred router, launched as usual (ggml-cuda.cu)
 void ggml_cuda_router_flush(ggml_backend_cuda_context & ctx);
 
-// Leaves this top-k (softmax, n_used largest, normalized and scaled weights, no bias) to the hosted MoE block that
-// reads ids next: false if its configuration is not the one that block's entry kernel computes.
+// Leaves this top-k (softmax no-bias, or sigmoid+prob_bias, n_used largest, normalized and scaled weights) to the
+// hosted MoE block that reads ids next: false if its configuration is not one that block's entry kernel computes.
 bool ggml_cuda_topk_moe_defer(ggml_backend_cuda_context & ctx, const ggml_tensor * logits, ggml_tensor * weights,
                               ggml_tensor * ids, const ggml_tensor * clamp, const ggml_tensor * scale,
-                              const ggml_cuda_topk_moe_args & args);
+                              const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args);
 
 // Launches a deferred top-k (none: nothing)
 void ggml_cuda_topk_moe_pending_flush(ggml_backend_cuda_context & ctx);

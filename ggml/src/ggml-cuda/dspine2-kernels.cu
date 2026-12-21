@@ -1,4 +1,5 @@
 #include "dspine2-kernels.cuh"
+#include "amd-lds-barrier.cuh"
 
 #include <cfloat>
 #include <cmath>
@@ -495,13 +496,13 @@ static __global__ void ds2_rmsnorm_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) smem[wave] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float tot = 0.0f;
         for (int k = 0; k < 8; ++k) tot += smem[k];
         smem[0] = rsqrtf(tot / (float) H + eps);
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float inv = smem[0];
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         const float wv = one_plus_w ? (1.0f + w[i]) : w[i];
@@ -530,13 +531,13 @@ static __global__ void ds2_rmsnorm_mul_sigmoid_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) smem[wave] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float tot = 0.0f;
         for (int k = 0; k < 8; ++k) tot += smem[k];
         smem[0] = rsqrtf(tot / (float) D + eps);
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float inv = smem[0];
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         yg[i] = (xg[i] * inv * w[i]) * ds2_sigmoid(zg[i]);
@@ -567,13 +568,13 @@ static __global__ void ds2_aux_concat_norm_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) smem[wave] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float tot = 0.0f;
         for (int k = 0; k < 8; ++k) tot += smem[k];
         smem[0] = rsqrtf(tot / (float) H + eps);
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float inv = smem[0];
     for (int i = threadIdx.x; i < H; i += blockDim.x) ym[i] = xm[i] * inv * nw[i];
 }
@@ -626,13 +627,13 @@ static __global__ void ds2_ctx5_combine_norm_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) smem[wave] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float tot = 0.0f;
         for (int k = 0; k < 8; ++k) tot += smem[k];
         smem[0] = rsqrtf(tot / (float) H + eps);
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float inv = smem[0];
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         ym[i] = ym[i] * inv * ctx_norm_w[i];
@@ -724,13 +725,13 @@ static __global__ void ds2_entry_assemble_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) smem[wave] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float tot = 0.0f;
         for (int k = 0; k < 8; ++k) tot += smem[k];
         smem[0] = sqrtf(fmaxf(tot / (float) H, 1e-6f));
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float anc_rms = smem[0];
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         const float c0 = valid_prev ? ctx0[i] : 0.0f;
@@ -1396,7 +1397,7 @@ static __global__ void ds2_gdn_wy7_kernel(
             }
         }
     }
-    __syncthreads();
+    ggml_lds_barrier();
 
     // Parallel 128-thread dot products for j <= i (only 28 pairs for B=7)
     const int wave = tid >> 5;
@@ -1409,7 +1410,7 @@ static __global__ void ds2_gdn_wy7_kernel(
             const float pqk = ds2_wave_sum(qd * kjd);
             const float pkk = (j < i) ? ds2_wave_sum(kd * kjd) : 0.0f;
             if (lane == 0) s_qk_red[wave] = pqk;
-            __syncthreads();
+            ggml_lds_barrier();
             float qk_tot = 0.0f;
             if (tid == 0) {
                 qk_tot = s_qk_red[0] + s_qk_red[1] + s_qk_red[2] + s_qk_red[3];
@@ -1418,14 +1419,14 @@ static __global__ void ds2_gdn_wy7_kernel(
             }
             if (j < i) {
                 if (lane == 0) s_qk_red[wave] = pkk;
-                __syncthreads();
+                ggml_lds_barrier();
                 if (tid == 0) {
                     const float kk_tot = s_qk_red[0] + s_qk_red[1] + s_qk_red[2] + s_qk_red[3];
                     const float pd = expf(fminf(fmaxf(s_cg[i] - s_cg[j], -88.0f), 88.0f));
                     s_L[i][j] = kk_tot * s_bt[i] * pd;
                 }
             }
-            __syncthreads();
+            ggml_lds_barrier();
         }
     }
 
@@ -1466,7 +1467,7 @@ static __global__ void ds2_gdn_wy7_kernel(
                 s_inv[i][j] = s;
             }
     }
-    __syncthreads();
+    ggml_lds_barrier();
 
     if (tid >= hd) return;
     const bool s_valid = (valid_prev != 0 && cell >= 0);
@@ -1561,7 +1562,7 @@ static __global__ void ds2_qsp_top_clusters_kernel(
         }
         ds2_wave_argmax(bv, bi);
         if (lane == 0) { wv[wave] = bv; wi[wave] = bi; }
-        __syncthreads();
+        ggml_lds_barrier();
         if (threadIdx.x == 0) {
             float gv = -FLT_MAX;
             int32_t gi = 0x7fffffff;
@@ -1570,7 +1571,7 @@ static __global__ void ds2_qsp_top_clusters_kernel(
             }
             s_best[k] = gi;
         }
-        __syncthreads();
+        ggml_lds_barrier();
     }
 
     const int K_dyn = top_k_c * cluster_cap;
@@ -1624,13 +1625,13 @@ static __global__ void ds2_qsp_softmax_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) smem[wave] = mx;
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float gm = -FLT_MAX;
         for (int w = 0; w < 8; ++w) gm = fmaxf(gm, smem[w]);
         smem[0] = gm;
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float gmax = smem[0];
 
     float sm = 0.0f;
@@ -1646,13 +1647,13 @@ static __global__ void ds2_qsp_softmax_kernel(
     }
     sm = ds2_wave_sum(sm);
     if (lane == 0) smem[wave] = sm;
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float gs = 0.0f;
         for (int w = 0; w < 8; ++w) gs += smem[w];
         smem[0] = 1.0f / fmaxf(gs, 1e-30f);
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float inv = smem[0];
     for (int i = threadIdx.x; i < K_core; i += blockDim.x) pc[i] *= inv;
     for (int i = threadIdx.x; i < K_dyn;  i += blockDim.x) pd[i] *= inv;
@@ -1707,7 +1708,7 @@ static __global__ void ds2_qsp_spine_kernel(
         for (int j = 0; j <= i; ++j) {
             s_dot[j][d] = qv * k_p[(size_t) j * spine_dim + col];
         }
-        __syncthreads();
+        ggml_lds_barrier();
         if (d == 0) {
             float mx = -FLT_MAX;
             for (int j = 0; j <= i; ++j) {
@@ -1726,7 +1727,7 @@ static __global__ void ds2_qsp_spine_kernel(
             const float inv = 1.0f / fmaxf(l, 1e-30f);
             for (int j = 0; j <= i; ++j) s_w[j] *= inv;
         }
-        __syncthreads();
+        ggml_lds_barrier();
         float agg = 0.0f;
         for (int j = 0; j <= i; ++j) {
             agg = fmaf(s_w[j], v_p[(size_t) j * spine_dim + col], agg);
@@ -1737,7 +1738,7 @@ static __global__ void ds2_qsp_spine_kernel(
         u_next[(size_t) i * spine_dim + col] = u_i;
         const float ctx_m = 2.0f * ds2_sigmoid(2.0f * cx_p[(size_t) i * spine_dim + col]) - 1.0f;
         u_mod[(size_t) i * spine_dim + col] = u_i * (1.0f + ctx_m);
-        __syncthreads();
+        ggml_lds_barrier();
     }
 }
 
@@ -1759,13 +1760,13 @@ static __global__ void ds2_qsp_writeback_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) smem[wave] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float tot = 0.0f;
         for (int k = 0; k < 8; ++k) tot += smem[k];
         smem[0] = sqrtf(fmaxf(tot / (float) H, 1e-30f)) * w_scale;
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float sc = smem[0];
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         const float cd = (valid_prev && ctx_delta_next) ? ctx_delta_next[i] : 0.0f;
@@ -1819,7 +1820,7 @@ static __global__ void ds2_pass1_topk_stage1_kernel(
         best_i[j] = 0x7fffffff;
     }
     if (threadIdx.x == 0) s_n_cand = 0;
-    __syncthreads();
+    ggml_lds_barrier();
 
     const int lane = threadIdx.x & 31;
     for (int base = i0; base < i1; base += 256) {
@@ -1840,7 +1841,7 @@ static __global__ void ds2_pass1_topk_stage1_kernel(
                 s_cand_i[p] = idx;
             }
         }
-        __syncthreads();
+        ggml_lds_barrier();
         const int nc = s_n_cand;
         if (nc > 0) {
             if (threadIdx.x == 0) {
@@ -1886,7 +1887,7 @@ static __global__ void ds2_pass1_topk_stage1_kernel(
                 s_n_cand = 0;
             }
         }
-        __syncthreads();
+        ggml_lds_barrier();
     }
 
     float * tv = tmp_vals + ((size_t) s * n_splits + sp) * k_cand;
@@ -1985,14 +1986,14 @@ static __global__ void ds2_tail_prepare_step_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     if (lane == 0) { sd[wave] = ss_d; su[wave] = ss_u; }
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float td = 0.0f, tu = 0.0f;
         for (int k = 0; k < 8; ++k) { td += sd[k]; tu += su[k]; }
         sd[0] = rsqrtf(td / (float) H + eps);
         su[0] = rsqrtf(tu / (float) spine_dim + eps);
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float inv_d = sd[0];
     const float inv_u = su[0];
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
@@ -2027,7 +2028,7 @@ static __global__ void ds2_tail_attn_step_kernel(
     for (int j = 0; j <= s; ++j) {
         s_dot[j][d] = qv * k_cache[((size_t) h * B + j) * hd + d];
     }
-    __syncthreads();
+    ggml_lds_barrier();
     if (d == 0) {
         float mx = -FLT_MAX;
         for (int j = 0; j <= s; ++j) {
@@ -2046,7 +2047,7 @@ static __global__ void ds2_tail_attn_step_kernel(
         const float inv = 1.0f / fmaxf(l, 1e-30f);
         for (int j = 0; j <= s; ++j) s_w[j] *= inv;
     }
-    __syncthreads();
+    ggml_lds_barrier();
     float acc = 0.0f;
     for (int j = 0; j <= s; ++j) {
         acc = fmaf(s_w[j], v_cache[((size_t) h * B + j) * hd + d], acc);
@@ -2132,7 +2133,7 @@ static __global__ void ds2_tail_argmax_softmax_kernel(
     __shared__ float wv[8];
     __shared__ int32_t wi[8];
     if (lane == 0) { wv[wave] = bv; wi[wave] = bi; }
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float gv = wv[0];
         int32_t gi = wi[0];
@@ -2142,7 +2143,7 @@ static __global__ void ds2_tail_argmax_softmax_kernel(
         wv[0] = gv;
         wi[0] = gi;
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const float max_v = wv[0];
     const int32_t best_i = wi[0];
     float ls = 0.0f;
@@ -2151,7 +2152,7 @@ static __global__ void ds2_tail_argmax_softmax_kernel(
     }
     ls = ds2_wave_sum(ls);
     if (lane == 0) wv[wave] = ls;
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         float tot = 0.0f;
         for (int w = 0; w < 8; ++w) tot += wv[w];

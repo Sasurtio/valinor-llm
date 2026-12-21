@@ -75,13 +75,28 @@ llama_memory_recurrent::llama_memory_recurrent(
     p_l.resize(n_layer);
     st_l.resize(n_layer);
 
-    // the stash row of a gated delta net token: k [S_k*H_k], v [S_v*H_v], g [H_v], beta [H_v] (qwen4exp's layers)
-    const int64_t gdn_row = (int64_t) hparams.ssm_d_state * hparams.ssm_n_group +
-                            (int64_t) hparams.ssm_d_state * hparams.ssm_dt_rank + 2 * (int64_t) hparams.ssm_dt_rank;
+    // the stash row of a gated delta net token:
+    //   qwen4exp:  k [S_k*H_k], v [S_v*H_v], g [H_v], beta [H_v]
+    //   nemochonk: k [S_k*H*R], v [S_v*H*R], g [H],   beta [H*R]  (WP 2.3, LLAMA_NEMOCHONK_GDP_REPLAY=1)
+    const bool is_nc_gdp = model.arch == LLM_ARCH_NEMOCHONK &&
+                           hparams.ssm_householder_count == 3 &&
+                           hparams.ssm_d_state == 128 &&
+                           hparams.ssm_n_group > 0 &&
+                           (hparams.ssm_d_inner / hparams.ssm_n_group) == 64 &&
+                           hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_inner;
+    const int64_t gdn_row = is_nc_gdp
+        ? (int64_t) hparams.ssm_d_state * hparams.ssm_n_group * hparams.ssm_householder_count +
+          (int64_t) hparams.ssm_d_inner * hparams.ssm_householder_count +
+          (int64_t) hparams.ssm_n_group +
+          (int64_t) hparams.ssm_n_group * hparams.ssm_householder_count
+        : (int64_t) hparams.ssm_d_state * hparams.ssm_n_group +
+          (int64_t) hparams.ssm_d_state * hparams.ssm_dt_rank + 2 * (int64_t) hparams.ssm_dt_rank;
     {
         static const bool enabled = !getenv("LLAMA_GDN_REPLAY") || atoi(getenv("LLAMA_GDN_REPLAY")) != 0;
-        gdn_replay = enabled && n_rs_seq > 0 && n_seq_max == 1 && model.arch == LLM_ARCH_QWEN4EXP &&
-                     hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank;
+        static const bool nc_gdp_replay = getenv("LLAMA_NEMOCHONK_GDP_REPLAY") && atoi(getenv("LLAMA_NEMOCHONK_GDP_REPLAY")) != 0;
+        const bool qwen4_ok = model.arch == LLM_ARCH_QWEN4EXP &&
+                              hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank;
+        gdn_replay = enabled && n_rs_seq > 0 && n_seq_max == 1 && (qwen4_ok || (nc_gdp_replay && is_nc_gdp));
         gdn_w = gdn_replay ? n_rs_seq + 1 : 0;
     }
 
@@ -245,9 +260,16 @@ void llama_memory_recurrent::gdn_commit_now() {
         states.push_back((float *) ((char *) s_l[i]->data + (size_t) cells[0].tail * s_l[i]->nb[1]));
         stashes.push_back((float *) st_l[i]->data);
     }
-    const int S_v = (int) hparams.ssm_d_state;
+    const bool is_nc_gdp = hparams.ssm_householder_count == 3 &&
+                           hparams.ssm_d_state == 128 &&
+                           hparams.ssm_n_group > 0 &&
+                           (hparams.ssm_d_inner / hparams.ssm_n_group) == 64 &&
+                           hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_inner;
+    const int S_v = is_nc_gdp ? 64 : (int) hparams.ssm_d_state;
+    const int H_v = is_nc_gdp ? (int) hparams.ssm_n_group : (int) hparams.ssm_dt_rank;
+    const int H_k = is_nc_gdp ? (int) (hparams.ssm_n_group * hparams.ssm_householder_count) : (int) hparams.ssm_n_group;
     if (ref != nullptr && gdn_commit_fn(ref, states.data(), stashes.data(), (int) states.size(), S_v,
-            (int) hparams.ssm_dt_rank, (int) hparams.ssm_n_group, row, (int64_t) gdn_w, (int) replay_n, (int) replay_half)) {
+            H_v, H_k, row, (int64_t) gdn_w, (int) replay_n, (int) replay_half)) {
         replay_n = 0;
     }
 }

@@ -170,13 +170,13 @@ __global__ void norm_rope_kernel(const float* __restrict__ in, int in_stride, co
     float ss = x * x;
     ss = df2_wave_sum(ss);
     if ((d & 31) == 0) red[d >> 5] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     const float tot = red[0] + red[1] + red[2] + red[3];
     const float v = x * rsqrtf(tot / (float) HD + eps) * gamma[d];
     float res = v;
     if (table != nullptr) {
         y[d] = v;
-        __syncthreads();
+        ggml_lds_barrier();
         const int i = d & 63;
         const float c = table[(r * 2 + 0) * 64 + i], s = table[(r * 2 + 1) * 64 + i];
         res = d < 64 ? v * c - y[d + 64] * s : v * c + y[d - 64] * s;
@@ -260,14 +260,14 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     float4 kreg[8], vreg[8];
     fetch(k_begin, kreg, kring, kblk);
     for (int k0 = k_begin; k0 < k_end; k0 += 32) {
-        __syncthreads();   // Ks free (the last tile's V reads done); Qs / m_s written on the first pass
+        ggml_lds_barrier();   // Ks free (the last tile's V reads done); Qs / m_s written on the first pass
         put(kreg);
         if (tid < 32) {
             const int k = k0 + tid;
             kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
         }
         fetch(k0, vreg, vring, vblk);   // this tile's V, hidden behind the S stage and the softmax
-        __syncthreads();
+        ggml_lds_barrier();
         if (tid < 64) {   // S tile: 4 queries x 4 keys per thread
             const int qg = tid >> 3, kg = tid & 7;
             float acc[4][4];
@@ -299,7 +299,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
                     Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
                 }
         }
-        __syncthreads();
+        ggml_lds_barrier();
         {   // online softmax: query = tid / 4, 8 keys each, 4 lanes per query
             const int qi = tid >> 2, sub = tid & 3;
             float v[8], tmax = -INFINITY;
@@ -321,10 +321,10 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
             psum += s26ts::xmov<2>(psum);
             if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
         }
-        __syncthreads();   // Ps, corr_s complete; every read of Ks (the S tile) done
+        ggml_lds_barrier();   // Ps, corr_s complete; every read of Ks (the S tile) done
         put(vreg);
         if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring, kblk);   // the next tile's K, hidden behind the PV stage
-        __syncthreads();
+        ggml_lds_barrier();
         {
             const float4 c4 = *reinterpret_cast<const float4*>(&corr_s[qg_pv * 4]);
             const float cr[4] = {c4.x, c4.y, c4.z, c4.w};
@@ -346,7 +346,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
             }
         }
     }
-    __syncthreads();
+    ggml_lds_barrier();
     if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -767,14 +767,14 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     fetch(k_begin, kreg, kring_v, kblk);
 
     for (int k0 = k_begin; k0 < k_end; k0 += 32) {
-        __syncthreads();
+        ggml_lds_barrier();
         put_k(kreg);
         if (tid < 32) {
             const int k = k0 + tid;
             kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
         }
         fetch(k0, vreg, vring_v, vblk);
-        __syncthreads();
+        ggml_lds_barrier();
 
         // Stage 1: S = Q * K^T (32 x 32 over HD=128) via BF16 Tensor Cores (all 4 warps active!).
         float sc0[4] = {0.f, 0.f, 0.f, 0.f};
@@ -811,7 +811,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
         store_sc(q0 + g,     kb0 + 8 + 2 * tig + 1, sc1[1]);
         store_sc(q0 + g + 8, kb0 + 8 + 2 * tig,     sc1[2]);
         store_sc(q0 + g + 8, kb0 + 8 + 2 * tig + 1, sc1[3]);
-        __syncthreads();
+        ggml_lds_barrier();
 
         // Stage 2: Exact FP32 online softmax -> write Ps16[qi][t] as BF16.
         {
@@ -841,12 +841,12 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
             psum += __shfl_xor_sync(0xffffffffu, psum, 2);
             if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
         }
-        __syncthreads();
+        ggml_lds_barrier();
 
         // Stage 3: Transpose-store V into kv_s.VT, prefetch next K, run O = O*corr + P * V via BF16 TC!
         put_vt(vreg);
         if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring_v, kblk);
-        __syncthreads();
+        ggml_lds_barrier();
 
         const float cr0 = corr_s[q0 + g];
         const float cr1 = corr_s[q0 + g + 8];
@@ -874,7 +874,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
         }
     }
 
-    __syncthreads();
+    ggml_lds_barrier();
     pdl_trigger();
     if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
     const int q0 = wq * 16;
@@ -1283,7 +1283,7 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
             const int bi = tid & 15;
             s_xd[c][bi] = xd[(size_t) c * nb + st * 16 + bi];
         }
-        __syncthreads();
+        ggml_lds_barrier();
 
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
@@ -1326,14 +1326,14 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
                 acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
             }
         }
-        __syncthreads();
+        ggml_lds_barrier();
     }
 
     s_out[warp][g][t0] = acc[0];
     s_out[warp][g][t1] = acc[1];
     s_out[warp][8 + g][t0] = acc[2];
     s_out[warp][8 + g][t1] = acc[3];
-    __syncthreads();
+    ggml_lds_barrier();
 
     pdl_trigger();
     const int r = tid >> 3;
@@ -1401,7 +1401,7 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
                 const int bi4 = i & 3;
                 s_xd[c][bi4] = __ldg(xd + (size_t) (c_base + c) * nb + st * 16 + s * 4 + bi4);
             }
-            __syncthreads();
+            ggml_lds_barrier();
 
             const int bi = s * 4 + warp;
             uint32_t a0, a1, a2, a3;
@@ -1448,7 +1448,7 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
                     acc[ct][3] = fmaf(dw1 * dx1, (float) d[3], acc[ct][3]);
                 }
             }
-            __syncthreads();
+            ggml_lds_barrier();
         }
     }
 
@@ -1461,12 +1461,12 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
         s_out[warp][g][t1] = acc[ct][1];
         s_out[warp][8 + g][t0] = acc[ct][2];
         s_out[warp][8 + g][t1] = acc[ct][3];
-        __syncthreads();
+        ggml_lds_barrier();
         if (c0 + c < nc) {
             const float sum = (s_out[0][r][c] + s_out[1][r][c]) + (s_out[2][r][c] + s_out[3][r][c]);
             sg.y[(size_t) (c_base + c0 + c) * sg.n_out + row0 + r] = sum;
         }
-        __syncthreads();
+        ggml_lds_barrier();
     }
 #else
     (void) segs; (void) xq; (void) xd; (void) n_in; (void) ncols;
@@ -1952,7 +1952,7 @@ __global__ void rms_quant_kernel(const float* h_, const float* gamma, float* xn_
     for (int i = tid; i < N; i += 256) { const float v = h[(size_t) col * N + i]; ss += v * v; }
     ss = df2_wave_sum(ss);
     if (lane == 0) red[warp] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     float tot = 0.0f;
     for (int w = 0; w < 8; ++w) tot += red[w];
     const float scale = rsqrtf(tot / (float) N + eps);
@@ -2023,7 +2023,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
     }
     ss = df2_wave_sum(ss);
     if (lane == 0) red[warp] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     float tot = 0.0f;
     for (int w = 0; w < 32; ++w) tot += red[w];
     const float scale = rsqrtf(tot / (float) H + eps);
@@ -2058,12 +2058,12 @@ __global__ void norm_rope_qk_kernel(const float* q_, const float* k_, const floa
     float ss = x * x;
     ss = df2_wave_sum(ss);
     if ((d & 31) == 0) red[d >> 5] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     const float v = x * rsqrtf((red[0] + red[1] + red[2] + red[3]) / (float) HD + eps) * gval;
     float res = v;
     if (table != nullptr) {
         y[d] = v;
-        __syncthreads();
+        ggml_lds_barrier();
         const int i = d & 63;
         const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
         res = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
@@ -2463,7 +2463,7 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     pdl_wait();
     if (tid == 0) prev = *anchor_tok;
-    __syncthreads();
+    ggml_lds_barrier();
     for (int i = 0; i < rows; ++i) {
         if constexpr (CB_FMT == DF2_CB_Q4_0) {
             vp[tid] = q4row_at(static_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp[(size_t) i * rank + tid];
@@ -2472,7 +2472,7 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
         } else {
             vp[tid] = bf16f(static_cast<const uint16_t*>(pred_cb)[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
         }
-        __syncthreads();
+        ggml_lds_barrier();
         for (int j = w * J_PER_W; j < w * J_PER_W + J_PER_W; ++j) {
             const int t = tok[i * TOP_K + j];
             float acc = 0.0f;
@@ -2502,7 +2502,7 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
             acc = df2_wave_sum(acc);
             if (lane == 0) sc[j] = unary[i * TOP_K + j] + acc;
         }
-        __syncthreads();
+        ggml_lds_barrier();
         if (i == rows - 1) pdl_trigger();
         if (tid == 0) {
             int bj = 0;
@@ -2515,7 +2515,7 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
             out_prob[i] = 1.0f / z;
             prev = out_tok[i];
         }
-        __syncthreads();
+        ggml_lds_barrier();
     }
 }
 
@@ -2543,7 +2543,7 @@ __global__ void select_pair_kernel(const float* hp_, const float* unary_, const 
     } else {
         vp[tid] = bf16f(static_cast<const uint16_t*>(pred_cb)[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
     }
-    __syncthreads();
+    ggml_lds_barrier();
     float out_s[J_PER_W];
     for (int jj = 0; jj < J_PER_W; ++jj) {
         const int j = w * J_PER_W + jj;
@@ -3615,7 +3615,7 @@ __global__ void add_rms_quant_kernel(const float* __restrict__ x, float* __restr
     }
     ss = df2_wave_sum(ss);
     if (lane == 0) red[warp] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     float tot = 0.0f;
     for (int w = 0; w < 8; ++w) tot += red[w];
     const float scale = rsqrtf(tot / (float) N + eps);
@@ -3645,7 +3645,7 @@ __global__ void dspine_rms_norm_kernel(const float* __restrict__ h, float* __res
     }
     ss = df2_wave_sum(ss);
     if (lane == 0) red[warp] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     float tot = 0.0f;
     for (int w = 0; w < 8; ++w) tot += red[w];
     const float ms = tot / (float) N;
@@ -3934,7 +3934,7 @@ __global__ void dspine_l2norm_anchor_kernel(float* __restrict__ codes, const voi
     }
     ss = df2_wave_sum(ss);
     if (lane == 0) red[warp] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     float tot = 0.0f;
     for (int w = 0; w < 8; ++w) tot += red[w];
     const float inv = sc * rsqrtf(fmaxf(tot, eps * eps));
@@ -4023,7 +4023,7 @@ __global__ void dspine_rmsnorm_vec_kernel(float* __restrict__ x, const float* __
     }
     ss = df2_wave_sum(ss);
     if (lane == 0) red[warp] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     float tot = 0.0f;
     for (int w = 0; w < 8; ++w) tot += red[w];
     const float inv = rsqrtf(tot / (float) N + eps);
@@ -4093,7 +4093,7 @@ __global__ void __launch_bounds__(512) dspine_score16_pick_kernel(
         if (logit_softcap > 0.0f) acc = logit_softcap * tanhf(acc / logit_softcap);
         scores[k] = acc;
     }
-    __syncthreads();
+    ggml_lds_barrier();
     if (threadIdx.x == 0) {
         int best = 0;
         float best_v = scores[0];
@@ -4146,7 +4146,7 @@ __global__ void dspine_refine_msg_fused_bf16_vec8_kernel(
     for (int i = threadIdx.x; i < code; i += blockDim.x) {
         s_code[i] = sc * dspine_cb_at(codebook, cb_fmt, tok, i, code);
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const int m = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (m >= rank) return;
@@ -4189,7 +4189,7 @@ __global__ void dspine_write_add_bf16_vec8_kernel(
     for (int i = threadIdx.x; i < rank; i += blockDim.x) {
         s_msg[i] = msg[i];
     }
-    __syncthreads();
+    ggml_lds_barrier();
     const int d = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (d >= N) return;
@@ -4235,7 +4235,7 @@ __global__ void __launch_bounds__(512) dspine_rmsnorm_score16_pick_kernel(
     }
     ss = df2_wave_sum(ss);
     if (lane == 0) red[k] = ss;
-    __syncthreads();
+    ggml_lds_barrier();
     float tot = 0.0f;
 #pragma unroll
     for (int w = 0; w < 16; ++w) tot += red[w];
@@ -4243,7 +4243,7 @@ __global__ void __launch_bounds__(512) dspine_rmsnorm_score16_pick_kernel(
     for (int i = tid; i < N; i += 512) {
         s_h[i] = s_h[i] * inv * gamma[i];
     }
-    __syncthreads();
+    ggml_lds_barrier();
 
     const int row = topidx[k];
     const int nb = N / 32;
@@ -4296,7 +4296,7 @@ __global__ void __launch_bounds__(512) dspine_rmsnorm_score16_pick_kernel(
         if (logit_softcap > 0.0f) acc = logit_softcap * tanhf(acc / logit_softcap);
         scores[k] = acc;
     }
-    __syncthreads();
+    ggml_lds_barrier();
     if (tid == 0) {
         int best = 0;
         float best_v = scores[0];

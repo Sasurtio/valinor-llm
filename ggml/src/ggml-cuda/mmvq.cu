@@ -3873,7 +3873,9 @@ static bool try_launch_rdna_head(
             default: return false;
         }
     }
-    if (type_x == GGML_TYPE_Q6_K && nrows_x >= 1024 && ncols_x % QK_K == 0 && ncols_dst >= 1 && ncols_dst <= 8) {
+    // Only route large Q6_K vocab heads (>= 65536 rows) to rdna_q6k_dpp_head_kernel; on small dense
+    // projections (nrows ~ 3072), standard mul_mat_vec_q<Q6_K> is significantly faster (~0.85 ms/step).
+    if (type_x == GGML_TYPE_Q6_K && nrows_x >= 65536 && ncols_x % QK_K == 0 && ncols_dst >= 1 && ncols_dst <= 8) {
         const unsigned blocks = (unsigned) ((nrows_x + 7) / 8);
         const int stride_row_bytes = stride_row_x * (int) sizeof(block_q6_K);
         auto launch6 = [&](auto nc_tag) {
@@ -5371,7 +5373,7 @@ static __device__ __forceinline__ void moe4_plan_body(const float * __restrict__
                 atomicOr(&slots[assigned], (uint32_t) (lane + 1) << (4*t));
             }
         }
-        __syncthreads();
+        ggml_lds_barrier();
     }
     if (t < T && lane <= MOE4_USED) {
         const uint32_t mask = lane == MOE4_USED ? 0x99999999u >> (4*(8 - T)) : slots[assigned];
@@ -6144,7 +6146,7 @@ static __global__ void __launch_bounds__(256) k_moe4_split(const int32_t * __res
             atomicOr(&slots[assigned], (uint32_t) (lane + 1) << (4*t));
         }
     }
-    __syncthreads();
+    ggml_lds_barrier();
     if (t < T && lane <= MOE4_USED) {
         const uint32_t mask = lane == MOE4_USED ? 0u : slots[assigned];
         masks2[t*(MOE4_USED + 1) + lane] = mask != 0 && (__ffs(mask) - 1)/4 == t ? mask : 0;

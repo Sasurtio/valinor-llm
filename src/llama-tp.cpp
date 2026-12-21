@@ -875,5 +875,7 @@ void ggml_backend_cuda_h2d_batch_end(void) {}
 bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t, int64_t) { return false; }
 const ggml_cuda_vtopk_row * ggml_backend_cuda_vtopk_async(ggml_backend_t, const struct ggml_tensor *, int32_t, int32_t) { return nullptr; }
 bool ggml_backend_cuda_vtopk_fetch(ggml_backend_t, int32_t, int64_t, float *, int64_t) { return false; }
+const ggml_cuda_gumbel_row * ggml_backend_cuda_gumbel_sample_async(
+        ggml_backend_t, const struct ggml_tensor *, int32_t, int32_t, float, float, uint64_t, int64_t) { return nullptr; }
 }
 #endif

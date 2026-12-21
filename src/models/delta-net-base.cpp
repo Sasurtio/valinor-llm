@@ -568,10 +568,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     }
 
     const int64_t D = S_k * S_v * H_v;
-    const int64_t K = cparams.n_rs_seq > 0 ? cparams.n_rs_seq + 1 : 1;
+    const int64_t K = (cparams.n_rs_seq > 0 && !replay) ? cparams.n_rs_seq + 1 : 1;
 
     // state s is 4D [S_k, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+    if (replay) {
+        // WP 2.3: deferred-commit replay on rectangular Householder GDP (LLAMA_NEMOCHONK_GDP_REPLAY=1)
+        ggml_gated_delta_net_set_replay(gdn_out, mctx_cur->get_st_l(il), inp->gdn_ctl);
+    }
     GGML_ASSERT(steps_per_token >= 1 && n_seq_tokens % steps_per_token == 0);
     if (steps_per_token > 1 && K > 1) {
         // the snapshots of whole tokens, not of every step

@@ -34,12 +34,14 @@ using moe_f16_tile = ggml_cuda_moe_f16_tile;   // up to 128 routed rows of exper
 static constexpr int T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_Q2_0 = GGML_TYPE_Q2_0, T_IQ3_K = GGML_TYPE_IQ3_K, T_IQ3_KS = GGML_TYPE_IQ3_KS, T_IQ4_XS = GGML_TYPE_IQ4_XS;
 static constexpr int T_IQ4_K = GGML_TYPE_IQ4_K, T_IQ5_K = GGML_TYPE_IQ5_K, T_IQ6_K = GGML_TYPE_IQ6_K, T_IQ4_KS = GGML_TYPE_IQ4_KS;
 static constexpr int T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_MXFP4 = GGML_TYPE_MXFP4;
+// WP 3.4: internal tag for column-major striped MXFP4 down weights (ggml-moe-mxfp4-col.h)
+static constexpr int T_MXFP4_COL = -100;
 static __host__ __device__ constexpr int block_bytes(int t) {
-    return t == T_MXFP4 ? 17 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : t == T_IQ4_KS ? 140 : t == T_IQ4_K ? 144 : t == T_IQ5_K ? 176 : t == T_IQ6_K ? 212 : 18;
+    return (t == T_MXFP4 || t == T_MXFP4_COL) ? 17 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : t == T_IQ4_KS ? 140 : t == T_IQ4_K ? 144 : t == T_IQ5_K ? 176 : t == T_IQ6_K ? 212 : 18;
 }
-static __host__ __device__ constexpr int block_vals(int t)  { return (t == T_IQ4_NL || t == T_MXFP4) ? 32 : t == T_Q2_0 ? 64 : 256; }
+static __host__ __device__ constexpr int block_vals(int t)  { return (t == T_IQ4_NL || t == T_MXFP4 || t == T_MXFP4_COL) ? 32 : t == T_Q2_0 ? 64 : 256; }
 static __host__ __device__ constexpr int raw_words(int t)   {
-    return t == T_IQ4_KS ? 6 : t == T_IQ4_NL || t == T_IQ4_XS || t == T_IQ4_K || t == T_MXFP4 ? 5 : t == T_IQ3_XXS ? 4 : t == T_IQ5_K ? 9 : t == T_IQ3_K || t == T_IQ3_KS || t == T_IQ6_K ? 10 : 3;
+    return t == T_IQ4_KS ? 6 : t == T_IQ4_NL || t == T_IQ4_XS || t == T_IQ4_K || t == T_MXFP4 || t == T_MXFP4_COL ? 5 : t == T_IQ3_XXS ? 4 : t == T_IQ5_K ? 9 : t == T_IQ3_K || t == T_IQ3_KS || t == T_IQ6_K ? 10 : 3;
 }
 
 // MOE_F16_KSCALE_F32 (1): IQ4_K, IQ5_K, IQ6_K decoded with their sub-block scale d x ls in FP32, each value rounded once
@@ -345,12 +347,20 @@ template <int WT> static __device__ __forceinline__ void put_unit(const uint32_t
             hw[4*l + 3] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, g1.y ^ mb.y) * scl);
         }
     } else if constexpr (WT == T_MXFP4) {
+        // Direct 3-op v_perm FP16 E2M1 decode: 2*|E2M1| in FP16 has 0x00 low byte for all 8 codes.
+        constexpr uint32_t LUT_LO = 0x42403C00u;
+        constexpr uint32_t LUT_HI = 0x4A484644u;
         const float d = ggml_cuda_e8m0_to_fp32((uint8_t) raw[4]) * 0.5f;
         const h2 sc = {(_Float16) d, (_Float16) d};
 #pragma unroll
         for (int k = 0; k < 4; k++) {
-            conv4(table16_one(raw[k],      0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu), sc, hw[2*k],     hw[2*k + 1]);
-            conv4(table16_one(raw[k] >> 4, 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu), sc, hw[2*k + 8], hw[2*k + 9]);
+            const uint32_t q  = raw[k];
+            const uint32_t lo = __builtin_amdgcn_perm(LUT_HI, LUT_LO, q & 0x07070707u) | ((q << 4) & 0x80808080u);
+            const uint32_t hi = __builtin_amdgcn_perm(LUT_HI, LUT_LO, (q >> 4) & 0x07070707u) | (q & 0x80808080u);
+            hw[2*k + 0] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, __builtin_amdgcn_perm(0u, lo, 0x010C000Cu)) * sc);
+            hw[2*k + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, __builtin_amdgcn_perm(0u, lo, 0x030C020Cu)) * sc);
+            hw[2*k + 8] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, __builtin_amdgcn_perm(0u, hi, 0x010C000Cu)) * sc);
+            hw[2*k + 9] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, __builtin_amdgcn_perm(0u, hi, 0x030C020Cu)) * sc);
         }
     } else if constexpr (WT == T_IQ4_K || WT == T_IQ5_K || WT == T_IQ6_K) {
         // the shifted grid (a bit of 'extra' per block of 16) is the base grid + 4 (IQ4_K), + 2 (IQ5_K), + 1 (IQ6_K)
@@ -478,11 +488,8 @@ static __global__ void k_iq3xxs_grid16(uint8_t * out) {
 #define MOE_F16_LDS_WAIT 1
 #endif
 static __device__ __forceinline__ void lds_barrier() {
-#if MOE_F16_LDS_WAIT && defined(MOE_F16_GFX12)
-    ggml_cuda_lds_barrier();
-#elif MOE_F16_LDS_WAIT && defined(MOE_F16_DEVICE)
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    __syncthreads();
+#if MOE_F16_LDS_WAIT && (defined(MOE_F16_GFX12) || defined(MOE_F16_DEVICE))
+    ggml_lds_barrier();
 #else
     __syncthreads();
 #endif
@@ -495,6 +502,77 @@ static __device__ __forceinline__ void lds_barrier() {
 // (Strata-rdna3's STRATA_NH_WPE does the same for its Q2_0 down). Standalone bench, 81 920 rows of 128 experts: gate/up
 // IQ4_NL 8.75 -> 7.93 ms, down IQ4_NL 4.98 -> 4.30. IQ2_S gate/up keeps its 254 (two blocks a WGP by its shared memory)
 // E, F: the layer's sizes (n_embd, an expert's n_ff): Qwen3.8-Flash-Next 2560 / 640, Qwen4-35B-A3B 2048 / 512
+// WP 3.4: Column-major striped MXFP4 tile loader & transposed LDS writer for k_exp_f16 (down pass, !GU).
+// Each thread (lane = tid & 31, col_grp = tid >> 5) reads 1 aligned uint32_t scale word + 8 coalesced
+// uint16_t nibble pairs across 8 adjacent columns in 1 c_blk, decodes via v_perm FP4->FP16 LUT,
+// and stores 4 x u4 (16B) coalesced rows into wt[128][HLD] with zero bank conflicts.
+static __device__ __forceinline__ void load_unit_mxfp4_col(
+        const uint8_t * nib_stripe, const uint8_t * scale_stripe,
+        const int s, const int lane, const int col_grp, uint32_t (& raw)[5]) {
+    const int c_base = 64 * s + col_grp * 8;
+    const int cb     = 2 * s + (col_grp >> 2);
+    raw[4] = *(const uint32_t *) (scale_stripe + (size_t) cb * 128u + (size_t) lane * 4u);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t n0 = *(const uint16_t *) (nib_stripe + (size_t) (c_base + 2 * k + 0) * 64u + (size_t) lane * 2u);
+        const uint32_t n1 = *(const uint16_t *) (nib_stripe + (size_t) (c_base + 2 * k + 1) * 64u + (size_t) lane * 2u);
+        raw[k] = n0 | (n1 << 16);
+    }
+}
+
+static __device__ __forceinline__ void put_unit_mxfp4_col(
+        const uint32_t (& raw)[5], _Float16 (* wt)[HLD], const int lane, const int col_grp) {
+    constexpr uint32_t LUT_LO = 0x42403C00u;
+    constexpr uint32_t LUT_HI = 0x4A484644u;
+    const uint32_t sc4 = raw[4];
+    const float f0 = ggml_cuda_e8m0_to_fp32((uint8_t) (sc4 & 0xFFu)) * 0.5f;
+    const float f1 = ggml_cuda_e8m0_to_fp32((uint8_t) ((sc4 >> 8) & 0xFFu)) * 0.5f;
+    const float f2 = ggml_cuda_e8m0_to_fp32((uint8_t) ((sc4 >> 16) & 0xFFu)) * 0.5f;
+    const float f3 = ggml_cuda_e8m0_to_fp32((uint8_t) ((sc4 >> 24) & 0xFFu)) * 0.5f;
+    const h2 s0 = { (_Float16) f0, (_Float16) f0 };
+    const h2 s1 = { (_Float16) f1, (_Float16) f1 };
+    const h2 s2 = { (_Float16) f2, (_Float16) f2 };
+    const h2 s3 = { (_Float16) f3, (_Float16) f3 };
+    uint32_t r0[4], r1[4], r2[4], r3[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t w = raw[k]; // low 16 = col 2k (b0,b1), high 16 = col 2k+1 (b0,b1)
+        // Row 2*lane + 0: nibbles (w & 0xF) and ((w >> 16) & 0xF)
+        {
+            const uint32_t c0 = w & 0x0Fu, c1 = (w >> 16) & 0x0Fu;
+            const uint32_t sel = ((c1 & 7u) << 24) | ((c0 & 7u) << 8);
+            const uint32_t p = __builtin_amdgcn_perm(LUT_HI, LUT_LO, sel) | ((c0 & 8u) << 12) | ((c1 & 8u) << 28);
+            r0[k] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, p) * s0);
+        }
+        // Row 2*lane + 1: nibbles ((w >> 8) & 0xF) and ((w >> 24) & 0xF)
+        {
+            const uint32_t c0 = (w >> 8) & 0x0Fu, c1 = (w >> 24) & 0x0Fu;
+            const uint32_t sel = ((c1 & 7u) << 24) | ((c0 & 7u) << 8);
+            const uint32_t p = __builtin_amdgcn_perm(LUT_HI, LUT_LO, sel) | ((c0 & 8u) << 12) | ((c1 & 8u) << 28);
+            r1[k] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, p) * s1);
+        }
+        // Row 64 + 2*lane + 0: nibbles ((w >> 4) & 0xF) and ((w >> 20) & 0xF)
+        {
+            const uint32_t c0 = (w >> 4) & 0x0Fu, c1 = (w >> 20) & 0x0Fu;
+            const uint32_t sel = ((c1 & 7u) << 24) | ((c0 & 7u) << 8);
+            const uint32_t p = __builtin_amdgcn_perm(LUT_HI, LUT_LO, sel) | ((c0 & 8u) << 12) | ((c1 & 8u) << 28);
+            r2[k] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, p) * s2);
+        }
+        // Row 64 + 2*lane + 1: nibbles ((w >> 12) & 0xF) and ((w >> 28) & 0xF)
+        {
+            const uint32_t c0 = (w >> 12) & 0x0Fu, c1 = (w >> 28) & 0x0Fu;
+            const uint32_t sel = ((c1 & 7u) << 24) | ((c0 & 7u) << 8);
+            const uint32_t p = __builtin_amdgcn_perm(LUT_HI, LUT_LO, sel) | ((c0 & 8u) << 12) | ((c1 & 8u) << 28);
+            r3[k] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, p) * s3);
+        }
+    }
+    const int c_off = col_grp * 8;
+    *(u4 *) &wt[2 * lane + 0][c_off]      = u4{ r0[0], r0[1], r0[2], r0[3] };
+    *(u4 *) &wt[2 * lane + 1][c_off]      = u4{ r1[0], r1[1], r1[2], r1[3] };
+    *(u4 *) &wt[64 + 2 * lane + 0][c_off] = u4{ r2[0], r2[1], r2[2], r2[3] };
+    *(u4 *) &wt[64 + 2 * lane + 1][c_off] = u4{ r3[0], r3[1], r3[2], r3[3] };
+}
+
 template <int WT, bool GU, bool SUM, int E, int F>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k_exp_f16(const exp_args a) {
     static_assert(E % 128 == 0 && F % 64 == 0, "the tiles: 64 features of gate/up, 128 output rows of down, stages of 64");
@@ -518,13 +596,16 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const moe_f16_tile t = a.tiles[w / NFB];
         const int fb = w % NFB, nrows = t.n;
+        const uint8_t * exp_base   = (const uint8_t *) (uintptr_t) a.xw0[t.e];
+        const uint8_t * nib_stripe = exp_base + (size_t) fb * (size_t) K * 64u;
+        const uint8_t * sc_stripe  = exp_base + (size_t) NFB * (size_t) K * 64u + (size_t) fb * (size_t) (K / 32) * 128u;
         const uint8_t * wrow = GU
 #if defined(MOE_F16_GFX12)
             ? (const uint8_t *) (uintptr_t) ((ur & 8) ? a.xw1 : a.xw0)[t.e] + (int64_t) (fb*64 + (((ur >> 4) << 3) | (ur & 7)))*a.row_bytes
 #else
             ? (const uint8_t *) (uintptr_t) ((ur & 1) ? a.xw1 : a.xw0)[t.e] + (int64_t) (fb*64 + (ur >> 1))*a.row_bytes
 #endif
-            : (const uint8_t *) (uintptr_t) a.xw0[t.e] + (int64_t) (fb*128 + ur)*a.row_bytes;
+            : exp_base + (int64_t) (fb*128 + ur)*a.row_bytes;
         u4 * bdst = (u4 *) &bt[ur][32*uj];
         u4 * wdst = (u4 *) &wt[ur][32*uj];
         uint32_t raw[raw_words(WT)];
@@ -534,13 +615,25 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
             const int r = t.row0 + min(tid, nrows - 1);   // rows past the item's end repeat its last one
             srow[tid] = GU ? a.ids[r] / a.n_used : r;
         }
-        load_unit<WT>(wrow, 0, uj, raw, pl);
+        if constexpr (WT == T_MXFP4_COL) {
+            load_unit_mxfp4_col(nib_stripe, sc_stripe, 0, lane, wave, raw);
+        } else {
+            load_unit<WT>(wrow, 0, uj, raw, pl);
+        }
         lds_barrier();
         const u4 * bsrc = (const u4 *) (a.X + (int64_t) srow[ur]*K + 32*uj);
         u4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
-        put_unit<WT>(raw, wdst, sgrid, ssign);
+        if constexpr (WT == T_MXFP4_COL) {
+            put_unit_mxfp4_col(raw, wt, lane, wave);
+        } else {
+            put_unit<WT>(raw, wdst, sgrid, ssign);
+        }
         bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
-        load_unit<WT>(wrow, 1, uj, raw, pl);
+        if constexpr (WT == T_MXFP4_COL) {
+            load_unit_mxfp4_col(nib_stripe, sc_stripe, 1, lane, wave, raw);
+        } else {
+            load_unit<WT>(wrow, 1, uj, raw, pl);
+        }
         b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11];
         const bool on = 64*wn < nrows;
         const int ncol = min(4, (nrows - 64*wn + 15) >> 4);
@@ -585,10 +678,18 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) k
             }
             if (s + 1 < NS) {
                 lds_barrier();   // every wave is done with stage s
-                put_unit<WT>(raw, wdst, sgrid, ssign);
+                if constexpr (WT == T_MXFP4_COL) {
+                    put_unit_mxfp4_col(raw, wt, lane, wave);
+                } else {
+                    put_unit<WT>(raw, wdst, sgrid, ssign);
+                }
                 bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
                 if (s + 2 < NS) {
-                    load_unit<WT>(wrow, s + 2, uj, raw, pl);
+                    if constexpr (WT == T_MXFP4_COL) {
+                        load_unit_mxfp4_col(nib_stripe, sc_stripe, s + 2, lane, wave, raw);
+                    } else {
+                        load_unit<WT>(wrow, s + 2, uj, raw, pl);
+                    }
                     b0 = bsrc[8*(s + 2)]; b1 = bsrc[8*(s + 2) + 1]; b2 = bsrc[8*(s + 2) + 2]; b3 = bsrc[8*(s + 2) + 3];
                 }
             }
@@ -1362,7 +1463,11 @@ void launch_ungated_up(const ggml_type t, const exp_args & a, const int n_tiles,
 }
 
 template <int E, int F>
-void launch_ungated_down(const ggml_type t, const exp_args & a, const int n_tiles, cudaStream_t stream) {
+void launch_ungated_down(const ggml_type t, const exp_args & a, const int n_tiles, cudaStream_t stream, const bool is_col = false) {
+    if (is_col && t == GGML_TYPE_MXFP4) {
+        launch<T_MXFP4_COL, false, false, E, F>(a, n_tiles, stream);
+        return;
+    }
     switch (t) {
         case GGML_TYPE_IQ3_XXS: launch<T_IQ3_XXS, false, false, E, F>(a, n_tiles, stream); break;
         case GGML_TYPE_MXFP4:   launch<T_MXFP4,   false, false, E, F>(a, n_tiles, stream); break;
@@ -1509,7 +1614,8 @@ void ggml_cuda_moe_ungated_f16_run_tiles(
         int up_row_bytes, int dn_row_bytes,
         float s1, float s2,
         float * down_d, int64_t down_stride,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        bool dn_is_col) {
 #if defined(MOE_F16_HIP)
     if (n_tiles <= 0) {
         return;
@@ -1543,11 +1649,11 @@ void ggml_cuda_moe_ungated_f16_run_tiles(
         a.outp[p]     = down_d;
         a.out_row0[p] = INT32_MAX;
     }
-    launch_ungated_down<768, 4096>(dn_type, a, n_tiles, stream);
+    launch_ungated_down<768, 4096>(dn_type, a, n_tiles, stream, dn_is_col);
     CUDA_CHECK(cudaGetLastError());
 #else
     GGML_UNUSED_VARS(up_type, dn_type, x16_d, h_base, tiles_d, n_tiles, ids_d, n_used, xe_d, n_expert,
-                     up_row_bytes, dn_row_bytes, s1, s2, down_d, down_stride, stream);
+                     up_row_bytes, dn_row_bytes, s1, s2, down_d, down_stride, stream, dn_is_col);
 #endif
 }
 
@@ -1719,7 +1825,8 @@ int ggml_cuda_moe_ungated_f16(ggml_backend_cuda_context & ctx, const ggml_cgraph
                 a.outp[p]     = (float *) down->data;
                 a.out_row0[p] = INT32_MAX;
             }
-            launch_ungated_down<768, 4096>(wd->type, a, n_tiles, stream);
+            launch_ungated_down<768, 4096>(wd->type, a, n_tiles, stream,
+                wd->type == GGML_TYPE_MXFP4 && ggml_cuda_down_is_col_mxfp4(wd->data));
         }
         e0 = e1;
     }

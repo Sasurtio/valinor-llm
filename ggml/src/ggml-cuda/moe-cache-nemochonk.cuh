@@ -32,6 +32,16 @@ void ggml_cuda_nemochonk_relu2_q8_1(
         float clamp_limit,
         cudaStream_t stream);
 
+// WP 3.1/3.3: On-GPU transposer from row-major MXFP4 [I_cols, L_rows] to column-major striped MXFP4
+// (identical byte layout to ggml_repack_mxfp4_row_to_col). Enables GGML_MOE_SPARSE_W2=1 on VRAM cache
+// slots even when host RAM is read-only (valinor-memd / Windows mmap / Linux mmap).
+void ggml_cuda_nemochonk_repack_mxfp4_row_to_col(
+        const void * d_src_row_major,
+        void * d_dst_col_major,
+        int64_t I_cols,
+        int64_t L_rows,
+        cudaStream_t stream);
+
 // WP 3.3 (GGML_MOE_SPARSE_W2=1): GPU decode sparse-column W2 kernel for column-major striped MXFP4.
 // Fuses clamped-ReLU^2 + wave-ballot exact-zero compaction + burst-fetched sparse column GEMV
 // directly from raw FP32 `up_f32` [n_ff, rows] into `dst` [n_embd, rows], bypassing Q8_1 quantization.

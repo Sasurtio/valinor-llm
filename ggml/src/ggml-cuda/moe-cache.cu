@@ -457,6 +457,22 @@ struct moe_cache_seen_tensor {
     int64_t n_expert = 0;
 };
 
+static cudaError_t moe_cache_ensure_repack_tmp(void *& tmp, size_t & cap, size_t need) {
+    if (tmp && cap >= need) {
+        return cudaSuccess;
+    }
+    if (tmp) {
+        (void) cudaFree(tmp);
+        tmp = nullptr;
+        cap = 0;
+    }
+    cudaError_t err = cudaMalloc(&tmp, need);
+    if (err == cudaSuccess) {
+        cap = need;
+    }
+    return err;
+}
+
 struct moe_cache_job {
     int pool = -1;
     int slot = -1;
@@ -480,6 +496,10 @@ struct moe_cache_job {
     // the arena is off or the expert is registered in place
     int arena_hold = -1;
     moe_expert_arena * arena = nullptr;   // the arena of arena_hold
+    // WP 3.1/3.3: on-GPU sparse W2 repack when host RAM is read-only (valinor-memd / mmap)
+    bool down_gpu_repack = false;
+    int64_t down_I_cols  = 0;
+    int64_t down_L_rows  = 0;
     // when the job entered the queue (ggml_time_us), for the queue-wait latency; 0 when unset
     int64_t t_enqueued = 0;
 };
@@ -867,6 +887,8 @@ struct moe_cache_device {
     cudaStream_t compute_stream = nullptr;
     ggml_backend_cuda_context * backend_ctx = nullptr; // the context of the scheduler that created the session
     cudaStream_t fill_stream = nullptr;                // the fill worker's stream, created and dispatched before sizing
+    void * d_w2_repack_tmp = nullptr;                  // WP 3.1/3.3: 1-expert GPU scratch for read-only sparse W2 repack
+    size_t d_w2_repack_cap = 0;
     std::vector<char *> owned_regions;    // extra regions this device allocated itself (tests)
 
     // seating of the chunks ggml-alloc announced (moe_cache_plan_borrows): the pool of each
@@ -2210,9 +2232,24 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             const size_t bytes = j.role_bytes[r] + (j.pad_follows[r] ? p->role_pad[r] : 0);
             const void * src = parts ? (const void *) parts[r] :
                 pinned(j.source[r], bytes) ? j.source[r] : (const void *) (buf + p->role_offset[r]);
-            err = cudaMemcpyAsync(dst + p->role_offset[r], src, bytes, cudaMemcpyHostToDevice, stream);
-            if (err == cudaSuccess && p->role_pad[r] && !j.pad_follows[r]) {   // the last expert: its own first bytes
-                err = cudaMemcpyAsync(dst + p->role_offset[r] + p->role_bytes[r], src, p->role_pad[r], cudaMemcpyHostToDevice, stream);
+            if (r == MOE_ROLE_DOWN && j.down_gpu_repack) {
+                err = moe_cache_ensure_repack_tmp(device->d_w2_repack_tmp, device->d_w2_repack_cap, j.role_bytes[r]);
+                if (err == cudaSuccess) {
+                    err = cudaMemcpyAsync(device->d_w2_repack_tmp, src, j.role_bytes[r], cudaMemcpyHostToDevice, stream);
+                }
+                if (err == cudaSuccess) {
+                    ggml_cuda_nemochonk_repack_mxfp4_row_to_col(
+                            device->d_w2_repack_tmp, dst + p->role_offset[r], j.down_I_cols, j.down_L_rows, stream);
+                    if (p->role_pad[r]) {
+                        err = cudaMemcpyAsync(dst + p->role_offset[r] + p->role_bytes[r], dst + p->role_offset[r],
+                                              p->role_pad[r], cudaMemcpyDeviceToDevice, stream);
+                    }
+                }
+            } else {
+                err = cudaMemcpyAsync(dst + p->role_offset[r], src, bytes, cudaMemcpyHostToDevice, stream);
+                if (err == cudaSuccess && p->role_pad[r] && !j.pad_follows[r]) {   // the last expert: its own first bytes
+                    err = cudaMemcpyAsync(dst + p->role_offset[r] + p->role_bytes[r], src, p->role_pad[r], cudaMemcpyHostToDevice, stream);
+                }
             }
         }
         return err;
@@ -2526,11 +2563,29 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                     if (job.role_bytes[r] == 0) {
                         continue;
                     }
-                    error = cudaMemcpy(destination + pool->role_offset[r], job.source[r],
-                                       job.role_bytes[r] + (job.pad_follows[r] ? pool->role_pad[r] : 0), cudaMemcpyHostToDevice);
-                    if (error == cudaSuccess && pool->role_pad[r] && !job.pad_follows[r]) {
-                        error = cudaMemcpy(destination + pool->role_offset[r] + pool->role_bytes[r], job.source[r],
-                                           pool->role_pad[r], cudaMemcpyHostToDevice);
+                    if (r == MOE_ROLE_DOWN && job.down_gpu_repack) {
+                        error = moe_cache_ensure_repack_tmp(device->d_w2_repack_tmp, device->d_w2_repack_cap, job.role_bytes[r]);
+                        if (error == cudaSuccess) {
+                            error = cudaMemcpy(device->d_w2_repack_tmp, job.source[r], job.role_bytes[r], cudaMemcpyHostToDevice);
+                        }
+                        if (error == cudaSuccess) {
+                            ggml_cuda_nemochonk_repack_mxfp4_row_to_col(
+                                    device->d_w2_repack_tmp, destination + pool->role_offset[r], job.down_I_cols, job.down_L_rows, 0);
+                            if (pool->role_pad[r]) {
+                                error = cudaMemcpyAsync(destination + pool->role_offset[r] + pool->role_bytes[r],
+                                                        destination + pool->role_offset[r], pool->role_pad[r], cudaMemcpyDeviceToDevice, 0);
+                            }
+                            if (error == cudaSuccess) {
+                                error = cudaStreamSynchronize(0);
+                            }
+                        }
+                    } else {
+                        error = cudaMemcpy(destination + pool->role_offset[r], job.source[r],
+                                           job.role_bytes[r] + (job.pad_follows[r] ? pool->role_pad[r] : 0), cudaMemcpyHostToDevice);
+                        if (error == cudaSuccess && pool->role_pad[r] && !job.pad_follows[r]) {
+                            error = cudaMemcpy(destination + pool->role_offset[r] + pool->role_bytes[r], job.source[r],
+                                               pool->role_pad[r], cudaMemcpyHostToDevice);
+                        }
                     }
                 }
             }
@@ -4257,6 +4312,24 @@ static void moe_cache_job_sources(const moe_cache_layer & layer, const moe_cache
             (const char *) job.source[r] == (const char *) job.source[0] + pool.role_offset[r];
     }
     job.bytes = pool.expert_size;
+    job.down_gpu_repack = false;
+    job.down_I_cols = 0;
+    job.down_L_rows = 0;
+    if (!layer.tensor[MOE_ROLE_GATE] && layer.tensor[MOE_ROLE_DOWN] &&
+            layer.type[MOE_ROLE_DOWN] == GGML_TYPE_MXFP4 &&
+            ggml_cuda_down_is_vram_col_mxfp4(layer.tensor[MOE_ROLE_DOWN]) &&
+            !ggml_cuda_down_is_col_mxfp4(layer.tensor[MOE_ROLE_DOWN])) {
+        const int64_t I_cols = layer.ne0[MOE_ROLE_DOWN];
+        const size_t  row_b  = (size_t) (I_cols / 32) * 17u;
+        const int64_t L_rows = row_b > 0 ? (int64_t) (layer.bytes[MOE_ROLE_DOWN] / row_b) : 0;
+        if (ggml_mxfp4_col_shape_ok(I_cols, L_rows) &&
+                layer.bytes[MOE_ROLE_DOWN] == ggml_mxfp4_col_total_bytes(I_cols, L_rows)) {
+            job.down_gpu_repack = true;
+            job.down_I_cols     = I_cols;
+            job.down_L_rows     = L_rows;
+            job.whole           = false;
+        }
+    }
 }
 
 // ARENA: the host ranges a job reads (one for a packed layer, else one per tensor with its pad)
@@ -4724,6 +4797,35 @@ static void moe_cache_build_pending(
             if (n_rep_layers > 0) {
                 MOE_CACHE_LOG("[moe-cache] WP 3.1 GGML_MOE_SPARSE_W2=1 repacked %zu ungated MXFP4 ffn_down_exps layers (%zu experts) to column-major striped layout in %.1f ms\n",
                         n_rep_layers, n_rep_experts, (ggml_time_us() - t_rep0) / 1000.0);
+            }
+        }
+        // WP 3.1/3.3: when host RAM is read-only (valinor-memd / Windows mmap / Linux mmap) and GGML_MOE_SPARSE_W2=1,
+        // mark ungated MXFP4 layers for on-GPU VRAM repacking during preload/fill (0 extra RAM, keeps host row-major).
+        if (getenv("GGML_MOE_SPARSE_W2") && atoi(getenv("GGML_MOE_SPARSE_W2")) != 0) {
+            size_t n_vram_rep_layers = 0;
+            for (const auto & kv : device.layers) {
+                const moe_cache_layer & ly = kv.second;
+                if (!ly.tensor[MOE_ROLE_DOWN] || ly.tensor[MOE_ROLE_GATE] != nullptr ||
+                        ly.type[MOE_ROLE_DOWN] != GGML_TYPE_MXFP4 || ly.n_expert <= 0) {
+                    continue;
+                }
+                if (ggml_cuda_down_is_col_mxfp4(ly.tensor[MOE_ROLE_DOWN]) ||
+                        ggml_cuda_down_is_vram_col_mxfp4(ly.tensor[MOE_ROLE_DOWN])) {
+                    continue;
+                }
+                const int64_t I_cols = ly.ne0[MOE_ROLE_DOWN];
+                const size_t  row_b  = (size_t) (I_cols / 32) * 17u;
+                const int64_t L_rows = row_b > 0 ? (int64_t) (ly.bytes[MOE_ROLE_DOWN] / row_b) : 0;
+                if (!ggml_mxfp4_col_shape_ok(I_cols, L_rows) ||
+                        ly.bytes[MOE_ROLE_DOWN] != ggml_mxfp4_col_total_bytes(I_cols, L_rows)) {
+                    continue;
+                }
+                ggml_cuda_down_set_vram_col_mxfp4(ly.tensor[MOE_ROLE_DOWN], true);
+                n_vram_rep_layers++;
+            }
+            if (n_vram_rep_layers > 0) {
+                MOE_CACHE_LOG("[moe-cache] WP 3.1 GGML_MOE_SPARSE_W2=1 on-GPU VRAM sparse W2 repack active for %zu read-only MXFP4 layers\n",
+                        n_vram_rep_layers);
             }
         }
         device.host_ready = true;
@@ -5357,6 +5459,11 @@ static void moe_cache_free_device(moe_cache_device & device) {
         device.n_bands = 0;
         device.band_loans.clear();
         device.band_zones = 0;
+    }
+    if (device.d_w2_repack_tmp) {
+        cudaFree(device.d_w2_repack_tmp);
+        device.d_w2_repack_tmp = nullptr;
+        device.d_w2_repack_cap = 0;
     }
     if (device.d_input) {
         cudaFree(device.d_input);
@@ -6093,9 +6200,24 @@ static void moe_cache_rewarm_bulk_locked(moe_cache_session & session, moe_cache_
                 continue;
             }
             const size_t n = j.role_bytes[r] + (j.pad_follows[r] ? p.role_pad[r] : 0);
-            err = cudaMemcpyAsync(dst[i] + p.role_offset[r], j.source[r], n, cudaMemcpyHostToDevice, st);
-            if (err == cudaSuccess && p.role_pad[r] && !j.pad_follows[r]) {
-                err = cudaMemcpyAsync(dst[i] + p.role_offset[r] + p.role_bytes[r], j.source[r], p.role_pad[r], cudaMemcpyHostToDevice, st);
+            if (r == MOE_ROLE_DOWN && j.down_gpu_repack) {
+                err = moe_cache_ensure_repack_tmp(device.d_w2_repack_tmp, device.d_w2_repack_cap, j.role_bytes[r]);
+                if (err == cudaSuccess) {
+                    err = cudaMemcpyAsync(device.d_w2_repack_tmp, j.source[r], j.role_bytes[r], cudaMemcpyHostToDevice, st);
+                }
+                if (err == cudaSuccess) {
+                    ggml_cuda_nemochonk_repack_mxfp4_row_to_col(
+                            device.d_w2_repack_tmp, dst[i] + p.role_offset[r], j.down_I_cols, j.down_L_rows, st);
+                    if (p.role_pad[r]) {
+                        err = cudaMemcpyAsync(dst[i] + p.role_offset[r] + p.role_bytes[r], dst[i] + p.role_offset[r],
+                                              p.role_pad[r], cudaMemcpyDeviceToDevice, st);
+                    }
+                }
+            } else {
+                err = cudaMemcpyAsync(dst[i] + p.role_offset[r], j.source[r], n, cudaMemcpyHostToDevice, st);
+                if (err == cudaSuccess && p.role_pad[r] && !j.pad_follows[r]) {
+                    err = cudaMemcpyAsync(dst[i] + p.role_offset[r] + p.role_bytes[r], j.source[r], p.role_pad[r], cudaMemcpyHostToDevice, st);
+                }
             }
         }
     }
@@ -7458,6 +7580,53 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
             pool_left[p] = std::max(0, usable - reserve);
         }
     }
+    // Double-buffered pinned host staging for unpinned mmap/memfd preloads: avoids ROCm's
+    // ~300 MB/s unpinned H2D slow path (~100s -> ~2s for 30 GiB preload under valinor-memd).
+    char * pstage[2] = {nullptr, nullptr};
+    cudaEvent_t pstage_ev[2] = {nullptr, nullptr};
+    bool pstage_used[2] = {false, false};
+    int pstage_idx = 0;
+    size_t pstage_cap = 0;
+    if (!device.pin_direct) {
+        for (const auto & pp : device.pools) {
+            for (int r = 0; r < MOE_ROLES; r++) {
+                pstage_cap = std::max(pstage_cap, pp->role_bytes[r] + pp->role_pad[r]);
+            }
+        }
+        if (pstage_cap > 0) {
+            if (cudaHostAlloc((void **) &pstage[0], pstage_cap, 0) == cudaSuccess &&
+                cudaHostAlloc((void **) &pstage[1], pstage_cap, 0) == cudaSuccess &&
+                cudaEventCreateWithFlags(&pstage_ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&pstage_ev[1], cudaEventDisableTiming) == cudaSuccess) {
+            } else {
+                for (int b = 0; b < 2; b++) {
+                    if (pstage_ev[b]) { (void) cudaEventDestroy(pstage_ev[b]); pstage_ev[b] = nullptr; }
+                    if (pstage[b])    { (void) cudaFreeHost(pstage[b]);        pstage[b] = nullptr; }
+                }
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    auto preload_h2d = [&](void * d_dst, const void * h_src, size_t nbytes, bool is_pinned) -> cudaError_t {
+        if (!is_pinned && pstage[0] && pstage[1] && nbytes <= pstage_cap) {
+            const int b = pstage_idx;
+            pstage_idx ^= 1;
+            if (pstage_used[b]) {
+                cudaError_t e = cudaEventSynchronize(pstage_ev[b]);
+                if (e != cudaSuccess) {
+                    return e;
+                }
+            }
+            memcpy(pstage[b], h_src, nbytes);
+            cudaError_t e = cudaMemcpyAsync(d_dst, pstage[b], nbytes, cudaMemcpyHostToDevice, moe_cache_zone_stream);
+            if (e == cudaSuccess) {
+                e = cudaEventRecord(pstage_ev[b], moe_cache_zone_stream);
+                pstage_used[b] = true;
+            }
+            return e;
+        }
+        return cudaMemcpyAsync(d_dst, h_src, nbytes, cudaMemcpyHostToDevice, moe_cache_zone_stream);
+    };
     for (uint32_t i = 0; i < n_ranked && err == cudaSuccess; i++) {
         const int layer_number = ranking[i].layer, expert = ranking[i].expert;
         const auto l = device.layers.find(layer_number);
@@ -7530,17 +7699,38 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         if (a >= 0) {
             arena_held.push_back({ar, a});
         }
+        const bool preload_down_repack = !layer.tensor[MOE_ROLE_GATE] && layer.tensor[MOE_ROLE_DOWN] &&
+                layer.type[MOE_ROLE_DOWN] == GGML_TYPE_MXFP4 &&
+                ggml_cuda_down_is_vram_col_mxfp4(layer.tensor[MOE_ROLE_DOWN]) &&
+                !ggml_cuda_down_is_col_mxfp4(layer.tensor[MOE_ROLE_DOWN]);
+        const int64_t preload_I = preload_down_repack ? layer.ne0[MOE_ROLE_DOWN] : 0;
+        const size_t  preload_rb = preload_down_repack ? (size_t) (preload_I / 32) * 17u : 0;
+        const int64_t preload_L = (preload_down_repack && preload_rb > 0) ? (int64_t) (layer.bytes[MOE_ROLE_DOWN] / preload_rb) : 0;
         for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
             if (pool.role_bytes[r] == 0 || !layer.tensor[r]) {
                 continue;
             }
             const char * src = a >= 0 ? ar->slots[a].part[r] : (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
+            const bool src_pinned = (a >= 0) || device.pin_direct;
             const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
-            err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
-                                  cudaMemcpyHostToDevice, moe_cache_zone_stream);
-            if (err == cudaSuccess && pool.role_pad[r] && !follows) {
-                err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r],
-                                      cudaMemcpyHostToDevice, moe_cache_zone_stream);
+            if (r == MOE_ROLE_DOWN && preload_down_repack && ggml_mxfp4_col_shape_ok(preload_I, preload_L)) {
+                err = moe_cache_ensure_repack_tmp(device.d_w2_repack_tmp, device.d_w2_repack_cap, pool.role_bytes[r]);
+                if (err == cudaSuccess) {
+                    err = preload_h2d(device.d_w2_repack_tmp, src, pool.role_bytes[r], src_pinned);
+                }
+                if (err == cudaSuccess) {
+                    ggml_cuda_nemochonk_repack_mxfp4_row_to_col(
+                            device.d_w2_repack_tmp, dst + pool.role_offset[r], preload_I, preload_L, moe_cache_zone_stream);
+                    if (pool.role_pad[r]) {
+                        err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], dst + pool.role_offset[r],
+                                              pool.role_pad[r], cudaMemcpyDeviceToDevice, moe_cache_zone_stream);
+                    }
+                }
+            } else {
+                err = preload_h2d(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0), src_pinned);
+                if (err == cudaSuccess && pool.role_pad[r] && !follows) {
+                    err = preload_h2d(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r], src_pinned);
+                }
             }
         }
         moe_cache_slot & slot = pool.slots[s];
@@ -7563,6 +7753,10 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     }
     if (err != cudaSuccess) {
         (void) cudaStreamSynchronize(moe_cache_zone_stream);   // no copy may still read a slot given back
+    }
+    for (int b = 0; b < 2; b++) {
+        if (pstage_ev[b]) { (void) cudaEventDestroy(pstage_ev[b]); }
+        if (pstage[b])    { (void) cudaFreeHost(pstage[b]); }
     }
     for (const auto & h : arena_held) {
         h.first->release(h.second);
@@ -9115,6 +9309,8 @@ struct moe_hosted_state {
     cudaStream_t swap_copy_stream = nullptr;
     char * swap_stage = nullptr;
     size_t swap_stage_cap = 0;
+    void * d_swap_repack_tmp = nullptr;
+    size_t d_swap_repack_cap = 0;
     std::vector<smooth_swap_item> swap_inflight;
     uint64_t smooth_swaps_done = 0;
     uint64_t smooth_retires = 0;
@@ -9871,7 +10067,7 @@ static uint8_t * moe_route_trace_ring(const void * owner, int device) {
 // on done for all nrows rows
 #define MOE_ROUTER_MAX_COLS 8
 struct moe_router_args {
-    const nv_bfloat16 * x = nullptr;
+    const void * x = nullptr;
     const float * y = nullptr;
     float * dst = nullptr;
     int ncols2 = 0;            // row width / 2
@@ -9883,6 +10079,7 @@ struct moe_router_args {
     unsigned * done = nullptr;
     uint64_t * tagged = nullptr;   // the rows' logits as {layer tag, value} words (no fence, no counter), else done
     int w32_mode = 0;              // Phase C2.1: 0=legacy 1-row/CTA, 1=Wave32 8-rows/CTA uint4 cached, 2=Wave32 uint4 NT
+    bool is_f32 = false;           // true when x is GGML_TYPE_F32 (else GGML_TYPE_BF16)
 };
 
 // a 64-bit word written or read in one access by another block (device scope, relaxed)
@@ -9911,18 +10108,35 @@ static __device__ void moe_router_row(const moe_router_args & a, const int row, 
     }
     ggml_lds_barrier();
     float sumf[MOE_ROUTER_MAX_COLS] = {0.0f};
-    const int2   * x4 = (const int2 *) (a.x + (int64_t) row * a.stride_row);
     const float4 * y4 = (const float4 *) a.y;
-    for (int col4 = tid; col4 < a.ncols2/2; col4 += block_size) {
-        const int2 tmpx = x4[col4];
+    if (a.is_f32) {
+        const float4 * x4 = (const float4 *) ((const float *) a.x + (int64_t) row * a.stride_row);
+        for (int col4 = tid; col4 < a.ncols2/2; col4 += block_size) {
+            const float4 tmpx = x4[col4];
 #pragma unroll
-        for (int j = 0; j < MOE_ROUTER_MAX_COLS; ++j) {
-            if (j < a.ncols) {
-                const float4 tmpy = y4[j*(a.stride_col_y2/2) + col4];
-                ggml_cuda_mad(sumf[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx.x)[0]), tmpy.x);
-                ggml_cuda_mad(sumf[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx.x)[1]), tmpy.y);
-                ggml_cuda_mad(sumf[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx.y)[0]), tmpy.z);
-                ggml_cuda_mad(sumf[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx.y)[1]), tmpy.w);
+            for (int j = 0; j < MOE_ROUTER_MAX_COLS; ++j) {
+                if (j < a.ncols) {
+                    const float4 tmpy = y4[j*(a.stride_col_y2/2) + col4];
+                    ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+                    ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+                    ggml_cuda_mad(sumf[j], tmpx.z, tmpy.z);
+                    ggml_cuda_mad(sumf[j], tmpx.w, tmpy.w);
+                }
+            }
+        }
+    } else {
+        const int2 * x4 = (const int2 *) ((const nv_bfloat16 *) a.x + (int64_t) row * a.stride_row);
+        for (int col4 = tid; col4 < a.ncols2/2; col4 += block_size) {
+            const int2 tmpx = x4[col4];
+#pragma unroll
+            for (int j = 0; j < MOE_ROUTER_MAX_COLS; ++j) {
+                if (j < a.ncols) {
+                    const float4 tmpy = y4[j*(a.stride_col_y2/2) + col4];
+                    ggml_cuda_mad(sumf[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx.x)[0]), tmpy.x);
+                    ggml_cuda_mad(sumf[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx.x)[1]), tmpy.y);
+                    ggml_cuda_mad(sumf[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx.y)[0]), tmpy.z);
+                    ggml_cuda_mad(sumf[j], ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx.y)[1]), tmpy.w);
+                }
             }
         }
     }
@@ -10024,7 +10238,7 @@ static __device__ __forceinline__ void moe_router_row_w32_t(const moe_router_arg
     const int lane = threadIdx.x & 31;
     const int n8   = a.ncols2 >> 2;
     const int sy4  = a.stride_col_y2 >> 1;
-    const uint4  * x8 = (const uint4 *)  (a.x + (int64_t) row * a.stride_row);
+    const uint4  * x8 = (const uint4 *)  ((const nv_bfloat16 *) a.x + (int64_t) row * a.stride_row);
     const float4 * y4 = (const float4 *) a.y;
     constexpr int P = moe_pow2_ceil(NT);
     float acc[P];
@@ -10078,12 +10292,71 @@ static __device__ __forceinline__ void moe_router_row_w32_t(const moe_router_arg
     }
 }
 
+template <int NT, bool NT_W>
+static __device__ __forceinline__ void moe_router_row_w32_f32_t(const moe_router_args & a, const int row, const uint32_t tag) {
+    const int lane = threadIdx.x & 31;
+    const int n4   = a.ncols2 >> 1;
+    const int sy4  = a.stride_col_y2 >> 1;
+    const float4 * x4 = (const float4 *) ((const float *) a.x + (int64_t) row * a.stride_row);
+    const float4 * y4 = (const float4 *) a.y;
+    constexpr int P = moe_pow2_ceil(NT);
+    float acc[P];
+#pragma unroll
+    for (int k = 0; k < P; ++k) {
+        acc[k] = 0.0f;
+    }
+#pragma unroll 4
+    for (int idx = lane; idx < n4; idx += 32) {
+        float4 wv;
+#if defined(GGML_USE_HIP)
+        if constexpr (NT_W) {
+            const moe_u32x4 v4 = __builtin_nontemporal_load((const moe_u32x4 *) (x4 + idx));
+            wv = make_float4(__uint_as_float(v4[0]), __uint_as_float(v4[1]), __uint_as_float(v4[2]), __uint_as_float(v4[3]));
+        } else {
+            wv = x4[idx];
+        }
+#else
+        wv = x4[idx];
+#endif
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float4 a4 = y4[(size_t) k * sy4 + idx];
+            acc[k] = fmaf(wv.x, a4.x, acc[k]);
+            acc[k] = fmaf(wv.y, a4.y, acc[k]);
+            acc[k] = fmaf(wv.z, a4.z, acc[k]);
+            acc[k] = fmaf(wv.w, a4.w, acc[k]);
+        }
+    }
+    const float v = moe_tsum<P>(acc, lane);
+    const int tk  = moe_tsum_token<P>(lane);
+    if (lane == moe_tsum_lane<P>(tk) && tk < NT) {
+        if (a.tagged) {
+            moe_store_relaxed_device(a.tagged + (int64_t) tk * a.nrows + row, (uint64_t) tag << 32 | __float_as_uint(v));
+        } else {
+            a.dst[(int64_t) tk * a.stride_col_dst + row] = v;
+        }
+    }
+}
+
 static __device__ void moe_router_rows_w32(const moe_router_args & a, const int row_base, const uint32_t tag) {
     const int row = row_base + (threadIdx.x >> 5);
     if (row >= a.nrows) {
         return;
     }
     const bool nt = a.w32_mode >= 2;
+    if (a.is_f32) {
+        switch (a.ncols) {
+            case 1: nt ? moe_router_row_w32_f32_t<1, true>(a, row, tag) : moe_router_row_w32_f32_t<1, false>(a, row, tag); break;
+            case 2: nt ? moe_router_row_w32_f32_t<2, true>(a, row, tag) : moe_router_row_w32_f32_t<2, false>(a, row, tag); break;
+            case 3: nt ? moe_router_row_w32_f32_t<3, true>(a, row, tag) : moe_router_row_w32_f32_t<3, false>(a, row, tag); break;
+            case 4: nt ? moe_router_row_w32_f32_t<4, true>(a, row, tag) : moe_router_row_w32_f32_t<4, false>(a, row, tag); break;
+            case 5: nt ? moe_router_row_w32_f32_t<5, true>(a, row, tag) : moe_router_row_w32_f32_t<5, false>(a, row, tag); break;
+            case 6: nt ? moe_router_row_w32_f32_t<6, true>(a, row, tag) : moe_router_row_w32_f32_t<6, false>(a, row, tag); break;
+            case 7: nt ? moe_router_row_w32_f32_t<7, true>(a, row, tag) : moe_router_row_w32_f32_t<7, false>(a, row, tag); break;
+            default: nt ? moe_router_row_w32_f32_t<8, true>(a, row, tag) : moe_router_row_w32_f32_t<8, false>(a, row, tag); break;
+        }
+        return;
+    }
     switch (a.ncols) {
         case 1: nt ? moe_router_row_w32_t<1, true>(a, row, tag) : moe_router_row_w32_t<1, false>(a, row, tag); break;
         case 2: nt ? moe_router_row_w32_t<2, true>(a, row, tag) : moe_router_row_w32_t<2, false>(a, row, tag); break;
@@ -10215,7 +10488,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
                                           const uint64_t * d_exp_addr, int n_expert,
                                           uint64_t role_off0, uint64_t role_off1, uint64_t role_off2, int32_t * m_hit_ids,
                                           int tail_rank, int partial_max, bool skip_cold = false,
-                                          const float * tk_bias = nullptr) {
+                                          const float * tk_bias = nullptr, int n_enter_blocks = MOE_HOSTED_ENTER_BLOCKS) {
     if (side && !d_act8 && blockIdx.x == 0 && threadIdx.x == 0) {
 #if defined(GGML_USE_HIP)
         __hip_atomic_fetch_add(side, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -10232,9 +10505,9 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         tl0[7] = 0;
         tl0[5] = moe_tl_clock();
     }
-    // the router's workgroups after the entry's MOE_HOSTED_ENTER_BLOCKS
-    if ((int) blockIdx.x >= MOE_HOSTED_ENTER_BLOCKS) {
-        const int rblk = (int) blockIdx.x - MOE_HOSTED_ENTER_BLOCKS;
+    // the router's workgroups after the entry's n_enter_blocks
+    if ((int) blockIdx.x >= n_enter_blocks) {
+        const int rblk = (int) blockIdx.x - n_enter_blocks;
         if (rt.w32_mode > 0) {
             const int row_base = rblk * 8;
             moe_router_rows_w32(rt, row_base, pub_tag);
@@ -10262,7 +10535,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         }
         return;
     }
-    const int n_blocks = MOE_HOSTED_ENTER_BLOCKS;
+    const int n_blocks = n_enter_blocks;
     // the activations to the host: without block 0 when it computes the top-k of a tagged router (its system fence
     // would come before the top-k)
     const int b0 = tk_logits && rt.tagged ? 1 : 0;
@@ -10402,25 +10675,31 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
             }
         }
     }
-    // this block's writes reach device/host before it counts itself
-    if (d_exp_addr) {
-        ggml_cuda_fence_release_device();
+    // this block's writes reach device/host before it counts itself (skipped when launched as 1 single CTA)
+    if (n_blocks > 1) {
+        if (d_exp_addr) {
+            ggml_cuda_fence_release_device();
+        } else {
+            __threadfence_system();
+        }
+        __syncthreads();
+        __shared__ bool last;
+        if (threadIdx.x == 0) {
+            last = atomicAdd(d_seq + 1, 1u) == (unsigned) n_blocks - 1;
+        }
+        __syncthreads();
+        if (!last) {
+            return;
+        }
     } else {
-        __threadfence_system();
-    }
-    __syncthreads();
-    __shared__ bool last;
-    if (threadIdx.x == 0) {
-        last = atomicAdd(d_seq + 1, 1u) == (unsigned) n_blocks - 1;
-    }
-    __syncthreads();
-    if (!last) {
-        return;
+        __syncthreads();
     }
     const int rows = n_plan / 3;
     bool partial = false;   // GGML_CUDA_MOE_PARTIAL_HIT: hits on GPU immediately, <= partial_max non-tail missed experts on CPU
     if (d_exp_addr) {
-        ggml_cuda_fence_acquire_device();
+        if (n_blocks > 1) {
+            ggml_cuda_fence_acquire_device();
+        }
         __shared__ int s_any_miss;
         __shared__ int s_tail_miss;   // non-tail miss (counted when tail_on)
         __shared__ int s_miss_exp;    // distinct non-tail missing experts
@@ -14366,6 +14645,7 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
                     char * nb = nullptr;
                     if (cudaMallocHost((void **) &nb, max_exp) == cudaSuccess) {
                         if (st->swap_stage) (void) cudaFreeHost(st->swap_stage);
+        if (st->d_swap_repack_tmp) (void) cudaFree(st->d_swap_repack_tmp);
                         st->swap_stage = nb;
                         st->swap_stage_cap = max_exp;
                     } else {
@@ -14389,14 +14669,29 @@ void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream_ptr, bool nosp
                             if (j.role_bytes[r] == 0) continue;
                             const size_t nbytes = j.role_bytes[r] + (j.pad_follows[r] ? pool->role_pad[r] : 0);
                             char * rdst = dst + pool->role_offset[r];
-                            if (is_pinned(j.source[r], nbytes)) {
-                                (void) cudaMemcpyAsync(rdst, j.source[r], nbytes, cudaMemcpyHostToDevice, st->swap_copy_stream);
-                            } else if (!ggml_cuda_host_copy_bounce(rdst, 0, (const char *) j.source[r], 0, nbytes, 1, st->swap_copy_stream) &&
-                                       st->swap_stage && st->swap_stage_cap >= nbytes) {
-                                memcpy(st->swap_stage, j.source[r], nbytes);
-                                (void) cudaMemcpyAsync(rdst, st->swap_stage, nbytes, cudaMemcpyHostToDevice, st->swap_copy_stream);
+                            const bool do_repack = (r == MOE_ROLE_DOWN && j.down_gpu_repack);
+                            char * copy_dst = rdst;
+                            size_t copy_n   = nbytes;
+                            if (do_repack) {
+                                if (moe_cache_ensure_repack_tmp(st->d_swap_repack_tmp, st->d_swap_repack_cap, j.role_bytes[r]) == cudaSuccess) {
+                                    copy_dst = (char *) st->d_swap_repack_tmp;
+                                    copy_n   = j.role_bytes[r];
+                                }
                             }
-                            if (pool->role_pad[r] && !j.pad_follows[r]) {
+                            if (is_pinned(j.source[r], copy_n)) {
+                                (void) cudaMemcpyAsync(copy_dst, j.source[r], copy_n, cudaMemcpyHostToDevice, st->swap_copy_stream);
+                            } else if (!ggml_cuda_host_copy_bounce(copy_dst, 0, (const char *) j.source[r], 0, copy_n, 1, st->swap_copy_stream) &&
+                                       st->swap_stage && st->swap_stage_cap >= copy_n) {
+                                memcpy(st->swap_stage, j.source[r], copy_n);
+                                (void) cudaMemcpyAsync(copy_dst, st->swap_stage, copy_n, cudaMemcpyHostToDevice, st->swap_copy_stream);
+                            }
+                            if (do_repack && copy_dst != rdst) {
+                                ggml_cuda_nemochonk_repack_mxfp4_row_to_col(
+                                        st->d_swap_repack_tmp, rdst, j.down_I_cols, j.down_L_rows, st->swap_copy_stream);
+                                if (pool->role_pad[r]) {
+                                    (void) cudaMemcpyAsync(rdst + pool->role_bytes[r], rdst, pool->role_pad[r], cudaMemcpyDeviceToDevice, st->swap_copy_stream);
+                                }
+                            } else if (pool->role_pad[r] && !j.pad_follows[r]) {
                                 (void) cudaMemcpyAsync(rdst + pool->role_bytes[r], rdst, pool->role_pad[r], cudaMemcpyDeviceToDevice, st->swap_copy_stream);
                             }
                         }
@@ -15039,6 +15334,7 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
         if (st->swap_copy_ev) (void) cudaEventDestroy(st->swap_copy_ev);
         if (st->swap_copy_stream) (void) cudaStreamDestroy(st->swap_copy_stream);
         if (st->swap_stage) (void) cudaFreeHost(st->swap_stage);
+        if (st->d_swap_repack_tmp) (void) cudaFree(st->d_swap_repack_tmp);
         // the pins of the last plan go with the pools the session is about to free
     }
 }
@@ -17642,7 +17938,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         const ggml_tensor * rn = ctx.router_pending;
         const ggml_tensor * w = rn->src[0];
         const ggml_tensor * y = rn->src[1];
-        rta.x = (const nv_bfloat16 *) w->data;
+        rta.x = w->data;
+        rta.is_f32 = (w->type == GGML_TYPE_F32);
         rta.y = (const float *) y->data;
         rta.dst = (float *) rn->data;
         rta.ncols2 = (int) (w->ne[0] / 2);
@@ -17671,15 +17968,18 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         {
             static const int router_w32_env = getenv("GGML_CUDA_ROUTER_W32") ? atoi(getenv("GGML_CUDA_ROUTER_W32")) : 2;
             const int cc = ggml_cuda_info().devices[ctx.device].cc;
+            const bool w32_k_ok = rta.is_f32 ? (rta.ncols2 % 2 == 0 && rta.stride_row % 4 == 0)
+                                             : (rta.ncols2 % 128 == 0 && rta.stride_row % 8 == 0);
             if (router_w32_env > 0 && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
                     ggml_cuda_info().devices[ctx.device].warp_size == 32 &&
                     rta.ncols >= 1 && rta.ncols <= MOE_ROUTER_MAX_COLS &&
-                    rta.ncols2 % 128 == 0 && rta.stride_row % 8 == 0 && rta.stride_col_y2 % 2 == 0 &&
+                    w32_k_ok && rta.stride_col_y2 % 2 == 0 &&
                     ((uintptr_t) rta.x & 15u) == 0 && ((uintptr_t) rta.y & 15u) == 0) {
                 rta.w32_mode = router_w32_env;
                 static std::atomic<bool> logged_w32{false};
                 if (!logged_w32.exchange(true)) {
-                    fprintf(stderr, "[moe-cache] C2.1 Wave32 uint4 router active (mode=%d, 8 rows/CTA, 0 LDS, GGML_CUDA_ROUTER_W32=0 to disable)\n", rta.w32_mode);
+                    fprintf(stderr, "[moe-cache] C2.1 Wave32 uint4 router active (mode=%d, f32=%d, 8 rows/CTA, 0 LDS, GGML_CUDA_ROUTER_W32=0 to disable)\n",
+                            rta.w32_mode, (int) rta.is_f32);
                 }
             }
         }
@@ -17792,7 +18092,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                     (int) moe_mtp_skip_cold_renorm_on());
         }
     }
-    const unsigned enter_blocks = MOE_HOSTED_ENTER_BLOCKS + (rta.x ? (rta.w32_mode > 0 ? (rta.nrows + 7) / 8 : rta.nrows) : 0);
+    const int n_enter_blocks = MOE_HOSTED_ENTER_BLOCKS;
+    const unsigned enter_blocks = (unsigned) n_enter_blocks + (rta.x ? (rta.w32_mode > 0 ? (rta.nrows + 7) / 8 : rta.nrows) : 0);
     const bool tk_sigbias = tk && tp.use_sigmoid && tp.bias != nullptr;
     if (tk_sigbias) {
         k_moe_hosted_enter<true><<<enter_blocks, 256, 0, stream>>>((const float *) act->data,
@@ -17807,7 +18108,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                                   gpu_fast ? layer->d_exp_addr : nullptr, (int) layer->n_expert,
                                                   layer->role_off[0], layer->role_off[1], layer->role_off[2],
                                                   (gpu_fast && !(device->all_resident.load(std::memory_order_relaxed) && !is_guest)) ? layer->m_hit_ids : nullptr, tail_rank,
-                                                  gpu_fast ? moe_partial_hit_max() : 0, guest_skip_cold_gpu, tp.bias);
+                                                  gpu_fast ? moe_partial_hit_max() : 0, guest_skip_cold_gpu, tp.bias, n_enter_blocks);
     } else {
         k_moe_hosted_enter<false><<<enter_blocks, 256, 0, stream>>>((const float *) act->data,
                                                   moe_hosted_act_f32() || !st->split_cards.empty() ? layer->m_act : nullptr, layer->m_act8, (int64_t) n_tokens * n_embd,
@@ -17821,7 +18122,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                                   gpu_fast ? layer->d_exp_addr : nullptr, (int) layer->n_expert,
                                                   layer->role_off[0], layer->role_off[1], layer->role_off[2],
                                                   (gpu_fast && !(device->all_resident.load(std::memory_order_relaxed) && !is_guest)) ? layer->m_hit_ids : nullptr, tail_rank,
-                                                  gpu_fast ? moe_partial_hit_max() : 0, guest_skip_cold_gpu, nullptr);
+                                                  gpu_fast ? moe_partial_hit_max() : 0, guest_skip_cold_gpu, nullptr, n_enter_blocks);
     }
     // DIAGNOSTIC (GGML_CUDA_MOE_ROUTE_TRACE): the routing of this layer, after the entry kernel (its logits and top-k)
     if (moe_route_trace_path() && tk && n_tokens <= MOE_RT_TOK && layer->n_expert == TOPK_MOE_HOSTED_N_EXPERT) {
@@ -17977,14 +18278,16 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     // WP 3.3 (GGML_MOE_SPARSE_W2=1): ungated MXFP4 down in column-major striped layout uses fused
     // clamped-ReLU^2 + ballot sparse-column GEMV directly from raw FP32 `glu`, skipping Q8_1 quant.
     const bool down_is_col_mxfp4 = ungated && down->src[0]->type == GGML_TYPE_MXFP4 &&
-                                   ggml_cuda_down_is_col_mxfp4(down->src[0]->data) &&
+                                   ggml_cuda_down_is_vram_col_mxfp4(down->src[0]->data) &&
                                    ggml_mxfp4_col_shape_ok(n_ff, n_embd);
     const auto run_ungated_col_sparse = [&](const uint64_t * plan) {
         ggml_cuda_moe_cache_mmv(wtype, q8_act, plan, layer->d_act_ids, (float *) glu->data,
                                 n_embd, n_ff, rows, n_tokens, stream, groups_of(plan), (int) n_tokens);
+        // Always launch ungrouped (1 CTA per (p, row)): preserves pure ~16% per-token sparsity,
+        // saturates all 84+ CUs, and avoids NC=3/4 union-of-nonzeros stragglers.
         ggml_cuda_nemochonk_sparse_w2_col_mxfp4(
                 (const float *) glu->data, plan + 2 * rows, (float *) down->data,
-                n_ff, n_embd, rows, relu_clamp, stream, groups_of(plan));
+                n_ff, n_embd, rows, relu_clamp, stream, nullptr);
     };
     // WP 5.3 (GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH=1): single-stream fused routed + shared expert (0 extra HW queues).
     const bool nc_fused_shexp_on = nc_fused_shexp_ready &&

@@ -139,8 +139,8 @@ struct valinor_user_overrides {
     bool        dflash_native_off       = false;
     bool        tp_vocab_split_env_explicit = false;
 
-    // WP 7.1: opt-in VALINOR_NEXTGEN_PERF=1 profile toggle (default OFF during staging until live A-B-A sign-off).
-    bool        nextgen_perf_enabled    = false;
+    // WP 7.1: Valinor nextgen perf profile (promoted default ON after X399 hardware sign-off; VALINOR_NEXTGEN_PERF=0 to opt out).
+    bool        nextgen_perf_enabled    = true;
 };
 
 struct valinor_plan {

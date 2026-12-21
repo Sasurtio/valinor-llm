@@ -1210,11 +1210,12 @@ void ggml_cuda_q8_planar_prepare(ggml_backend_cuda_context & ctx, const ggml_cgr
 
     static const size_t max_bytes = []() -> size_t {
         const char * e = getenv("GGML_CUDA_Q8_PLANAR_MAX_MB");
-        const long long mb = (e && *e) ? atoll(e) : 64;
-        return mb > 0 ? (size_t) mb * 1024u * 1024u : (size_t) 64u * 1024u * 1024u;
+        const long long mb = (e && *e) ? atoll(e) : 128;
+        return mb > 0 ? (size_t) mb * 1024u * 1024u : (size_t) 128u * 1024u * 1024u;
     }();
 
-    // First pass: collect any Q8_0 weights that are viewed or consumed by non-MUL_MAT / non-default-prec ops.
+    // First pass: collect any Q8_0 weights that are viewed, consumed by Qwen4 HC (DSV4_HC_PRE / PREC_F16),
+    // or consumed by non-MUL_MAT / non-default-prec ops.
     std::unordered_set<const void *> forbidden;
     std::vector<const ggml_tensor *> candidates;
     std::unordered_set<const void *> cand_seen;
@@ -1222,6 +1223,14 @@ void ggml_cuda_q8_planar_prepare(ggml_backend_cuda_context & ctx, const ggml_cgr
         const ggml_tensor * n = cgraph->nodes[i];
         if (!n) {
             continue;
+        }
+        if (n->op == GGML_OP_DSV4_HC_PRE) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor * src = n->src[s];
+                if (src && src->op == GGML_OP_MUL_MAT && src->src[0] && src->src[0]->type == GGML_TYPE_Q8_0 && src->src[0]->data) {
+                    forbidden.insert(src->src[0]->data);
+                }
+            }
         }
         if (n->view_src && n->view_src->type == GGML_TYPE_Q8_0 && n->view_src->data) {
             forbidden.insert(n->view_src->data);
@@ -1249,16 +1258,16 @@ void ggml_cuda_q8_planar_prepare(ggml_backend_cuda_context & ctx, const ggml_cgr
             const ggml_tensor * w = n->src[0];
             if (w->op == GGML_OP_NONE && w->view_src == nullptr && w->data &&
                     w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
-                    ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                    ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                     w->ne[2] == 1 && w->ne[3] == 1 &&
                     w->ne[0] >= 64 && (w->ne[0] % 64) == 0 && w->ne[1] >= 64 &&
                     w->nb[0] == sizeof(block_q8_0) && w->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, w->ne[0]) &&
                     ((uintptr_t) w->data % 16) == 0 &&
                     ggml_nbytes(w) <= max_bytes &&
-                    !ggml_cuda_qwen4_hc_may_repack(w) &&
                     !ggml_cuda_hc_repack_lookup(ctx.device, w->data, nullptr) &&
                     std::strstr(w->name, "embd") == nullptr &&
-                    std::strstr(w->name, "output") == nullptr &&
+                    std::strcmp(w->name, "output.weight") != 0 &&
+                    std::strstr(w->name, "output_head") == nullptr &&
                     std::strstr(w->name, "eh_proj") == nullptr &&
                     std::strstr(w->name, "hc_") == nullptr) {
                 if (cand_seen.insert(w->data).second) {

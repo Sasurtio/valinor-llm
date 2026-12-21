@@ -924,10 +924,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
         latent = llama_tp_wrap(ctx0, latent, n_tokens);
     }
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+    auto * lu = build_lora_mm(l.ffn_latent_up, latent);
     if (hparams.n_layer_nextn == 0 && llama_tp_nemochonk_shexp_split_on()) {
         shared = llama_tp_wrap(ctx0, shared, n_tokens);
     }
-    return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+    return ggml_add(ctx0, lu, shared);
 }
 
 void llama_model_nemochonk::graph::build_moe_routed_begin(
@@ -1005,9 +1006,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe_routed_finish(
             l.ffn_down_shexp, nullptr, nullptr,
             nullptr,
             LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
-    if (hparams.n_layer_nextn == 0 && llama_tp_nemochonk_shexp_split_on()) {
-        shared = llama_tp_wrap(ctx0, shared, n_tokens);
-    }
     ggml_build_forward_expand(gf, shared);
 
     // First reader of `down`: triggers ggml_cuda_moe_hosted_flush (k_moe_hosted_merge).
@@ -1035,7 +1033,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe_routed_finish(
         latent = llama_tp_wrap(ctx0, latent, n_tokens);
     }
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+    auto * lu = build_lora_mm(l.ffn_latent_up, latent);
+    if (hparams.n_layer_nextn == 0 && llama_tp_nemochonk_shexp_split_on()) {
+        shared = llama_tp_wrap(ctx0, shared, n_tokens);
+    }
+    return ggml_add(ctx0, lu, shared);
 }
 
 // WP 4.3 (LLAMA_NEMOCHONK_PREFILL_HOIST=1): emit pre-mixer latent projection + router + topk

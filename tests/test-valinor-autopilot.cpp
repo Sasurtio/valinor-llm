@@ -104,7 +104,7 @@ static void test_single_7900xt_64gb_nemochonk_iq3() {
     CHECK(plan.arena_margin_mib == 5120); // 8.5% of 60 GiB rounded down to 512 MiB
     CHECK(plan.cache_ram_mib == 8192);    // smooth 45% of excess headroom above 4 GiB
     CHECK(plan.n_ctx == 262144);
-    CHECK(plan.n_batch == 2048);
+    CHECK(plan.n_batch == 16384);
     CHECK(plan.add_cpu_moe);
     CHECK(plan.cache_reserve_mib == 768);
     CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
@@ -361,7 +361,7 @@ static void test_overrides_and_apply_params_sentinels() {
     CHECK(params.cache_ram_mib == 2048);
 
     // Unset values filled in
-    CHECK(params.n_ubatch == 2048);
+    CHECK(params.n_ubatch == 16384);
     CHECK(params.n_gpu_layers == 99);
     CHECK(params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED);
     CHECK(params.cache_type_k == GGML_TYPE_Q8_0);
@@ -1000,7 +1000,7 @@ static void test_user_override_reflection_and_partial_arena_margin() {
 }
 
 static void test_nextgen_perf_autopilot_profile() {
-    // 1) Default (VALINOR_NEXTGEN_PERF unset / false): ZERO nextgen env vars emitted (strict staging baseline invariance).
+    // 1) Opt-out (VALINOR_NEXTGEN_PERF=0): ZERO nextgen env vars emitted (strict legacy baseline invariance).
     {
         valinor_hw_snapshot hw;
         hw.probed        = true;
@@ -1009,6 +1009,7 @@ static void test_nextgen_perf_autopilot_profile() {
         hw.ram_avail_mib = 54 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
         valinor_user_overrides ov;
+        ov.nextgen_perf_enabled = false;
         const auto plan = valinor_compute_plan(hw, make_nemochonk(45864, 4500, VALINOR_DRAFT_DFLASH2, 737), ov);
         CHECK(plan.active);
         CHECK(find_env(plan, "GGML_CPU_WIN_PIN").empty());
@@ -1020,10 +1021,10 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "GGML_CUDA_GDP_FUSED_DECODE").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH").empty());
         CHECK(find_env(plan, "LLAMA_SPEC_NGRAM_HYBRID").empty());
-        CHECK(find_env(plan, "GGML_CUDA_MOE_SMOOTH_SWAP").empty());
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P").empty());
     }
 
-    // 2) Opt-in VALINOR_NEXTGEN_PERF=1 on Windows RDNA4 + NemoChonk + DFlash2: emits full NemoChonk + Windows suite.
+    // 2) Default promoted nextgen profile on Windows RDNA4 + NemoChonk + DFlash2: emits full NemoChonk + Windows suite.
     {
         valinor_hw_snapshot hw;
         hw.probed        = true;
@@ -1032,30 +1033,35 @@ static void test_nextgen_perf_autopilot_profile() {
         hw.ram_avail_mib = 54 * 1024;
         hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
         valinor_user_overrides ov;
-        ov.nextgen_perf_enabled = true;
         const auto plan = valinor_compute_plan(hw, make_nemochonk(45864, 4500, VALINOR_DRAFT_DFLASH2, 737), ov);
         CHECK(plan.active);
         CHECK(find_env(plan, "GGML_CPU_WIN_PIN") == "1");
         CHECK(find_env(plan, "GGML_CUDA_EMBED_MAPPED_HOST") == "1");
         CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR") == "1");
-        CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR") == "0");
         CHECK(find_env(plan, "GGML_CUDA_MOE_SMOOTH_SWAP") == "1");
         CHECK(find_env(plan, "GGML_MOE_SPARSE_W2") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ROUTER_F32") == "1");
         CHECK(find_env(plan, "GGML_CUDA_NEMOCHONK_PREFILL_RING") == "1");
         CHECK(find_env(plan, "GGML_CUDA_MOE_RING_PROMOTE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_MERGE_REDUCE") == "1");
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_CPU_SPLIT") == "1");
         CHECK(find_env(plan, "LLAMA_NEMOCHONK_PREFILL_HOIST") == "1");
         CHECK(find_env(plan, "GGML_CUDA_WRES_FUSE_WRITE_READ") == "1");
         CHECK(find_env(plan, "GGML_CUDA_GDP_FUSED_DECODE") == "1");
         CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH").empty());
         CHECK(find_env(plan, "LLAMA_NEMOCHONK_GDP_REPLAY") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN") == "7");
+        CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP") == "6");
+        CHECK(find_env(plan, "LLAMA_DFLASH_CONF") == "0.16");
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P").empty());
         // Pending/manual opt-in flags must stay off in default VALINOR_NEXTGEN_PERF profile
         CHECK(find_env(plan, "LLAMA_SPEC_NGRAM_HYBRID").empty());
         CHECK(find_env(plan, "LLAMA_MTP_SKIP_COLD").empty());
     }
 
-    // 3) Opt-in VALINOR_NEXTGEN_PERF=1 on Linux RDNA3 + Qwen3.8 + explicit --spec-type: no Windows or NemoChonk-only flags.
+    // 3) Default promoted nextgen profile on Linux 2x 7900 XT TP=2 + NemoChonk MXFP4 + DFlash2: emits P2P + fused TP + shexp split.
     {
         valinor_hw_snapshot hw;
         hw.probed        = true;
@@ -1065,7 +1071,29 @@ static void test_nextgen_perf_autopilot_profile() {
         hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
         hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
         valinor_user_overrides ov;
-        ov.nextgen_perf_enabled = true;
+        const auto plan = valinor_compute_plan(hw, make_nemochonk(45864, 4500, VALINOR_DRAFT_DFLASH2, 794), ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.n_batch == 16384 && plan.n_ubatch == 16384);
+        CHECK(find_env(plan, "GGML_TP_PREFILL_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_FUSE_RMS_NORM") == "1");
+        CHECK(find_env(plan, "GGML_TP_FUSE_WRES") == "1");
+        CHECK(find_env(plan, "LLAMA_TP_SHEXP_SPLIT") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_CPU_SPLIT").empty()); // 1x GPU only
+        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "256");
+    }
+
+    // 4) Default promoted nextgen profile on Linux RDNA3 + Qwen3.8 + explicit --spec-type: no Windows or NemoChonk-only flags.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = false;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+        valinor_user_overrides ov;
         ov.spec_type_explicit   = true; // user passed --spec-type explicitly
         const auto plan = valinor_compute_plan(hw, make_qwen38(81000, 5500, VALINOR_DRAFT_DFLASH2, 1100), ov);
         CHECK(plan.active);
@@ -1079,6 +1107,7 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "GGML_CUDA_EMBED_MAPPED_HOST") == "1");
         CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR") == "1");
         CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR") == "1");
+        CHECK(find_env(plan, "GGML_TP_PREFILL_P2P") == "1");
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
     }
 }

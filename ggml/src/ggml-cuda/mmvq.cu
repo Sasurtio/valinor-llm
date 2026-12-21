@@ -835,8 +835,11 @@ static __global__ void mul_mat_vec_q_k32(const void * __restrict__ vx_arg, const
         const int shift = m > 0 ? (int) fusion.multi_row_end[m - 1] : 0;
         vx = fusion.multi_x[m];
         dst = fusion.multi_dst[m];
-        stride_col_dst = (int) fusion.multi_row_end[m] - shift;
+        stride_col_dst = (int) fusion.multi_nrows[m];
         row -= shift;
+        if (row >= stride_col_dst) {
+            return;
+        }
     }
     constexpr size_t bs = ggml_cuda_type_traits<type>::bs;
     const char * vrow = (const char *) vx + (size_t) row * stride_row_x * bs;
@@ -898,7 +901,10 @@ static __global__ void mul_mat_vec_q(
         row_shift      = m > 0 ? (int) fusion.multi_row_end[m - 1] : 0;
         vx_sel         = fusion.multi_x[m];
         dst_sel        = fusion.multi_dst[m];
-        stride_col_dst = fusion.multi_row_end[m] - row_shift;
+        stride_col_dst = fusion.multi_nrows[m];
+        if ((uint32_t) (r - row_shift) >= stride_col_dst) {
+            return;
+        }
     }
     const void    * GGML_CUDA_RESTRICT vx  = vx_sel;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
@@ -1054,15 +1060,16 @@ static __global__ void mul_mat_vec_q(
         if constexpr (kdec && mmvq_kdec_type(type)) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const int ri = (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst) ? i : 0;
                 mmvq_kdec w;
-                mmvq_kdec_load<type>(vx, kbx_offset + i*stride_row_x + kbx, kqs, w);
+                mmvq_kdec_load<type>(vx, kbx_offset + ri*stride_row_x + kbx, kqs, w);
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
                     tmp[j][i] += mmvq_kdec_dot<type>(w, &y[j*stride_col_y + kby], kqs);
                 }
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        mmvq_kdec_load<type>(vgate, kbx_offset + i*stride_row_x + kbx, kqs, w);
+                        mmvq_kdec_load<type>(vgate, kbx_offset + ri*stride_row_x + kbx, kqs, w);
 #pragma unroll
                         for (int j = 0; j < ncols_dst; ++j) {
                             tmp_gate[j][i] += mmvq_kdec_dot<type>(w, &y[j*stride_col_y + kby], kqs);
@@ -1136,7 +1143,8 @@ static __global__ void mul_mat_vec_q(
             };
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                const int kbx_i = kbx_offset + i*stride_row_x + kbx;
+                const int ri = (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst) ? i : 0;
+                const int kbx_i = kbx_offset + ri*stride_row_x + kbx;
                 accum_row(vx, kbx_i, tmp, i);
                 if constexpr (has_fusion) {
                     if (use_gate) {
@@ -1149,12 +1157,13 @@ static __global__ void mul_mat_vec_q(
             for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    const int ri = (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst) ? i : 0;
                     tmp[j][i] += vec_dot_q_cuda(
-                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        vx, &y[j*stride_col_y + kby], kbx_offset + ri*stride_row_x + kbx, kqs);
                     if constexpr (has_fusion) {
                         if (use_gate) {
                             tmp_gate[j][i] += vec_dot_q_cuda(
-                                vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                                vgate, &y[j*stride_col_y + kby], kbx_offset + ri*stride_row_x + kbx, kqs);
                         }
                     }
                 }
@@ -4723,8 +4732,10 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, const ggml_t
     fusion.multi_n = n;
     uint32_t rows = 0;
     for (int m = 0; m < n; m++) {
-        rows += (uint32_t) src0[m]->ne[1];
+        const uint32_t nrows_m = (uint32_t) src0[m]->ne[1];
+        rows += (uint32_t) GGML_PAD(nrows_m, 8);
         fusion.multi_row_end[m] = rows;
+        fusion.multi_nrows[m]   = nrows_m;
         fusion.multi_x[m]       = src0[m]->data;
         fusion.multi_dst[m]     = (float *) dst[m]->data;
     }

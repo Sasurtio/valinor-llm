@@ -870,8 +870,25 @@ void ggml_cuda_op_wres_read2_rms_norm(ggml_backend_cuda_context & ctx,
     }
 }
 
+static __device__ __forceinline__ float wres_load_mix_val(const void * mix, const int mix_type, const int idx) {
+    if (mix_type == 1) {
+        return __half2float(((const half *) mix)[idx]);
+    }
+    if (mix_type == 2) {
+        return ggml_cuda_cast<float>(((const nv_bfloat16 *) mix)[idx]);
+    }
+    return ((const float *) mix)[idx];
+}
+
+static int wres_mix_type_code(const ggml_tensor * mix) {
+    if (mix->type == GGML_TYPE_F16)  return 1;
+    if (mix->type == GGML_TYPE_BF16) return 2;
+    return 0;
+}
+
 static __global__ void wres_write_s3_vec4_f32(
-        const float * __restrict__ mix,
+        const void * __restrict__ mix,
+        const int mix_type,
         const float * __restrict__ weights,
         const float * __restrict__ streams,
         const float * __restrict__ update,
@@ -880,9 +897,9 @@ static __global__ void wres_write_s3_vec4_f32(
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
 
-    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
-    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
-    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float m00 = wres_load_mix_val(mix, mix_type, 0), m01 = wres_load_mix_val(mix, mix_type, 1), m02 = wres_load_mix_val(mix, mix_type, 2);
+    const float m10 = wres_load_mix_val(mix, mix_type, 3), m11 = wres_load_mix_val(mix, mix_type, 4), m12 = wres_load_mix_val(mix, mix_type, 5);
+    const float m20 = wres_load_mix_val(mix, mix_type, 6), m21 = wres_load_mix_val(mix, mix_type, 7), m22 = wres_load_mix_val(mix, mix_type, 8);
     const float w0 = weights[0], w1 = weights[1], w2 = weights[2];
 
     const float4 * st4 = (const float4 *) streams;
@@ -922,7 +939,8 @@ static __global__ void wres_write_s3_vec4_f32(
 
 template <int S>
 static __global__ void wres_write_scalar_f32(
-        const float * __restrict__ mix,
+        const void * __restrict__ mix,
+        const int mix_type,
         const float * __restrict__ weights,
         const float * __restrict__ streams,
         const float * __restrict__ update,
@@ -934,7 +952,7 @@ static __global__ void wres_write_scalar_f32(
     float m[S * S];
     float w[S];
 #pragma unroll
-    for (int i = 0; i < S * S; ++i) m[i] = mix[i];
+    for (int i = 0; i < S * S; ++i) m[i] = wres_load_mix_val(mix, mix_type, i);
 #pragma unroll
     for (int i = 0; i < S; ++i) w[i] = weights[i];
 
@@ -966,6 +984,7 @@ void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
     const ggml_tensor * streams = mm_mix->src[1];
 
     const int S = (int) mix->ne[0];
+    const int mix_type = wres_mix_type_code(mix);
     const int64_t N = streams->ne[1];
 
     constexpr int BLOCK_SIZE = 256;
@@ -977,7 +996,7 @@ void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
         const int64_t nb = std::min<int64_t>((n4 + BLOCK_SIZE - 1) / BLOCK_SIZE, 65535);
         const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned) nb, 1, 1), dim3(BLOCK_SIZE, 1, 1), 0, ctx.stream());
         ggml_cuda_kernel_launch(wres_write_s3_vec4_f32, launch_params,
-                (const float *) mix->data, (const float *) weights->data,
+                (const void *) mix->data, mix_type, (const float *) weights->data,
                 (const float *) streams->data, (const float *) update->data,
                 (float *) add->data, n4);
         return;
@@ -988,7 +1007,7 @@ void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
 #define WRES_WRITE_CASE(SN) \
     case SN: \
         ggml_cuda_kernel_launch(wres_write_scalar_f32<SN>, launch_params, \
-                (const float *) mix->data, (const float *) weights->data, \
+                (const void *) mix->data, mix_type, (const float *) weights->data, \
                 (const float *) streams->data, (const float *) update->data, \
                 (float *) add->data, N); \
         break;
@@ -1033,7 +1052,8 @@ static __device__ __forceinline__ void wres_store_q8_1_vec4(
 template <int BLOCK_SIZE, bool DUAL, bool ADD_U2, bool HAS_Q8 = false>
 static __global__ void __launch_bounds__(BLOCK_SIZE)
 wres_write_read_rms_norm_s3_vec4_f32(
-        const float * __restrict__ mix,
+        const void * __restrict__ mix,
+        const int mix_type,
         const float * __restrict__ w_write,
         const float * __restrict__ streams_in,
         const float * __restrict__ u1_ptr,
@@ -1054,9 +1074,9 @@ wres_write_read_rms_norm_s3_vec4_f32(
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
 
-    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
-    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
-    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float m00 = wres_load_mix_val(mix, mix_type, 0), m01 = wres_load_mix_val(mix, mix_type, 1), m02 = wres_load_mix_val(mix, mix_type, 2);
+    const float m10 = wres_load_mix_val(mix, mix_type, 3), m11 = wres_load_mix_val(mix, mix_type, 4), m12 = wres_load_mix_val(mix, mix_type, 5);
+    const float m20 = wres_load_mix_val(mix, mix_type, 6), m21 = wres_load_mix_val(mix, mix_type, 7), m22 = wres_load_mix_val(mix, mix_type, 8);
     const float ww0 = w_write[0], ww1 = w_write[1], ww2 = w_write[2];
     const float r00 = rw0[0], r01 = rw0[1], r02 = rw0[2];
     const float r10 = DUAL ? rw1[0] : 0.0f;
@@ -1300,7 +1320,8 @@ wres_write_read_rms_norm_s3_vec4_f32(
 template <int S, int BLOCK_SIZE, bool DUAL, bool ADD_U2>
 static __global__ void __launch_bounds__(BLOCK_SIZE)
 wres_write_read_rms_norm_scalar_f32(
-        const float * __restrict__ mix,
+        const void * __restrict__ mix,
+        const int mix_type,
         const float * __restrict__ w_write,
         const float * __restrict__ streams_in,
         const float * __restrict__ u1_ptr,
@@ -1324,7 +1345,7 @@ wres_write_read_rms_norm_scalar_f32(
     float r0[S];
     float r1[S];
 #pragma unroll
-    for (int i = 0; i < S * S; ++i) m[i] = mix[i];
+    for (int i = 0; i < S * S; ++i) m[i] = wres_load_mix_val(mix, mix_type, i);
 #pragma unroll
     for (int i = 0; i < S; ++i) {
         ww[i] = w_write[i];
@@ -1428,9 +1449,10 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
     const ggml_tensor * rw1     = dual ? mm1_opt->src[0] : nullptr;
     const ggml_tensor * nw1     = dual ? (mul1_opt->src[0] == rms1_opt ? mul1_opt->src[1] : mul1_opt->src[0]) : nullptr;
 
-    const int S     = (int) mix->ne[0];
-    const int D     = (int) mul0->ne[0];
-    const int64_t T = mul0->ne[1];
+    const int S        = (int) mix->ne[0];
+    const int mix_type = wres_mix_type_code(mix);
+    const int D        = (int) mul0->ne[0];
+    const int64_t T    = mul0->ne[1];
     float eps0 = 0.0f, eps1 = 0.0f;
     memcpy(&eps0, rms0->op_params, sizeof(float));
     if (dual) {
@@ -1461,7 +1483,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
         if (has_q8) {
             if (dual && add_u2) {
                 ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, true, true, true>, lp,
-                        (const float *) mix->data, (const float *) w_write->data,
+                        (const void *) mix->data, mix_type, (const float *) w_write->data,
                         (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data,
                         (float *) add_streams->data,
                         (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
@@ -1469,7 +1491,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
                         D4, T, eps0, eps1, q8_0, q8_1);
             } else if (dual && !add_u2) {
                 ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, true, false, true>, lp,
-                        (const float *) mix->data, (const float *) w_write->data,
+                        (const void *) mix->data, mix_type, (const float *) w_write->data,
                         (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr,
                         (float *) add_streams->data,
                         (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
@@ -1477,7 +1499,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
                         D4, T, eps0, eps1, q8_0, q8_1);
             } else if (!dual && add_u2) {
                 ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, false, true, true>, lp,
-                        (const float *) mix->data, (const float *) w_write->data,
+                        (const void *) mix->data, mix_type, (const float *) w_write->data,
                         (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data,
                         (float *) add_streams->data,
                         (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
@@ -1485,7 +1507,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
                         D4, T, eps0, eps1, q8_0, (block_q8_1 *) nullptr);
             } else {
                 ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, false, false, true>, lp,
-                        (const float *) mix->data, (const float *) w_write->data,
+                        (const void *) mix->data, mix_type, (const float *) w_write->data,
                         (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr,
                         (float *) add_streams->data,
                         (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
@@ -1496,7 +1518,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
         }
         if (dual && add_u2) {
             ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, true, true, false>, lp,
-                    (const float *) mix->data, (const float *) w_write->data,
+                    (const void *) mix->data, mix_type, (const float *) w_write->data,
                     (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data,
                     (float *) add_streams->data,
                     (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
@@ -1504,7 +1526,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
                     D4, T, eps0, eps1, (block_q8_1 *) nullptr, (block_q8_1 *) nullptr);
         } else if (dual && !add_u2) {
             ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, true, false, false>, lp,
-                    (const float *) mix->data, (const float *) w_write->data,
+                    (const void *) mix->data, mix_type, (const float *) w_write->data,
                     (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr,
                     (float *) add_streams->data,
                     (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
@@ -1512,7 +1534,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
                     D4, T, eps0, eps1, (block_q8_1 *) nullptr, (block_q8_1 *) nullptr);
         } else if (!dual && add_u2) {
             ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, false, true, false>, lp,
-                    (const float *) mix->data, (const float *) w_write->data,
+                    (const void *) mix->data, mix_type, (const float *) w_write->data,
                     (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data,
                     (float *) add_streams->data,
                     (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
@@ -1520,7 +1542,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
                     D4, T, eps0, eps1, (block_q8_1 *) nullptr, (block_q8_1 *) nullptr);
         } else {
             ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, false, false, false>, lp,
-                    (const float *) mix->data, (const float *) w_write->data,
+                    (const void *) mix->data, mix_type, (const float *) w_write->data,
                     (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr,
                     (float *) add_streams->data,
                     (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
@@ -1535,7 +1557,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
     case SN: \
         if (dual && add_u2) { \
             ggml_cuda_kernel_launch(wres_write_read_rms_norm_scalar_f32<SN, BLOCK_SIZE, true, true>, lp, \
-                    (const float *) mix->data, (const float *) w_write->data, \
+                    (const void *) mix->data, mix_type, (const float *) w_write->data, \
                     (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data, \
                     (float *) add_streams->data, \
                     (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data, \
@@ -1543,7 +1565,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
                     D, T, eps0, eps1); \
         } else if (dual) { \
             ggml_cuda_kernel_launch(wres_write_read_rms_norm_scalar_f32<SN, BLOCK_SIZE, true, false>, lp, \
-                    (const float *) mix->data, (const float *) w_write->data, \
+                    (const void *) mix->data, mix_type, (const float *) w_write->data, \
                     (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr, \
                     (float *) add_streams->data, \
                     (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data, \
@@ -1551,7 +1573,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
                     D, T, eps0, eps1); \
         } else if (add_u2) { \
             ggml_cuda_kernel_launch(wres_write_read_rms_norm_scalar_f32<SN, BLOCK_SIZE, false, true>, lp, \
-                    (const float *) mix->data, (const float *) w_write->data, \
+                    (const void *) mix->data, mix_type, (const float *) w_write->data, \
                     (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data, \
                     (float *) add_streams->data, \
                     (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data, \
@@ -1559,7 +1581,7 @@ void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
                     D, T, eps0, eps1); \
         } else { \
             ggml_cuda_kernel_launch(wres_write_read_rms_norm_scalar_f32<SN, BLOCK_SIZE, false, false>, lp, \
-                    (const float *) mix->data, (const float *) w_write->data, \
+                    (const void *) mix->data, mix_type, (const float *) w_write->data, \
                     (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr, \
                     (float *) add_streams->data, \
                     (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data, \

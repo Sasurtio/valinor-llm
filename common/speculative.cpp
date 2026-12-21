@@ -2530,6 +2530,11 @@ bool common_speculative_dflash_dump_cb(struct ggml_tensor * t, bool ask, void * 
 }
 
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+    bool reads_prompt() const override {
+        const char * v = getenv("LLAMA_DFLASH_LOOKUP_CHAIN");
+        return v && atoi(v) > 0;
+    }
+
     common_params_speculative_draft params;
 
     common_batch batch;        // noise tokens
@@ -2586,6 +2591,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             uint64_t             n_boost = 0;
             uint64_t             n_chain_toks = 0;
             uint64_t             n_chain_calls = 0;
+            uint64_t             n_copy_skips = 0;
+            uint64_t             n_copy_toks = 0;
+            bool                 last_was_copy = false;
+            int                  copy_cooldown = 0;
 
             static uint64_t hash4(llama_token a, llama_token b, llama_token c, llama_token d) {
                 uint64_t h = (uint64_t) (uint32_t) a * 0x9e3779b97f4a7c15ull;
@@ -2887,6 +2896,83 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         auto & result = *dp.result;
         const int64_t apos = dp.pos0;
+
+        // Phase C3.1 / Pass 3C: read lookup_chain / copy_skip dynamically (supports /dev/reconfigure).
+        const int lookup_chain = []() {
+            const char * v = getenv("LLAMA_DFLASH_LOOKUP_CHAIN");
+            return v ? std::max(0, atoi(v)) : 0;
+        }();
+        const float lookup_prior = []() {
+            const char * v = getenv("LLAMA_DFLASH_LOOKUP_PRIOR");
+            return v ? std::min(0.99f, std::max(0.50f, (float) atof(v))) : 0.94f;
+        }();
+        const int copy_skip_min = [&]() {
+            const char * v = getenv("LLAMA_DFLASH_COPY_SKIP");
+            if (v) {
+                return std::max(0, atoi(v));
+            }
+            return lookup_chain > 0 ? 6 : 0;   // default 6-gram exact suffix triggers fast-path copy-skip
+        }();
+
+        int32_t anchor_match = -1;
+        if (lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4) {
+            const auto & hist = *dp.prompt;
+            nat.lookup.sync(hist);
+            const size_t hn = hist.size();
+            anchor_match = nat.lookup.find(hist, hist[hn - 3], hist[hn - 2], hist[hn - 1], dp.id_last);
+            static bool logged_lc = false;
+            if (!logged_lc) {
+                logged_lc = true;
+                fprintf(stderr, "[dflash2] C3.1 suffix-lookup chaining active (chain=%d, prior=%.2f, copy_skip=%d, LLAMA_DFLASH_LOOKUP_CHAIN=0 to disable)\n",
+                        lookup_chain, (double) lookup_prior, copy_skip_min);
+            }
+            // Fast-path copy-skip: when an exact >= copy_skip_min-gram matches history with >= 3 continuation
+            // tokens, commit any pending DFlash2 KV rows (0.18 ms) and skip the full 2.0 ms neural draft pass.
+            if (copy_skip_min >= 4 && anchor_match >= copy_skip_min - 1 && hn >= (size_t) (copy_skip_min - 1) &&
+                    nat.lookup.copy_cooldown == 0 && (size_t) (anchor_match + 1 + 3) <= hn) {
+                bool long_match = true;
+                for (int back = 4; back < copy_skip_min; ++back) {
+                    if (hist[(size_t) anchor_match - (size_t) back] != hist[hn - (size_t) back]) {
+                        long_match = false;
+                        break;
+                    }
+                }
+                if (long_match) {
+                    const int n_avail = (int) (hn - (size_t) (anchor_match + 1));
+                    const int n_copy  = std::min({ lookup_chain, this->params.n_max, n_avail });
+                    if (n_copy >= std::max(3, this->params.n_min)) {
+                        if (nat.pend_n > 0 && nat.pend_pos0 >= 0) {
+                            const int n_commit = (int) (apos - nat.pend_pos0);
+                            if (n_commit > 0 && n_commit <= nat.pend_n) {
+                                nat.pend_n = n_commit;
+                                nat_commit_pending_now();
+                            } else {
+                                nat.pend_n = 0;
+                                nat.pend_pos0 = -1;
+                                nat.pend_dev = false;
+                                nat.pend_dev_row0 = 0;
+                            }
+                        }
+                        if (adapt_on) {
+                            adapt.begin(0);
+                        }
+                        nat.stat_p.clear();
+                        for (int c = 0; c < n_copy; ++c) {
+                            result.push_back(hist[(size_t) anchor_match + 1 + (size_t) c]);
+                            nat.stat_p.push_back(lookup_prior);
+                            if (adapt_on) {
+                                adapt.push_chained(0, lookup_prior);
+                            }
+                        }
+                        nat.lookup.last_was_copy = true;
+                        nat.lookup.n_copy_skips++;
+                        nat.lookup.n_copy_toks += (uint64_t) n_copy;
+                        return;
+                    }
+                }
+            }
+        }
+        nat.lookup.last_was_copy = false;
         int n_new = 0;
         int64_t ctx_pos0 = apos;
         if (nat.pend_n > 0 && nat.pend_pos0 >= 0) {
@@ -2946,31 +3032,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         nat.stat_p.clear();
 
-        // Phase C3.1 (Carnelian --lookup-chain + ef42c2fd): O(1) suffix lookup agreement boost & chaining
-        static const int lookup_chain = []() {
-            const char * v = getenv("LLAMA_DFLASH_LOOKUP_CHAIN");
-            return v ? std::max(0, atoi(v)) : 0;
-        }();
-        static const float lookup_prior = []() {
-            const char * v = getenv("LLAMA_DFLASH_LOOKUP_PRIOR");
-            return v ? std::min(0.99f, std::max(0.50f, (float) atof(v))) : 0.94f;
-        }();
-        int32_t anchor_match = -1;
-        if (lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4) {
-            const auto & hist = *dp.prompt;
-            nat.lookup.sync(hist);
-            const size_t hn = hist.size();
-            anchor_match = nat.lookup.find(hist, hist[hn - 3], hist[hn - 2], hist[hn - 1], dp.id_last);
-            static bool logged_lc = false;
-            if (!logged_lc) {
-                logged_lc = true;
-                fprintf(stderr, "[dflash2] C3.1 suffix-lookup chaining active (chain=%d, prior=%.2f, LLAMA_DFLASH_LOOKUP_CHAIN=0 to disable)\n",
-                        lookup_chain, (double) lookup_prior);
-            }
-        }
-
         double conf_chain = 1.0;
-        const double conf_j = std::max(conf, spec_conf_at(apos));
+        const double conf_dyn = [&]() {
+            const char * cf = getenv("LLAMA_DFLASH_CONF");
+            return cf ? atof(cf) : conf;
+        }();
+        const double conf_j = std::max(conf_dyn, spec_conf_at(apos));
         bool suffix_agrees = anchor_match >= 0;
         const int max_blk_drafts = std::min(15, std::max(1, block_size - 1));
         for (int j = 0; j < this->params.n_max && j < max_blk_drafts; ++j) {
@@ -3861,6 +3928,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         if (nat.d) {
+            if (!is_other) {
+                if (nat.lookup.last_was_copy) {
+                    nat.lookup.last_was_copy = false;
+                    if (n_accepted < 2) {
+                        nat.lookup.copy_cooldown = 8;
+                    }
+                } else if (nat.lookup.copy_cooldown > 0) {
+                    nat.lookup.copy_cooldown--;
+                }
+            }
             if (nat.pend_n > 0) {
                 nat.pend_n = std::min(nat.pend_n, (int) n_accepted + 1);
                 if (is_other && seq_id == 0) {

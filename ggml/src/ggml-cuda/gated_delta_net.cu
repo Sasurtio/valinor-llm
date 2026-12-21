@@ -909,6 +909,8 @@ struct gdp_fused_dev_args {
     ggml_cuda_ssm_conv_slots conv_slots;
     const float * g_d;
     const float * beta_d;
+    const float * gate_dt;
+    const float * gate_sa;
     const float * ssm_state_in;
     const int32_t * ssm_state_ids;
     float * ssm_state_out;
@@ -926,6 +928,9 @@ struct gdp_fused_dev_args {
     float qk_scale;
     float norm_eps;
     float gdn_scale;
+    float gate_cmin;
+    float gate_cmax;
+    int gate_has_clamp;
     int conv_w_stride;
     int sg1, sg2, sb1, sb2;
     int q_stride, k_stride, v_stride, g_proj_stride, dst_stride;
@@ -1164,7 +1169,15 @@ k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
         __syncthreads();
 
         // Phase 1B: 3x Householder recurrence in registers (s[0..7]) + optional deferred replay stash write
-        const float g_raw = a.g_d[(size_t) t * (size_t) a.sg2 + (size_t) h * (size_t) a.sg1];
+        float g_raw = a.g_d[(size_t) t * (size_t) a.sg2 + (size_t) h * (size_t) a.sg1];
+        if (a.gate_dt != nullptr) {
+            const float x_g = g_raw + a.gate_dt[h];
+            const float sp  = x_g > 20.0f ? x_g : log1pf(expf(x_g));
+            g_raw = sp * a.gate_sa[h];
+            if (a.gate_has_clamp) {
+                g_raw = fminf(fmaxf(g_raw, a.gate_cmin), a.gate_cmax);
+            }
+        }
         const float g_val = expf(g_raw);
         if constexpr (REPLAY) {
             if (defer) {
@@ -1182,7 +1195,11 @@ k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
                         wr_row[off_v + uh * DV + tid] = s_v[u][tid];
                     }
                     if (tid == 0) {
-                        wr_row[off_b + uh] = a.beta_d[(size_t) t * (size_t) a.sb2 + (size_t) uh * (size_t) a.sb1];
+                        float bu = a.beta_d[(size_t) t * (size_t) a.sb2 + (size_t) uh * (size_t) a.sb1];
+                        if (a.gate_dt != nullptr) {
+                            bu = 1.0f / (1.0f + expf(-bu));
+                        }
+                        wr_row[off_b + uh] = bu;
                     }
                 }
             }
@@ -1191,7 +1208,10 @@ k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
 #pragma unroll 1
         for (int u = 0; u < R; ++u) {
             const int64_t uh     = (int64_t) u * H + h;
-            const float   beta_u = a.beta_d[(size_t) t * (size_t) a.sb2 + (size_t) uh * (size_t) a.sb1];
+            float         beta_u = a.beta_d[(size_t) t * (size_t) a.sb2 + (size_t) uh * (size_t) a.sb1];
+            if (a.gate_dt != nullptr) {
+                beta_u = 1.0f / (1.0f + expf(-beta_u));
+            }
             const float   v_col  = s_v[u][col];
             const float4 * ks4   = (const float4 *) s_k[u];
             float kv_part = 0.0f;
@@ -1371,6 +1391,11 @@ void ggml_cuda_op_gdp_fused_decode(ggml_backend_cuda_context & ctx, const ggml_c
     dev.qk_scale              = args.qk_scale;
     dev.g_d                   = args.g_d;
     dev.beta_d                = args.beta_d;
+    dev.gate_dt               = args.gate_dt;
+    dev.gate_sa               = args.gate_sa;
+    dev.gate_cmin             = args.gate_cmin;
+    dev.gate_cmax             = args.gate_cmax;
+    dev.gate_has_clamp        = args.gate_has_clamp;
     dev.sg1                   = (int) args.sg1;
     dev.sg2                   = (int) args.sg2;
     dev.sb1                   = (int) args.sb1;

@@ -2050,7 +2050,7 @@ struct ggml_cuda_mm_fusion_args_host {
     uint32_t   q8_stride = 0;
     unsigned * q8_count  = nullptr;
 };
-#define GGML_CUDA_MMVQ_MULTI_MAX 4
+#define GGML_CUDA_MMVQ_MULTI_MAX 6
 
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -2069,10 +2069,11 @@ struct ggml_cuda_mm_fusion_args_device {
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
     // mmvq over several matrices of one type and width reading the same activation (one launch): the
-    // rows of matrix m end at multi_row_end[m] (rows counted across the matrices), its output is
-    // multi_dst[m]; 0 = one matrix
+    // padded rows of matrix m end at multi_row_end[m], its actual row count is multi_nrows[m], its
+    // output is multi_dst[m]; 0 = one matrix
     int          multi_n = 0;
     uint32_t     multi_row_end[GGML_CUDA_MMVQ_MULTI_MAX] = {0};
+    uint32_t     multi_nrows[GGML_CUDA_MMVQ_MULTI_MAX]   = {0};
     const void * multi_x[GGML_CUDA_MMVQ_MULTI_MAX]       = {nullptr};
     float *      multi_dst[GGML_CUDA_MMVQ_MULTI_MAX]     = {nullptr};
     // the MoE cache's up / gate / GLU (q8_out): the result also written as the q8_1 activation of down, block b of row r
@@ -2220,5 +2221,9 @@ bool         ggml_cuda_mapped_host_is_registered(const void * ptr);
 const void * ggml_cuda_mapped_host_resolve(const void * host_ptr);
 
 // WP 3.1 (GGML_MOE_SPARSE_W2=1): process-wide column-major MXFP4 down_exps tensor registry.
+// Host col_mxfp4 means both host RAM and VRAM are column-major; vram_col_mxfp4 means VRAM cache slots
+// are repacked to column-major on GPU load while read-only host RAM (valinor-memd / mmap) stays row-major.
 void ggml_cuda_down_set_col_mxfp4(const void * ptr, bool is_col);
 bool ggml_cuda_down_is_col_mxfp4(const void * ptr);
+void ggml_cuda_down_set_vram_col_mxfp4(const void * ptr, bool is_col);
+bool ggml_cuda_down_is_vram_col_mxfp4(const void * ptr);

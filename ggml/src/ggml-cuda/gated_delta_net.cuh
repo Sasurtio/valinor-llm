@@ -26,6 +26,12 @@ struct ggml_cuda_gdp_fused_decode_args {
     const float * g_d    = nullptr;
     const float * beta_d = nullptr;
     int64_t sg1 = 0, sg2 = 0, sb1 = 0, sb2 = 0;
+    // Optional inline gdn_gates: when gate_dt != nullptr, g_d is raw alpha_proj and beta_d is raw beta_proj
+    const float * gate_dt = nullptr;
+    const float * gate_sa = nullptr;
+    float gate_cmin = 0.0f;
+    float gate_cmax = 0.0f;
+    int   gate_has_clamp = 0;
     const float * ssm_state_in  = nullptr;
     const int32_t * ssm_state_ids = nullptr;
     int64_t ssm_state_row_stride = 0;

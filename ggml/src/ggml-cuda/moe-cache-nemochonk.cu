@@ -125,6 +125,78 @@ void ggml_cuda_nemochonk_relu2_q8_1(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// WP 3.1/3.3: GPU transposer from row-major MXFP4 [I_cols, L_rows] -> column-major striped MXFP4.
+// Bit-identical to ggml_repack_mxfp4_row_to_col() in ggml-moe-mxfp4-col.h.
+static __global__ void __launch_bounds__(64)
+k_nemochonk_repack_mxfp4_row_to_col(
+        const uint8_t * __restrict__ src,
+        uint8_t * __restrict__ dst,
+        const int64_t I_cols,
+        const int64_t L_rows) {
+    const int64_t n_stripes = L_rows >> 7;
+    const int64_t nb        = I_cols >> 5;
+    const size_t  row_bytes = (size_t) nb * 17u;
+    const int64_t p         = (int64_t) blockIdx.x;
+    const int64_t cb        = (int64_t) blockIdx.y;
+    const int     j         = (int) threadIdx.x; // 0..63
+    const int64_t r0        = p * 128;
+
+    uint8_t * nib_stripe = dst + (size_t) p * (size_t) I_cols * 64u;
+    uint8_t * sc_blk     = dst + (size_t) n_stripes * (size_t) I_cols * 64u
+                               + ((size_t) p * (size_t) nb + (size_t) cb) * 128u;
+
+    if (j < 32) {
+        sc_blk[j * 4 + 0] = src[(size_t) (r0 + 2 * j + 0)      * row_bytes + (size_t) cb * 17u];
+        sc_blk[j * 4 + 1] = src[(size_t) (r0 + 2 * j + 1)      * row_bytes + (size_t) cb * 17u];
+        sc_blk[j * 4 + 2] = src[(size_t) (r0 + 64 + 2 * j + 0) * row_bytes + (size_t) cb * 17u];
+        sc_blk[j * 4 + 3] = src[(size_t) (r0 + 64 + 2 * j + 1) * row_bytes + (size_t) cb * 17u];
+    }
+
+    __shared__ uint8_t s_lo[16][68];
+    __shared__ uint8_t s_hi[16][68];
+
+    const uint8_t * q_lo = src + (size_t) (r0 + j)      * row_bytes + (size_t) cb * 17u + 1u;
+    const uint8_t * q_hi = src + (size_t) (r0 + j + 64) * row_bytes + (size_t) cb * 17u + 1u;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        const uint8_t a = q_lo[c];
+        const uint8_t b = q_hi[c];
+        s_lo[c][j] = (uint8_t) ((a & 0x0Fu) | ((b & 0x0Fu) << 4));
+        s_hi[c][j] = (uint8_t) ((a >> 4)    | (b & 0xF0u));
+    }
+    __syncthreads();
+
+    // 64 threads x 32 bytes = 2048 bytes = 32 columns x 64 bytes
+    const int half_sel = j >> 5;       // 0 = cols 0..15, 1 = cols 16..31
+    const int c_in     = (j >> 1) & 15;
+    const int h_half   = j & 1;        // 0 = bytes 0..31, 1 = bytes 32..63
+    const uint8_t * sp = (half_sel == 0 ? s_lo[c_in] : s_hi[c_in]) + h_half * 32;
+    uint32_t * dp      = reinterpret_cast<uint32_t *>(
+            nib_stripe + (size_t) (cb * 32 + half_sel * 16 + c_in) * 64u + (size_t) h_half * 32u);
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const uint32_t v = (uint32_t) sp[4 * w + 0]
+                         | ((uint32_t) sp[4 * w + 1] << 8)
+                         | ((uint32_t) sp[4 * w + 2] << 16)
+                         | ((uint32_t) sp[4 * w + 3] << 24);
+        dp[w] = v;
+    }
+}
+
+void ggml_cuda_nemochonk_repack_mxfp4_row_to_col(
+        const void * d_src_row_major,
+        void * d_dst_col_major,
+        int64_t I_cols,
+        int64_t L_rows,
+        cudaStream_t stream) {
+    GGML_ASSERT(ggml_mxfp4_col_shape_ok(I_cols, L_rows));
+    const dim3 grid((unsigned) (L_rows >> 7), (unsigned) (I_cols >> 5), 1);
+    const dim3 block(64, 1, 1);
+    k_nemochonk_repack_mxfp4_row_to_col<<<grid, block, 0, stream>>>(
+            (const uint8_t *) d_src_row_major, (uint8_t *) d_dst_col_major, I_cols, L_rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // WP 3.3 (GGML_MOE_SPARSE_W2=1): GPU Decode Sparse-Column W2 Kernel (Column-Major Striped MXFP4)
 // Grid: (P = L/128, rows, 1), Block: 128 threads (4 Wave32 waves).
 // Phase A: wave-parallel clamped-ReLU^2 + Wave32 ballot exact-zero compaction into LDS (0 cross-wave barrier).
@@ -135,6 +207,37 @@ void ggml_cuda_nemochonk_relu2_q8_1(
 static __device__ __forceinline__ float nc_e8m0_to_f32(uint8_t e) {
     const uint32_t bits = (e == 0u) ? 0x00400000u : ((uint32_t) e << 23);
     return __uint_as_float(bits);
+}
+
+// Fast 4-nibble MXFP4 -> 2x half2 (2x-scaled |E2M1| with exact sign) in 3 RDNA3 perm instructions.
+// Byte 0 of nb2 holds (lo0 = low nibble, hi0 = high nibble); byte 1 holds (lo1 = low nibble, hi1 = high nibble).
+static __device__ __forceinline__ void nc_decode_mxfp4_quad_2x(
+        uint32_t nb2, float & w_lo0, float & w_lo1, float & w_hi0, float & w_hi1) {
+#if defined(GGML_USE_HIP)
+    // Pack the 4 nibbles into 4 bytes: byte0=lo0, byte1=lo1, byte2=hi0, byte3=hi1.
+    const uint32_t b4 = (nb2 & 0x000Fu) | ((nb2 & 0x0F00u) >> 0) | ((nb2 & 0x00F0u) << 12) | ((nb2 & 0xF000u) << 12);
+    // 2 * |E2M1| = {0, 1, 2, 3, 4, 6, 8, 12} -> FP16 high bytes (low bytes are all 0x00).
+    constexpr uint32_t LUT_LO = 0x42403C00u;
+    constexpr uint32_t LUT_HI = 0x4A484644u;
+    const uint32_t hi_bytes = __builtin_amdgcn_perm(LUT_HI, LUT_LO, b4 & 0x07070707u) | ((b4 << 4) & 0x80808080u);
+    const half2 h_lo = __builtin_bit_cast(half2, __builtin_amdgcn_perm(0u, hi_bytes, 0x010C000Cu));
+    const half2 h_hi = __builtin_bit_cast(half2, __builtin_amdgcn_perm(0u, hi_bytes, 0x030C020Cu));
+    const float2 f_lo = __half22float2(h_lo);
+    const float2 f_hi = __half22float2(h_hi);
+    w_lo0 = f_lo.x;
+    w_lo1 = f_lo.y;
+    w_hi0 = f_hi.x;
+    w_hi1 = f_hi.y;
+#else
+    static constexpr float lut2x[16] = {
+        0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
+       -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
+    };
+    w_lo0 = lut2x[nb2 & 0x0Fu];
+    w_lo1 = lut2x[(nb2 >> 8) & 0x0Fu];
+    w_hi0 = lut2x[(nb2 >> 4) & 0x0Fu];
+    w_hi1 = lut2x[(nb2 >> 12) & 0x0Fu];
+#endif
 }
 
 static __device__ __forceinline__ float2 nc_decode_mxfp4_pair_2x(uint32_t c0, uint32_t c1) {
@@ -182,15 +285,31 @@ static __device__ __forceinline__ uint32_t nc_readlane_u32(uint32_t val, int src
 #endif
 }
 
-// Single shared LDS struct allocated once per kernel CTA (25,344 bytes = 24.75 KiB -> 2 CTAs/CU on RDNA3/4)
-// so k_nemochonk_sparse_w2_col_mxfp4_grouped never duplicates static __shared__ across NC=1..4 instantiations.
+// Compact 6.75 KiB shared LDS struct (fits 8 CTAs/CU on RDNA3/4) reused across NC=1..4 via chunked flushes.
 struct nc_sparse_w2_lds {
-    static constexpr int PART_MAX = 1024;
+    static constexpr int CAP1 = 256;
+    static constexpr int CAP2 = 112;
+    static constexpr int CAP3 = 64;
+    static constexpr int CAP4 = 48;
     union {
-        float val[4][PART_MAX + 32];
-        float red[4][128];
-    } buf;
-    uint16_t col[4][PART_MAX + 32];
+        struct {
+            float    val[4][CAP1 + 32]; // 4,608 B
+            uint16_t col[4][CAP1 + 32]; // 2,304 B
+        } n1;
+        struct {
+            float    val[4][2][CAP2 + 32]; // 4,608 B
+            uint16_t col[4][CAP2 + 32];    // 1,152 B
+        } n2;
+        struct {
+            float    val[4][3][CAP3 + 32]; // 4,608 B
+            uint16_t col[4][CAP3 + 32];    //   768 B
+        } n3;
+        struct {
+            float    val[4][4][CAP4 + 32]; // 5,120 B
+            uint16_t col[4][CAP4 + 32];    //   640 B
+        } n4;
+        float red[4][128];                 // 2,048 B
+    } u;
 };
 
 static __device__ __forceinline__ void nc_accum_col_mxfp4(
@@ -240,53 +359,31 @@ static __device__ __forceinline__ void nc_sparse_w2_col_mxfp4_single_addr(
                                         + (size_t) p * (size_t) nb_total * 128u;
     const float * up_row = up_f32 + (int64_t) row * I_cols;
 
-    // Wave-compacted 16-wide burst path for I_cols <= 4096 (24.75 KiB LDS -> 2 CTAs/CU on RDNA3/4,
-    // aliasing final 4-wave reduction buffer with lds.buf.val). Issues 16 parallel nibble + 16 scale loads
-    // in flight per wave (128 global loads/CTA) to fully saturate GDDR6 latency with 0 register spills.
-    if (I_cols <= 4096) {
-        constexpr int BURST = 16;
+    const uint8_t * nib_lane = nib_stripe   + (size_t) lane * 2u;
+    const uint8_t * sc_lane  = scale_stripe + (size_t) lane * 4u;
 
-        const int cb_per_wave = (nb_total + 3) >> 2;
-        const int cb_beg      = wave * cb_per_wave;
-        const int cb_end      = (cb_beg + cb_per_wave < nb_total) ? (cb_beg + cb_per_wave) : nb_total;
+    const int cb_per_wave = (nb_total + 3) >> 2;
+    const int cb_beg      = wave * cb_per_wave;
+    const int cb_end      = (cb_beg + cb_per_wave < nb_total) ? (cb_beg + cb_per_wave) : nb_total;
 
-        int n_act = 0;
-#pragma unroll 1
-        for (int cb = cb_beg; cb < cb_end; ++cb) {
-            const int   c_idx = (cb << 5) + lane;
-            const float raw   = up_row[c_idx];
-            float y_half = 0.0f;
-            if (raw > 0.0f) {
-                const float t = clamp_limit > 0.0f ? clamp_limit * nc_fast_tanh_pos(raw * inv_clamp) : raw;
-                y_half = 0.5f * t * t; // pre-scale by 0.5 for 2x E2M1 LUT
-            }
-            const bool nz = (y_half > 0.0f);
-#if defined(GGML_USE_HIP)
-            const uint32_t mask = (uint32_t) __ballot(nz);
-#else
-            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, nz);
-#endif
-            if (mask != 0u) {
-                const int at = n_act + nc_mbcnt_lo(mask, lane);
-                if (nz) {
-                    lds.buf.val[wave][at] = y_half;
-                    lds.col[wave][at]     = (uint16_t) c_idx;
-                }
-                n_act += __popc(mask);
-            }
+    float acc_lo0 = 0.0f, acc_lo1 = 0.0f, acc_hi0 = 0.0f, acc_hi1 = 0.0f;
+
+    constexpr int BURST = 32;
+    int n_act = 0;
+    uint16_t last_c = (uint16_t) (cb_beg << 5);
+
+    auto flush_act = [&]() {
+        if (n_act <= 0) {
+            return;
         }
-        // Zero-pad tail so the 16-wide burst loop executes branchless with valid column 0 addresses.
-        lds.buf.val[wave][n_act + lane] = 0.0f;
-        lds.col[wave][n_act + lane]     = 0u;
-
-        float acc_lo0 = 0.0f, acc_lo1 = 0.0f, acc_hi0 = 0.0f, acc_hi1 = 0.0f;
-        const uint8_t * nib_lane = nib_stripe   + (size_t) lane * 2u;
-        const uint8_t * sc_lane  = scale_stripe + (size_t) lane * 4u;
+        // Pad with zero activation and last_c so full 32-column bursts need no inner branches.
+        lds.u.n1.val[wave][n_act + lane] = 0.0f;
+        lds.u.n1.col[wave][n_act + lane] = last_c;
 
 #pragma unroll 1
         for (int i = 0; i < n_act; i += BURST) {
-            const uint32_t cv = (lane < BURST) ? (uint32_t) lds.col[wave][i + lane] : 0u;
-            const float    xv = (lane < BURST) ? lds.buf.val[wave][i + lane] : 0.0f;
+            const uint32_t cv = (uint32_t) lds.u.n1.col[wave][i + lane];
+            const float    xv = lds.u.n1.val[wave][i + lane];
             uint32_t nb[BURST];
             uint32_t sc[BURST];
 #pragma unroll
@@ -295,103 +392,76 @@ static __device__ __forceinline__ void nc_sparse_w2_col_mxfp4_single_addr(
                 nb[j] = (uint32_t) *(const uint16_t *) (nib_lane + (size_t) c * 64u);
                 sc[j] = *(const uint32_t *) (sc_lane + (size_t) (c >> 5) * 128u);
             }
+#if defined(GGML_USE_HIP)
+            // Keep all 32 column+scale loads in flight before the first waitcnt/FMA.
+            __builtin_amdgcn_sched_barrier(0);
+#endif
 #pragma unroll
             for (int j = 0; j < BURST; ++j) {
-                const float    v  = nc_readlane_f32(xv, j);
-                const uint32_t b  = nb[j];
-                const uint32_t s4 = sc[j];
-                const float2 w_lo = nc_decode_mxfp4_pair_2x(b & 0x0Fu, (b >> 8) & 0x0Fu);
-                const float2 w_hi = nc_decode_mxfp4_pair_2x((b >> 4) & 0x0Fu, (b >> 12) & 0x0Fu);
-                acc_lo0 = fmaf(w_lo.x, v * nc_e8m0_to_f32((uint8_t) (s4 & 0xFFu)),         acc_lo0);
-                acc_lo1 = fmaf(w_lo.y, v * nc_e8m0_to_f32((uint8_t) ((s4 >> 8) & 0xFFu)),  acc_lo1);
-                acc_hi0 = fmaf(w_hi.x, v * nc_e8m0_to_f32((uint8_t) ((s4 >> 16) & 0xFFu)), acc_hi0);
-                acc_hi1 = fmaf(w_hi.y, v * nc_e8m0_to_f32((uint8_t) ((s4 >> 24) & 0xFFu)), acc_hi1);
+                const float v = nc_readlane_f32(xv, j);
+                float w_lo0, w_lo1, w_hi0, w_hi1;
+                nc_decode_mxfp4_quad_2x(nb[j], w_lo0, w_lo1, w_hi0, w_hi1);
+                const uint32_t sc4 = sc[j];
+                acc_lo0 = fmaf(w_lo0, v * nc_e8m0_to_f32((uint8_t) (sc4 & 0xFFu)),         acc_lo0);
+                acc_lo1 = fmaf(w_lo1, v * nc_e8m0_to_f32((uint8_t) ((sc4 >> 8) & 0xFFu)),  acc_lo1);
+                acc_hi0 = fmaf(w_hi0, v * nc_e8m0_to_f32((uint8_t) ((sc4 >> 16) & 0xFFu)), acc_hi0);
+                acc_hi1 = fmaf(w_hi1, v * nc_e8m0_to_f32((uint8_t) ((sc4 >> 24) & 0xFFu)), acc_hi1);
             }
         }
+        n_act = 0;
+    };
 
-        // Wait for all waves to finish reading lds.buf.val before aliasing into lds.buf.red.
-        ggml_lds_barrier();
-        lds.buf.red[wave][2 * lane + 0]      = acc_lo0;
-        lds.buf.red[wave][2 * lane + 1]      = acc_lo1;
-        lds.buf.red[wave][64 + 2 * lane + 0] = acc_hi0;
-        lds.buf.red[wave][64 + 2 * lane + 1] = acc_hi1;
-        ggml_lds_barrier();
-
-        const float total = lds.buf.red[0][tid] + lds.buf.red[1][tid] + lds.buf.red[2][tid] + lds.buf.red[3][tid];
-        dst[(int64_t) row * L_rows + (int64_t) p * 128 + tid] = total;
-        return;
-    }
-
-    // Fallback path for I_cols > 4096 (reuses lds.buf.red -> zero extra LDS)
-    float acc_lo0 = 0.0f, acc_lo1 = 0.0f, acc_hi0 = 0.0f, acc_hi1 = 0.0f;
-
-    const int cb_per_wave = (nb_total + 3) >> 2;
-    const int cb_beg      = wave * cb_per_wave;
-    const int cb_end      = (cb_beg + cb_per_wave < nb_total) ? (cb_beg + cb_per_wave) : nb_total;
-
-    for (int cb = cb_beg; cb < cb_end; ++cb) {
-        const int c_base = cb << 5;
-        const float raw  = up_row[c_base + lane];
-        float y_half = 0.0f;
-        if (raw > 0.0f) {
-            const float t = clamp_limit > 0.0f ? clamp_limit * nc_fast_tanh_pos(raw * inv_clamp) : raw;
-            y_half = 0.5f * t * t; // pre-scale by 0.5 for 2x E2M1 LUT
+    // Load up_row in 4-block bursts (128 floats/wave) to hide GDDR6 latency on activations.
+#pragma unroll 1
+    for (int cb = cb_beg; cb < cb_end; cb += 4) {
+        float raw4[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            raw4[s] = (cb + s < cb_end) ? up_row[((cb + s) << 5) + lane] : 0.0f;
         }
-        const bool nz = (y_half > 0.0f);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (cb + s >= cb_end) {
+                break;
+            }
+            const float raw = raw4[s];
+            float y_half = 0.0f;
+            if (raw > 0.0f) {
+                const float t = clamp_limit > 0.0f ? clamp_limit * nc_fast_tanh_pos(raw * inv_clamp) : raw;
+                y_half = 0.5f * t * t;
+            }
+            const bool nz = (y_half > 0.0f);
 #if defined(GGML_USE_HIP)
-        uint32_t mask = (uint32_t) __ballot(nz);
+            const uint32_t mask = (uint32_t) __ballot(nz);
 #else
-        uint32_t mask = __ballot_sync(0xFFFFFFFFu, nz);
+            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, nz);
 #endif
-        if (mask == 0u) {
-            continue;
+            if (mask != 0u) {
+                const int cnt = __popc(mask);
+                if (n_act + cnt > nc_sparse_w2_lds::CAP1) {
+                    flush_act();
+                }
+                const int c_idx = ((cb + s) << 5) + lane;
+                const int at = n_act + nc_mbcnt_lo(mask, lane);
+                if (nz) {
+                    lds.u.n1.val[wave][at] = y_half;
+                    lds.u.n1.col[wave][at] = (uint16_t) c_idx;
+                }
+                n_act += cnt;
+                last_c = (uint16_t) (((cb + s) << 5) + (31 - __clz(mask)));
+            }
         }
-
-        const uint32_t sc4 = *(const uint32_t *) (scale_stripe + (size_t) cb * 128u + (size_t) lane * 4u);
-        const uint8_t * nib_cb = nib_stripe + (size_t) c_base * 64u + (size_t) lane * 2u;
-        float blk_lo0 = 0.0f, blk_lo1 = 0.0f, blk_hi0 = 0.0f, blk_hi1 = 0.0f;
-
-        while (__popc(mask) >= 4) {
-            const int b0 = __ffs(mask) - 1; mask &= (mask - 1u);
-            const int b1 = __ffs(mask) - 1; mask &= (mask - 1u);
-            const int b2 = __ffs(mask) - 1; mask &= (mask - 1u);
-            const int b3 = __ffs(mask) - 1; mask &= (mask - 1u);
-
-            const uint32_t n0 = (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b0 * 64u);
-            const uint32_t n1 = (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b1 * 64u);
-            const uint32_t n2 = (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b2 * 64u);
-            const uint32_t n3 = (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b3 * 64u);
-
-            const float v0 = nc_readlane_f32(y_half, b0);
-            const float v1 = nc_readlane_f32(y_half, b1);
-            const float v2 = nc_readlane_f32(y_half, b2);
-            const float v3 = nc_readlane_f32(y_half, b3);
-
-            nc_accum_col_mxfp4(n0, v0, blk_lo0, blk_lo1, blk_hi0, blk_hi1);
-            nc_accum_col_mxfp4(n1, v1, blk_lo0, blk_lo1, blk_hi0, blk_hi1);
-            nc_accum_col_mxfp4(n2, v2, blk_lo0, blk_lo1, blk_hi0, blk_hi1);
-            nc_accum_col_mxfp4(n3, v3, blk_lo0, blk_lo1, blk_hi0, blk_hi1);
-        }
-        while (mask != 0u) {
-            const int b0 = __ffs(mask) - 1; mask &= (mask - 1u);
-            const uint32_t n0 = (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b0 * 64u);
-            const float    v0 = nc_readlane_f32(y_half, b0);
-            nc_accum_col_mxfp4(n0, v0, blk_lo0, blk_lo1, blk_hi0, blk_hi1);
-        }
-
-        acc_lo0 = fmaf(blk_lo0, nc_e8m0_to_f32((uint8_t) (sc4 & 0xFFu)), acc_lo0);
-        acc_lo1 = fmaf(blk_lo1, nc_e8m0_to_f32((uint8_t) ((sc4 >> 8) & 0xFFu)), acc_lo1);
-        acc_hi0 = fmaf(blk_hi0, nc_e8m0_to_f32((uint8_t) ((sc4 >> 16) & 0xFFu)), acc_hi0);
-        acc_hi1 = fmaf(blk_hi1, nc_e8m0_to_f32((uint8_t) ((sc4 >> 24) & 0xFFu)), acc_hi1);
     }
+    flush_act();
 
-    lds.buf.red[wave][2 * lane + 0]      = acc_lo0;
-    lds.buf.red[wave][2 * lane + 1]      = acc_lo1;
-    lds.buf.red[wave][64 + 2 * lane + 0] = acc_hi0;
-    lds.buf.red[wave][64 + 2 * lane + 1] = acc_hi1;
+    ggml_lds_barrier();
+    lds.u.red[wave][2 * lane + 0]      = acc_lo0;
+    lds.u.red[wave][2 * lane + 1]      = acc_lo1;
+    lds.u.red[wave][64 + 2 * lane + 0] = acc_hi0;
+    lds.u.red[wave][64 + 2 * lane + 1] = acc_hi1;
     ggml_lds_barrier();
 
-    const float total = lds.buf.red[0][tid] + lds.buf.red[1][tid] + lds.buf.red[2][tid] + lds.buf.red[3][tid];
+    const float total = lds.u.red[0][tid] + lds.u.red[1][tid] + lds.u.red[2][tid] + lds.u.red[3][tid];
     dst[(int64_t) row * L_rows + (int64_t) p * 128 + tid] = total;
 }
 
@@ -411,8 +481,8 @@ static __device__ __forceinline__ void nc_sparse_w2_col_mxfp4_device(
 }
 
 // Grouped sparse-column MXFP4 W2 for NC in {2, 3, 4} rows sharing the exact same expert weight `w_addr`.
-// Reads each active nibble column & E8M0 scale ONCE across all NC rows with 4-wide parallel fetch bursts;
-// reuses caller's nc_sparse_w2_lds.buf.red so zero extra LDS is allocated.
+// Wave-compacted across cb blocks with 16-wide (NC=2) / 8-wide (NC=3,4) parallel nibble bursts and
+// overlapped per-cb E8M0 scale loads (zero serial per-cb remainder stalls, 6.75 KiB LDS -> 4+ CTAs/CU).
 template <int NC>
 static __device__ __forceinline__ void nc_sparse_w2_col_mxfp4_grouped_n(
         const int p,
@@ -435,6 +505,8 @@ static __device__ __forceinline__ void nc_sparse_w2_col_mxfp4_grouped_n(
     const uint8_t * nib_stripe   = base + (size_t) p * (size_t) I_cols * 64u;
     const uint8_t * scale_stripe = base + (size_t) n_stripes * (size_t) I_cols * 64u
                                         + (size_t) p * (size_t) nb_total * 128u;
+    const uint8_t * nib_lane = nib_stripe   + (size_t) lane * 2u;
+    const uint8_t * sc_lane  = scale_stripe + (size_t) lane * 4u;
 
     int rows_k[NC];
 #pragma unroll
@@ -443,15 +515,110 @@ static __device__ __forceinline__ void nc_sparse_w2_col_mxfp4_grouped_n(
     }
 
     float acc_lo0[NC], acc_lo1[NC], acc_hi0[NC], acc_hi1[NC];
+    float blk_lo0[NC], blk_lo1[NC], blk_hi0[NC], blk_hi1[NC];
 #pragma unroll
     for (int k = 0; k < NC; ++k) {
         acc_lo0[k] = 0.0f; acc_lo1[k] = 0.0f; acc_hi0[k] = 0.0f; acc_hi1[k] = 0.0f;
+        blk_lo0[k] = 0.0f; blk_lo1[k] = 0.0f; blk_hi0[k] = 0.0f; blk_hi1[k] = 0.0f;
     }
 
     const int cb_per_wave = (nb_total + 3) >> 2;
     const int cb_beg      = wave * cb_per_wave;
     const int cb_end      = (cb_beg + cb_per_wave < nb_total) ? (cb_beg + cb_per_wave) : nb_total;
 
+    constexpr int CAP   = (NC == 2) ? nc_sparse_w2_lds::CAP2 : ((NC == 3) ? nc_sparse_w2_lds::CAP3 : nc_sparse_w2_lds::CAP4);
+    constexpr int BURST = (NC == 2) ? 16 : 8;
+
+    auto col_ptr = [&]() -> uint16_t * {
+        if constexpr (NC == 2) return lds.u.n2.col[wave];
+        else if constexpr (NC == 3) return lds.u.n3.col[wave];
+        else return lds.u.n4.col[wave];
+    };
+    auto val_ptr = [&](int k) -> float * {
+        if constexpr (NC == 2) return lds.u.n2.val[wave][k];
+        else if constexpr (NC == 3) return lds.u.n3.val[wave][k];
+        else return lds.u.n4.val[wave][k];
+    };
+
+    uint32_t prev_cb = 0xFFFFFFFFu;
+    uint32_t sc_cur  = 0u;
+    int n_act = 0;
+    uint16_t last_c = (uint16_t) (cb_beg << 5);
+
+    auto flush_blk_scales = [&](uint32_t sc4) {
+        const float s0 = nc_e8m0_to_f32((uint8_t) (sc4 & 0xFFu));
+        const float s1 = nc_e8m0_to_f32((uint8_t) ((sc4 >> 8) & 0xFFu));
+        const float s2 = nc_e8m0_to_f32((uint8_t) ((sc4 >> 16) & 0xFFu));
+        const float s3 = nc_e8m0_to_f32((uint8_t) ((sc4 >> 24) & 0xFFu));
+#pragma unroll
+        for (int k = 0; k < NC; ++k) {
+            acc_lo0[k] = fmaf(blk_lo0[k], s0, acc_lo0[k]);
+            acc_lo1[k] = fmaf(blk_lo1[k], s1, acc_lo1[k]);
+            acc_hi0[k] = fmaf(blk_hi0[k], s2, acc_hi0[k]);
+            acc_hi1[k] = fmaf(blk_hi1[k], s3, acc_hi1[k]);
+            blk_lo0[k] = blk_lo1[k] = blk_hi0[k] = blk_hi1[k] = 0.0f;
+        }
+    };
+
+    auto flush_act = [&]() {
+        if (n_act <= 0) {
+            return;
+        }
+        uint16_t * c_lds = col_ptr();
+        c_lds[n_act + lane] = last_c;
+#pragma unroll
+        for (int k = 0; k < NC; ++k) {
+            val_ptr(k)[n_act + lane] = 0.0f;
+        }
+
+#pragma unroll 1
+        for (int i = 0; i < n_act; i += BURST) {
+            const uint32_t cv = (lane < BURST) ? (uint32_t) c_lds[i + lane] : (uint32_t) last_c;
+            float xv[NC];
+#pragma unroll
+            for (int k = 0; k < NC; ++k) {
+                xv[k] = (lane < BURST) ? val_ptr(k)[i + lane] : 0.0f;
+            }
+            uint32_t nb[BURST];
+            uint32_t c_arr[BURST];
+#pragma unroll
+            for (int j = 0; j < BURST; ++j) {
+                const uint32_t c = nc_readlane_u32(cv, j);
+                c_arr[j] = c;
+                nb[j] = (uint32_t) *(const uint16_t *) (nib_lane + (size_t) c * 64u);
+            }
+#if defined(GGML_USE_HIP)
+            // Keep all BURST column loads in flight before the first waitcnt/FMA.
+            __builtin_amdgcn_sched_barrier(0);
+#endif
+#pragma unroll
+            for (int j = 0; j < BURST; ++j) {
+                const uint32_t cb_cur = c_arr[j] >> 5;
+                if (cb_cur != prev_cb) {
+                    const uint32_t sc_next = *(const uint32_t *) (sc_lane + (size_t) cb_cur * 128u);
+                    if (prev_cb != 0xFFFFFFFFu) {
+                        flush_blk_scales(sc_cur);
+                    }
+                    prev_cb = cb_cur;
+                    sc_cur  = sc_next;
+                }
+                const uint32_t nb2 = nb[j];
+                const float2 w_lo  = nc_decode_mxfp4_pair_2x(nb2 & 0x0Fu, (nb2 >> 8) & 0x0Fu);
+                const float2 w_hi  = nc_decode_mxfp4_pair_2x((nb2 >> 4) & 0x0Fu, (nb2 >> 12) & 0x0Fu);
+#pragma unroll
+                for (int k = 0; k < NC; ++k) {
+                    const float v = nc_readlane_f32(xv[k], j);
+                    blk_lo0[k] = fmaf(w_lo.x, v, blk_lo0[k]);
+                    blk_lo1[k] = fmaf(w_lo.y, v, blk_lo1[k]);
+                    blk_hi0[k] = fmaf(w_hi.x, v, blk_hi0[k]);
+                    blk_hi1[k] = fmaf(w_hi.y, v, blk_hi1[k]);
+                }
+            }
+        }
+        n_act = 0;
+    };
+
+#pragma unroll 1
     for (int cb = cb_beg; cb < cb_end; ++cb) {
         const int c_base = cb << 5;
         float yh[NC];
@@ -468,87 +635,42 @@ static __device__ __forceinline__ void nc_sparse_w2_col_mxfp4_grouped_n(
             yh[k] = y_half;
         }
 #if defined(GGML_USE_HIP)
-        uint32_t mask = (uint32_t) __ballot(any_nz);
+        const uint32_t mask = (uint32_t) __ballot(any_nz);
 #else
-        uint32_t mask = __ballot_sync(0xFFFFFFFFu, any_nz);
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, any_nz);
 #endif
-        if (mask == 0u) {
-            continue;
-        }
-
-        const uint32_t sc4 = *(const uint32_t *) (scale_stripe + (size_t) cb * 128u + (size_t) lane * 4u);
-        const uint8_t * nib_cb = nib_stripe + (size_t) c_base * 64u + (size_t) lane * 2u;
-
-        float blk_lo0[NC], blk_lo1[NC], blk_hi0[NC], blk_hi1[NC];
-#pragma unroll
-        for (int k = 0; k < NC; ++k) {
-            blk_lo0[k] = 0.0f; blk_lo1[k] = 0.0f; blk_hi0[k] = 0.0f; blk_hi1[k] = 0.0f;
-        }
-
-        while (__popc(mask) >= 4) {
-            const int b0 = __ffs(mask) - 1; mask &= (mask - 1u);
-            const int b1 = __ffs(mask) - 1; mask &= (mask - 1u);
-            const int b2 = __ffs(mask) - 1; mask &= (mask - 1u);
-            const int b3 = __ffs(mask) - 1; mask &= (mask - 1u);
-
-            const uint32_t nb[4] = {
-                (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b0 * 64u),
-                (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b1 * 64u),
-                (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b2 * 64u),
-                (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b3 * 64u),
-            };
-            const int bs[4] = { b0, b1, b2, b3 };
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t nb2 = nb[j];
-                const float2 w_lo  = nc_decode_mxfp4_pair_2x(nb2 & 0x0Fu, (nb2 >> 8) & 0x0Fu);
-                const float2 w_hi  = nc_decode_mxfp4_pair_2x((nb2 >> 4) & 0x0Fu, (nb2 >> 12) & 0x0Fu);
+        if (mask != 0u) {
+            const int cnt = __popc(mask);
+            if (n_act + cnt > CAP) {
+                flush_act();
+            }
+            const int at = n_act + nc_mbcnt_lo(mask, lane);
+            if (any_nz) {
+                col_ptr()[at] = (uint16_t) (c_base + lane);
 #pragma unroll
                 for (int k = 0; k < NC; ++k) {
-                    const float v = nc_readlane_f32(yh[k], bs[j]);
-                    blk_lo0[k] = fmaf(w_lo.x, v, blk_lo0[k]);
-                    blk_lo1[k] = fmaf(w_lo.y, v, blk_lo1[k]);
-                    blk_hi0[k] = fmaf(w_hi.x, v, blk_hi0[k]);
-                    blk_hi1[k] = fmaf(w_hi.y, v, blk_hi1[k]);
+                    val_ptr(k)[at] = yh[k];
                 }
             }
-        }
-        while (mask != 0u) {
-            const int b0 = __ffs(mask) - 1; mask &= (mask - 1u);
-            const uint32_t nb2 = (uint32_t) *(const uint16_t *) (nib_cb + (size_t) b0 * 64u);
-            const float2 w_lo  = nc_decode_mxfp4_pair_2x(nb2 & 0x0Fu, (nb2 >> 8) & 0x0Fu);
-            const float2 w_hi  = nc_decode_mxfp4_pair_2x((nb2 >> 4) & 0x0Fu, (nb2 >> 12) & 0x0Fu);
-#pragma unroll
-            for (int k = 0; k < NC; ++k) {
-                const float v = nc_readlane_f32(yh[k], b0);
-                blk_lo0[k] = fmaf(w_lo.x, v, blk_lo0[k]);
-                blk_lo1[k] = fmaf(w_lo.y, v, blk_lo1[k]);
-                blk_hi0[k] = fmaf(w_hi.x, v, blk_hi0[k]);
-                blk_hi1[k] = fmaf(w_hi.y, v, blk_hi1[k]);
-            }
-        }
-
-        const float s0 = nc_e8m0_to_f32((uint8_t) (sc4 & 0xFFu));
-        const float s1 = nc_e8m0_to_f32((uint8_t) ((sc4 >> 8) & 0xFFu));
-        const float s2 = nc_e8m0_to_f32((uint8_t) ((sc4 >> 16) & 0xFFu));
-        const float s3 = nc_e8m0_to_f32((uint8_t) ((sc4 >> 24) & 0xFFu));
-#pragma unroll
-        for (int k = 0; k < NC; ++k) {
-            acc_lo0[k] = fmaf(blk_lo0[k], s0, acc_lo0[k]);
-            acc_lo1[k] = fmaf(blk_lo1[k], s1, acc_lo1[k]);
-            acc_hi0[k] = fmaf(blk_hi0[k], s2, acc_hi0[k]);
-            acc_hi1[k] = fmaf(blk_hi1[k], s3, acc_hi1[k]);
+            n_act += cnt;
+            last_c = (uint16_t) (c_base + (31 - __clz(mask)));
         }
     }
+    flush_act();
 
+    if (prev_cb != 0xFFFFFFFFu) {
+        flush_blk_scales(sc_cur);
+    }
+
+    ggml_lds_barrier();
 #pragma unroll
     for (int k = 0; k < NC; ++k) {
-        lds.buf.red[wave][2 * lane + 0]      = acc_lo0[k];
-        lds.buf.red[wave][2 * lane + 1]      = acc_lo1[k];
-        lds.buf.red[wave][64 + 2 * lane + 0] = acc_hi0[k];
-        lds.buf.red[wave][64 + 2 * lane + 1] = acc_hi1[k];
+        lds.u.red[wave][2 * lane + 0]      = acc_lo0[k];
+        lds.u.red[wave][2 * lane + 1]      = acc_lo1[k];
+        lds.u.red[wave][64 + 2 * lane + 0] = acc_hi0[k];
+        lds.u.red[wave][64 + 2 * lane + 1] = acc_hi1[k];
         ggml_lds_barrier();
-        const float total = lds.buf.red[0][tid] + lds.buf.red[1][tid] + lds.buf.red[2][tid] + lds.buf.red[3][tid];
+        const float total = lds.u.red[0][tid] + lds.u.red[1][tid] + lds.u.red[2][tid] + lds.u.red[3][tid];
         dst[(int64_t) rows_k[k] * L_rows + (int64_t) p * 128 + tid] = total;
         if (k + 1 < NC) {
             ggml_lds_barrier();
@@ -556,7 +678,7 @@ static __device__ __forceinline__ void nc_sparse_w2_col_mxfp4_grouped_n(
     }
 }
 
-static __global__ void __launch_bounds__(128, 2)
+static __global__ void __launch_bounds__(128)
 k_nemochonk_sparse_w2_col_mxfp4(
         const float * __restrict__ up_f32,
         const uint64_t * __restrict__ plan_down,
@@ -571,7 +693,7 @@ k_nemochonk_sparse_w2_col_mxfp4(
             up_f32, plan_down, dst, I_cols, L_rows, clamp_limit, inv_clamp, lds);
 }
 
-static __global__ void __launch_bounds__(128, 2)
+static __global__ void __launch_bounds__(128)
 k_nemochonk_sparse_w2_col_mxfp4_grouped(
         const float * __restrict__ up_f32,
         const uint64_t * __restrict__ plan_down,
@@ -883,7 +1005,7 @@ void nc_ensure_init(nemochonk_prefill_dev & st, int device) {
     CUDA_CHECK(cudaEventCreateWithFlags(&st.hoist_ev,        cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&st.x_d2h_ev,        cudaEventDisableTiming));
     CUDA_CHECK(cudaStreamCreateWithFlags(&st.hoist_d2h_stream, cudaStreamNonBlocking));
-    constexpr int64_t init_cap = 131072; // 512 KiB: covers up to 21,845 tokens x 6 experts
+    constexpr int64_t init_cap = 262144; // 1 MiB: covers up to 26,214 tokens x 10 experts (ub=16384 pinned)
     void * p = nullptr;
     if (cudaHostAlloc(&p, (size_t) init_cap * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess) {
         st.h_ids_pinned = (int32_t *) p;
@@ -1625,7 +1747,7 @@ int ggml_cuda_nemochonk_prefill_exec(
         }
     };
 
-    auto run_expert_range = [&](int o_begin, int o_end) {
+    auto run_expert_range = [&](int o_begin, int o_end, bool is_col_mxfp4) {
         for (int o0 = o_begin; o0 < o_end; ) {
             int64_t batch_rows = exp_rows_ord[o0];
             int o1 = o0 + 1;
@@ -1644,29 +1766,46 @@ int ggml_cuda_nemochonk_prefill_exec(
                     xe_d, n_expert, (int) wu->nb[1], (int) wd->nb[1],
                     s1, s2, (float *) down->data, (int64_t) (down->nb[1] / sizeof(float)),
                     compute_stream,
-                    wd->type == GGML_TYPE_MXFP4 && ggml_cuda_down_is_col_mxfp4(wd->data));
+                    is_col_mxfp4);
             }
             o0 = o1;
         }
     };
 
-    const int pre_issue = std::min(n_chunks, R);
-    for (int g = 0; g < pre_issue; ++g) {
-        issue_miss_chunk(g);
-    }
+    const bool res_is_col  = wd->type == GGML_TYPE_MXFP4 && ggml_cuda_down_is_vram_col_mxfp4(wd->data);
+    const bool host_is_col = wd->type == GGML_TYPE_MXFP4 && ggml_cuda_down_is_col_mxfp4(wd->data);
 
-    if (res_count > 0) {
-        run_expert_range(0, res_count);
+    // When host experts are pinned, pre-issuing R async SDMA chunks before launching resident experts
+    // takes <50 us CPU and overlaps SDMA with resident WMMA immediately. When unpinned (pageable bounce),
+    // launch resident WMMA FIRST (and flush stream) so the GPU stays 100% busy while the CPU stages
+    // the first 2 chunks via bounce memcpy instead of stalling GPU startup for ~90 ms!
+    const bool both_pinned = up_pinned && dn_pinned;
+    const int pre_issue = std::min(n_chunks, both_pinned ? R : std::min(R, 2));
+    if (both_pinned) {
+        for (int g = 0; g < pre_issue; ++g) {
+            issue_miss_chunk(g);
+        }
+        if (res_count > 0) {
+            run_expert_range(0, res_count, res_is_col);
+        }
+    } else {
+        if (res_count > 0) {
+            run_expert_range(0, res_count, res_is_col);
+            (void) cudaStreamQuery(compute_stream);
+        }
+        for (int g = 0; g < pre_issue; ++g) {
+            issue_miss_chunk(g);
+        }
     }
 
     for (int g = 0; g < n_chunks; ++g) {
         const int b = g % R;
         CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_ready[b], 0));
-        run_expert_range(res_count + g * C, res_count + std::min((g + 1) * C, miss_count));
+        run_expert_range(res_count + g * C, res_count + std::min((g + 1) * C, miss_count), host_is_col);
         CUDA_CHECK(cudaEventRecord(ev_free[b], compute_stream));
         part_used[b] = true;
-        if (g + R < n_chunks) {
-            issue_miss_chunk(g + R);
+        if (g + pre_issue < n_chunks) {
+            issue_miss_chunk(g + pre_issue);
         }
     }
 

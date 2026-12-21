@@ -429,7 +429,11 @@ ggml_backend_buffer_t alloc_private(const ggml_tensor * t, size_t bytes, ggml_ba
         }
         buft = ggml_backend_dev_buffer_type(dev);
     }
-    return ggml_backend_buft_alloc_buffer(buft, bytes);
+    ggml_backend_buffer_t nb = ggml_backend_buft_alloc_buffer(buft, bytes);
+    if (nb) {
+        ggml_backend_buffer_set_usage(nb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    return nb;
 }
 
 void detach_into(ggml_tensor * t, ggml_backend_buffer_t nb, const uint8_t * src, size_t bytes) {

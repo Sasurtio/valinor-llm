@@ -2963,7 +2963,7 @@ static int df2_q8_auto(int rows) {
          : rows >= 15000 ? 10
                          : (rows % 32 == 0 ? 1 : 2);
 }
-void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc) {
+void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc, bool pre_zeroed) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
     Df2Segs segs;
     int rows = 0;
@@ -2988,7 +2988,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
                 sub[i] = mats[i];
                 sub[i].y = mats[i].y + (size_t) c0 * (size_t) mats[i].n_out;
             }
-            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream, prefer_tc);
+            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream, prefer_tc, pre_zeroed);
         }
         return;
     }
@@ -3020,9 +3020,11 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             if (sk > 8) sk = 8;
         }
         if (sk > 1) {
-            const int tot_y = rows * ncols;
-            df2_zero_segs_kernel<<<(unsigned) ((tot_y + 255) / 256), 256, 0, st>>>(segs, rows, ncols);
-            check("df2_zero_segs");
+            if (!pre_zeroed) {
+                const int tot_y = rows * ncols;
+                df2_zero_segs_kernel<<<(unsigned) ((tot_y + 255) / 256), 256, 0, st>>>(segs, rows, ncols);
+                check("df2_zero_segs");
+            }
             if (mats[0].q4) {
                 launch_pdl(gemm_wmma_gfx11_kernel<true, true>, dim3(m16, sk), dim3(128), 0, st, segs, xqp, xd, n_in, ncols);
                 check("gemm4_wmma_sk");
@@ -3066,7 +3068,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
                 sub[i] = mats[i];
                 sub[i].y = mats[i].y + (size_t) c0 * (size_t) mats[i].n_out;
             }
-            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream, prefer_tc);
+            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream, prefer_tc, pre_zeroed);
         }
         return;
     }
@@ -3094,7 +3096,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
                 sub[i] = mats[i];
                 sub[i].y = mats[i].y + (size_t) c0 * (size_t) mats[i].n_out;
             }
-            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream, prefer_tc);
+            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream, prefer_tc, pre_zeroed);
         }
         return;
     }

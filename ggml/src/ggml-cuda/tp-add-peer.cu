@@ -1,5 +1,6 @@
 #include "tp-add-peer.cuh"
 #include "moe-cache.cuh"
+#include "../ggml-dev-config.h"
 
 #include <atomic>
 #include <chrono>
@@ -38,21 +39,35 @@ static void      * g_tp_pay    = nullptr;
 static size_t      g_tp_bytes  = 0;
 static int64_t     g_tp_n_embd = 0;
 static int64_t     g_tp_n_max  = 0;
-// 4-slot SDMA ring staging + pipelined H2D/D2H streams for large prefill exchanges (n_tokens > 1024).
-static void      * g_tp_eager_pay[2][4]    = {};
-static void      * g_tp_eager_dev[2][4]    = {};
+// 8-slot SDMA host ring + 4-slot direct-P2P VRAM staging for large prefill exchanges (n_tokens > 1024).
+static void      * g_tp_eager_pay[2][8]    = {};
+static void      * g_tp_eager_dev[2][8]    = {};
 static half      * g_tp_eager_f16[2]       = {nullptr, nullptr};
 static void      * g_tp_eager_q8_out[2][2] = {};
-static void      * g_tp_eager_q8_in[2][2]  = {};
+static void      * g_tp_eager_q8_in[2][4]  = {};
 static cudaStream_t g_tp_d2h_stream[2]     = {nullptr, nullptr};
 static cudaStream_t g_tp_h2d_stream[2]     = {nullptr, nullptr};
 static cudaEvent_t  g_tp_quant_ev[2][2]    = {};
 static cudaEvent_t  g_tp_d2h_ev[2][2]      = {};
 static cudaEvent_t  g_tp_h2d_ev[2][2]      = {};
-static cudaEvent_t  g_tp_add_ev[2][2]      = {};
-static bool         g_tp_add_ev_used[2][2] = {};
-static std::atomic<uint64_t> g_tp_eager_seq[2] = {{0}, {0}};
+static cudaEvent_t  g_tp_add_ev[2][4]      = {};
+static bool         g_tp_add_ev_used[2][4] = {};
+static std::atomic<uint64_t> g_tp_eager_seq[2]      = {{0}, {0}};
+static std::atomic<uint64_t> g_tp_p2p_sent[2]       = {{0}, {0}};
+static std::atomic<uint64_t> g_tp_p2p_consumed[2]   = {{0}, {0}};
 static uint64_t    g_tp_eager_local[2]     = {0, 0};
+static uint64_t    g_tp_p2p_local[2]       = {0, 0};
+static bool        g_tp_p2p_probed         = false;
+static bool        g_tp_p2p_ok             = false;
+static int         g_tp_p2p_devs[2]        = {-1, -1};
+static std::atomic<int> g_tp_rank_dev[2]   = { {-1}, {-1} };
+// Direct HIP P2P VRAM-to-VRAM decode exchange buffers (<= 32 tokens): peer writes directly into our VRAM,
+// eliminating host DDR4 roundtrips and PCIe spin-polling.
+static void      * g_tp_p2p_dec_pay[2]     = {nullptr, nullptr};
+static uint32_t  * g_tp_p2p_dec_seq[2]     = {nullptr, nullptr};
+static uint32_t  * g_tp_p2p_dec_mine[2]    = {nullptr, nullptr};
+static int64_t     g_tp_p2p_dec_embd       = 0;
+static std::atomic<bool> g_tp_p2p_dec_ready{false};
 
 static inline size_t tp_hdr_aligned() {
     return (sizeof(tp_hdr) + 63) & ~(size_t) 63;
@@ -137,7 +152,7 @@ static bool tp_eager_ensure_locked(int dev_idx, int self_idx, bool need_f16, boo
         ? std::max(half_bytes, q8_bytes)
         : (size_t) g_tp_n_max * (size_t) g_tp_n_embd * sizeof(float);
     for (int r = 0; r < 2; ++r) {
-        for (int p = 0; p < 4; ++p) {
+        for (int p = 0; p < 8; ++p) {
             if (!g_tp_eager_pay[r][p]) {
                 void * h = nullptr;
                 void * d = nullptr;
@@ -159,51 +174,95 @@ static bool tp_eager_ensure_locked(int dev_idx, int self_idx, bool need_f16, boo
             }
         }
     }
-    ggml_cuda_set_device(dev_idx);
-    if (need_q8) {
+    auto ensure_rank_q8 = [&](int r_idx, int r_dev) -> bool {
+        ggml_cuda_set_device(r_dev);
+        for (int b = 0; b < 4; ++b) {
+            if (!g_tp_eager_q8_in[r_idx][b] &&
+                cudaMalloc(&g_tp_eager_q8_in[r_idx][b], q8_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (!g_tp_add_ev[r_idx][b] &&
+                cudaEventCreateWithFlags(&g_tp_add_ev[r_idx][b], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+        }
         for (int b = 0; b < 2; ++b) {
-            if (!g_tp_eager_q8_in[self_idx][b] &&
-                cudaMalloc(&g_tp_eager_q8_in[self_idx][b], q8_bytes) != cudaSuccess) {
+            if (!g_tp_eager_q8_out[r_idx][b] &&
+                cudaMalloc(&g_tp_eager_q8_out[r_idx][b], q8_bytes) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
-            if (!g_tp_eager_q8_out[self_idx][b] &&
-                cudaMalloc(&g_tp_eager_q8_out[self_idx][b], q8_bytes) != cudaSuccess) {
+            if (!g_tp_quant_ev[r_idx][b] &&
+                cudaEventCreateWithFlags(&g_tp_quant_ev[r_idx][b], cudaEventDisableTiming) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
-            if (!g_tp_quant_ev[self_idx][b] &&
-                cudaEventCreateWithFlags(&g_tp_quant_ev[self_idx][b], cudaEventDisableTiming) != cudaSuccess) {
+            if (!g_tp_d2h_ev[r_idx][b] &&
+                cudaEventCreateWithFlags(&g_tp_d2h_ev[r_idx][b], cudaEventDisableTiming) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
-            if (!g_tp_d2h_ev[self_idx][b] &&
-                cudaEventCreateWithFlags(&g_tp_d2h_ev[self_idx][b], cudaEventDisableTiming) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
-            if (!g_tp_h2d_ev[self_idx][b] &&
-                cudaEventCreateWithFlags(&g_tp_h2d_ev[self_idx][b], cudaEventDisableTiming) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
-            if (!g_tp_add_ev[self_idx][b] &&
-                cudaEventCreateWithFlags(&g_tp_add_ev[self_idx][b], cudaEventDisableTiming) != cudaSuccess) {
+            if (!g_tp_h2d_ev[r_idx][b] &&
+                cudaEventCreateWithFlags(&g_tp_h2d_ev[r_idx][b], cudaEventDisableTiming) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
         }
-        if (!g_tp_d2h_stream[self_idx] &&
-            cudaStreamCreateWithFlags(&g_tp_d2h_stream[self_idx], cudaStreamNonBlocking) != cudaSuccess) {
+        if (!g_tp_d2h_stream[r_idx] &&
+            cudaStreamCreateWithFlags(&g_tp_d2h_stream[r_idx], cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        if (!g_tp_h2d_stream[self_idx] &&
-            cudaStreamCreateWithFlags(&g_tp_h2d_stream[self_idx], cudaStreamNonBlocking) != cudaSuccess) {
+        if (!g_tp_h2d_stream[r_idx] &&
+            cudaStreamCreateWithFlags(&g_tp_h2d_stream[r_idx], cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
+        }
+        return true;
+    };
+    if (need_q8) {
+        const int d0 = g_tp_rank_dev[0].load(std::memory_order_relaxed);
+        const int d1 = g_tp_rank_dev[1].load(std::memory_order_relaxed);
+        if (d0 >= 0 && d1 >= 0 && d0 != d1) {
+            if (!ensure_rank_q8(0, d0) || !ensure_rank_q8(1, d1)) {
+                ggml_cuda_set_device(dev_idx);
+                return false;
+            }
+            if (!g_tp_p2p_probed) {
+                g_tp_p2p_probed = true;
+                g_tp_p2p_devs[0] = d0;
+                g_tp_p2p_devs[1] = d1;
+#if defined(GGML_USE_HIP)
+                int c01 = 0, c10 = 0;
+                const int p0 = ggml_cuda_info().devices[d0].physical_device;
+                const int p1 = ggml_cuda_info().devices[d1].physical_device;
+                if (hipDeviceCanAccessPeer(&c01, p0, p1) == hipSuccess &&
+                    hipDeviceCanAccessPeer(&c10, p1, p0) == hipSuccess && c01 && c10) {
+                    ggml_cuda_set_device(d0);
+                    hipError_t e0 = hipDeviceEnablePeerAccess(p1, 0);
+                    if (e0 == hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); e0 = hipSuccess; }
+                    ggml_cuda_set_device(d1);
+                    hipError_t e1 = hipDeviceEnablePeerAccess(p0, 0);
+                    if (e1 == hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); e1 = hipSuccess; }
+                    if (e0 == hipSuccess && e1 == hipSuccess) {
+                        g_tp_p2p_ok = true;
+                        fprintf(stderr, "[tp-peer] direct HIP P2P enabled between ROCm%d and ROCm%d\n", d0, d1);
+                    } else {
+                        (void) hipGetLastError();
+                    }
+                }
+#endif
+            }
+            ggml_cuda_set_device(dev_idx);
+        } else {
+            if (!ensure_rank_q8(self_idx, dev_idx)) {
+                return false;
+            }
         }
     } else if (need_f16 && !g_tp_eager_f16[self_idx]) {
+        ggml_cuda_set_device(dev_idx);
         if (cudaMalloc((void **) &g_tp_eager_f16[self_idx], half_bytes) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
@@ -217,13 +276,109 @@ void ggml_backend_cuda_tp_reset(void) {
     if (g_tp_mem) {
         memset(g_tp_mem, 0, tp_hdr_aligned() + tp_seq_aligned(g_tp_n_max));
     }
+    if (g_tp_p2p_dec_ready.load(std::memory_order_acquire)) {
+        const int prev_dev = ggml_cuda_get_device();
+        for (int r = 0; r < 2; ++r) {
+            if (g_tp_p2p_devs[r] >= 0) {
+                ggml_cuda_set_device(g_tp_p2p_devs[r]);
+                if (g_tp_p2p_dec_seq[r])  { (void) cudaMemset(g_tp_p2p_dec_seq[r],  0, 32 * sizeof(uint32_t)); }
+                if (g_tp_p2p_dec_mine[r]) { (void) cudaMemset(g_tp_p2p_dec_mine[r], 0, 32 * sizeof(uint32_t)); }
+            }
+        }
+        ggml_cuda_set_device(prev_dev);
+    }
     g_tp_eager_seq[0].store(0, std::memory_order_relaxed);
     g_tp_eager_seq[1].store(0, std::memory_order_relaxed);
+    g_tp_p2p_sent[0].store(0, std::memory_order_relaxed);
+    g_tp_p2p_sent[1].store(0, std::memory_order_relaxed);
+    g_tp_p2p_consumed[0].store(0, std::memory_order_relaxed);
+    g_tp_p2p_consumed[1].store(0, std::memory_order_relaxed);
     g_tp_eager_local[0] = 0;
     g_tp_eager_local[1] = 0;
+    g_tp_p2p_local[0]   = 0;
+    g_tp_p2p_local[1]   = 0;
 }
 
-static std::atomic<int> g_tp_rank_dev[2] = { {-1}, {-1} };
+static bool tp_p2p_decode_ensure(int dev_idx) {
+#if defined(GGML_USE_HIP)
+    if (g_tp_p2p_dec_ready.load(std::memory_order_acquire)) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(g_tp_mu);
+    if (g_tp_p2p_dec_ready.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    const int d0 = g_tp_rank_dev[0].load(std::memory_order_relaxed);
+    const int d1 = g_tp_rank_dev[1].load(std::memory_order_relaxed);
+    if (d0 < 0 || d1 < 0 || d0 == d1 || g_tp_n_embd <= 0) {
+        return false;
+    }
+    if (!g_tp_p2p_probed) {
+        g_tp_p2p_probed = true;
+        g_tp_p2p_devs[0] = d0;
+        g_tp_p2p_devs[1] = d1;
+        int c01 = 0, c10 = 0;
+        const int p0 = ggml_cuda_info().devices[d0].physical_device;
+        const int p1 = ggml_cuda_info().devices[d1].physical_device;
+        if (hipDeviceCanAccessPeer(&c01, p0, p1) == hipSuccess &&
+            hipDeviceCanAccessPeer(&c10, p1, p0) == hipSuccess && c01 && c10) {
+            ggml_cuda_set_device(d0);
+            hipError_t e0 = hipDeviceEnablePeerAccess(p1, 0);
+            if (e0 == hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); e0 = hipSuccess; }
+            ggml_cuda_set_device(d1);
+            hipError_t e1 = hipDeviceEnablePeerAccess(p0, 0);
+            if (e1 == hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); e1 = hipSuccess; }
+            if (e0 == hipSuccess && e1 == hipSuccess) {
+                g_tp_p2p_ok = true;
+                fprintf(stderr, "[tp-peer] direct HIP P2P enabled between ROCm%d and ROCm%d\n", d0, d1);
+            } else {
+                (void) hipGetLastError();
+            }
+        }
+    }
+    if (!g_tp_p2p_ok) {
+        ggml_cuda_set_device(dev_idx);
+        return false;
+    }
+    const size_t pay_bytes = (size_t) (2 * 32 * g_tp_n_embd) * sizeof(float);
+    const size_t seq_bytes = 32 * sizeof(uint32_t);
+    const int devs[2] = {d0, d1};
+    for (int r = 0; r < 2; ++r) {
+        ggml_cuda_set_device(devs[r]);
+        if (!g_tp_p2p_dec_pay[r] &&
+            hipExtMallocWithFlags(&g_tp_p2p_dec_pay[r], pay_bytes, hipDeviceMallocUncached) != hipSuccess) {
+            (void) hipGetLastError();
+            ggml_cuda_set_device(dev_idx);
+            return false;
+        }
+        if (!g_tp_p2p_dec_seq[r]) {
+            if (hipExtMallocWithFlags((void **) &g_tp_p2p_dec_seq[r], seq_bytes, hipDeviceMallocUncached) != hipSuccess) {
+                (void) hipGetLastError();
+                ggml_cuda_set_device(dev_idx);
+                return false;
+            }
+            (void) cudaMemset(g_tp_p2p_dec_seq[r], 0, seq_bytes);
+        }
+        if (!g_tp_p2p_dec_mine[r]) {
+            if (cudaMalloc(&g_tp_p2p_dec_mine[r], seq_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ggml_cuda_set_device(dev_idx);
+                return false;
+            }
+            (void) cudaMemset(g_tp_p2p_dec_mine[r], 0, seq_bytes);
+        }
+    }
+    g_tp_p2p_dec_embd = g_tp_n_embd;
+    g_tp_p2p_dec_ready.store(true, std::memory_order_release);
+    fprintf(stderr, "[tp-peer] direct HIP P2P decode AllReduce active (ROCm%d <-> ROCm%d, %.2f MiB/GPU)\n",
+            d0, d1, (double) (pay_bytes + 2 * seq_bytes) / (1024.0 * 1024.0));
+    ggml_cuda_set_device(dev_idx);
+    return true;
+#else
+    (void) dev_idx;
+    return false;
+#endif
+}
 
 static uint64_t tp_wall_clock_khz(int dev) {
 #if defined(GGML_USE_HIP)
@@ -1076,6 +1231,707 @@ static __global__ void tp_exchange_spin_1blk_kernel(
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Direct HIP P2P decode AllReduce: each GPU pushes its FP16/F32 payload + seq directly into the peer's
+// local VRAM over PCIe BAR1, then spins on and reads from its OWN local VRAM (0 host DDR4 hops, 0 PCIe spin polls).
+template <bool use_fp16, bool record_time, int MAX_CHUNK>
+static __global__ void tp_exchange_spin_1blk_p2p_kernel(
+        const float * __restrict__ self,
+        float       * __restrict__ dst,
+        uint32_t    * my_mine,
+        uint32_t    * my_recv_seq,
+        uint32_t    * peer_recv_seq,
+        const void  * my_recv_pay,
+        void        * peer_recv_pay,
+        tp_hdr      * hdr,
+        const int n_embd,
+        const int n_tokens,
+        const int self_idx,
+        const uint64_t wait_ticks) {
+    const int tid = threadIdx.x;
+    const int n_tot = n_tokens * n_embd;
+
+    uint64_t t_start = 0, t_after_write = 0, t_after_spin = 0;
+    if constexpr (record_time) {
+        if (tid == 0) {
+            t_start = tp_gpu_clock();
+        }
+    }
+
+    __shared__ uint32_t s_mine[32];
+    __shared__ int      s_ok;
+    if (tid < n_tokens) {
+        const uint32_t next_v = my_mine[tid] + 1u;
+        my_mine[tid] = next_v;
+        s_mine[tid]  = next_v;
+    }
+    if (tid == 0) {
+        s_ok = 1;
+    }
+    __syncthreads();
+
+    float4 reg_a[MAX_CHUNK];
+    float4 reg_b[MAX_CHUNK];
+
+    if constexpr (use_fp16) {
+        const int n8_row = n_embd >> 3;
+        const int n8     = n_tot >> 3;
+#pragma unroll
+        for (int k = 0; k < MAX_CHUNK; ++k) {
+            const int j = tid + k * 1024;
+            if (j < n8) {
+                const int row    = j / n8_row;
+                const int col    = j - row * n8_row;
+                const int parity = (int) (s_mine[row] & 1u);
+                half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + row) * n_embd;
+                const float4 a = ((const float4 *) self)[j * 2 + 0];
+                const float4 b = ((const float4 *) self)[j * 2 + 1];
+                reg_a[k] = a;
+                reg_b[k] = b;
+                half2 h0 = __floats2half2_rn(a.x, a.y);
+                half2 h1 = __floats2half2_rn(a.z, a.w);
+                half2 h2 = __floats2half2_rn(b.x, b.y);
+                half2 h3 = __floats2half2_rn(b.z, b.w);
+                uint4 pack;
+                pack.x = *(uint32_t *) &h0;
+                pack.y = *(uint32_t *) &h1;
+                pack.z = *(uint32_t *) &h2;
+                pack.w = *(uint32_t *) &h3;
+                ((uint4 *) peer_pay_row)[col] = pack;
+            }
+        }
+    } else {
+        const int n4_row = n_embd >> 2;
+        const int n4     = n_tot >> 2;
+#pragma unroll
+        for (int k = 0; k < MAX_CHUNK; ++k) {
+            const int j = tid + k * 1024;
+            if (j < n4) {
+                const int row    = j / n4_row;
+                const int col    = j - row * n4_row;
+                const int parity = (int) (s_mine[row] & 1u);
+                float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + row) * n_embd;
+                const float4 a = ((const float4 *) self)[j];
+                reg_a[k] = a;
+                ((float4 *) peer_pay_row)[col] = a;
+            }
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    if (tid < n_tokens) {
+        __hip_atomic_store(&peer_recv_seq[tid], s_mine[tid], __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if (tid == 0) {
+        if constexpr (record_time) {
+            t_after_write = tp_gpu_clock();
+        }
+        const uint64_t t0 = tp_gpu_clock();
+        uint32_t iters = 0;
+        int next_r = 0;
+        if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            s_ok = 0;
+        }
+        while (s_ok && next_r < n_tokens) {
+            const uint32_t mine_r = s_mine[next_r];
+            const uint32_t peer = __hip_atomic_load(&my_recv_seq[next_r], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if ((int32_t) (peer - mine_r) >= 0) {
+                ++next_r;
+                continue;
+            }
+            if ((++iters & 15u) == 0u) {
+                if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+                const uint64_t now_t = tp_gpu_clock();
+                if (now_t > t0 && (now_t - t0) > wait_ticks) {
+                    s_ok = 0;
+                    if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
+                        hdr->rank = self_idx;
+                        hdr->row  = next_r;
+                        hdr->mine = mine_r;
+                        hdr->peer = peer;
+                        __threadfence_system();
+                    }
+                    break;
+                }
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    if constexpr (record_time) {
+        if (tid == 0) {
+            t_after_spin = tp_gpu_clock();
+        }
+    }
+
+    const int ok = s_ok;
+    if constexpr (use_fp16) {
+        const int n8_row = n_embd >> 3;
+        const int n8     = n_tot >> 3;
+#pragma unroll
+        for (int k = 0; k < MAX_CHUNK; ++k) {
+            const int j = tid + k * 1024;
+            if (j < n8) {
+                float4 a = reg_a[k];
+                float4 b = reg_b[k];
+                if (ok) {
+                    const int row    = j / n8_row;
+                    const int col    = j - row * n8_row;
+                    const int parity = (int) (s_mine[row] & 1u);
+                    const half * local_pay_row = (const half *) my_recv_pay + ((size_t) parity * 32 + row) * n_embd;
+                    const tp_u32x4 v = __builtin_nontemporal_load(((const tp_u32x4 *) local_pay_row) + col);
+                    uint4 pack = {v[0], v[1], v[2], v[3]};
+                    half2 h0, h1, h2, h3;
+                    *(uint32_t *) &h0 = pack.x;
+                    *(uint32_t *) &h1 = pack.y;
+                    *(uint32_t *) &h2 = pack.z;
+                    *(uint32_t *) &h3 = pack.w;
+                    const float2 f0 = __half22float2(h0);
+                    const float2 f1 = __half22float2(h1);
+                    const float2 f2 = __half22float2(h2);
+                    const float2 f3 = __half22float2(h3);
+                    a.x += f0.x; a.y += f0.y; a.z += f1.x; a.w += f1.y;
+                    b.x += f2.x; b.y += f2.y; b.z += f3.x; b.w += f3.y;
+                }
+                ((float4 *) dst)[j * 2 + 0] = a;
+                ((float4 *) dst)[j * 2 + 1] = b;
+            }
+        }
+    } else {
+        const int n4_row = n_embd >> 2;
+        const int n4     = n_tot >> 2;
+#pragma unroll
+        for (int k = 0; k < MAX_CHUNK; ++k) {
+            const int j = tid + k * 1024;
+            if (j < n4) {
+                float4 a = reg_a[k];
+                if (ok) {
+                    const int row    = j / n4_row;
+                    const int col    = j - row * n4_row;
+                    const int parity = (int) (s_mine[row] & 1u);
+                    const float * local_pay_row = (const float *) my_recv_pay + ((size_t) parity * 32 + row) * n_embd;
+                    const tp_f32x4 p = __builtin_nontemporal_load(((const tp_f32x4 *) local_pay_row) + col);
+                    a.x += p[0]; a.y += p[1]; a.z += p[2]; a.w += p[3];
+                }
+                ((float4 *) dst)[j] = a;
+            }
+        }
+    }
+    if constexpr (record_time) {
+        __syncthreads();
+        if (tid == 0) {
+            const uint64_t t_end = tp_gpu_clock();
+            atomicAdd(&hdr->spin_write_ticks[self_idx], (unsigned long long) (t_after_write - t_start));
+            atomicAdd(&hdr->spin_wait_ticks[self_idx],  (unsigned long long) (t_after_spin  - t_after_write));
+            atomicAdd(&hdr->spin_add_ticks[self_idx],   (unsigned long long) (t_end         - t_after_spin));
+            atomicAdd(&hdr->spin_total_ticks[self_idx], (unsigned long long) (t_end         - t_start));
+            atomicAdd(&hdr->spin_count[self_idx],       1ull);
+        }
+    }
+}
+
+// Pass 3C: Fused direct HIP P2P decode AllReduce + RMS_NORM + MUL(norm_w) (+ optional Q8_1 quantize)
+// Uses identical wire format & per-row seq protocol to tp_exchange_spin_1blk_p2p_kernel (FP16 or F32).
+// Grid = n_tokens blocks (1 block per token, 100% parallel across CUs), 256 threads/block (8 warps);
+// each warp processes K = n_embd / 256 Q8_1 blocks of 32 lanes (e.g. K=3 for n_embd=768).
+template <bool use_fp16, int K_BLKS>
+static __global__ void __launch_bounds__(256)
+tp_exchange_p2p_rms_norm_mul_q8_kernel(
+        const float * __restrict__ self,
+        const float * __restrict__ norm_w,
+        float       * __restrict__ mul_dst,
+        block_q8_1  * __restrict__ q8_out,
+        uint32_t    * my_mine,
+        uint32_t    * my_recv_seq,
+        uint32_t    * peer_recv_seq,
+        const void  * my_recv_pay,
+        void        * peer_recv_pay,
+        tp_hdr      * hdr,
+        const int n_embd,
+        const int pad_blks,
+        const int n_tokens,
+        const int self_idx,
+        const float eps,
+        const uint64_t wait_ticks) {
+    const int r    = (int) blockIdx.x;
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    (void) n_tokens;
+
+    __shared__ uint32_t s_mine;
+    __shared__ int      s_ok;
+    __shared__ float    s_sq[8];
+    __shared__ float    s_inv_rms;
+
+    if (tid == 0) {
+        const uint32_t next_v = my_mine[r] + 1u;
+        my_mine[r] = next_v;
+        s_mine     = next_v;
+        s_ok       = 1;
+    }
+    __syncthreads();
+
+    const uint32_t mine_r = s_mine;
+    const int      parity = (int) (mine_r & 1u);
+    const float * self_row = self + (size_t) r * n_embd;
+
+    // Phase 1: Push row r of self -> peer_recv_pay over PCIe BAR1
+    if constexpr (use_fp16) {
+        const int n8_row = n_embd >> 3;
+        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + r) * n_embd;
+        for (int col = tid; col < n8_row; col += 256) {
+            const float4 a = ((const float4 *) self_row)[col * 2 + 0];
+            const float4 b = ((const float4 *) self_row)[col * 2 + 1];
+            half2 h0 = __floats2half2_rn(a.x, a.y);
+            half2 h1 = __floats2half2_rn(a.z, a.w);
+            half2 h2 = __floats2half2_rn(b.x, b.y);
+            half2 h3 = __floats2half2_rn(b.z, b.w);
+            uint4 pack;
+            pack.x = *(uint32_t *) &h0;
+            pack.y = *(uint32_t *) &h1;
+            pack.z = *(uint32_t *) &h2;
+            pack.w = *(uint32_t *) &h3;
+            ((uint4 *) peer_pay_row)[col] = pack;
+        }
+    } else {
+        const int n4_row = n_embd >> 2;
+        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + r) * n_embd;
+        for (int col = tid; col < n4_row; col += 256) {
+            ((float4 *) peer_pay_row)[col] = ((const float4 *) self_row)[col];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    // Preload norm_w while BAR1 publish & spin proceed
+    float nw[K_BLKS];
+#pragma unroll
+    for (int k = 0; k < K_BLKS; ++k) {
+        nw[k] = norm_w[(warp + k * 8) * 32 + lane];
+    }
+
+    // Phase 2: Publish peer_recv_seq[r] and spin on local uncached my_recv_seq[r]
+    if (tid == 0) {
+        __hip_atomic_store(&peer_recv_seq[r], mine_r, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint64_t t0 = tp_gpu_clock();
+        uint32_t iters = 0;
+        if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            s_ok = 0;
+        }
+        while (s_ok) {
+            const uint32_t peer = __hip_atomic_load(&my_recv_seq[r], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if ((int32_t) (peer - mine_r) >= 0) {
+                break;
+            }
+            if ((++iters & 15u) == 0u) {
+                if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+                const uint64_t now_t = tp_gpu_clock();
+                if (now_t > t0 && (now_t - t0) > wait_ticks) {
+                    s_ok = 0;
+                    if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
+                        hdr->rank = self_idx;
+                        hdr->row  = r;
+                        hdr->mine = mine_r;
+                        hdr->peer = peer;
+                        __threadfence_system();
+                    }
+                    break;
+                }
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: Fused add + RMSNorm + mul(norm_w) + optional Q8_1 quantize for row r
+    const int ok = s_ok;
+    const int n_blks = K_BLKS * 8;
+    const float inv_n = 1.0f / (float) n_embd;
+
+    float v[K_BLKS];
+    float sq = 0.0f;
+    if constexpr (use_fp16) {
+        const half * local_pay_row = (const half *) my_recv_pay + ((size_t) parity * 32 + r) * n_embd;
+#pragma unroll
+        for (int k = 0; k < K_BLKS; ++k) {
+            const int col = (warp + k * 8) * 32 + lane;
+            float val = self_row[col];
+            if (ok) {
+                val += __half2float(local_pay_row[col]);
+            }
+            v[k] = val;
+            sq = fmaf(val, val, sq);
+        }
+    } else {
+        const float * local_pay_row = (const float *) my_recv_pay + ((size_t) parity * 32 + r) * n_embd;
+#pragma unroll
+        for (int k = 0; k < K_BLKS; ++k) {
+            const int col = (warp + k * 8) * 32 + lane;
+            float val = self_row[col];
+            if (ok) {
+                val += local_pay_row[col];
+            }
+            v[k] = val;
+            sq = fmaf(val, val, sq);
+        }
+    }
+    sq = warp_reduce_sum<32>(sq);
+    if (lane == 0) {
+        s_sq[warp] = sq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tot = s_sq[0] + s_sq[1] + s_sq[2] + s_sq[3] + s_sq[4] + s_sq[5] + s_sq[6] + s_sq[7];
+        s_inv_rms = rsqrtf(tot * inv_n + eps);
+    }
+    __syncthreads();
+
+    const float sc = s_inv_rms;
+    float * out_row = mul_dst + (size_t) r * n_embd;
+    block_q8_1 * q8_row = q8_out ? (q8_out + (size_t) r * pad_blks) : nullptr;
+#pragma unroll
+    for (int k = 0; k < K_BLKS; ++k) {
+        const int blk = warp + k * 8;
+        const int col = blk * 32 + lane;
+        const float y = (v[k] * sc) * nw[k];
+        out_row[col] = y;
+        if (q8_row != nullptr) {
+            const float amax = warp_reduce_max<32>(fabsf(y));
+            const float sum  = warp_reduce_sum<32>(y);
+            const float d    = amax / 127.0f;
+            q8_row[blk].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(y / d);
+            if (lane == 0) {
+                q8_row[blk].ds = make_half2(d, sum);
+            }
+        }
+    }
+    if (q8_row != nullptr) {
+        for (int pb = n_blks + warp; pb < pad_blks; pb += 8) {
+            q8_row[pb].qs[lane] = 0;
+            if (lane == 0) {
+                q8_row[pb].ds = make_half2(0.0f, 0.0f);
+            }
+        }
+    }
+}
+
+// Pass 3D: Fused direct HIP P2P decode AllReduce + optional add(other_u) + wide-residual write (S=3)
+// + 1 or 2 normalized reads + optional Q8_1 quantization (eliminates 72 standalone wres launches on NemoChonk!).
+// Grid = n_tokens blocks (1 block per token, 100% parallel across CUs), 256 threads/block.
+// Uses identical wire format & per-row seq protocol to tp_exchange_spin_1blk_p2p_kernel (FP16 or F32).
+static __device__ __forceinline__ float tp_wres_load_mix_val(const void * mix, const int mix_type, const int idx) {
+    if (mix_type == 1) {
+        return __half2float(((const half *) mix)[idx]);
+    }
+    if (mix_type == 2) {
+        return __uint_as_float(((uint32_t) ((const uint16_t *) mix)[idx]) << 16);
+    }
+    return ((const float *) mix)[idx];
+}
+
+static __device__ __forceinline__ void tp_wres_store_q8_1_vec4(
+        block_q8_1 * __restrict__ dst_q8, const int blk_idx, const int sub, const float4 v) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    float sum  = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask, 32));
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, mask, 32);
+    }
+    const float d = amax / 127.0f;
+    int8_t * qs = dst_q8[blk_idx].qs + sub * 4;
+    qs[0] = amax == 0.0f ? 0 : (int8_t) roundf(v.x / d);
+    qs[1] = amax == 0.0f ? 0 : (int8_t) roundf(v.y / d);
+    qs[2] = amax == 0.0f ? 0 : (int8_t) roundf(v.z / d);
+    qs[3] = amax == 0.0f ? 0 : (int8_t) roundf(v.w / d);
+    if (sub == 0) {
+        dst_q8[blk_idx].ds = make_half2(d, sum);
+    }
+}
+
+template <bool use_fp16, bool DUAL, bool ADD_U2, bool HAS_Q8>
+static __global__ void __launch_bounds__(256)
+tp_exchange_p2p_wres_write_read_s3_vec4_kernel(
+        const float * __restrict__ self,
+        const float * __restrict__ u2_ptr,
+        uint32_t    * my_mine,
+        uint32_t    * my_recv_seq,
+        uint32_t    * peer_recv_seq,
+        const void  * my_recv_pay,
+        void        * peer_recv_pay,
+        tp_hdr      * hdr,
+        const void  * __restrict__ mix,
+        const int     mix_type,
+        const float * __restrict__ w_write,
+        const float * __restrict__ streams_in,
+        float       * __restrict__ streams_out,
+        const float * __restrict__ rw0,
+        const float * __restrict__ nw0,
+        float       * __restrict__ dst0,
+        const float * __restrict__ rw1,
+        const float * __restrict__ nw1,
+        float       * __restrict__ dst1,
+        block_q8_1  * __restrict__ dst0_q8_1,
+        block_q8_1  * __restrict__ dst1_q8_1,
+        const int     D4,
+        const int     n_tokens,
+        const int     self_idx,
+        const float   eps0,
+        const float   eps1,
+        const uint64_t wait_ticks) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int N_WAVES    = BLOCK_SIZE / WARP_SIZE;
+    const int t    = (int) blockIdx.x;
+    const int tid  = (int) threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int wave = tid / WARP_SIZE;
+    const int D    = D4 * 4;
+    (void) n_tokens;
+
+    __shared__ uint32_t s_mine;
+    __shared__ int      s_ok;
+    __shared__ float    s_sum[2 * 32];
+
+    if (tid == 0) {
+        const uint32_t next_v = my_mine[t] + 1u;
+        my_mine[t] = next_v;
+        s_mine     = next_v;
+        s_ok       = 1;
+    }
+    __syncthreads();
+
+    const uint32_t mine_t = s_mine;
+    const int      parity = (int) (mine_t & 1u);
+    const float4 * self_4 = (const float4 *) (self + (int64_t) t * D);
+
+    // Phase 1: Push row t of self -> peer_recv_pay over PCIe BAR1 (100% parallel across all T blocks)
+    if constexpr (use_fp16) {
+        const int n8_row = D >> 3;
+        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + t) * D;
+        for (int col = tid; col < n8_row; col += BLOCK_SIZE) {
+            const float4 a = self_4[col * 2 + 0];
+            const float4 b = self_4[col * 2 + 1];
+            half2 h0 = __floats2half2_rn(a.x, a.y);
+            half2 h1 = __floats2half2_rn(a.z, a.w);
+            half2 h2 = __floats2half2_rn(b.x, b.y);
+            half2 h3 = __floats2half2_rn(b.z, b.w);
+            uint4 pack;
+            pack.x = *(uint32_t *) &h0;
+            pack.y = *(uint32_t *) &h1;
+            pack.z = *(uint32_t *) &h2;
+            pack.w = *(uint32_t *) &h3;
+            ((uint4 *) peer_pay_row)[col] = pack;
+        }
+    } else {
+        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + t) * D;
+        for (int col = tid; col < D4; col += BLOCK_SIZE) {
+            ((float4 *) peer_pay_row)[col] = self_4[col];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    if (tid == 0) {
+        __hip_atomic_store(&peer_recv_seq[t], mine_t, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+
+    // Load small scalar coefficients while peer BAR1 transfer is in flight!
+    const float m00 = tp_wres_load_mix_val(mix, mix_type, 0), m01 = tp_wres_load_mix_val(mix, mix_type, 1), m02 = tp_wres_load_mix_val(mix, mix_type, 2);
+    const float m10 = tp_wres_load_mix_val(mix, mix_type, 3), m11 = tp_wres_load_mix_val(mix, mix_type, 4), m12 = tp_wres_load_mix_val(mix, mix_type, 5);
+    const float m20 = tp_wres_load_mix_val(mix, mix_type, 6), m21 = tp_wres_load_mix_val(mix, mix_type, 7), m22 = tp_wres_load_mix_val(mix, mix_type, 8);
+    const float ww0 = w_write[0], ww1 = w_write[1], ww2 = w_write[2];
+    const float r00 = rw0[0], r01 = rw0[1], r02 = rw0[2];
+    const float r10 = DUAL ? rw1[0] : 0.0f;
+    const float r11 = DUAL ? rw1[1] : 0.0f;
+    const float r12 = DUAL ? rw1[2] : 0.0f;
+
+    // Phase 2: Spin on local uncached my_recv_seq[t]
+    if (tid == 0) {
+        const uint64_t t0 = tp_gpu_clock();
+        uint32_t iters = 0;
+        if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            s_ok = 0;
+        }
+        while (s_ok) {
+            const uint32_t peer = __hip_atomic_load(&my_recv_seq[t], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if ((int32_t) (peer - mine_t) >= 0) {
+                break;
+            }
+            if ((++iters & 15u) == 0u) {
+                if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+                const uint64_t now_t = tp_gpu_clock();
+                if (now_t > t0 && (now_t - t0) > wait_ticks) {
+                    s_ok = 0;
+                    if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
+                        hdr->rank = self_idx;
+                        hdr->row  = t;
+                        hdr->mine = mine_t;
+                        hdr->peer = peer;
+                        __threadfence_system();
+                    }
+                    break;
+                }
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: Fused (self + peer [+ u2]) -> wide-residual S=3 write -> 1 or 2 RMSNorm + Mul (+ Q8_1) for row t
+    const int ok = s_ok;
+    const float4 * nw0_4   = (const float4 *) nw0;
+    const float4 * nw1_4   = DUAL ? (const float4 *) nw1 : nullptr;
+    const float4 * st_in4  = (const float4 *) (streams_in  + (int64_t) t * D * 3);
+    float4 *       st_out4 = (float4 *)       (streams_out + (int64_t) t * D * 3);
+    const float4 * up2_4   = ADD_U2 ? (const float4 *) (u2_ptr + (int64_t) t * D) : nullptr;
+    float4 *       out0_4  = (float4 *)       (dst0        + (int64_t) t * D);
+    float4 *       out1_4  = DUAL ? (float4 *) (dst1       + (int64_t) t * D) : nullptr;
+    const void * local_pay_row = use_fp16
+        ? (const void *) ((const half *)  my_recv_pay + ((size_t) parity * 32 + t) * D)
+        : (const void *) ((const float *) my_recv_pay + ((size_t) parity * 32 + t) * D);
+    typedef uint32_t tp_u32x2 __attribute__((ext_vector_type(2)));
+
+    float sum_sq0 = 0.0f;
+    float sum_sq1 = 0.0f;
+    float4 v0[3];
+    float4 v1[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int c4 = tid + j * BLOCK_SIZE;
+        if (c4 < D4) {
+            const float4 a0 = st_in4[3 * c4 + 0];
+            const float4 a1 = st_in4[3 * c4 + 1];
+            const float4 a2 = st_in4[3 * c4 + 2];
+            float4 u = self_4[c4];
+            if (ok) {
+                if constexpr (use_fp16) {
+                    const tp_u32x2 pv = __builtin_nontemporal_load(((const tp_u32x2 *) local_pay_row) + c4);
+                    half2 h0, h1;
+                    *(uint32_t *) &h0 = pv[0];
+                    *(uint32_t *) &h1 = pv[1];
+                    const float2 f0 = __half22float2(h0);
+                    const float2 f1 = __half22float2(h1);
+                    u.x += f0.x; u.y += f0.y; u.z += f1.x; u.w += f1.y;
+                } else {
+                    const tp_f32x4 p = __builtin_nontemporal_load(((const tp_f32x4 *) local_pay_row) + c4);
+                    u.x += p[0]; u.y += p[1]; u.z += p[2]; u.w += p[3];
+                }
+            }
+            if constexpr (ADD_U2) {
+                const float4 u2 = up2_4[c4];
+                u.x += u2.x; u.y += u2.y; u.z += u2.z; u.w += u2.w;
+            }
+
+            float4 d0, d1, d2;
+            d0.x = fmaf(m00, a0.x, fmaf(m01, a0.y, fmaf(m02, a0.z, ww0 * u.x)));
+            d0.y = fmaf(m10, a0.x, fmaf(m11, a0.y, fmaf(m12, a0.z, ww1 * u.x)));
+            d0.z = fmaf(m20, a0.x, fmaf(m21, a0.y, fmaf(m22, a0.z, ww2 * u.x)));
+
+            d0.w = fmaf(m00, a0.w, fmaf(m01, a1.x, fmaf(m02, a1.y, ww0 * u.y)));
+            d1.x = fmaf(m10, a0.w, fmaf(m11, a1.x, fmaf(m12, a1.y, ww1 * u.y)));
+            d1.y = fmaf(m20, a0.w, fmaf(m21, a1.x, fmaf(m22, a1.y, ww2 * u.y)));
+
+            d1.z = fmaf(m00, a1.z, fmaf(m01, a1.w, fmaf(m02, a2.x, ww0 * u.z)));
+            d1.w = fmaf(m10, a1.z, fmaf(m11, a1.w, fmaf(m12, a2.x, ww1 * u.z)));
+            d2.x = fmaf(m20, a1.z, fmaf(m21, a1.w, fmaf(m22, a2.x, ww2 * u.z)));
+
+            d2.y = fmaf(m00, a2.y, fmaf(m01, a2.z, fmaf(m02, a2.w, ww0 * u.w)));
+            d2.z = fmaf(m10, a2.y, fmaf(m11, a2.z, fmaf(m12, a2.w, ww1 * u.w)));
+            d2.w = fmaf(m20, a2.y, fmaf(m21, a2.z, fmaf(m22, a2.w, ww2 * u.w)));
+
+            st_out4[3 * c4 + 0] = d0;
+            st_out4[3 * c4 + 1] = d1;
+            st_out4[3 * c4 + 2] = d2;
+
+            float4 o0;
+            o0.x = fmaf(r00, d0.x, fmaf(r01, d0.y, r02 * d0.z));
+            o0.y = fmaf(r00, d0.w, fmaf(r01, d1.x, r02 * d1.y));
+            o0.z = fmaf(r00, d1.z, fmaf(r01, d1.w, r02 * d2.x));
+            o0.w = fmaf(r00, d2.y, fmaf(r01, d2.z, r02 * d2.w));
+            v0[j] = o0;
+            sum_sq0 = fmaf(o0.x, o0.x, fmaf(o0.y, o0.y, fmaf(o0.z, o0.z, fmaf(o0.w, o0.w, sum_sq0))));
+
+            if constexpr (DUAL) {
+                float4 o1;
+                o1.x = fmaf(r10, d0.x, fmaf(r11, d0.y, r12 * d0.z));
+                o1.y = fmaf(r10, d0.w, fmaf(r11, d1.x, r12 * d1.y));
+                o1.z = fmaf(r10, d1.z, fmaf(r11, d1.w, r12 * d2.x));
+                o1.w = fmaf(r10, d2.y, fmaf(r11, d2.z, r12 * d2.w));
+                v1[j] = o1;
+                sum_sq1 = fmaf(o1.x, o1.x, fmaf(o1.y, o1.y, fmaf(o1.z, o1.z, fmaf(o1.w, o1.w, sum_sq1))));
+            }
+        }
+    }
+
+    sum_sq0 = warp_reduce_sum(sum_sq0);
+    if constexpr (DUAL) {
+        sum_sq1 = warp_reduce_sum(sum_sq1);
+    }
+    if (lane == 0) {
+        s_sum[wave] = sum_sq0;
+        if constexpr (DUAL) {
+            s_sum[32 + wave] = sum_sq1;
+        }
+    }
+    ggml_lds_barrier();
+    float red0 = lane < N_WAVES ? s_sum[lane] : 0.0f;
+    sum_sq0 = warp_reduce_sum(red0);
+    float inv0 = rsqrtf(sum_sq0 / (float) D + eps0);
+    float inv1 = 0.0f;
+    if constexpr (DUAL) {
+        float red1 = lane < N_WAVES ? s_sum[32 + lane] : 0.0f;
+        sum_sq1 = warp_reduce_sum(red1);
+        inv1 = rsqrtf(sum_sq1 / (float) D + eps1);
+    }
+
+    block_q8_1 * q8_0_row = HAS_Q8 && dst0_q8_1 ? (dst0_q8_1 + (int64_t) t * (D >> 5)) : nullptr;
+    block_q8_1 * q8_1_row = (HAS_Q8 && DUAL && dst1_q8_1) ? (dst1_q8_1 + (int64_t) t * (D >> 5)) : nullptr;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int c4 = tid + j * BLOCK_SIZE;
+        if (c4 < D4) {
+            const float4 n0 = nw0_4[c4];
+            float4 o0;
+            o0.x = v0[j].x * inv0 * n0.x;
+            o0.y = v0[j].y * inv0 * n0.y;
+            o0.z = v0[j].z * inv0 * n0.z;
+            o0.w = v0[j].w * inv0 * n0.w;
+            out0_4[c4] = o0;
+            if constexpr (HAS_Q8) {
+                if (q8_0_row) {
+                    tp_wres_store_q8_1_vec4(q8_0_row, c4 >> 3, c4 & 7, o0);
+                }
+            }
+            if constexpr (DUAL) {
+                const float4 n1 = nw1_4[c4];
+                float4 o1;
+                o1.x = v1[j].x * inv1 * n1.x;
+                o1.y = v1[j].y * inv1 * n1.y;
+                o1.z = v1[j].z * inv1 * n1.z;
+                o1.w = v1[j].w * inv1 * n1.w;
+                out1_4[c4] = o1;
+                if constexpr (HAS_Q8) {
+                    if (q8_1_row) {
+                        tp_wres_store_q8_1_vec4(q8_1_row, c4 >> 3, c4 & 7, o1);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
 // Tier 3.3b (GGML_TP_DECODE_Q8=1): the decode/verification exchange with a Q8_0 payload instead of FP16. Same
 // protocol as tp_exchange_spin_1blk_kernel (per-row sequence flags, two parities), so the flags stay compatible.
 // A row's slot (2*n_embd bytes, the FP16 layout) holds n_embd int8 values, then n_embd/32 half scales.
@@ -1354,8 +2210,9 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     static const bool dec_q8     = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
     static const bool one_blk    = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
     static const bool force_spin = getenv("GGML_TP_FORCE_SPIN") && atoi(getenv("GGML_TP_FORCE_SPIN")) != 0;
+    GGML_DEV_ENV_BOOL(p2p_dec_env, "GGML_TP_DECODE_P2P", false);
     static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
-    if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) || (self_idx != 0 && self_idx != 1) ||
+    if (p2p_dec_env || self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) || (self_idx != 0 && self_idx != 1) ||
             n_embd <= 0 || n_embd > g_tp_n_embd || n_tokens < 1 || n_tokens > 32 || n_tokens > g_tp_n_max ||
             !fp16_all || dec_q8 || !one_blk || g_tp_pay == nullptr) {
         return false;
@@ -1381,6 +2238,194 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     out->self_idx   = self_idx;
     out->wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * tp_wall_clock_khz(ctx.device);
     return true;
+}
+
+bool ggml_cuda_tp_p2p_rms_norm_mul_can_run(ggml_backend_cuda_context & ctx, const ggml_tensor * tp_node) {
+#if defined(GGML_USE_HIP)
+    GGML_DEV_ENV_BOOL(p2p_dec_env, "GGML_TP_DECODE_P2P", false);
+    GGML_DEV_ENV_BOOL(fuse_rms_env, "GGML_TP_FUSE_RMS_NORM", true);
+    static const bool one_blk    = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
+    static const bool dec_q8     = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
+    if (!p2p_dec_env || !fuse_rms_env || !one_blk || dec_q8 || tp_same_gpu_mode() || !g_tp_mem || !g_tp_pay) {
+        return false;
+    }
+    if (!g_tp_p2p_dec_ready.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const ggml_tensor * self = tp_node->src[0];
+    const int n_embd   = (int) self->ne[0];
+    const int n_tokens = (int) ggml_nrows(self);
+    if (n_tokens < 1 || n_tokens > 8 || n_tokens > (int) g_tp_n_max ||
+            n_embd < 256 || n_embd > 1024 || n_embd % 256 != 0 || n_embd > g_tp_p2p_dec_embd) {
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(tp_node);
+    return false;
+#endif
+}
+
+void ggml_cuda_op_tp_add_peer_rms_norm_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * tp_node,
+        const ggml_tensor * rms_node, const ggml_tensor * norm_w, ggml_tensor * mul_dst, void * q8_out) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * self = tp_node->src[0];
+    const int32_t self_idx   = ggml_get_op_params_i32(tp_node, 0);
+    const int peer_idx       = 1 - self_idx;
+    const int n_embd         = (int) self->ne[0];
+    const int n_tokens       = (int) ggml_nrows(self);
+    const int pad_blks       = (int) (GGML_PAD(n_embd, MATRIX_ROW_PADDING) / QK8_1);
+    float eps = 1e-5f;
+    memcpy(&eps, rms_node->op_params, sizeof(float));
+
+    static const bool fp16_all = !getenv("GGML_TP_FP16") || atoi(getenv("GGML_TP_FP16")) != 0;
+    static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
+    const uint64_t wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * tp_wall_clock_khz(ctx.device);
+    const int k_blks = n_embd / 256;
+
+    auto launch = [&]<int KB>() {
+        if (fp16_all) {
+            tp_exchange_p2p_rms_norm_mul_q8_kernel<true, KB><<<n_tokens, 256, 0, ctx.stream()>>>(
+                (const float *) self->data, (const float *) norm_w->data, (float *) mul_dst->data, (block_q8_1 *) q8_out,
+                g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx], g_tp_p2p_dec_seq[peer_idx],
+                g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx], tp_hdr_ptr(),
+                n_embd, pad_blks, n_tokens, self_idx, eps, wait_ticks);
+        } else {
+            tp_exchange_p2p_rms_norm_mul_q8_kernel<false, KB><<<n_tokens, 256, 0, ctx.stream()>>>(
+                (const float *) self->data, (const float *) norm_w->data, (float *) mul_dst->data, (block_q8_1 *) q8_out,
+                g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx], g_tp_p2p_dec_seq[peer_idx],
+                g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx], tp_hdr_ptr(),
+                n_embd, pad_blks, n_tokens, self_idx, eps, wait_ticks);
+        }
+    };
+    switch (k_blks) {
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        default: GGML_ABORT("tp_exchange_p2p_rms_norm_mul_q8_kernel unsupported n_embd=%d", n_embd);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        fprintf(stderr, "[tp-peer] Pass 3C fused P2P AllReduce+RMSNorm+Mul+Q8_1 active (n_embd=%d, q8=%d)\n",
+                n_embd, q8_out != nullptr ? 1 : 0);
+    }
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(tp_node); GGML_UNUSED(rms_node); GGML_UNUSED(norm_w); GGML_UNUSED(mul_dst); GGML_UNUSED(q8_out);
+#endif
+}
+
+bool ggml_cuda_tp_p2p_wres_can_run(ggml_backend_cuda_context & ctx, const ggml_tensor * tp_node) {
+#if defined(GGML_USE_HIP)
+    GGML_DEV_ENV_BOOL(p2p_dec_env, "GGML_TP_DECODE_P2P", false);
+    GGML_DEV_ENV_BOOL(fuse_wres_env, "GGML_TP_FUSE_WRES", true);
+    static const bool one_blk = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
+    static const bool dec_q8  = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
+    if (!p2p_dec_env || !fuse_wres_env || !one_blk || dec_q8 || tp_same_gpu_mode() || !g_tp_mem || !g_tp_pay) {
+        return false;
+    }
+    if (!g_tp_p2p_dec_ready.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const ggml_tensor * self = tp_node->src[0];
+    const int n_embd   = (int) self->ne[0];
+    const int n_tokens = (int) ggml_nrows(self);
+    if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) ||
+            n_tokens < 1 || n_tokens > 8 || n_tokens > (int) g_tp_n_max ||
+            n_embd < 32 || (n_embd % 8) != 0 || n_embd > 3 * 4 * 256 || n_embd > g_tp_p2p_dec_embd) {
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(tp_node);
+    return false;
+#endif
+}
+
+void ggml_cuda_op_tp_add_peer_wres_write_read(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * tp_node, const ggml_tensor * other_u_opt,
+        const ggml_tensor * mm_wu, const ggml_tensor * mm_mix, ggml_tensor * add_streams,
+        const ggml_tensor * mm0, const ggml_tensor * rms0, ggml_tensor * mul0,
+        const ggml_tensor * mm1_opt, const ggml_tensor * rms1_opt, ggml_tensor * mul1_opt,
+        void * dst0_q8_1, void * dst1_q8_1) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * self    = tp_node->src[0];
+    const int32_t self_idx      = ggml_get_op_params_i32(tp_node, 0);
+    const int peer_idx          = 1 - self_idx;
+    const ggml_tensor * w_write = mm_wu->src[0];
+    const ggml_tensor * mix     = mm_mix->src[0];
+    const ggml_tensor * st_in   = mm_mix->src[1];
+    const ggml_tensor * rw0     = mm0->src[0];
+    const ggml_tensor * nw0     = mul0->src[0] == rms0 ? mul0->src[1] : mul0->src[0];
+    const bool dual             = (mm1_opt != nullptr && rms1_opt != nullptr && mul1_opt != nullptr);
+    const ggml_tensor * rw1     = dual ? mm1_opt->src[0] : nullptr;
+    const ggml_tensor * nw1     = dual ? (mul1_opt->src[0] == rms1_opt ? mul1_opt->src[1] : mul1_opt->src[0]) : nullptr;
+
+    const int mix_type = (mix->type == GGML_TYPE_F16) ? 1 : (mix->type == GGML_TYPE_BF16 ? 2 : 0);
+    const int D        = (int) mul0->ne[0];
+    const int D4       = D >> 2;
+    const int n_tokens = (int) mul0->ne[1];
+    float eps0 = 0.0f, eps1 = 0.0f;
+    memcpy(&eps0, rms0->op_params, sizeof(float));
+    if (dual) {
+        memcpy(&eps1, rms1_opt->op_params, sizeof(float));
+    }
+
+    static const bool fp16_all = !getenv("GGML_TP_FP16") || atoi(getenv("GGML_TP_FP16")) != 0;
+    static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
+    const uint64_t wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * tp_wall_clock_khz(ctx.device);
+
+    const bool add_u2 = (other_u_opt != nullptr);
+    const bool has_q8 = (dst0_q8_1 != nullptr || (dual && dst1_q8_1 != nullptr)) && (D % QK8_1) == 0;
+    block_q8_1 * q8_0 = has_q8 ? (block_q8_1 *) dst0_q8_1 : nullptr;
+    block_q8_1 * q8_1 = (has_q8 && dual) ? (block_q8_1 *) dst1_q8_1 : nullptr;
+
+    auto launch = [&]<bool FP16, bool D_ON, bool U2_ON, bool Q8_ON>() {
+        tp_exchange_p2p_wres_write_read_s3_vec4_kernel<FP16, D_ON, U2_ON, Q8_ON><<<n_tokens, 256, 0, ctx.stream()>>>(
+            (const float *) self->data,
+            U2_ON ? (const float *) other_u_opt->data : nullptr,
+            g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx], g_tp_p2p_dec_seq[peer_idx],
+            g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx], tp_hdr_ptr(),
+            (const void *) mix->data, mix_type, (const float *) w_write->data,
+            (const float *) st_in->data, (float *) add_streams->data,
+            (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
+            D_ON ? (const float *) rw1->data : nullptr,
+            D_ON ? (const float *) nw1->data : nullptr,
+            D_ON ? (float *) mul1_opt->data  : nullptr,
+            Q8_ON ? q8_0 : nullptr,
+            (Q8_ON && D_ON) ? q8_1 : nullptr,
+            D4, n_tokens, self_idx, eps0, eps1, wait_ticks);
+    };
+    auto dispatch_q8 = [&]<bool FP16, bool D_ON, bool U2_ON>() {
+        if (has_q8) { launch.template operator()<FP16, D_ON, U2_ON, true>(); }
+        else        { launch.template operator()<FP16, D_ON, U2_ON, false>(); }
+    };
+    auto dispatch_du = [&]<bool FP16>() {
+        if (dual && add_u2)       { dispatch_q8.template operator()<FP16, true,  true>(); }
+        else if (dual && !add_u2) { dispatch_q8.template operator()<FP16, true,  false>(); }
+        else if (!dual && add_u2) { dispatch_q8.template operator()<FP16, false, true>(); }
+        else                      { dispatch_q8.template operator()<FP16, false, false>(); }
+    };
+    if (fp16_all) { dispatch_du.template operator()<true>(); }
+    else          { dispatch_du.template operator()<false>(); }
+    CUDA_CHECK(cudaGetLastError());
+
+    static std::atomic<int> logged_mask{0};
+    const int bit = (dual ? 2 : 1) | (add_u2 ? 4 : 0);
+    if ((logged_mask.fetch_or(bit) & bit) != bit) {
+        fprintf(stderr, "[tp-peer] Pass 3D fused P2P AllReduce+wres_write_read active (D=%d, dual=%d, add_u2=%d, q8=%d)\n",
+                D, dual ? 1 : 0, add_u2 ? 1 : 0, has_q8 ? 1 : 0);
+    }
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(tp_node); GGML_UNUSED(other_u_opt);
+    GGML_UNUSED(mm_wu); GGML_UNUSED(mm_mix); GGML_UNUSED(add_streams);
+    GGML_UNUSED(mm0); GGML_UNUSED(rms0); GGML_UNUSED(mul0);
+    GGML_UNUSED(mm1_opt); GGML_UNUSED(rms1_opt); GGML_UNUSED(mul1_opt);
+    GGML_UNUSED(dst0_q8_1); GGML_UNUSED(dst1_q8_1);
+#endif
 }
 
 void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1430,7 +2475,27 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // All Tensile/rocBLAS modules were pre-loaded during the eager warmup pass.
     // Never spin-wait on GPU when both TP ranks share one physical GPU (LLAMA_TP_SAME_GPU=1) to avoid single-GPU deadlock.
     g_tp_rank_dev[self_idx].store(ctx.device, std::memory_order_relaxed);
-    if ((is_capturing || force_spin) && !tp_same_gpu_mode() && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max) {
+#if defined(GGML_USE_HIP)
+    GGML_DEV_ENV_BOOL(p2p_dec_env, "GGML_TP_DECODE_P2P", false);
+    if (!is_capturing && p2p_dec_env && !tp_same_gpu_mode() && !g_tp_p2p_dec_ready.load(std::memory_order_acquire)) {
+        // Wait briefly for peer rank to register its device ordinal so both ranks agree on P2P init
+        const uint64_t tw0 = tp_now_ms();
+        while ((g_tp_rank_dev[0].load(std::memory_order_acquire) < 0 ||
+                g_tp_rank_dev[1].load(std::memory_order_acquire) < 0) &&
+               tp_now_ms() - tw0 < 500) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+        (void) tp_p2p_decode_ensure(ctx.device);
+    }
+    const bool p2p_dec_active = p2p_dec_env && !tp_same_gpu_mode() && g_tp_p2p_dec_ready.load(std::memory_order_acquire);
+#else
+    const bool p2p_dec_active = false;
+#endif
+    // When P2P decode is active, BOTH captured and eager n_tokens<=32 passes MUST use the P2P kernel so a
+    // rank that invalidated its graph and re-runs eagerly stays 100% lockstep with a peer replaying a graph.
+    if ((is_capturing || force_spin || p2p_dec_active) && !tp_same_gpu_mode() && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max) {
         static const bool one_blk = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
         // GGML_TP_SPIN_CAP_MS (diagnostic): the cap of a GPU-side wait (15 s), raised to keep a hang in place for a debugger
         static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
@@ -1460,6 +2525,48 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             CUDA_CHECK(cudaGetLastError());
             return;
         }
+#if defined(GGML_USE_HIP)
+        if (p2p_dec_env && one_blk && g_tp_p2p_dec_ready.load(std::memory_order_acquire) &&
+                max_chunks_1blk >= 1 && max_chunks_1blk <= 5 && pay == g_tp_pay && n_embd <= g_tp_p2p_dec_embd) {
+            const int peer_idx = 1 - self_idx;
+            auto launch_p2p = [&]<int MC>() {
+                if (use_fp16) {
+                    if (time_on) {
+                        tp_exchange_spin_1blk_p2p_kernel<true, true, MC><<<1, 1024, 0, ctx.stream()>>>(
+                            self_d, dst_d, g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx],
+                            g_tp_p2p_dec_seq[peer_idx], g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx],
+                            hdr, n_embd, n_tokens, self_idx, wait_ticks);
+                    } else {
+                        tp_exchange_spin_1blk_p2p_kernel<true, false, MC><<<1, 1024, 0, ctx.stream()>>>(
+                            self_d, dst_d, g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx],
+                            g_tp_p2p_dec_seq[peer_idx], g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx],
+                            hdr, n_embd, n_tokens, self_idx, wait_ticks);
+                    }
+                } else {
+                    if (time_on) {
+                        tp_exchange_spin_1blk_p2p_kernel<false, true, MC><<<1, 1024, 0, ctx.stream()>>>(
+                            self_d, dst_d, g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx],
+                            g_tp_p2p_dec_seq[peer_idx], g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx],
+                            hdr, n_embd, n_tokens, self_idx, wait_ticks);
+                    } else {
+                        tp_exchange_spin_1blk_p2p_kernel<false, false, MC><<<1, 1024, 0, ctx.stream()>>>(
+                            self_d, dst_d, g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx],
+                            g_tp_p2p_dec_seq[peer_idx], g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx],
+                            hdr, n_embd, n_tokens, self_idx, wait_ticks);
+                    }
+                }
+            };
+            switch (max_chunks_1blk) {
+                case 1: launch_p2p.template operator()<1>(); break;
+                case 2: launch_p2p.template operator()<2>(); break;
+                case 3: launch_p2p.template operator()<3>(); break;
+                case 4: launch_p2p.template operator()<4>(); break;
+                default: launch_p2p.template operator()<5>(); break;
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+#endif
         if (one_blk && max_chunks_1blk >= 1 && max_chunks_1blk <= 5 && pay == g_tp_pay) {
             auto launch_1blk = [&]<int MC>() {
                 if (use_fp16) {
@@ -1533,12 +2640,121 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             auto rows_of = [&](int c) {
                 return std::min((int) g_tp_n_max, n_tokens - c * (int) g_tp_n_max);
             };
+#if defined(GGML_USE_HIP)
+            GGML_DEV_ENV_BOOL(p2p_env, "GGML_TP_PREFILL_P2P", true);
+            if (p2p_env && g_tp_p2p_ok && n_chunks <= 64) {
+                const int peer_idx  = 1 - self_idx;
+                const int self_phys = ggml_cuda_info().devices[g_tp_p2p_devs[self_idx]].physical_device;
+                const int peer_phys = ggml_cuda_info().devices[g_tp_p2p_devs[peer_idx]].physical_device;
+                auto start_p2p = [&](int c) -> bool {
+                    const int rows = rows_of(c);
+                    const int row0 = c * (int) g_tp_n_max;
+                    const uint64_t mine = ++g_tp_p2p_local[self_idx];
+                    chunk_mine[c & 63] = mine;
+                    const int slot = (int) (mine & 3ull);
+                    const int buf  = c & 1;
+                    const int sbytes = (int) tp_q8_scales_bytes(rows, n_embd);
+                    const size_t tbytes = tp_q8_chunk_bytes(rows, n_embd);
+                    // Wait until peer has consumed slot (mine - 4) before overwriting peer's VRAM slot.
+                    const uint64_t t_wait0 = tp_now_ms();
+                    while (g_tp_p2p_consumed[peer_idx].load(std::memory_order_acquire) + 4ull < mine) {
+                        if (__atomic_load_n(&tp_hdr_ptr()->err, __ATOMIC_ACQUIRE) != 0u ||
+                            tp_now_ms() - t_wait0 > timeout_ms) {
+                            return false;
+                        }
+#if defined(__x86_64__)
+                        __builtin_ia32_pause();
+#endif
+                    }
+                    if (c >= 2) {
+                        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), g_tp_d2h_ev[self_idx][buf], 0));
+                    }
+                    tp_f32_to_q8_0_kernel<<<rows, 256, 0, ctx.stream()>>>(
+                        self_d + (size_t) row0 * n_embd, g_tp_eager_q8_out[self_idx][buf], n_embd, sbytes);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(g_tp_quant_ev[self_idx][buf], ctx.stream()));
+                    CUDA_CHECK(cudaStreamWaitEvent(g_tp_d2h_stream[self_idx], g_tp_quant_ev[self_idx][buf], 0));
+                    CUDA_CHECK(hipMemcpyPeerAsync(
+                        g_tp_eager_q8_in[peer_idx][slot], peer_phys,
+                        g_tp_eager_q8_out[self_idx][buf], self_phys,
+                        tbytes, g_tp_d2h_stream[self_idx]));
+                    CUDA_CHECK(cudaEventRecord(g_tp_d2h_ev[self_idx][buf], g_tp_d2h_stream[self_idx]));
+                    return true;
+                };
+
+                bool p2p_ok = start_p2p(0);
+                if (p2p_ok && pipe_pre && 1 < n_chunks) {
+                    p2p_ok = start_p2p(1);
+                }
+                for (int c = 0; c < n_chunks; ++c) {
+                    const int rows = rows_of(c);
+                    const int row0 = c * (int) g_tp_n_max;
+                    const uint64_t mine = chunk_mine[c & 63];
+                    const int slot = (int) (mine & 3ull);
+                    const int buf  = c & 1;
+                    const int sbytes = (int) tp_q8_scales_bytes(rows, n_embd);
+
+                    if (p2p_ok) {
+                        if (!ggml_cuda_moe_hosted_wait(nullptr, (void *) g_tp_d2h_ev[self_idx][buf], ctx.device)) {
+                            CUDA_CHECK(cudaEventSynchronize(g_tp_d2h_ev[self_idx][buf]));
+                        }
+                        g_tp_p2p_sent[self_idx].store(mine, std::memory_order_release);
+                    }
+                    const uint64_t t0 = tp_now_ms();
+                    bool ok = p2p_ok;
+                    while (ok && g_tp_p2p_sent[peer_idx].load(std::memory_order_acquire) < mine) {
+                        if (__atomic_load_n(&tp_hdr_ptr()->err, __ATOMIC_ACQUIRE) != 0u) {
+                            ok = false;
+                            break;
+                        }
+                        if (tp_now_ms() - t0 > timeout_ms) {
+                            ok = false;
+                            tp_hdr * h = tp_hdr_ptr();
+                            if (__sync_bool_compare_and_swap(&h->err, 0u, 1u)) {
+                                h->rank = self_idx; h->row = row0;
+                                h->mine = (uint32_t) mine;
+                                h->peer = (uint32_t) g_tp_p2p_sent[peer_idx].load(std::memory_order_relaxed);
+                            }
+                            break;
+                        }
+#if defined(__x86_64__)
+                        __builtin_ia32_pause();
+#endif
+                    }
+                    // Queue c+2 (or c+1 if !pipe_pre) BEFORE launching add so quant(c+2)+P2P(c+2) overlap with add(c).
+                    const int next_c = pipe_pre ? (c + 2) : (c + 1);
+                    if (p2p_ok && next_c < n_chunks) {
+                        p2p_ok = start_p2p(next_c);
+                    }
+                    tp_eager_add_q8_0_kernel<<<rows, 256, 0, ctx.stream()>>>(
+                        self_d, dst_d, g_tp_eager_q8_in[self_idx][slot], n_embd, sbytes, row0, ok ? 1 : 0);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(g_tp_add_ev[self_idx][slot], ctx.stream()));
+                    g_tp_add_ev_used[self_idx][slot] = true;
+                    if (c >= 2) {
+                        const uint64_t old_mine = chunk_mine[(c - 2) & 63];
+                        const int old_slot = (int) (old_mine & 3ull);
+                        CUDA_CHECK(cudaEventSynchronize(g_tp_add_ev[self_idx][old_slot]));
+                        g_tp_p2p_consumed[self_idx].store(old_mine, std::memory_order_release);
+                    }
+                }
+                CUDA_CHECK(cudaStreamSynchronize(g_tp_d2h_stream[self_idx]));
+                const int tail_start = std::max(0, n_chunks - 2);
+                for (int tc = tail_start; tc < n_chunks; ++tc) {
+                    const uint64_t old_mine = chunk_mine[tc & 63];
+                    const int old_slot = (int) (old_mine & 3ull);
+                    CUDA_CHECK(cudaEventSynchronize(g_tp_add_ev[self_idx][old_slot]));
+                    g_tp_p2p_consumed[self_idx].store(old_mine, std::memory_order_release);
+                }
+                return;
+            }
+#endif
             auto start_d2h = [&](int c) {
                 const int rows = rows_of(c);
                 const int row0 = c * (int) g_tp_n_max;
                 const uint64_t mine = ++g_tp_eager_local[self_idx];
                 chunk_mine[c & 63] = mine;
-                const int slot = (int) (mine & 3ull);
+                const int slot = (int) (mine & 7ull);
                 const int buf  = c & 1;
                 const int sbytes = (int) tp_q8_scales_bytes(rows, n_embd);
                 const size_t tbytes = tp_q8_chunk_bytes(rows, n_embd);
@@ -1555,11 +2771,15 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 CUDA_CHECK(cudaEventRecord(g_tp_d2h_ev[self_idx][buf], g_tp_d2h_stream[self_idx]));
             };
             start_d2h(0);
+            // Pre-issue chunk 1 BEFORE blocking on chunk 0 so quant(1)+D2H(1) overlap with D2H(0)+peer sync!
+            if (pipe_pre && 1 < n_chunks) {
+                start_d2h(1);
+            }
             for (int c = 0; c < n_chunks; ++c) {
                 const int rows = rows_of(c);
                 const int row0 = c * (int) g_tp_n_max;
                 const uint64_t mine = chunk_mine[c & 63];
-                const int slot = (int) (mine & 3ull);
+                const int slot = (int) (mine & 7ull);
                 const int buf  = c & 1;
                 const int sbytes = (int) tp_q8_scales_bytes(rows, n_embd);
                 const size_t tbytes = tp_q8_chunk_bytes(rows, n_embd);
@@ -1591,8 +2811,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 }
                 static const bool fulldup = !getenv("GGML_TP_PREFILL_FULLDUP") || atoi(getenv("GGML_TP_PREFILL_FULLDUP")) != 0;
                 if (fulldup) {
-                    // F2.3 (2P.4c): Kick off H2D(c) immediately on dedicated h2d_stream so it overlaps
-                    // quant(c+1) on ctx.stream() AND D2H(c+1) on d2h_stream (full-duplex PCIe SDMA!).
+                    // Kick off H2D(c) immediately on dedicated h2d_stream so it overlaps quant(c+2)+D2H(c+2).
                     if (ok) {
                         if (g_tp_add_ev_used[self_idx][buf]) {
                             CUDA_CHECK(cudaStreamWaitEvent(g_tp_h2d_stream[self_idx], g_tp_add_ev[self_idx][buf], 0));
@@ -1601,8 +2820,8 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                             tbytes, cudaMemcpyHostToDevice, g_tp_h2d_stream[self_idx]));
                         CUDA_CHECK(cudaEventRecord(g_tp_h2d_ev[self_idx][buf], g_tp_h2d_stream[self_idx]));
                     }
-                    if (pipe_pre && c + 1 < n_chunks) {
-                        start_d2h(c + 1);
+                    if (pipe_pre && c + 2 < n_chunks) {
+                        start_d2h(c + 2);
                     }
                     if (ok) {
                         CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), g_tp_h2d_ev[self_idx][buf], 0));
@@ -1616,8 +2835,8 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                         start_d2h(c + 1);
                     }
                 } else {
-                    if (pipe_pre && c + 1 < n_chunks) {
-                        start_d2h(c + 1);
+                    if (pipe_pre && c + 2 < n_chunks) {
+                        start_d2h(c + 2);
                     }
                     if (ok) {
                         CUDA_CHECK(cudaMemcpyAsync(g_tp_eager_q8_in[self_idx][0], g_tp_eager_pay[1 - self_idx][slot],
@@ -1631,9 +2850,6 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     }
                 }
             }
-            // Synchronize dedicated prefill SDMA copy streams so ROCclr releases both hardware SDMA
-            // engines back to the pool (avoiding starving moe_cache_worker's polled fill_stream onto
-            // ROCr's shared copy ring on subsequent hosted MoE steps).
             static const bool fulldup_sync = !getenv("GGML_TP_PREFILL_FULLDUP") || atoi(getenv("GGML_TP_PREFILL_FULLDUP")) != 0;
             CUDA_CHECK(cudaStreamSynchronize(g_tp_d2h_stream[self_idx]));
             if (fulldup_sync) {

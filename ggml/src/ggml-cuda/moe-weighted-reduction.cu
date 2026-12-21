@@ -16,6 +16,16 @@ static __device__ __forceinline__ int8_t moe_wr_load_host_i8(const volatile int8
 #endif
 }
 
+static __device__ __forceinline__ float moe_wr_load_host_f32(const volatile float * p) {
+#if defined(GGML_USE_HIP)
+    const uint32_t bits = __hip_atomic_load(reinterpret_cast<uint32_t *>(const_cast<float *>(p)),
+                                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return __uint_as_float(bits);
+#else
+    return *p;
+#endif
+}
+
 static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
                                                   const float * __restrict__ expert_scale,
                                                   const float * __restrict__ weights,
@@ -82,34 +92,57 @@ moe_weighted_reduction_hosted_f32(const float * __restrict__ experts,
         if (threadIdx.x == 0) {
             const uint32_t mode = hm.d_expect[3];
             uint32_t cmask = 0u;
-            if (mode == 2u || mode == 0u) {
+            if (mode == 2u) {
                 for (int k = 0; k < n_expert_used; ++k) {
                     const uint32_t row = (uint32_t) (first_row + (uint64_t) k);
                     if (hm.d_down_ids[row] != 0ULL) {
                         continue;
                     }
-                    if (mode == 2u) {
-                        if ((hm.d_expect[4 + (row >> 5)] >> (row & 31u)) & 1u) {
-                            cmask |= (1u << k);
+                    if ((hm.d_expect[4 + (row >> 5)] >> (row & 31u)) & 1u) {
+                        cmask |= (1u << k);
+                    }
+                }
+                if (cmask != 0u) {
+                    const uint32_t expect = *hm.d_expect;
+                    while ((int32_t) (moe_wr_load_host_u32(hm.m_flag) - expect) < 0) {
+#if defined(GGML_USE_HIP)
+                        __builtin_amdgcn_s_sleep(1);
+#else
+                        __nanosleep(64);
+#endif
+                    }
+                    __threadfence_system();
+                }
+            } else if (mode == 0u) {
+                bool any_miss = false;
+                for (int k = 0; k < n_expert_used; ++k) {
+                    const uint32_t row = (uint32_t) (first_row + (uint64_t) k);
+                    if (hm.d_down_ids[row] == 0ULL) {
+                        any_miss = true;
+                        break;
+                    }
+                }
+                if (any_miss) {
+                    const uint32_t expect = *hm.d_expect;
+                    while ((int32_t) (moe_wr_load_host_u32(hm.m_flag) - expect) < 0) {
+#if defined(GGML_USE_HIP)
+                        __builtin_amdgcn_s_sleep(1);
+#else
+                        __nanosleep(64);
+#endif
+                    }
+                    __threadfence_system();
+                    for (int k = 0; k < n_expert_used; ++k) {
+                        const uint32_t row = (uint32_t) (first_row + (uint64_t) k);
+                        if (hm.d_down_ids[row] != 0ULL) {
+                            continue;
                         }
-                    } else {
                         const int8_t src_val = hm.m_src ? moe_wr_load_host_i8(hm.m_src + row) : (int8_t) 0;
                         if (src_val != (int8_t) -1) {
                             cmask |= (1u << k);
                         }
                     }
                 }
-            }
-            if (cmask != 0u) {
-                const uint32_t expect = *hm.d_expect;
-                while ((int32_t) (moe_wr_load_host_u32(hm.m_flag) - expect) < 0) {
-#if defined(GGML_USE_HIP)
-                    __builtin_amdgcn_s_sleep(1);
-#else
-                    __nanosleep(64);
-#endif
-                }
-                __threadfence_system();
             }
             s_cpu_mask = cmask;
         }
@@ -128,13 +161,13 @@ moe_weighted_reduction_hosted_f32(const float * __restrict__ experts,
         if (hm.d_down_ids[row] != 0ULL) {
             val = experts[row * (uint64_t) n_embd + (uint64_t) col];
         } else if ((cmask >> k) & 1u) {
-            val = hm.m_res[row * (uint64_t) n_embd + (uint64_t) col];
+            val = moe_wr_load_host_f32(hm.m_res + row * (uint64_t) n_embd + (uint64_t) col);
         } else {
             continue;
         }
         const float scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
         const float w     = weights ? weights[row] : 1.0f;
-        sum = fmaf(val * scale, w, sum);
+        sum += (val * scale) * w;
     }
     if (sh != nullptr) {
         sum += sh[token * n_embd + col] / (1.0f + expf(-sh_logit[token]));

@@ -2,11 +2,17 @@
 #include "../ggml/src/ggml-dev-config.h"
 #include "../src/llama-ext.h"
 
-#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+
+#define TEST_CHECK(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        std::abort(); \
+    } \
+} while (0)
 
 #if defined(__linux__)
 #include "../src/llama-memd-proto.h"
@@ -56,36 +62,36 @@ static void test_epoch_env_reload() {
     set_env_var("VALINOR_TEST_DEV_I64", nullptr);
 
     const uint64_t ep0 = ggml_dev_config_epoch();
-    assert(read_test_bool() == true);
-    assert(read_test_set() == false);
-    assert(read_test_int() == 42);
-    assert(read_test_int64() == 1024);
+    TEST_CHECK(read_test_bool() == true);
+    TEST_CHECK(read_test_set() == false);
+    TEST_CHECK(read_test_int() == 42);
+    TEST_CHECK(read_test_int64() == 1024);
 
     // Mutating env WITHOUT bumping epoch keeps cached values (zero-overhead fast path)
     set_env_var("VALINOR_TEST_DEV_BOOL", "0");
     set_env_var("VALINOR_TEST_DEV_SET", "1");
     set_env_var("VALINOR_TEST_DEV_INT", "7");
     set_env_var("VALINOR_TEST_DEV_I64", "9999");
-    assert(read_test_bool() == true);
-    assert(read_test_set() == false);
-    assert(read_test_int() == 42);
-    assert(read_test_int64() == 1024);
+    TEST_CHECK(read_test_bool() == true);
+    TEST_CHECK(read_test_set() == false);
+    TEST_CHECK(read_test_int() == 42);
+    TEST_CHECK(read_test_int64() == 1024);
 
     // Bumping epoch immediately refreshes every reader
     const uint64_t ep1 = ggml_dev_config_bump_epoch();
-    assert(ep1 == ep0 + 1);
-    assert(read_test_bool() == false);
-    assert(read_test_set() == true);
-    assert(read_test_int() == 7);
-    assert(read_test_int64() == 9999);
+    TEST_CHECK(ep1 == ep0 + 1);
+    TEST_CHECK(read_test_bool() == false);
+    TEST_CHECK(read_test_set() == true);
+    TEST_CHECK(read_test_int() == 7);
+    TEST_CHECK(read_test_int64() == 9999);
 
     // Explicitly setting GGML_DEV_ENV_SET var to "0" disables it
     set_env_var("VALINOR_TEST_DEV_SET", "0");
     set_env_var("VALINOR_TEST_DEV_BOOL", "1");
     const uint64_t ep2 = ggml_dev_config_bump_epoch();
-    assert(ep2 == ep1 + 1);
-    assert(read_test_set() == false);
-    assert(read_test_bool() == true);
+    TEST_CHECK(ep2 == ep1 + 1);
+    TEST_CHECK(read_test_set() == false);
+    TEST_CHECK(read_test_bool() == true);
 
     // Unsetting restores defaults on next epoch bump
     set_env_var("VALINOR_TEST_DEV_BOOL", nullptr);
@@ -93,13 +99,13 @@ static void test_epoch_env_reload() {
     set_env_var("VALINOR_TEST_DEV_INT", nullptr);
     set_env_var("VALINOR_TEST_DEV_I64", nullptr);
     (void) ggml_dev_config_bump_epoch();
-    assert(read_test_bool() == true);
-    assert(read_test_set() == false);
-    assert(read_test_int() == 42);
-    assert(read_test_int64() == 1024);
+    TEST_CHECK(read_test_bool() == true);
+    TEST_CHECK(read_test_set() == false);
+    TEST_CHECK(read_test_int() == 42);
+    TEST_CHECK(read_test_int64() == 1024);
 
     // Null context graph reset safety
-    assert(llama_dev_reset_graphs(nullptr) == 0);
+    TEST_CHECK(llama_dev_reset_graphs(nullptr) == 0);
 
     std::printf("PASS: test_epoch_env_reload (epoch %llu -> %llu)\n",
                 (unsigned long long) ep0, (unsigned long long) ggml_dev_config_epoch());
@@ -118,7 +124,7 @@ static void test_valinor_memd_e2e(const char * argv0) {
     }
 
     char tmpdir[] = "/tmp/valinor-memd-test-XXXXXX";
-    assert(mkdtemp(tmpdir) != nullptr);
+    TEST_CHECK(mkdtemp(tmpdir) != nullptr);
     const std::string sock = std::string(tmpdir) + "/memd.sock";
     const std::string f1   = std::string(tmpdir) + "/dummy-00001-of-00002.gguf";
     const std::string f2   = std::string(tmpdir) + "/dummy-00002-of-00002.gguf";
@@ -133,8 +139,8 @@ static void test_valinor_memd_e2e(const char * argv0) {
 
     auto write_all = [](const std::string & p, const std::string & d) {
         int fd = open(p.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
-        assert(fd >= 0);
-        assert(write(fd, d.data(), d.size()) == (ssize_t) d.size());
+        TEST_CHECK(fd >= 0);
+        TEST_CHECK(write(fd, d.data(), d.size()) == (ssize_t) d.size());
         close(fd);
     };
     write_all(f1, buf1);
@@ -142,7 +148,7 @@ static void test_valinor_memd_e2e(const char * argv0) {
 
     // Start daemon preloading shard 1 (auto-shards should also load shard 2!)
     pid_t pid = fork();
-    assert(pid >= 0);
+    TEST_CHECK(pid >= 0);
     if (pid == 0) {
         execl(memd_bin.c_str(), memd_bin.c_str(), "--socket", sock.c_str(), "--threads", "2", f1.c_str(), nullptr);
         _exit(127);
@@ -157,23 +163,23 @@ static void test_valinor_memd_e2e(const char * argv0) {
         }
         usleep(50000);
     }
-    assert(ready);
+    TEST_CHECK(ready);
 
     // Fetch shard 2 via valinor_memd_get_for_fd (proves auto-shard expansion + SCM_RIGHTS + byte exactness)
     int disk_fd = open(f2.c_str(), O_RDONLY);
-    assert(disk_fd >= 0);
+    TEST_CHECK(disk_fd >= 0);
     std::string err;
     int memfd = valinor_memd_get_for_fd(sock.c_str(), disk_fd, /*autoload=*/false, &err);
-    assert(memfd >= 0);
+    TEST_CHECK(memfd >= 0);
 
     void * p = mmap(nullptr, sz2, PROT_READ, MAP_SHARED, memfd, 0);
-    assert(p != MAP_FAILED);
-    assert(std::memcmp(p, buf2.data(), sz2) == 0);
+    TEST_CHECK(p != MAP_FAILED);
+    TEST_CHECK(std::memcmp(p, buf2.data(), sz2) == 0);
     munmap(p, sz2);
 
     // Verify F_SEAL_WRITE prevents any client from corrupting cached RAM
     void * pw = mmap(nullptr, sz2, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
-    assert(pw == MAP_FAILED);
+    TEST_CHECK(pw == MAP_FAILED);
     close(memfd);
     close(disk_fd);
 
@@ -181,15 +187,15 @@ static void test_valinor_memd_e2e(const char * argv0) {
     buf2[0] ^= 0xFF;
     write_all(f2, buf2);
     disk_fd = open(f2.c_str(), O_RDONLY);
-    assert(disk_fd >= 0);
+    TEST_CHECK(disk_fd >= 0);
     int stale_fd = valinor_memd_get_for_fd(sock.c_str(), disk_fd, /*autoload=*/false, &err);
-    assert(stale_fd < 0);
+    TEST_CHECK(stale_fd < 0);
     // With autoload=true -> daemon reloads fresh bytes
     int fresh_fd = valinor_memd_get_for_fd(sock.c_str(), disk_fd, /*autoload=*/true, &err);
-    assert(fresh_fd >= 0);
+    TEST_CHECK(fresh_fd >= 0);
     p = mmap(nullptr, sz2, PROT_READ, MAP_SHARED, fresh_fd, 0);
-    assert(p != MAP_FAILED);
-    assert(std::memcmp(p, buf2.data(), sz2) == 0);
+    TEST_CHECK(p != MAP_FAILED);
+    TEST_CHECK(std::memcmp(p, buf2.data(), sz2) == 0);
     munmap(p, sz2);
     close(fresh_fd);
     close(disk_fd);
@@ -198,12 +204,12 @@ static void test_valinor_memd_e2e(const char * argv0) {
     valinor_memd_resp resp{};
     std::string msg;
     int rfd = -1;
-    assert(valinor_memd_rpc(sock.c_str(), VALINOR_MEMD_CMD_STOP, 0, "", resp, msg, rfd, 5));
-    assert(resp.status == VALINOR_MEMD_OK);
+    TEST_CHECK(valinor_memd_rpc(sock.c_str(), VALINOR_MEMD_CMD_STOP, 0, "", resp, msg, rfd, 5));
+    TEST_CHECK(resp.status == VALINOR_MEMD_OK);
 
     int status = 0;
     waitpid(pid, &status, 0);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
     unlink(f1.c_str());
     unlink(f2.c_str());

@@ -1010,6 +1010,17 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
     if (!flag_in_argv(argc, argv, { "-mm", "--mmproj" }, &ov.mmproj_path)) {
         ov.mmproj_path = common_get_env("LLAMA_ARG_MMPROJ");
     }
+    if (flag_in_argv(argc, argv, { "--no-mmproj-offload" })) {
+        ov.mmproj_no_offload = true;
+    } else if (flag_in_argv(argc, argv, { "--mmproj-offload" })) {
+        ov.mmproj_no_offload = false;
+    } else if (env_is_set("LLAMA_ARG_MMPROJ_OFFLOAD")) {
+        ov.mmproj_no_offload = !env_truthy("LLAMA_ARG_MMPROJ_OFFLOAD", true);
+    }
+    std::string mmdev_str;
+    if (flag_in_argv(argc, argv, { "-mmdev", "--mmproj-device" }, &mmdev_str) && to_lower_copy(mmdev_str) == "none") {
+        ov.mmproj_no_offload = true;
+    }
 
     // Explicit TP env
     if (env_is_set("LLAMA_TP")) {
@@ -1074,7 +1085,14 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
         ov.cache_ram_value    = std::atoi(std::getenv("LLAMA_ARG_CACHE_RAM"));
     }
 
-    ov.ctx_checkpoints_explicit  = flag_in_argv(argc, argv, { "-ctxcp", "--ctx-checkpoints", "--swa-checkpoints" }) || env_is_set("LLAMA_ARG_CTX_CHECKPOINTS");
+    std::string ctxcp_str;
+    if (flag_in_argv(argc, argv, { "-ctxcp", "--ctx-checkpoints", "--swa-checkpoints" }, &ctxcp_str)) {
+        ov.ctx_checkpoints_explicit = true;
+        ov.ctx_checkpoints_value    = std::atoi(ctxcp_str.c_str());
+    } else if (env_is_set("LLAMA_ARG_CTX_CHECKPOINTS")) {
+        ov.ctx_checkpoints_explicit = true;
+        ov.ctx_checkpoints_value    = std::atoi(std::getenv("LLAMA_ARG_CTX_CHECKPOINTS"));
+    }
     ov.park_checkpoints_explicit = flag_in_argv(argc, argv, { "--cache-ram-park-checkpoints" }) || env_is_set("LLAMA_ARG_CACHE_RAM_PARK_CHECKPOINTS");
 
     std::string tskip_str;
@@ -1335,7 +1353,9 @@ valinor_plan valinor_compute_plan(
         const double dense_rank_est = plan.use_tp
             ? (dense_mib_total * 0.53 + 256.0)
             : (dense_mib_total + 256.0);
-        const double mmproj_mib = (double) model.mmproj_bytes / (double) VALINOR_MIB;
+        const double mmproj_mib = ov.mmproj_no_offload
+            ? 0.0
+            : ((double) model.mmproj_bytes / (double) VALINOR_MIB);
         double draft_vram_mib = 0.0;
         if (model.draft_kind != VALINOR_DRAFT_NONE) {
             const double post_w_free = (double) gpu0.vram_free_mib - dense_rank_est - mmproj_mib;
@@ -1442,8 +1462,12 @@ valinor_plan valinor_compute_plan(
     // -------------------------------------------------------------------------
     // 3. Continuous RAM-aware host tier sizing (handles any host RAM: 16..512 GB)
     // -------------------------------------------------------------------------
-    const int64_t avail_mib  = (int64_t) hw.ram_avail_mib;
-    const int64_t expert_mib = (int64_t) (model.expert_bytes / VALINOR_MIB);
+    const int64_t mmproj_cpu_mib = (ov.mmproj_no_offload && model.mmproj_bytes > 0)
+        ? (int64_t) (model.mmproj_bytes / VALINOR_MIB)
+        : 0;
+    const int64_t raw_avail_mib = (int64_t) hw.ram_avail_mib;
+    const int64_t avail_mib     = raw_avail_mib > mmproj_cpu_mib ? (raw_avail_mib - mmproj_cpu_mib) : 0;
+    const int64_t expert_mib    = (int64_t) (model.expert_bytes / VALINOR_MIB);
 
     int64_t margin_mib = 4096;
     if (!hw.is_windows && ov.margin_env_explicit && ov.margin_env_value >= 0) {
@@ -1476,12 +1500,18 @@ valinor_plan valinor_compute_plan(
         // spare expert headroom left over for mmap'd PLE, KFD page tables, long-prompt scratch, or
         // desktop memory spikes. Raise the proportional margin to 11% (and >= 6144 MiB on 48+ GiB
         // systems) only when experts still do not fit after the PIN_ALL rescue nudge above.
+        // Under dual-GPU TP=2, each rank allocates its own post-arena host buffers (CPU sched,
+        // moe_hosted/ring mapped buffers, ROCm/KFD tables) while bypassing moe-ram-budget.h's
+        // multi-card reserve (each TP rank sees n_devices=1), so add +2048 MiB for the second card.
         const int64_t check_room = avail_mib > margin_mib ? (avail_mib - margin_mib) : 0;
         const bool will_be_partial = (expert_mib > 0 && expert_mib > check_room);
         if (!hw.is_windows && !gpu0.is_unified && will_be_partial) {
             int64_t partial_m = std::clamp<int64_t>(round_down_512((avail_mib * 110) / 1000), min_m, max_m);
             if (avail_mib >= 48 * 1024) {
                 partial_m = std::max<int64_t>(partial_m, 6144);
+            }
+            if (plan.use_tp && !plan.same_gpu_tp) {
+                partial_m = std::min<int64_t>(partial_m + 2048, 12288);
             }
             margin_mib = std::max<int64_t>(margin_mib, partial_m);
         }
@@ -1518,7 +1548,17 @@ valinor_plan valinor_compute_plan(
         plan.cache_ram_mib = 4096;
     }
 
-    if (plan.cache_ram_mib > 0 && plan.cache_ram_mib <= 2048) {
+    if (ov.ctx_checkpoints_explicit && ov.ctx_checkpoints_value >= 0) {
+        plan.ctx_checkpoints           = ov.ctx_checkpoints_value;
+        plan.ctx_checkpoints_from_user = true;
+    } else if (plan.partial_arena_expected || plan.cache_ram_mib == 0) {
+        // Under PARTIAL_ARENA or tight RAM (cache_ram=0), leaving llama.cpp's default of 32
+        // checkpoints lets hybrid GDN models (Qwen3.8 ~115 MiB/ckpt) grow by ~3.7 GiB of
+        // anonymous RAM AFTER the mlocked host expert arena is sized. Cap to 4 (~460 MiB;
+        // or 2 on < 36 GiB avail) so multi-turn sequential chat keeps reuse without OOM.
+        plan.ctx_checkpoints  = (avail_mib > 0 && avail_mib < 36 * 1024) ? 2 : 4;
+        plan.park_checkpoints = 0;
+    } else if (plan.cache_ram_mib > 0 && plan.cache_ram_mib <= 2048) {
         plan.ctx_checkpoints  = 4;
         plan.park_checkpoints = 1;
     }
@@ -1832,6 +1872,7 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
         oss << " (margin " << plan.arena_margin_mib << " MiB" << (plan.margin_from_user ? " [user]" : "") << ")";
     }
     oss << ", cache_ram=" << plan.cache_ram_mib << " MiB" << (plan.cache_ram_from_user ? " [user]" : "")
+        << ", ckpts=" << plan.ctx_checkpoints << (plan.ctx_checkpoints_from_user ? " [user]" : "")
         << ", ctx=" << plan.n_ctx << (plan.ctx_from_user ? " [user]" : "")
         << ", batch=" << plan.n_batch << "/" << plan.n_ubatch << (plan.batch_from_user ? " [user]" : "");
     if (plan.model.arch != "muse-glimmer") {
@@ -1872,10 +1913,10 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
             << " -b " << plan.n_batch
             << " -ub " << plan.n_ubatch
             << " -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1"
-            << " --cache-ram " << plan.cache_ram_mib;
+            << " --cache-ram " << plan.cache_ram_mib
+            << " --ctx-checkpoints " << plan.ctx_checkpoints;
         if (plan.cache_ram_mib > 0) {
-            oss << " --ctx-checkpoints " << plan.ctx_checkpoints
-                << " --cache-ram-park-checkpoints " << plan.park_checkpoints;
+            oss << " --cache-ram-park-checkpoints " << plan.park_checkpoints;
         }
         if (plan.moe_tail_skip >= 0) {
             oss << " --moe-tail-skip " << plan.moe_tail_skip;
@@ -2012,13 +2053,11 @@ void valinor_autopilot_apply_params(
     if (!ov.cache_ram_explicit) {
         params.cache_ram_mib = plan.cache_ram_mib;
     }
-    if (params.cache_ram_mib > 0) {
-        if (!ov.ctx_checkpoints_explicit) {
-            params.n_ctx_checkpoints = plan.ctx_checkpoints;
-        }
-        if (!ov.park_checkpoints_explicit) {
-            params.cache_ram_park_checkpoints = plan.park_checkpoints;
-        }
+    if (!ov.ctx_checkpoints_explicit && plan.ctx_checkpoints >= 0) {
+        params.n_ctx_checkpoints = plan.ctx_checkpoints;
+    }
+    if (params.cache_ram_mib > 0 && !ov.park_checkpoints_explicit) {
+        params.cache_ram_park_checkpoints = plan.park_checkpoints;
     }
     if (!ov.moe_tail_skip_explicit && plan.moe_tail_skip >= 0) {
         set_env_if_unset("GGML_CUDA_MOE_TAIL_SKIP", std::to_string(plan.moe_tail_skip));

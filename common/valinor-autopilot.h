@@ -87,6 +87,7 @@ struct valinor_user_overrides {
     std::string model_path;
     std::string draft_path;
     std::string mmproj_path;
+    bool        mmproj_no_offload       = false;
 
     bool        tp_explicit             = false;
     bool        tp_value                = false;
@@ -111,6 +112,7 @@ struct valinor_user_overrides {
     bool        cache_ram_explicit      = false;
     int32_t     cache_ram_value         = 0;
     bool        ctx_checkpoints_explicit  = false;
+    int32_t     ctx_checkpoints_value     = -1;
     bool        park_checkpoints_explicit = false;
     bool        moe_tail_skip_explicit  = false;
     int32_t     moe_tail_skip_value     = -1;
@@ -160,6 +162,7 @@ struct valinor_plan {
     int32_t     cache_ram_mib           = 0;
     bool        cache_ram_from_user     = false;
     int32_t     ctx_checkpoints         = 8;
+    bool        ctx_checkpoints_from_user = false;
     int32_t     park_checkpoints        = 2;
 
     int32_t     n_ctx                   = 0;

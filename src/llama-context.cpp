@@ -6120,8 +6120,18 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     // way before every request: ~2 000 entries moved and ~2 100 evicted each time, 34 ms, with a context of 409 600
     // cells of which 90 000 in use). LLAMA_STATE_PARTIAL_KEEP_LENT=0: taken back as for a full restoration
     static const bool keep_lent = !getenv("LLAMA_STATE_PARTIAL_KEEP_LENT") || atoi(getenv("LLAMA_STATE_PARTIAL_KEEP_LENT")) != 0;
+    const auto is_hybrid_memory = [](const llama_memory_i * mem) -> bool {
+        if (dynamic_cast<const llama_memory_hybrid *>(mem) != nullptr) {
+            return true;
+        }
+        if (const auto * pair = dynamic_cast<const llama_memory_stage_pair *>(mem)) {
+            return dynamic_cast<const llama_memory_hybrid *>(pair->own.get()) != nullptr &&
+                   dynamic_cast<const llama_memory_hybrid *>(pair->first) != nullptr;
+        }
+        return false;
+    };
     const bool recr_only = keep_lent && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
-                           dynamic_cast<llama_memory_hybrid *>(memory.get()) != nullptr;
+                           is_hybrid_memory(memory.get());
     if (!recr_only) {
         kv_release_all();   // see state_read_data
     }

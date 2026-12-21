@@ -6544,7 +6544,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 }
 
 static bool ggml_cuda_match_softcap_relu_sqr(const ggml_cgraph * cgraph, int i) {
-    static const bool on = !getenv("GGML_CUDA_SOFTCAP_RELU_SQR") || atoi(getenv("GGML_CUDA_SOFTCAP_RELU_SQR")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_SOFTCAP_RELU_SQR", true);
     if (!on || i + 4 >= cgraph->n_nodes) {
         return false;
     }
@@ -6577,7 +6577,7 @@ static bool ggml_cuda_match_softcap_relu_sqr(const ggml_cgraph * cgraph, int i) 
 }
 
 static bool ggml_cuda_match_wres_read_rms_norm(const ggml_cgraph * cgraph, int i, bool check_data) {
-    static const bool on = !getenv("GGML_CUDA_WRES_FUSE") || atoi(getenv("GGML_CUDA_WRES_FUSE")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_WRES_FUSE", true);
     if (!on || i + 3 >= cgraph->n_nodes) {
         return false;
     }
@@ -6630,7 +6630,7 @@ static bool ggml_cuda_match_wres_read_rms_norm(const ggml_cgraph * cgraph, int i
 }
 
 static bool ggml_cuda_match_wres_write(const ggml_cgraph * cgraph, int i, bool check_data) {
-    static const bool on = !getenv("GGML_CUDA_WRES_FUSE") || atoi(getenv("GGML_CUDA_WRES_FUSE")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_WRES_FUSE", true);
     if (!on || i + 2 >= cgraph->n_nodes) {
         return false;
     }
@@ -6686,7 +6686,7 @@ static bool ggml_cuda_match_wres_write(const ggml_cgraph * cgraph, int i, bool c
 
 // try and fuse nodes and return the number of nodes to skip
 static bool ggml_cuda_fusion_disabled() {
-    static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+    GGML_DEV_ENV_BOOL(disable_fusion, "GGML_CUDA_DISABLE_FUSION", false);
     return disable_fusion;
 }
 
@@ -6741,7 +6741,7 @@ static int ggml_cuda_get_rows_mean_match(const ggml_cgraph * cgraph, int i, int 
 
 // the SET_ROWS (its index) of a Q8_0 row padded with zeros starting at FILL node i (ggml_cuda_try_fuse), -1 if none
 static int ggml_cuda_set_rows_padded_match(const ggml_cgraph * cgraph, int i) {
-    static const bool disabled = getenv("GGML_CUDA_DISABLE_SET_ROWS_PADDED") != nullptr;
+    GGML_DEV_ENV_SET(disabled, "GGML_CUDA_DISABLE_SET_ROWS_PADDED");
     const ggml_tensor * node = cgraph->nodes[i];
     if (disabled || node->op != GGML_OP_FILL || node->type != GGML_TYPE_F32 || ggml_get_op_params_f32(node, 0) != 0.0f ||
             i + 2 >= cgraph->n_nodes) {
@@ -6784,7 +6784,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
 // contiguous F32 columns, the layout mul_mat_vec_f reads 4 values at a time with 256 threads, the next node reading the
 // logits and a hosted block after it. GGML_CUDA_MOE_ROUTER=0: launched by its node
 static bool ggml_cuda_router_defer_ok(const ggml_cgraph * cgraph, int i) {
-    static const bool on = !getenv("GGML_CUDA_MOE_ROUTER") || atoi(getenv("GGML_CUDA_MOE_ROUTER")) != 0;
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_MOE_ROUTER", true);
     const ggml_tensor * node = cgraph->nodes[i];
     if (!on || node->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes) {
         return false;
@@ -6866,7 +6866,7 @@ static bool ggml_cuda_router_read(const ggml_backend_cuda_context & ctx, const g
 // own memory (ggml-alloc gives the norm the buffer hc_post freed; each thread reads its residual values before it writes
 // them), nothing else it reads. GGML_CUDA_HC_POST_NORM=0 keeps the two kernels (comparisons)
 static bool ggml_cuda_hc_post_norm_fusable(const ggml_cgraph * cgraph, int i) {
-    static const bool enabled = !getenv("GGML_CUDA_HC_POST_NORM") || atoi(getenv("GGML_CUDA_HC_POST_NORM")) != 0;
+    GGML_DEV_ENV_BOOL(enabled, "GGML_CUDA_HC_POST_NORM", true);
     if (!enabled) {
         return false;
     }
@@ -12426,6 +12426,25 @@ static ggml_guid_t ggml_backend_cuda_guid() {
 
 bool ggml_backend_is_cuda(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
+}
+
+int ggml_backend_cuda_reset_graphs(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    int n_cleared = 0;
+#ifdef USE_CUDA_GRAPH
+    for (const auto & [key, graph] : cuda_ctx->cuda_graphs) {
+        if (graph && graph->instance != nullptr) {
+            n_cleared++;
+        }
+    }
+    cuda_ctx->cuda_graphs.clear();
+#endif
+    return n_cleared;
 }
 
 int ggml_backend_cuda_get_device_count() {

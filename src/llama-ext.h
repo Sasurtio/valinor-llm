@@ -317,3 +317,8 @@ struct llama_dspine2_gdn_info {
 
 LLAMA_API bool llama_get_dspine2_kv_layer(struct llama_context * ctx, int32_t il, struct llama_dspine2_kv_info * out);
 LLAMA_API bool llama_get_dspine2_gdn_layer(struct llama_context * ctx, int32_t il, llama_seq_id seq_id, struct llama_dspine2_gdn_info * out);
+
+// Dev hot-reconfiguration: synchronize all backends (including TP rank 1 / pipeline stage 0),
+// clear cached CUDA/HIP graphs and ggml_cgraph reuse results so updated env flags take effect immediately.
+// Returns total captured GPU graphs cleared. Safe only when no decode is in flight.
+LLAMA_API int llama_dev_reset_graphs(struct llama_context * ctx);

@@ -1,4 +1,5 @@
 #include "llama-mmap.h"
+#include "llama-memd-proto.h"
 
 #include "llama-impl.h"
 
@@ -483,6 +484,7 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+    bool memd_backed = false;
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
@@ -490,6 +492,28 @@ struct llama_mmap::impl {
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
+        // Opt-in valinor-memd attachment (default OFF unless VALINOR_MEMD_SOCK is set)
+        const char * memd_sock = getenv("VALINOR_MEMD_SOCK");
+        if (memd_sock && memd_sock[0] != '\0') {
+            const char * al = getenv("VALINOR_MEMD_AUTOLOAD");
+            const bool autoload = al && atoi(al) != 0;
+            std::string memd_err;
+            const int memfd = valinor_memd_get_for_fd(memd_sock, fd, autoload, &memd_err);
+            if (memfd >= 0) {
+                addr = mmap(NULL, file->size(), PROT_READ, MAP_SHARED, memfd, 0);
+                close(memfd);
+                if (addr != MAP_FAILED) {
+                    memd_backed = true;
+                    mapped_fragments.emplace_back(0, file->size());
+                    LLAMA_LOG_INFO("llama_mmap: attached %.1f MiB from valinor-memd (%s, 0 B SSD I/O)\n",
+                            file->size() / 1048576.0, memd_sock);
+                    return;
+                }
+                LLAMA_LOG_WARN("llama_mmap: mmap(memfd) failed (%s), falling back to disk mmap\n", strerror(errno));
+            } else if (!memd_err.empty()) {
+                LLAMA_LOG_DEBUG("llama_mmap: valinor-memd miss/skip (%s), using disk mmap\n", memd_err.c_str());
+            }
+        }
         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
@@ -583,6 +607,13 @@ struct llama_mmap::impl {
 
     size_t make_resident(int fd, size_t first, size_t last, int n_threads) {
 #ifdef __linux__
+        if (memd_backed) {
+            // Already resident in sealed memfd RAM via valinor-memd; skip O_DIRECT disk read.
+            const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+            first = (first + page - 1) & ~(page - 1);
+            last  = std::min(last, size) & ~(page - 1);
+            return last > first ? (last - first) : 0;
+        }
         const size_t page = (size_t) sysconf(_SC_PAGESIZE);
         first = (first + page - 1) & ~(page - 1);
         last  = std::min(last, size) & ~(page - 1);

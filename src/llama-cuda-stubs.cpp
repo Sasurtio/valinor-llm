@@ -50,4 +50,8 @@ GGML_BACKEND_API bool ggml_backend_cuda_vtopk_fetch(
     return false;
 }
 
+GGML_BACKEND_API int ggml_backend_cuda_reset_graphs(ggml_backend_t /*backend*/) {
+    return 0;
+}
+
 }

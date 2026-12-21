@@ -7690,3 +7690,25 @@ llama_memory_report llama_get_memory_report(const struct llama_context * ctx) {
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
 }
+
+int llama_context::dev_reset_graphs() {
+    synchronize();
+    int cleared = 0;
+    for (auto & b : backends) {
+        if (ggml_backend_is_cuda(b.get())) {
+            cleared += ggml_backend_cuda_reset_graphs(b.get());
+        }
+    }
+    reset_graph_results();
+    if (tp_rank1) {
+        cleared += tp_rank1->dev_reset_graphs();
+    }
+    if (stage_first) {
+        cleared += stage_first->dev_reset_graphs();
+    }
+    return cleared;
+}
+
+int llama_dev_reset_graphs(struct llama_context * ctx) {
+    return ctx ? ctx->dev_reset_graphs() : 0;
+}

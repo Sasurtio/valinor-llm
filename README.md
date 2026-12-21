@@ -7,6 +7,7 @@ It adds native **2-GPU Tensor Parallel (`LLAMA_TP=1`)**, **automatic hardware & 
 <p align="center"><img src="media/nemochonk-betterbench-card.png" alt="NemoChonk-Nano-95B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 <p align="center"><img src="media/flash-next-betterbench-card.png" alt="Qwen3.8-Flash-Next 125B (IQ3_KS &amp; Agnes IQ4_XS) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 <p align="center"><img src="media/qwen4-betterbench-card.png" alt="Qwen4-35B-A3B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
+<p align="center"><img src="media/muse-glimmer-betterbench-card.png" alt="Muse-Glimmer-1.5-30B (UD-Q4_K_XL &amp; NVFP4) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 
 *Full BetterBench tables, long-context benchmarks, and 24-task evals live in [docs/VALINOR-BENCHMARKS.md](docs/VALINOR-BENCHMARKS.md).*
 

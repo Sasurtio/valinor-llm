@@ -322,6 +322,9 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // Dev hot-reconfiguration: synchronize backends, clear captured GPU graphs and cgraph reuse state
+    int dev_reset_graphs();
+
 private:
     llm_graph_result * get_gf_res_prev();
 

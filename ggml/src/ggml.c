@@ -8744,3 +8744,25 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
     if (p0->strict_cpu != p1->strict_cpu ) return false;
     return memcmp(p0->cpumask, p1->cpumask, GGML_MAX_N_THREADS) == 0;
 }
+
+#ifdef _MSC_VER
+static volatile LONG64 g_ggml_dev_config_epoch = 0;
+
+uint64_t ggml_dev_config_epoch(void) {
+    return (uint64_t) InterlockedCompareExchange64(&g_ggml_dev_config_epoch, 0, 0);
+}
+
+uint64_t ggml_dev_config_bump_epoch(void) {
+    return (uint64_t) InterlockedIncrement64(&g_ggml_dev_config_epoch);
+}
+#else
+static uint64_t g_ggml_dev_config_epoch = 0;
+
+uint64_t ggml_dev_config_epoch(void) {
+    return __atomic_load_n(&g_ggml_dev_config_epoch, __ATOMIC_RELAXED);
+}
+
+uint64_t ggml_dev_config_bump_epoch(void) {
+    return __atomic_add_fetch(&g_ggml_dev_config_epoch, 1, __ATOMIC_ACQ_REL);
+}
+#endif

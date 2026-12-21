@@ -88,6 +88,8 @@ GGML_BACKEND_API const ggml_cuda_vtopk_row * ggml_backend_cuda_vtopk_async(ggml_
 // queue the copy of the rows the last _async kept (ncols logits each) to dst, row r at dst + r * dst_stride
 GGML_BACKEND_API bool ggml_backend_cuda_vtopk_fetch(ggml_backend_t backend, int32_t n_rows, int64_t ncols, float * dst,
                                                     int64_t dst_stride);
+// Synchronize and clear all captured CUDA/HIP graphs on this backend (returns number of captured graphs cleared).
+GGML_BACKEND_API int ggml_backend_cuda_reset_graphs(ggml_backend_t backend);
 #ifdef __cplusplus
 }
 #endif

@@ -3301,6 +3301,11 @@ GGML_API struct ggml_tensor * ggml_tp_add_peer(
     GGML_API void                          ggml_threadpool_params_init   (struct ggml_threadpool_params * p, int n_threads);
     GGML_API bool                          ggml_threadpool_params_match  (const struct ggml_threadpool_params * p0, const struct ggml_threadpool_params * p1);
 
+    // Dev hot-reconfiguration epoch counter (monotonically incremented by POST /dev/reconfigure).
+    // Epoch-cached env-var readers refresh automatically when this counter advances.
+    GGML_API uint64_t ggml_dev_config_epoch(void);
+    GGML_API uint64_t ggml_dev_config_bump_epoch(void);
+
 #ifdef  __cplusplus
 }
 #endif

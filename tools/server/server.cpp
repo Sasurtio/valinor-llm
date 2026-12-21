@@ -379,6 +379,18 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         ctx_http.post("/cors-proxy",      ex_wrapper(res_403));
     }
 
+    // Opt-in dev hot-reconfiguration endpoint (default OFF unless VALINOR_DEV_RECONFIGURE=1)
+    const char * dev_reconf_env = std::getenv("VALINOR_DEV_RECONFIGURE");
+    const bool dev_reconf_on = !is_router_server && dev_reconf_env && std::atoi(dev_reconf_env) != 0;
+    if (dev_reconf_on) {
+        ctx_http.get ("/dev/reconfigure", ex_wrapper(routes.get_dev_reconfigure));
+        ctx_http.post("/dev/reconfigure", ex_wrapper(routes.post_dev_reconfigure));
+        warn_names.push_back("dev_reconfigure (experimental)");
+    } else {
+        ctx_http.get ("/dev/reconfigure", ex_wrapper(res_403));
+        ctx_http.post("/dev/reconfigure", ex_wrapper(res_403));
+    }
+
     try {
         mcp_mgr.start(params);
     } catch (const std::exception & e) {

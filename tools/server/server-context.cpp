@@ -1207,6 +1207,9 @@ private:
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
 
+    // Tracked env keys touched by POST /dev/reconfigure (opt-in dev feature)
+    std::set<std::string> dev_reconfigure_env_keys;
+
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
@@ -3531,6 +3534,151 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_DEV_RECONFIGURE:
+                {
+                    const auto & cfg = task.dev_reconfigure;
+                    int busy_slots = 0;
+                    for (const auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            busy_slots++;
+                        }
+                    }
+
+                    auto snapshot_env = [&]() -> json {
+                        static const char * k_known_env[] = {
+                            "GGML_CUDA_DISABLE_GRAPHS",
+                            "GGML_CUDA_DISABLE_FUSION",
+                            "GGML_CUDA_WRES_FUSE",
+                            "GGML_CUDA_SOFTCAP_RELU_SQR",
+                            "GGML_CUDA_MOE_ROUTER",
+                            "GGML_CUDA_HC_POST_NORM",
+                            "GGML_CUDA_DENSE_F16",
+                            "GGML_CUDA_DENSE_F16_BF16",
+                            "GGML_CUDA_DENSE_F16_MIN_ROWS",
+                            "GGML_CUDA_DENSE_F16_MIN_TOKENS",
+                            "GGML_CUDA_MOE_SHADOW_PATCH",
+                            "GGML_CUDA_MOE_HOST_LIST",
+                            "GGML_CUDA_MOE4_THROTTLE",
+                            "GGML_CUDA_MOE_HOSTED_F32",
+                            "GGML_CUDA_MOE_SMALL_PASS_MAX",
+                            "GGML_CUDA_MOE_PLAN_TAIL",
+                            "GGML_CUDA_MOE_PREGATE_PF_T",
+                            "STRATA_DF2_GEMM",
+                            "STRATA_DF2_GEMM4",
+                        };
+                        std::set<std::string> keys = dev_reconfigure_env_keys;
+                        for (const char * k : k_known_env) {
+                            keys.insert(k);
+                        }
+                        json env_obj = json::object();
+                        for (const auto & k : keys) {
+                            const char * v = std::getenv(k.c_str());
+                            if (v != nullptr) {
+                                env_obj[k] = std::string(v);
+                            } else {
+                                env_obj[k] = nullptr;
+                            }
+                        }
+                        return env_obj;
+                    };
+
+                    if (cfg.query_only) {
+                        auto res = std::make_unique<server_task_result_dev_reconfigure>();
+                        res->id   = task.id;
+                        res->data = json {
+                            { "ok",         true },
+                            { "epoch",      ggml_dev_config_epoch() },
+                            { "busy_slots", busy_slots },
+                            { "n_slots",    (int) slots.size() },
+                            { "env",        snapshot_env() },
+                        };
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
+                    if (busy_slots > 0) {
+                        if (cfg.wait) {
+                            SRV_DBG("dev_reconfigure: %d slot(s) busy, deferring task id=%d\n", busy_slots, task.id);
+                            queue_tasks.defer(std::move(task));
+                        } else {
+                            send_error(task, "server has active slots; retry with wait=true or wait for idle", ERROR_TYPE_UNAVAILABLE);
+                        }
+                        break;
+                    }
+
+                    const int64_t t0 = ggml_time_us();
+                    json applied = json::object();
+                    for (const auto & [k, v_opt] : cfg.env) {
+                        if (k.empty() || k.find('=') != std::string::npos) {
+                            continue;
+                        }
+#if defined(_WIN32)
+                        if (v_opt.has_value()) {
+                            _putenv_s(k.c_str(), v_opt->c_str());
+                            applied[k] = *v_opt;
+                        } else {
+                            _putenv_s(k.c_str(), "");
+                            applied[k] = nullptr;
+                        }
+#else
+                        if (v_opt.has_value()) {
+                            setenv(k.c_str(), v_opt->c_str(), 1);
+                            applied[k] = *v_opt;
+                        } else {
+                            unsetenv(k.c_str());
+                            applied[k] = nullptr;
+                        }
+#endif
+                        dev_reconfigure_env_keys.insert(k);
+                    }
+
+                    const uint64_t new_epoch = ggml_dev_config_bump_epoch();
+
+                    if (cfg.clear_kv) {
+                        for (auto & slot : slots) {
+                            slot.prompt_clear();
+                        }
+                    }
+
+                    bool prompt_cache_cleared = false;
+                    if (cfg.clear_prompt_cache && prompt_cache) {
+                        prompt_cache->states.clear();
+                        prompt_cache_cleared = true;
+                    }
+
+                    int graphs_cleared = 0;
+                    if (cfg.reset_graphs) {
+                        if (ctx_tgt) {
+                            graphs_cleared += llama_dev_reset_graphs(ctx_tgt);
+                        }
+                        if (ctx_dft) {
+                            graphs_cleared += llama_dev_reset_graphs(ctx_dft);
+                        }
+                    }
+
+                    if (cfg.reset_metrics) {
+                        metrics.reset_bucket();
+                    }
+
+                    const double elapsed_ms = (ggml_time_us() - t0) / 1000.0;
+                    SRV_INF("[dev-reconfigure] epoch=%llu env_updates=%zu graphs_cleared=%d clear_kv=%d clear_prompt_cache=%d elapsed=%.2f ms\n",
+                            (unsigned long long) new_epoch, applied.size(), graphs_cleared,
+                            (int) cfg.clear_kv, (int) prompt_cache_cleared, elapsed_ms);
+
+                    auto res = std::make_unique<server_task_result_dev_reconfigure>();
+                    res->id   = task.id;
+                    res->data = json {
+                        { "ok",                   true },
+                        { "epoch",                new_epoch },
+                        { "applied_env",          applied },
+                        { "graphs_cleared",       graphs_cleared },
+                        { "kv_cleared",           cfg.clear_kv },
+                        { "prompt_cache_cleared", prompt_cache_cleared },
+                        { "metrics_reset",        cfg.reset_metrics },
+                        { "elapsed_ms",           elapsed_ms },
+                    };
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -6673,6 +6821,92 @@ void server_routes::init_routes() {
         }
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_dev_reconfigure = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_DEV_RECONFIGURE);
+            task.id = rd.get_new_id();
+            task.dev_reconfigure.query_only = true;
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        GGML_ASSERT(dynamic_cast<server_task_result_dev_reconfigure*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_dev_reconfigure = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body = json::object();
+        if (!req.body.empty()) {
+            body = json::parse(req.body);
+            if (!body.is_object()) {
+                res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+
+        server_task task(SERVER_TASK_TYPE_DEV_RECONFIGURE);
+        task.dev_reconfigure.query_only         = false;
+        task.dev_reconfigure.reset_graphs       = json_value(body, "reset_graphs",       true);
+        task.dev_reconfigure.clear_kv           = json_value(body, "clear_kv",           false);
+        task.dev_reconfigure.clear_prompt_cache = json_value(body, "clear_prompt_cache", false);
+        task.dev_reconfigure.reset_metrics      = json_value(body, "reset_metrics",      false);
+        task.dev_reconfigure.wait               = json_value(body, "wait",               true);
+
+        if (body.contains("env")) {
+            if (!body.at("env").is_object()) {
+                res->error(format_error_response("'env' must be a JSON object mapping key -> string|null", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            for (const auto & [k, v] : body.at("env").items()) {
+                if (k.empty() || k.find('=') != std::string::npos) {
+                    res->error(format_error_response("Invalid env var name: " + k, ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                if (v.is_null()) {
+                    task.dev_reconfigure.env[k] = std::nullopt;
+                } else if (v.is_string()) {
+                    task.dev_reconfigure.env[k] = v.get<std::string>();
+                } else if (v.is_boolean()) {
+                    task.dev_reconfigure.env[k] = v.get<bool>() ? "1" : "0";
+                } else if (v.is_number_integer()) {
+                    task.dev_reconfigure.env[k] = std::to_string(v.get<int64_t>());
+                } else {
+                    res->error(format_error_response("Env value for '" + k + "' must be string, integer, bool, or null", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+        }
+
+        auto & rd = res->rd;
+        task.id = rd.get_new_id();
+        rd.post_task(std::move(task));
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        GGML_ASSERT(dynamic_cast<server_task_result_dev_reconfigure*>(result.get()) != nullptr);
         res->ok(result->to_json());
         return res;
     };

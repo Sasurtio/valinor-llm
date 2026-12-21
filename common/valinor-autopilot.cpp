@@ -1,4 +1,5 @@
 #include "valinor-autopilot.h"
+#include "../src/llama-memd-proto.h"
 
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -1465,9 +1466,19 @@ valinor_plan valinor_compute_plan(
     const int64_t mmproj_cpu_mib = (ov.mmproj_no_offload && model.mmproj_bytes > 0)
         ? (int64_t) (model.mmproj_bytes / VALINOR_MIB)
         : 0;
-    const int64_t raw_avail_mib = (int64_t) hw.ram_avail_mib;
-    const int64_t avail_mib     = raw_avail_mib > mmproj_cpu_mib ? (raw_avail_mib - mmproj_cpu_mib) : 0;
+    int64_t raw_avail_mib = (int64_t) hw.ram_avail_mib;
     const int64_t expert_mib    = (int64_t) (model.expert_bytes / VALINOR_MIB);
+#if defined(__linux__)
+    if (const char * memd_sock = std::getenv("VALINOR_MEMD_SOCK"); memd_sock && memd_sock[0] != '\0') {
+        const uint64_t memd_bytes = valinor_memd_query_resident_bytes(memd_sock);
+        if (memd_bytes > 0 && raw_avail_mib > 0) {
+            const int64_t memd_mib = (int64_t) (memd_bytes / VALINOR_MIB);
+            const int64_t credit = std::min(memd_mib, expert_mib);
+            raw_avail_mib = std::min<int64_t>((int64_t) hw.ram_total_mib, raw_avail_mib + credit);
+        }
+    }
+#endif
+    const int64_t avail_mib     = raw_avail_mib > mmproj_cpu_mib ? (raw_avail_mib - mmproj_cpu_mib) : 0;
 
     int64_t margin_mib = 4096;
     if (!hw.is_windows && ov.margin_env_explicit && ov.margin_env_value >= 0) {

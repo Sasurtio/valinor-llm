@@ -3,11 +3,13 @@
 All Valinor measurements below were recorded on the same test host unless noted otherwise:
 **1× and 2× AMD Radeon RX 7900 XT (20 GiB, `gfx1100`)**, AMD Ryzen Threadripper 2920X, 128 GiB DDR4-2933, ROCm 10.2.
 
-For the visual summary cards, see the top of the [README](../README.md).
+For the cross-family overview graphic, see the top of the [README](../README.md). Each model family section below includes its full BetterBench category breakdown card.
 
 ---
 
 ## NemoChonk-Nano-95B-A7B-Preview (BetterBench `--quick`)
+
+<p align="center"><img src="../media/nemochonk-betterbench-card.png" alt="NemoChonk-Nano-95B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 
 Measured Dec 21, 2026 with BetterBench v26.12.2.2 (`--quick`, corpus v1.0, `T=0.7`, cold prefix cache, `262k` context, `-ctk q8_0 -ctv q4_0`, Valinor Autopilot with Direct HIP P2P + fused TP/wres/RMSNorm + sparse column-major MXFP4 W2 + fused GDP + streaming prefill ring + Native GPU DFlash2 `Q4_0_Q8cb` + `LLAMA_DFLASH_HEAD_Q4=1` + 65k Tekken draft vocab):
 
@@ -25,6 +27,8 @@ Measured Dec 21, 2026 with BetterBench v26.12.2.2 (`--quick`, corpus v1.0, `T=0.
 ---
 
 ## Qwen3.8-Flash-Next 125B (BetterBench `--quick` & Head-to-Head TP)
+
+<p align="center"><img src="../media/flash-next-betterbench-card.png" alt="Qwen3.8-Flash-Next 125B (IQ3_KS &amp; Agnes IQ4_XS) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 
 ### BetterBench `--quick` (`IQ3_KS` & `Agnes IQ4_XS`, 262k Context, DFlash2 `Q8_0-FR65k`)
 
@@ -66,6 +70,8 @@ Measured using `-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`, 65k-vo
 
 ## Qwen4-35B-A3B (BetterBench `--quick` & Greedy Curves)
 
+<p align="center"><img src="../media/qwen4-betterbench-card.png" alt="Qwen4-35B-A3B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
+
 Measured Dec 21, 2026 with Valinor Autopilot (Auto `PRELOAD_ALL` ALL-RESIDENT on 2× TP + Fused Direct HIP P2P HC K1 + Native GPU DFlash2 `dflash2-Qwen4-35B-A3B-Q8_0.gguf` + `--spec-draft-vocab data/draft-vocab/en-fr.bin`, `565 MiB` VRAM, `n_max=7`):
 
 | Config (DFlash2 `en-fr` 65k, `n_max=7`) | Weighted Decode | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Hit | Prefill (`2k` / `8k` / `16k` / `32k`) |
@@ -81,6 +87,8 @@ Measured Dec 21, 2026 with Valinor Autopilot (Auto `PRELOAD_ALL` ALL-RESIDENT on
 ---
 
 ## Muse-Glimmer-1.5-30B (BetterBench `--quick`)
+
+<p align="center"><img src="../media/muse-glimmer-betterbench-card.png" alt="Muse-Glimmer-1.5-30B (UD-Q4_K_XL &amp; NVFP4) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 
 Measured Dec 21, 2026 with Valinor Autopilot (30B Dense Hybrid SWA/Full-Attn, `262k` context, `-ctk q8_0 -ctv q4_0`, Direct HIP P2P + Fused TP Post-Add-Pre-Norm + K32 Fused SwiGLU + NVFP4 Decode-Once + Q4_0 Native GPU DFlash2 `2,290 MiB` VRAM + calibrated dense verification curve, `n_max=7`):
 

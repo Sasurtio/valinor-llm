@@ -781,6 +781,7 @@ struct moe_cache_device {
         int zone_lenders = 0;             // how many sharing devices currently hold a prefill zone loan
         std::atomic<bool> shared{false};  // true once shared across more than one session (e.g. LLAMA_TP=1)
         std::atomic<int> active_devices{1};
+        std::atomic<uint64_t> zone_free_seq{0};   // bumped whenever a ring releases/aborts zone slots (wakes peer rank's ring_ahead)
         std::unique_ptr<moe_arena_readers> readers;   // the CPU path's O_DIRECT reads, in parallel
 
         ~moe_arena_shared() {
@@ -15961,11 +15962,18 @@ struct moe_ring_state {
     moe_ring_ahead<moe_expert_arena, moe_cache_key, moe_cache_job> ahead;
 };
 
-static void moe_ring_arena_unpin(std::vector<std::pair<moe_expert_arena *, int>> & pins) {
+static void moe_ring_arena_unpin(std::vector<std::pair<moe_expert_arena *, int>> & pins,
+                                 std::atomic<uint64_t> * free_seq = nullptr) {
+    if (pins.empty()) {
+        return;
+    }
     for (const auto & pin : pins) {
         pin.first->release(pin.second);   // atomic: no lock
     }
     pins.clear();
+    if (free_seq) {
+        free_seq->fetch_add(1, std::memory_order_release);
+    }
 }
 
 // the plan dropped (generation starts, the zones go back): the slots held ahead are released
@@ -15992,8 +16000,9 @@ static void moe_ring_drain(moe_cache_device & device) {
     if (r.seq > 0) {
         CUDA_CHECK(cudaEventSynchronize(r.done[(r.seq - 1) % moe_ring_state::P]));
     }
-    moe_ring_arena_unpin(r.arena_pins_prev);
-    moe_ring_arena_unpin(r.arena_pins);
+    auto * free_seq = device.arena_shared ? &device.arena_shared->zone_free_seq : nullptr;
+    moe_ring_arena_unpin(r.arena_pins_prev, free_seq);
+    moe_ring_arena_unpin(r.arena_pins, free_seq);
 }
 
 static void moe_ring_unpin(moe_cache_session & session, std::vector<std::pair<moe_cache_pool *, int>> & pins) {
@@ -16110,8 +16119,9 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
             }
             moe_ring_unpin(*session, r.pins_prev);
             moe_ring_unpin(*session, r.pins);
-            moe_ring_arena_unpin(r.arena_pins_prev);
-            moe_ring_arena_unpin(r.arena_pins);
+            auto * free_seq = device->arena_shared ? &device->arena_shared->zone_free_seq : nullptr;
+            moe_ring_arena_unpin(r.arena_pins_prev, free_seq);
+            moe_ring_arena_unpin(r.arena_pins, free_seq);
             {
                 std::lock_guard<std::mutex> lock(session->mu);
                 moe_ring_ahead_cancel_locked(*device);
@@ -16484,9 +16494,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     std::vector<const char *> src_row(n_expert, nullptr);
     auto sh_ring = device->arena_shared;
     static const bool ring_ahead = !getenv("GGML_CUDA_MOE_RING_AHEAD") || atoi(getenv("GGML_CUDA_MOE_RING_AHEAD")) != 0;
-    // Note: disable ring_ahead when arena_shared is shared across TP sessions (its internal thread holds only one
-    // session.mu, not arena_shared->mu); the synchronous ring arena path below holds arena_shared->mu safely.
-    if (ring_ahead && !device->arenas.empty() && sh_ring && sh_ring->readers && !sh_ring->shared.load(std::memory_order_acquire)) {
+    // TP-safe ring_ahead: arena_mu (&sh_ring->mu) serializes shared arena mutations strictly inside session.mu,
+    // while A.wanted filters by moe_tp_owns_expert so each rank prefetches only its own disjoint experts.
+    if (ring_ahead && !device->arenas.empty() && sh_ring && sh_ring->readers) {
         // the reads ahead: this layer's place in the plan (a new graph: the plan of its layers from this one on), the
         // wait for the thread to be done with it, then its slots taken over
         auto & A = r.ahead;
@@ -16530,11 +16540,19 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     moe_cache_device * dp = device;
                     A.usable = [sp, dp] {
                         return !sp->stopping && !sp->dormant && !dp->dead.load() && dp->budget_ready &&
-                               dp->arena_shared && dp->arena_shared->readers != nullptr && !dp->arena_shared->shared.load(std::memory_order_acquire);
+                               dp->arena_shared && dp->arena_shared->readers != nullptr;
                     };
-                    // not in the cache, not registered in place (the arena's map is the thread's check)
+                    // not in the cache, owned by this rank (under TP expert split), not registered in place (the arena's map is the thread's check)
                     A.wanted = [dp](const ahead_t::layer & L, int32_t e, moe_cache_job & jb) {
                         const moe_cache_layer & cl = *(const moe_cache_layer *) L.id;
+                        if (moe_tp_expert_split()) {
+                            const auto lit = dp->layer_of.find(cl.tensor[MOE_ROLE_GATE]);
+                            const int lnum = lit != dp->layer_of.end() ? lit->second : -1;
+                            if (lnum >= 0 && (dp->main_last < 0 || lnum <= dp->main_last) &&
+                                    !moe_tp_owns_expert(lnum, e, dp->logical, dp->main_last)) {
+                                return false;
+                            }
+                        }
                         if (L.pool < 0 || L.pool >= (int) dp->pools.size()) {
                             return false;
                         }
@@ -16550,10 +16568,10 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     A.key = [](const ahead_t::layer & L, int32_t e) {
                         return moe_cache_key{((const moe_cache_layer *) L.id)->tensor[MOE_ROLE_GATE], e};
                     };
+                    // called with session.mu and arena_mu (sh->mu) held
                     A.lend = [dp](moe_expert_arena & a) {
                         auto sh = dp->arena_shared;
                         if (!sh) return;
-                        std::lock_guard<std::mutex> alk(sh->mu);
                         if (!dp->arena_zone_lent) {
                             if (!a.zone_active) {
                                 a.lend();
@@ -16578,7 +16596,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     };
                 }
                 A.set_plan_locked(std::move(plan));
-                A.start_locked(session.mu);
+                A.start_locked(session.mu, &sh_ring->mu, &sh_ring->zone_free_seq);
                 idx = A.find_locked(cl);
             }
             if (idx >= 0) {
@@ -16590,20 +16608,28 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     if (r.seq > 0) {
                         CUDA_CHECK(cudaEventSynchronize(r.done[(r.seq - 1) % moe_ring_state::P]));
                     }
-                    moe_ring_arena_unpin(r.arena_pins_prev);
+                    moe_ring_arena_unpin(r.arena_pins_prev, &sh_ring->zone_free_seq);
                 });
                 r.ahead_wait_us += waited ? (double) (ggml_time_us() - t0) : 0.0;
                 if (current) {
-                    for (const auto & pin : A.take_locked(idx)) {
-                        ar->prefill_loads++;
-                        if (!xe[0][pin.first] && !src_row[pin.first]) {
-                            r.arena_pins.push_back({ar, pin.second});
-                            src_row[pin.first] = ar->slots[pin.second].part[role0] - role_off[0];
-                            r.from_ahead++;
-                            r.from_transit++;
-                        } else {
-                            ar->release(pin.second);   // the cache holds it now
+                    bool released = false;
+                    {
+                        std::lock_guard<std::mutex> alk(sh_ring->mu);
+                        for (const auto & pin : A.take_locked(idx)) {
+                            ar->prefill_loads++;
+                            if (!owner[pin.first] && !xe[0][pin.first] && !src_row[pin.first]) {
+                                r.arena_pins.push_back({ar, pin.second});
+                                src_row[pin.first] = ar->slots[pin.second].part[role0] - role_off[0];
+                                r.from_ahead++;
+                                r.from_transit++;
+                            } else {
+                                ar->release(pin.second);   // the cache holds it now
+                                released = true;
+                            }
                         }
+                    }
+                    if (released) {
+                        sh_ring->zone_free_seq.fetch_add(1, std::memory_order_release);
                     }
                 }
             }
@@ -16631,7 +16657,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                 key = cl->tensor[MOE_ROLE_GATE];
                 std::lock_guard<std::mutex> alk(sh_ring->mu);
                 for (int64_t e = 0; e < n_expert; e++) {
-                    if (xe[0][e] || src_row[e]) {
+                    if (owner[e] || xe[0][e] || src_row[e]) {
                         continue;
                     }
                     const int a = ar->acquire(moe_cache_key{key, (int32_t) e}, false);
@@ -16671,10 +16697,18 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             if (r.seq > 0) {
                 CUDA_CHECK(cudaEventSynchronize(r.done[(r.seq - 1) % moe_ring_state::P]));
             }
-            moe_ring_arena_unpin(r.arena_pins_prev);
+            moe_ring_arena_unpin(r.arena_pins_prev, &sh_ring->zone_free_seq);
+            r.ahead.freed();
             std::lock_guard<std::mutex> lock(session.mu);
             std::lock_guard<std::mutex> alk(sh_ring->mu);
             for (const auto & f : full) {
+                const int a = ar->acquire(moe_cache_key{key, f.first}, false);
+                if (a >= 0) {
+                    r.arena_pins.push_back({ar, a});
+                    src_row[f.first] = ar->slots[a].part[role0] - role_off[0];
+                    r.from_arena++;
+                    continue;
+                }
                 const int t = ar->transit_take(moe_cache_key{key, f.first}, pool_i);
                 if (t >= 0) {
                     loads.push_back({t, f.first, f.second});
@@ -16688,20 +16722,27 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                 tasks.push_back([&, k] { ok[k] = moe_arena_load(*device, *ar, loads[k].slot, loads[k].job, *pp); });
             }
             sh_ring->readers->run(tasks);
-            std::lock_guard<std::mutex> lock(session.mu);
-            std::lock_guard<std::mutex> alk(sh_ring->mu);
-            for (size_t k = 0; k < loads.size(); k++) {
-                if (ok[k]) {
-                    ar->commit(loads[k].slot);
-                    const int a = ar->acquire(moe_cache_key{key, loads[k].e}, false);
-                    r.arena_pins.push_back({ar, a});
-                    src_row[loads[k].e] = ar->slots[a].part[role0] - role_off[0];
-                    ar->prefill_loads++;
-                    r.from_transit++;
-                } else {
-                    ar->abort(loads[k].slot);
-                    ar->load_failures++;
+            bool aborted = false;
+            {
+                std::lock_guard<std::mutex> lock(session.mu);
+                std::lock_guard<std::mutex> alk(sh_ring->mu);
+                for (size_t k = 0; k < loads.size(); k++) {
+                    if (ok[k]) {
+                        ar->commit(loads[k].slot);
+                        const int a = ar->acquire(moe_cache_key{key, loads[k].e}, false);
+                        r.arena_pins.push_back({ar, a});
+                        src_row[loads[k].e] = ar->slots[a].part[role0] - role_off[0];
+                        ar->prefill_loads++;
+                        r.from_transit++;
+                    } else {
+                        ar->abort(loads[k].slot);
+                        ar->load_failures++;
+                        aborted = true;
+                    }
                 }
+            }
+            if (aborted) {
+                sh_ring->zone_free_seq.fetch_add(1, std::memory_order_release);
             }
         }
     }
@@ -17048,7 +17089,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     };
     std::function<void()> synced = [&]() {   // the previous block's reads are done: its pins go
         moe_ring_unpin(session, r.pins_prev);
-        moe_ring_arena_unpin(r.arena_pins_prev);
+        moe_ring_arena_unpin(r.arena_pins_prev, sh_ring ? &sh_ring->zone_free_seq : nullptr);
         r.ahead.freed();   // the zone has room again
     };
     // GGML_CUDA_MOE_RING_DUMP=FILE: each block's routing appended (tests/ringsim reads it): "RNG1", layer, tokens,

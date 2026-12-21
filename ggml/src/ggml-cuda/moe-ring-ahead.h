@@ -18,8 +18,12 @@
 //   aborted when its reads return.
 //
 // Every member is used under the caller's lock (*mu, the cache session's), which cv is waited for with; load() alone runs
-// without it. Host only, no HIP: tests/ringaheadtest.cpp exercises it with ASan + UBSan and with TSan.
+// without it. When an arena is shared across sessions (e.g. LLAMA_TP=1), arena_mu protects every mutation/lookup on the
+// arena in strict lock order (*mu -> *arena_mu) and is never held across cv waits or load().
+// Host only, no HIP: tests/ringaheadtest.cpp exercises both single-session and dual-session shared-arena modes with ASan + UBSan and with TSan.
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -46,29 +50,45 @@ struct moe_ring_ahead {
     };
 
     // set once, before start_locked()
-    std::function<bool()> usable;                                         // locked: false, the layer is left to its block
-    std::function<bool(const layer &, int32_t, Job &)> wanted;            // locked: expert e is to be read (not cached), its job
-    std::function<Key(const layer &, int32_t)> key;                       // locked
-    std::function<void(Arena &)> lend;                                    // locked: the zone is needed (lent if it is not)
-    std::function<void(const layer &, const std::vector<read> &, std::vector<char> &)> load;   // without the lock: ok[b]
+    std::function<bool()> usable;                                         // locked (mu): false, the layer is left to its block
+    std::function<bool(const layer &, int32_t, Job &)> wanted;            // locked (mu): expert e is to be read (not cached), its job
+    std::function<Key(const layer &, int32_t)> key;                       // locked (mu)
+    std::function<void(Arena &)> lend;                                    // locked (mu + arena_mu): the zone is needed (lent if it is not)
+    std::function<void(const layer &, const std::vector<read> &, std::vector<char> &)> load;   // without any lock: ok[b]
 
     std::vector<layer> plan;
     size_t next = 0;      // the layer the thread reads
     uint64_t gen = 0;     // bumped when the plan is dropped
+    uint64_t freed_seq = 0;   // bumped by freed() under *mu
     int waiting = -1;     // the layer whose block waits for the thread, the previous block's slots freed
     bool stop = false;
     std::mutex * mu = nullptr;
+    std::mutex * arena_mu = nullptr;   // optional inner lock for shared arenas (strict lock order: *mu -> *arena_mu)
+    std::atomic<uint64_t> * zone_free_seq = nullptr;   // optional cross-session counter bumped when any sharing rank frees zone slots
     std::condition_variable cv;
     std::thread thread;
     uint64_t loads = 0, failures = 0, left = 0;   // experts read ahead, reads failed, experts left to their block
 
+    struct opt_lock {
+        std::mutex * m;
+        explicit opt_lock(std::mutex * m) : m(m) { if (m) { m->lock(); } }
+        ~opt_lock() { if (m) { m->unlock(); } }
+        opt_lock(const opt_lock &) = delete;
+        opt_lock & operator=(const opt_lock &) = delete;
+    };
+
     // the plan dropped: the slots held ahead are released
     void cancel_locked() {
         gen++;
+        bool released = false;
         for (auto & L : plan) {
             for (const auto & pin : L.pins) {
                 L.ar->release(pin.second);
+                released = true;
             }
+        }
+        if (released && zone_free_seq) {
+            zone_free_seq->fetch_add(1, std::memory_order_release);
         }
         plan.clear();
         next = 0;
@@ -82,9 +102,11 @@ struct moe_ring_ahead {
         cv.notify_all();
     }
 
-    void start_locked(std::mutex & m) {
+    void start_locked(std::mutex & m, std::mutex * arena_m = nullptr, std::atomic<uint64_t> * free_seq = nullptr) {
         if (!thread.joinable()) {
             mu = &m;
+            arena_mu = arena_m;
+            zone_free_seq = free_seq;
             thread = std::thread([this] { run(); });
         }
     }
@@ -147,7 +169,10 @@ struct moe_ring_ahead {
     // slots of the zone were released (not under the lock): the thread, if it waits for room, tries again
     void freed() {
         if (mu) {
-            { std::lock_guard<std::mutex> lock(*mu); }   // the thread is either waiting or will see the freed slots
+            {
+                std::lock_guard<std::mutex> lock(*mu);   // the thread is either waiting or will see the freed slots
+                freed_seq++;
+            }
             cv.notify_all();
         }
     }
@@ -168,27 +193,41 @@ struct moe_ring_ahead {
             L.n_expert = plan[idx].n_expert;
             std::vector<std::pair<int32_t, Job>> todo;
             if (!usable || usable()) {
+                std::vector<std::pair<int32_t, Job>> cand;
                 for (int32_t e = 0; e < L.n_expert; e++) {
                     Job j{};
-                    if (!L.ar->map.count(key(L, e)) && wanted(L, e, j)) {
-                        todo.push_back({e, j});
+                    if (wanted(L, e, j)) {
+                        cand.push_back({e, j});
+                    }
+                }
+                if (!cand.empty()) {
+                    opt_lock alk(arena_mu);
+                    for (auto & c : cand) {
+                        if (!L.ar->map.count(key(L, c.first))) {
+                            todo.push_back(std::move(c));
+                        }
                     }
                 }
             }
             size_t k = 0;
             while (k < todo.size() && g == gen && !stop) {
+                const uint64_t fseq0 = freed_seq;
+                const uint64_t zseq0 = zone_free_seq ? zone_free_seq->load(std::memory_order_acquire) : 0;
                 std::vector<read> batch;
-                lend(*L.ar);
-                for (; k < todo.size(); k++) {
-                    const Key ek = key(L, todo[k].first);
-                    if (L.ar->map.count(ek)) {
-                        continue;   // read meanwhile (the CPU path)
+                {
+                    opt_lock alk(arena_mu);
+                    lend(*L.ar);
+                    for (; k < todo.size(); k++) {
+                        const Key ek = key(L, todo[k].first);
+                        if (L.ar->map.count(ek)) {
+                            continue;   // read meanwhile (the CPU path)
+                        }
+                        const int t = L.ar->transit_take(ek, L.pool);
+                        if (t < 0) {
+                            break;   // the zone is full
+                        }
+                        batch.push_back({t, todo[k].first, todo[k].second});
                     }
-                    const int t = L.ar->transit_take(ek, L.pool);
-                    if (t < 0) {
-                        break;   // the zone is full
-                    }
-                    batch.push_back({t, todo[k].first, todo[k].second});
                 }
                 if (batch.empty()) {
                     if (k >= todo.size()) {
@@ -198,7 +237,21 @@ struct moe_ring_ahead {
                         left += todo.size() - k;
                         break;   // its block waits and has freed what it could: the rest is the block's
                     }
-                    cv.wait(lk);   // for the ring to free a block's slots, or for this layer's block
+                    if (arena_mu) {
+                        // With a shared arena (LLAMA_TP=1), the peer rank may free zone slots on its own session;
+                        // wait briefly and only re-acquire arena_mu / re-enter transit_take when a slot was actually freed.
+                        if (zone_free_seq) {
+                            while (g == gen && !stop && waiting != (int) idx &&
+                                   freed_seq == fseq0 &&
+                                   zone_free_seq->load(std::memory_order_acquire) == zseq0) {
+                                cv.wait_for(lk, std::chrono::microseconds(500));
+                            }
+                        } else {
+                            cv.wait_for(lk, std::chrono::microseconds(500));
+                        }
+                    } else {
+                        cv.wait(lk);   // for the ring to free a block's slots, or for this layer's block
+                    }
                     continue;
                 }
                 std::vector<char> ok(batch.size(), 0);
@@ -206,16 +259,24 @@ struct moe_ring_ahead {
                 load(L, batch, ok);
                 lk.lock();
                 const bool current = g == gen && !stop;
-                for (size_t b = 0; b < batch.size(); b++) {
-                    if (ok[b] && current) {
-                        L.ar->commit(batch[b].slot);
-                        const int a = L.ar->acquire(key(L, batch[b].e), false);
-                        plan[idx].pins.push_back({batch[b].e, a});
-                        loads++;
-                    } else {
-                        L.ar->abort(batch[b].slot);
-                        failures += !ok[b];
+                bool aborted = false;
+                {
+                    opt_lock alk(arena_mu);
+                    for (size_t b = 0; b < batch.size(); b++) {
+                        if (ok[b] && current) {
+                            L.ar->commit(batch[b].slot);
+                            const int a = L.ar->acquire(key(L, batch[b].e), false);
+                            plan[idx].pins.push_back({batch[b].e, a});
+                            loads++;
+                        } else {
+                            L.ar->abort(batch[b].slot);
+                            failures += !ok[b];
+                            aborted = true;
+                        }
                     }
+                }
+                if (aborted && zone_free_seq) {
+                    zone_free_seq->fetch_add(1, std::memory_order_release);
                 }
                 cv.notify_all();
             }

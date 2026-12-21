@@ -1365,7 +1365,40 @@ static int ggml_backend_sched_moe_layer_backend(ggml_backend_sched_t sched, cons
     return it == sched->moe_layer_backend->end() ? -1 : it->second;
 }
 
+// WP 1.3 (GGML_CUDA_EMBED_MAPPED_HOST=1): run GGML_OP_GET_ROWS on GPU reading a mapped host weight directly
+// over PCIe (e.g. token_embd), eliminating the initial CPU graph split without copying the table into VRAM.
+static bool ggml_backend_sched_is_mapped_host_get_rows(ggml_backend_sched_t sched, const struct ggml_tensor * node) {
+    static const bool on = getenv("GGML_CUDA_EMBED_MAPPED_HOST") && atoi(getenv("GGML_CUDA_EMBED_MAPPED_HOST")) != 0;
+    if (!on || !node || node->op != GGML_OP_GET_ROWS || !node->src[0]) {
+        return false;
+    }
+    const struct ggml_tensor * w = node->src[0];
+    if (!w->buffer || !w->data || w->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            !ggml_backend_buffer_is_host(w->buffer)) {
+        return false;
+    }
+    if (!ggml_moe_cache.mapped_host_is_registered || !ggml_moe_cache.mapped_host_is_registered(w->data)) {
+        return false;
+    }
+    for (int b = 0; b < sched->n_backends - 1; b++) {
+        if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_supports_op(sched->backends[b], node)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
+    if (ggml_backend_sched_is_mapped_host_get_rows(sched, tensor)) {
+        for (int b = 0; b < sched->n_backends - 1; b++) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    ggml_backend_supports_op(sched->backends[b], tensor)) {
+                SET_CAUSE(tensor, "1.embed-mapped");
+                return b;
+            }
+        }
+    }
     // a MoE block the GPU hosts: on its layer's GPU (layers split over several GPUs), else on the first GPU backend
     if (ggml_backend_sched_is_hosted_moe(sched, tensor)) {
         const int lb = ggml_backend_sched_moe_layer_backend(sched, tensor);
@@ -2095,7 +2128,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
 
                 // the weights of a hosted MoE block stay where they are, the block reads them there
-                if (j == 0 && ggml_backend_sched_is_hosted_moe(sched, node)) {
+                if (j == 0 && (ggml_backend_sched_is_hosted_moe(sched, node) ||
+                               ggml_backend_sched_is_mapped_host_get_rows(sched, node))) {
                     continue;
                 }
 

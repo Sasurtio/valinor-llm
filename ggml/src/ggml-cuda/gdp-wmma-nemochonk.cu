@@ -1,4 +1,5 @@
 #include "gdp-wmma-nemochonk.cuh"
+#include "../ggml-dev-config.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -102,10 +103,10 @@ static __device__ __forceinline__ void gdp_lds_wait() {
 }
 
 static __device__ __forceinline__ void gdp_lds_barrier() {
-#ifdef GDP_WMMA_DEVICE
+#if GGML_CUDA_LDS_BARRIER && defined(GDP_WMMA_DEVICE)
     __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
-    __syncthreads();
+    ggml_lds_barrier();
 #endif
 }
 
@@ -560,9 +561,10 @@ bool ggml_cuda_gdp_wmma_usable(const ggml_tensor * dst) {
     (void) dst;
     return false;
 #else
-    // Opt-in via GGML_CUDA_GDP_WMMA=1 (scalar Householder is ~5% faster on TP=2 H=6 prefill)
-    static const bool enabled = getenv("GGML_CUDA_GDP_WMMA") && atoi(getenv("GGML_CUDA_GDP_WMMA")) != 0;
-    static const int  min_t   = getenv("GGML_CUDA_GDP_WMMA_MIN_T") ? std::max(1, atoi(getenv("GGML_CUDA_GDP_WMMA_MIN_T"))) : 32;
+    // Live-reloadable via POST /dev/reconfigure (GGML_CUDA_GDP_WMMA=1 enables chunked FP16 WMMA prefill).
+    GGML_DEV_ENV_BOOL(enabled, "GGML_CUDA_GDP_WMMA", false);
+    GGML_DEV_ENV_INT(min_t_raw, "GGML_CUDA_GDP_WMMA_MIN_T", 32);
+    const int min_t = std::max(1, min_t_raw);
     if (!enabled) {
         return false;
     }
@@ -580,7 +582,7 @@ bool ggml_cuda_gdp_wmma_usable(const ggml_tensor * dst) {
     const int K    = ggml_get_op_params_i32(dst, 0);
     const int r_hh = ggml_get_op_params_i32(dst, 2);
     const int64_t tail = K > 1 ? (int64_t) K : 0;
-    if (r_hh != GDP_R || dst->src[6] != nullptr) {
+    if (r_hh != GDP_R) {
         return false;
     }
     if (q->ne[0] != GDP_SK || v->ne[0] != GDP_SV || v->ne[3] != 1 || v->ne[2] - tail < min_t) {

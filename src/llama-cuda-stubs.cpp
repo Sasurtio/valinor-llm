@@ -50,6 +50,13 @@ GGML_BACKEND_API bool ggml_backend_cuda_vtopk_fetch(
     return false;
 }
 
+GGML_BACKEND_API const ggml_cuda_gumbel_row * ggml_backend_cuda_gumbel_sample_async(
+        ggml_backend_t /*backend*/, const struct ggml_tensor * /*t*/,
+        int32_t /*n_rows*/, int32_t /*id_off*/,
+        float /*temp*/, float /*min_p*/, uint64_t /*seed*/, int64_t /*pos_base*/) {
+    return nullptr;
+}
+
 GGML_BACKEND_API int ggml_backend_cuda_reset_graphs(ggml_backend_t /*backend*/) {
     return 0;
 }

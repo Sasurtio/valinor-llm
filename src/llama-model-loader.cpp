@@ -1397,9 +1397,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // avoid using a host buffer when using mmap (except token_embd when GGML_CUDA_EMBED_MAPPED_HOST=1)
+        // Note: do NOT keep 20+ GiB ffn_down_exps in ROCm_Host (hipHostMalloc stalls/throttles KFD on Linux);
+        // Linux moe-cache loads experts via 8-thread O_DIRECT into writable anonymous RAM and repacks in-place,
+        // and --no-mmap puts them in writable CPU RAM for llama_model::load_tensors repacking.
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        static const bool embed_mapped_host = getenv("GGML_CUDA_EMBED_MAPPED_HOST") && atoi(getenv("GGML_CUDA_EMBED_MAPPED_HOST")) != 0;
+        const bool keep_host_for_embed = embed_mapped_host && op == GGML_OP_GET_ROWS &&
+                strstr(t_meta->name, "token_embd") != nullptr;
+        if (use_mmap && !keep_host_for_embed && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");

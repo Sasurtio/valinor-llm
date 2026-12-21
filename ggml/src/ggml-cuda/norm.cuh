@@ -7,8 +7,9 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// img: also the image of the result (ggml_cuda_f16_image_target)
-void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, ggml_cuda_img img = ggml_cuda_img());
+// img: also the image of the result (ggml_cuda_f16_image_target); dst_q8_1: optional q8_1 output (padded to MATRIX_ROW_PADDING)
+void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor,
+        ggml_cuda_img img = ggml_cuda_img(), void * dst_q8_1 = nullptr);
 
 // rms_norm(x) * w (mul) and mm = W x reshape(mul), W Q8_0 of 4 or 8 rows (qwen4exp's hyper-connection inject), one kernel
 bool ggml_cuda_rms_norm_mul_inject_supported(const ggml_tensor * rms_norm, const ggml_tensor * mul, const ggml_tensor * mm);
@@ -36,3 +37,9 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_gate_h16(ggml_backend_cuda_context & ctx,
 void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
         const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst,
         void * dst_q8_1 = nullptr, ggml_cuda_img img = ggml_cuda_img(), bool dst_unused = false);
+
+// NemoChonk GDP output fusion: rms_norm(x * silu(g), v=64, eps) * w (+ optional q8_1_out / f16 img) in one zero-LDS Wave32 kernel.
+void ggml_cuda_op_gdp_silu_rms_norm_mul(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * x, const ggml_tensor * g, const ggml_tensor * w, ggml_tensor * dst,
+        float eps, int64_t v_dim, int64_t n_heads,
+        void * dst_q8_1 = nullptr, ggml_cuda_img img = ggml_cuda_img());

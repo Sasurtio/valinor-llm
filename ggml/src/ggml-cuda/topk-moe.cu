@@ -231,25 +231,31 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
 bool ggml_cuda_topk_moe_defer(ggml_backend_cuda_context & ctx, const ggml_tensor * logits, ggml_tensor * weights,
                               ggml_tensor * ids, const ggml_tensor * clamp, const ggml_tensor * scale,
-                              const ggml_cuda_topk_moe_args & args) {
+                              const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
     const int n_expert = logits->ne[0];
-    if (args.sigmoid || args.sqrt_softplus || args.delayed_softmax || args.prob_bias || clamp == nullptr ||
+    const bool mode_softmax = !args.sigmoid && !args.prob_bias && bias == nullptr;
+    const bool mode_sigbias = args.sigmoid && args.prob_bias && bias != nullptr &&
+                              bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
+                              ggml_nelements(bias) == n_expert;
+    if ((!mode_softmax && !mode_sigbias) || args.sqrt_softplus || args.delayed_softmax || clamp == nullptr ||
             n_expert != TOPK_MOE_HOSTED_N_EXPERT || ids->nb[1] != (size_t) n_expert * sizeof(int32_t) ||
             logits->ne[1] * WARP_SIZE > 256) {   // a warp per token in one block of the entry kernel
         return false;
     }
     ggml_cuda_topk_moe_pending_flush(ctx);
     auto & p = ctx.topk_pending;
-    p.logits    = (const float *) logits->data;
-    p.weights   = (float *) weights->data;
-    p.ids       = (int32_t *) ids->data;
-    p.weights_t = weights;
-    p.ids_t     = ids;
-    p.n_rows    = (int) logits->ne[1];
-    p.n_expert  = n_expert;
-    p.n_used    = (int) weights->ne[1];
-    p.clamp     = ggml_get_op_params_f32(clamp, 0);
-    p.scale     = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+    p.logits      = (const float *) logits->data;
+    p.weights     = (float *) weights->data;
+    p.ids         = (int32_t *) ids->data;
+    p.bias        = mode_sigbias ? (const float *) bias->data : nullptr;
+    p.weights_t   = weights;
+    p.ids_t       = ids;
+    p.n_rows      = (int) logits->ne[1];
+    p.n_expert    = n_expert;
+    p.n_used      = (int) weights->ne[1];
+    p.clamp       = ggml_get_op_params_f32(clamp, 0);
+    p.scale       = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+    p.use_sigmoid = mode_sigbias;
     return true;
 }
 
@@ -260,10 +266,15 @@ void ggml_cuda_topk_moe_pending_flush(ggml_backend_cuda_context & ctx) {
     }
     ggml_cuda_router_flush(ctx);   // the logits first
     topk_moe_config config;
-    config.use_sigmoid       = false;
+    config.use_sigmoid       = p.use_sigmoid;
     config.use_sqrt_softplus = false;
     config.with_norm         = true;
     config.delayed_softmax   = false;
-    launch_topk_moe_cuda<false>(ctx, p.logits, p.weights, p.ids, nullptr, p.n_rows, p.n_expert, p.n_used, p.clamp, p.scale, config);
+    if (p.bias) {
+        launch_topk_moe_cuda<true>(ctx, p.logits, p.weights, p.ids, const_cast<float *>(p.bias), p.n_rows, p.n_expert, p.n_used, p.clamp, p.scale, config);
+    } else {
+        launch_topk_moe_cuda<false>(ctx, p.logits, p.weights, p.ids, nullptr, p.n_rows, p.n_expert, p.n_used, p.clamp, p.scale, config);
+    }
     p.logits = nullptr;
+    p.bias   = nullptr;
 }

@@ -4681,6 +4681,46 @@ static inline int ggml_cpu_moe_l3_next(int * const * cnt, int g, int n_pairs, in
     return -1;
 }
 
+// WP 1.1: Windows physical-core affinity pinning & priority helpers
+#include "../ggml-cpu-win-pin.h"
+
+// WP 1.4: AVX-512 MXFP4 x Q8_0 multi-row dot product for SwiGLU MoE (ggml_cpu_moe_experts_multi)
+#if defined(__AVX512F__)
+static void ggml_cpu_vec_dot_mxfp4_q8_0_multi_avx512(
+        int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nc) {
+    const block_mxfp4 * GGML_RESTRICT x = (const block_mxfp4 *) vx;
+    const int nb = n / QK_MXFP4;
+    static const float lut_vals[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    const __m512  vlut = _mm512_loadu_ps(lut_vals);
+    const __m512i m0f  = _mm512_set1_epi32(0x0F);
+    __m512 accum[8];
+    for (int c = 0; c < nc; c++) {
+        accum[c] = _mm512_setzero_ps();
+    }
+    for (int ib = 0; ib < nb; ib++) {
+        const __m128i q4 = _mm_loadu_si128((const __m128i *) x[ib].qs);
+        const __m512i u  = _mm512_cvtepu8_epi32(q4);
+        const __m512  wl = _mm512_permutexvar_ps(_mm512_and_epi32(u, m0f), vlut);
+        const __m512  wh = _mm512_permutexvar_ps(_mm512_srli_epi32(u, 4),  vlut);
+        const float   xe = ggml_e8m0_to_fp32(x[ib].e);
+        for (int c = 0; c < nc; c++) {
+            const block_q8_0 * y = (const block_q8_0 *) vy[c] + ib;
+            const __m512 q8l = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *) (y->qs + 0))));
+            const __m512 q8h = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *) (y->qs + 16))));
+            const __m512 d   = _mm512_fmadd_ps(wh, q8h, _mm512_mul_ps(wl, q8l));
+            const __m512 sc  = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y->d) * xe);
+            accum[c] = _mm512_fmadd_ps(sc, d, accum[c]);
+        }
+    }
+    for (int c = 0; c < nc; c++) {
+        s[c] = _mm512_reduce_add_ps(accum[c]);
+    }
+}
+#endif
+
 // a q8_0 block's scale as a float and its sum of values times it (the IQ3_KS kernel's offset table: see multi_f)
 static inline void ggml_cpu_moe_block_stats(const block_q8_0 * b, float * d, float * sum) {
     const float df = GGML_CPU_FP16_TO_FP32(b->d);
@@ -4709,6 +4749,9 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     // the gate / up and down kernels with q8_0 activations, a weight block decoded once for every row
     void (*multi_k)(int, float *, const void *, const void * const *, int) = NULL;
     switch (tk) {
+#if defined(__AVX512F__)
+        case GGML_TYPE_MXFP4:   multi_k = ggml_cpu_vec_dot_mxfp4_q8_0_multi_avx512; break;
+#endif
         case GGML_TYPE_IQ3_K:   multi_k = ggml_vec_dot_iq3_k_q8_0_multi;   break;
         case GGML_TYPE_IQ3_XXS: multi_k = ggml_vec_dot_iq3_xxs_q8_0_multi; break;
         case GGML_TYPE_IQ3_S:   multi_k = ggml_vec_dot_iq3_s_q8_0_multi;   break;
@@ -4726,6 +4769,9 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     // down: n_ff a multiple of the type's block (32 for IQ4_NL, 64 for Q2_0, 256 for IQ4_K, IQ5_K, IQ6_K)
     void (*multi_d)(int, float *, const void *, const void * const *, int) = NULL;
     switch (td) {
+#if defined(__AVX512F__)
+        case GGML_TYPE_MXFP4:  multi_d = ggml_cpu_vec_dot_mxfp4_q8_0_multi_avx512; break;
+#endif
         case GGML_TYPE_IQ4_NL: multi_d = ggml_vec_dot_iq4_nl_q8_0_multi; break;
         case GGML_TYPE_Q2_0:   multi_d = ggml_vec_dot_q2_0_q8_0_multi;   break;
         case GGML_TYPE_IQ4_K:  multi_d = ggml_vec_dot_iq4_k_q8_0_multi;  break;
@@ -4806,6 +4852,14 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     const int64_t cs_t0 = call_stats > 0 ? ggml_time_us() : 0;
     #pragma omp parallel num_threads(n_threads)
     {
+#ifdef _WIN32
+        static _Thread_local int win_pinned_tid = -1;
+        const int my_tid = omp_get_thread_num();
+        if (win_pinned_tid != my_tid && ggml_win_pin_enabled()) {
+            ggml_win_pin_current_thread(my_tid, true);
+            win_pinned_tid = my_tid;
+        }
+#endif
         if (phases && omp_get_thread_num() == 0) ph_t[1] = omp_get_wtime();
         float   hrow[QK8_0];
         const void * ys[8];
@@ -4963,7 +5017,16 @@ static void ggml_cpu_moe_team_spin(bool spin) {
     if (dflt < 0) {
         dflt = kmp_get_blocktime();
     }
-    kmp_set_blocktime(spin ? dflt : 0);
+    // On Windows with GGML_CPU_WIN_PIN=1, keep active spin bounded to 2 ms (bridges inter-layer
+    // decode gap without starving WDDM / WIN_PAGE_CACHE paging) and 0 ms when passive.
+    // On Linux, preserve dflt verbatim: moe_hosted_team_passive() sets blocktime=0 on TP caller
+    // threads that run PLE GET_ROWS so their OpenMP teams never spin on top of moe_hosted_server_loop.
+#ifdef _WIN32
+    const int active_bt = ggml_win_pin_enabled() ? 2 : dflt;
+#else
+    const int active_bt = dflt;
+#endif
+    kmp_set_blocktime(spin ? active_bt : 0);
 #else
     GGML_UNUSED(spin);
 #endif

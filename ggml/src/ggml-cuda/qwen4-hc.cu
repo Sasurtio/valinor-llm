@@ -1157,7 +1157,11 @@ static __device__ __forceinline__ void qwen4_hc_tp_stage(const ggml_cuda_tp_xarg
     if (threadIdx.x == 0) {
         // read before this workgroup counts itself: the row's flag moves only after all hc counted
 #if defined(GGML_USE_HIP)
-        s_mine = __hip_atomic_load(&seq[x.self_idx * x.n_max + t], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + 1;
+        if (x.use_p2p) {
+            s_mine = __hip_atomic_load(&x.p2p_my_mine[t], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        } else {
+            s_mine = __hip_atomic_load(&seq[x.self_idx * x.n_max + t], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) + 1u;
+        }
 #else
         s_mine = ((volatile uint32_t *) seq)[x.self_idx * x.n_max + t] + 1;
 #endif
@@ -1171,7 +1175,9 @@ static __device__ __forceinline__ void qwen4_hc_tp_stage(const ggml_cuda_tp_xarg
     const int      j      = threadIdx.x;
     const bool     act    = j < q / 8;
     const float  * srow   = x.self + (size_t) t * n_embd + e0;
-    half         * my_row = (half *) x.pay + ((size_t) (x.self_idx * 2 + parity) * x.n_max + t) * n_embd + e0;
+    half         * my_row = x.use_p2p
+        ? ((half *) x.p2p_peer_pay + ((size_t) parity * 32 + t) * n_embd + e0)
+        : ((half *) x.pay + ((size_t) (x.self_idx * 2 + parity) * x.n_max + t) * n_embd + e0);
     float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), b = a;
     if (act) {
         a = ((const float4 *) srow)[j * 2 + 0];
@@ -1187,15 +1193,20 @@ static __device__ __forceinline__ void qwen4_hc_tp_stage(const ggml_cuda_tp_xarg
         pack.w = *(uint32_t *) &h3;
         ((uint4 *) my_row)[j] = pack;
     }
-    __threadfence_system();   // this workgroup's quarter in host memory before it counts itself
+    __threadfence_system();   // this workgroup's quarter in peer/host memory before it counts itself
     __syncthreads();
     if (threadIdx.x == 0) {
 #if defined(GGML_USE_HIP)
         const unsigned arrived = __hip_atomic_fetch_add(&g_qwen4_hc_xrow[t], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         if (arrived == (unsigned) hc - 1) {
-            __hip_atomic_store(&seq[x.self_idx * x.n_max + t], mine, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (x.use_p2p) {
+                __hip_atomic_store(&x.p2p_my_mine[t], mine, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&x.p2p_peer_seq[t], mine, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            } else {
+                __hip_atomic_store(&seq[x.self_idx * x.n_max + t], mine, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
         }
-        uint32_t * peer_seq = &seq[(1 - x.self_idx) * x.n_max + t];
+        uint32_t * peer_seq = x.use_p2p ? &x.p2p_my_seq[t] : &seq[(1 - x.self_idx) * x.n_max + t];
         const uint64_t t0 = (uint64_t) wall_clock64();
         uint32_t iters = 0;
         if (__hip_atomic_load(&x.hdr[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
@@ -1239,7 +1250,9 @@ static __device__ __forceinline__ void qwen4_hc_tp_stage(const ggml_cuda_tp_xarg
     __syncthreads();
     if (act) {
         if (s_ok) {
-            const half * peer_row = (const half *) x.pay + ((size_t) ((1 - x.self_idx) * 2 + parity) * x.n_max + t) * n_embd + e0;
+            const half * peer_row = x.use_p2p
+                ? ((const half *) x.p2p_my_pay + ((size_t) parity * 32 + t) * n_embd + e0)
+                : ((const half *) x.pay + ((size_t) ((1 - x.self_idx) * 2 + parity) * x.n_max + t) * n_embd + e0);
 #if defined(GGML_USE_HIP)
             typedef uint32_t q4_u32x4 __attribute__((ext_vector_type(4)));
             const q4_u32x4 v = __builtin_nontemporal_load(((const q4_u32x4 *) peer_row) + j);

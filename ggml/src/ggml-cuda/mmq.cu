@@ -833,6 +833,10 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                 case GGML_TYPE_IQ2_XS:
                 case GGML_TYPE_IQ2_S:
                     return GGML_CUDA_CC_IS_RDNA3_5(cc) || ne11 <= 128;
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_IQ4_XS:
+                    // RDNA3 DP4A LUT-decode MMQ is ~3x slower than dequant-to-FP16 + rocBLAS WMMA at prompt batch sizes.
+                    return ne11 <= 128;
                 default:
                     return true;
             }

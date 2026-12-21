@@ -2597,8 +2597,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // after its first), averaged over 1000 and printed per context; the closing synchronize is what the draft's
     // sampling does next anyway
     static const bool ut1_on = getenv("LLAMA_UBATCH_TIMING_1") && atoi(getenv("LLAMA_UBATCH_TIMING_1")) != 0;
+    // WP 6.2 (LLAMA_DECODE_SYNC_AUDIT=1): per-step decode host-sync timing breakdown + inter-step host launch gap audit
+    static const bool sync_audit_on = getenv("LLAMA_DECODE_SYNC_AUDIT") && atoi(getenv("LLAMA_DECODE_SYNC_AUDIT")) != 0;
+    const bool sync_audit = sync_audit_on && ubatch.n_tokens <= 16;
     const bool ut1 = ut1_on && ubatch.n_tokens == 1;
-    const bool ut = (llama_ubatch_timing() && ubatch.n_tokens > 1024) || ut1;
+    const bool ut = (llama_ubatch_timing() && ubatch.n_tokens > 1024) || ut1 || sync_audit;
     int64_t ut_t[8] = {};
     if (ut) { ut_t[0] = ggml_time_us(); }
     if (mctx && !mctx->apply()) {
@@ -2712,6 +2715,53 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_synchronize(sched.get());
         ut_t[7] = ggml_time_us();
         const auto ms = [&](int a, int b) { return ut_t[a] && ut_t[b] ? (ut_t[b] - ut_t[a]) / 1e3 : 0.0; };
+        if (sync_audit && !ut1) {
+            struct sync_audit_acc {
+                int64_t prev_end_us = 0;
+                int     n = 0;
+                double  sum_gap = 0, sum_build = 0, sum_alloc = 0, sum_inp = 0, sum_launch = 0, sum_gpu = 0;
+                std::vector<double> gaps;
+            };
+            static std::mutex sa_mu;
+            static std::unordered_map<const void *, sync_audit_acc> sa_map;
+            std::lock_guard<std::mutex> lk(sa_mu);
+            auto & a = sa_map[this];
+            const double gap_us    = a.prev_end_us > 0 ? (double) (ut_t[0] - a.prev_end_us) : 0.0;
+            const double build_us  = ut_t[1] && ut_t[2] ? (double) (ut_t[2] - ut_t[1]) : 0.0;
+            const double alloc_us  = ut_t[2] && ut_t[3] ? (double) (ut_t[3] - ut_t[2]) : 0.0;
+            const double inp_us    = ut_t[3] && ut_t[4] ? (double) (ut_t[4] - ut_t[3]) : 0.0;
+            const double launch_us = ut_t[5] && ut_t[6] ? (double) (ut_t[6] - ut_t[5]) : 0.0;
+            const double gpu_us    = ut_t[6] && ut_t[7] ? (double) (ut_t[7] - ut_t[6]) : 0.0;
+            a.prev_end_us = ut_t[7];
+            if (a.n > 0) {
+                a.sum_gap    += gap_us;
+                a.sum_build  += build_us;
+                a.sum_alloc  += alloc_us;
+                a.sum_inp    += inp_us;
+                a.sum_launch += launch_us;
+                a.sum_gpu    += gpu_us;
+                a.gaps.push_back(gap_us);
+            }
+            a.n++;
+            if (a.gaps.size() >= 64) {
+                std::sort(a.gaps.begin(), a.gaps.end());
+                const double mean_gap = a.sum_gap / a.gaps.size();
+                const double p99_gap  = a.gaps[(a.gaps.size() * 99) / 100];
+                const double host_overhead_us = (a.sum_build + a.sum_alloc + a.sum_inp + a.sum_launch) / a.gaps.size() + mean_gap;
+                fprintf(stderr,
+                        "[decode-sync-audit] ctx=%p steps=%zu (us): host_gap mean=%.1f p99=%.1f | build=%.1f alloc=%.1f inputs=%.1f launch=%.1f | gpu_exec=%.1f | total_host=%.1f (%s 400us run-ahead gate)\n",
+                        (void *) this, a.gaps.size(), mean_gap, p99_gap,
+                        a.sum_build / a.gaps.size(), a.sum_alloc / a.gaps.size(),
+                        a.sum_inp / a.gaps.size(), a.sum_launch / a.gaps.size(),
+                        a.sum_gpu / a.gaps.size(), host_overhead_us,
+                        host_overhead_us > 400.0 ? "ABOVE" : "BELOW");
+                a.sum_gap = a.sum_build = a.sum_alloc = a.sum_inp = a.sum_launch = a.sum_gpu = 0.0;
+                a.gaps.clear();
+            }
+            if (!(llama_ubatch_timing() && ubatch.n_tokens > 1024)) {
+                return ret == GGML_STATUS_SUCCESS ? res : nullptr;
+            }
+        }
         if (ut1) {
             // apply+reuse check, build, alloc, inputs, kv, launch, gpu wait: the sum of 1000 in ms is the mean in us
             static std::mutex ut1_mu;

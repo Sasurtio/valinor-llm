@@ -59,8 +59,9 @@ static __global__ void softcap_relu_sqr_f32(const float * __restrict__ x, float 
     dst[i] = softcap_relu_sqr_val(x[i], s1, s2);
 }
 
+template <bool HAS_Q8>
 static __global__ void softcap_relu_sqr_f32_vec4(const float4 * __restrict__ x, float4 * __restrict__ dst,
-        const float s1, const float s2, const int64_t k4) {
+        block_q8_1 * __restrict__ dst_q8_1, const float s1, const float s2, const int64_t k4) {
     ggml_cuda_pdl_lc();
     const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= k4) {
@@ -74,10 +75,31 @@ static __global__ void softcap_relu_sqr_f32_vec4(const float4 * __restrict__ x, 
     o.z = softcap_relu_sqr_val(v.z, s1, s2);
     o.w = softcap_relu_sqr_val(v.w, s1, s2);
     dst[i] = o;
+    if constexpr (HAS_Q8) {
+        // 8 consecutive lanes = 8 float4s = 32 floats = 1 exact block_q8_1 (k4 is multiple of 8).
+        float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+        float sum  = (o.x + o.y) + (o.z + o.w);
+#pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask, 32));
+            sum += __shfl_xor_sync(0xFFFFFFFFu, sum, mask, 32);
+        }
+        const float d   = amax / 127.0f;
+        const int64_t b = i >> 3;
+        const int   sub = (int) (i & 7);
+        int8_t * qs = dst_q8_1[b].qs + sub * 4;
+        qs[0] = amax == 0.0f ? 0 : (int8_t) roundf(o.x / d);
+        qs[1] = amax == 0.0f ? 0 : (int8_t) roundf(o.y / d);
+        qs[2] = amax == 0.0f ? 0 : (int8_t) roundf(o.z / d);
+        qs[3] = amax == 0.0f ? 0 : (int8_t) roundf(o.w / d);
+        if (sub == 0) {
+            dst_q8_1[b].ds = make_half2(d, sum);
+        }
+    }
 }
 
 void ggml_cuda_op_softcap_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_tensor * scale1, const ggml_tensor * scale2) {
+        const ggml_tensor * scale1, const ggml_tensor * scale2, void * dst_q8_1) {
     const ggml_tensor * src0 = scale1->src[0];
     const float * src0_d = (const float *) src0->data;
     float * dst_d = (float *) dst->data;
@@ -95,9 +117,15 @@ void ggml_cuda_op_softcap_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor 
         const int64_t k4 = k >> 2;
         const int num_blocks = (int) ((k4 + CUDA_SOFTCAP_BLOCK_SIZE - 1) / CUDA_SOFTCAP_BLOCK_SIZE);
         const ggml_cuda_kernel_launch_params launch_params(num_blocks, CUDA_SOFTCAP_BLOCK_SIZE, 0, stream);
-        ggml_cuda_kernel_launch(softcap_relu_sqr_f32_vec4, launch_params,
-                (const float4 *) src0_d, (float4 *) dst_d, s1, s2, k4);
+        if (dst_q8_1 && (k4 & 7) == 0) {
+            ggml_cuda_kernel_launch(softcap_relu_sqr_f32_vec4<true>, launch_params,
+                    (const float4 *) src0_d, (float4 *) dst_d, (block_q8_1 *) dst_q8_1, s1, s2, k4);
+        } else {
+            ggml_cuda_kernel_launch(softcap_relu_sqr_f32_vec4<false>, launch_params,
+                    (const float4 *) src0_d, (float4 *) dst_d, (block_q8_1 *) nullptr, s1, s2, k4);
+        }
     } else {
+        GGML_ASSERT(dst_q8_1 == nullptr);
         const int num_blocks = (int) ((k + CUDA_SOFTCAP_BLOCK_SIZE - 1) / CUDA_SOFTCAP_BLOCK_SIZE);
         const ggml_cuda_kernel_launch_params launch_params(num_blocks, CUDA_SOFTCAP_BLOCK_SIZE, 0, stream);
         ggml_cuda_kernel_launch(softcap_relu_sqr_f32, launch_params, src0_d, dst_d, s1, s2, k);

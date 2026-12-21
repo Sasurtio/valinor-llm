@@ -4,11 +4,9 @@
 
 It adds native **2-GPU Tensor Parallel (`LLAMA_TP=1`)**, **automatic hardware & model configuration (Autopilot)**, **NemoChonk-Nano-95B** support, **native GPU DFlash2 / DSpine / DSpine2** speculative decoding, **RAM conversation caching**, and **`IQ4_KS`** quantization — while keeping the standard `llama-server` binary and API unchanged.
 
-<p align="center"><img src="media/nemochonk-betterbench-card.png" alt="NemoChonk-Nano-95B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
-<p align="center"><img src="media/flash-next-betterbench-card.png" alt="Qwen3.8-Flash-Next 125B (IQ3_KS &amp; Agnes IQ4_XS) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
-<p align="center"><img src="media/qwen4-betterbench-card.png" alt="Qwen4-35B-A3B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
+<p align="center"><img src="media/valinor-overview-card.png" alt="Valinor on 7900 XT — BetterBench Weighted Decode &amp; 32k Prefill Overview (1× vs 2× GPU TP)" width="100%"></p>
 
-*Full BetterBench tables, long-context benchmarks, and 24-task evals live in [docs/VALINOR-BENCHMARKS.md](docs/VALINOR-BENCHMARKS.md).*
+*Per-model category breakdown cards, full BetterBench tables, long-context benchmarks, and 24-task evals live in [docs/VALINOR-BENCHMARKS.md](docs/VALINOR-BENCHMARKS.md).*
 
 ---
 

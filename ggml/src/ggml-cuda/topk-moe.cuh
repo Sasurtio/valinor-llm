@@ -82,6 +82,23 @@ __device__ void sqrt_softplus_warp_inplace(float (&vals)[experts_per_thread], co
 // The top-k of one row by one warp (lane = the thread's lane): softmax / sigmoid / sqrt-softplus of the logits,
 // the n_expert_used largest, their ids and (normalized, scaled) weights. Every thread of the block calls it: rows
 // past the end pass active = false and only reach the block barrier (weights and ids may alias the logits).
+template <int mask>
+static __device__ __forceinline__ uint32_t topk_xor_u32(uint32_t v) {
+#if defined(GGML_USE_HIP) && defined(__GFX11__)
+    if constexpr (mask == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, true, false);
+    } else if constexpr (mask == 1 || mask == 2 || mask == 4 || mask == 8) {
+        return __builtin_amdgcn_update_dpp(v, v, 0x160 + mask, 0xF, 0xF, true);
+    }
+#endif
+    return __shfl_xor_sync(0xFFFFFFFFu, v, mask, WARP_SIZE);
+}
+
+template <int mask>
+static __device__ __forceinline__ float topk_xor_f32(float v) {
+    return __uint_as_float(topk_xor_u32<mask>(__float_as_uint(v)));
+}
+
 template <int n_experts, bool has_bias, bool softmax_norm = false>
 __device__ __forceinline__ void topk_moe_warp(const bool active, const float * logits, float * weights, int32_t * ids,
                                               const float * bias, const int n_expert_used, const float clamp_val,
@@ -182,6 +199,20 @@ __device__ __forceinline__ void topk_moe_warp(const bool active, const float * l
                 }
             }
 
+#if defined(GGML_USE_HIP) && defined(__GFX11__)
+            auto merge_s = [&](float val, float val_s, int expert) {
+                if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
+                    max_val    = val;
+                    max_val_s  = val_s;
+                    max_expert = expert;
+                }
+            };
+            merge_s(topk_xor_f32<16>(max_val), topk_xor_f32<16>(max_val_s), (int) topk_xor_u32<16>((uint32_t) max_expert));
+            merge_s(topk_xor_f32<8>(max_val),  topk_xor_f32<8>(max_val_s),  (int) topk_xor_u32<8>((uint32_t) max_expert));
+            merge_s(topk_xor_f32<4>(max_val),  topk_xor_f32<4>(max_val_s),  (int) topk_xor_u32<4>((uint32_t) max_expert));
+            merge_s(topk_xor_f32<2>(max_val),  topk_xor_f32<2>(max_val_s),  (int) topk_xor_u32<2>((uint32_t) max_expert));
+            merge_s(topk_xor_f32<1>(max_val),  topk_xor_f32<1>(max_val_s),  (int) topk_xor_u32<1>((uint32_t) max_expert));
+#else
 #pragma unroll
             for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
                 const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
@@ -193,6 +224,7 @@ __device__ __forceinline__ void topk_moe_warp(const bool active, const float * l
                     max_expert = expert;
                 }
             }
+#endif
 
             if ((max_expert & (WARP_SIZE - 1)) == lane) {
                 selection_wt[max_expert / WARP_SIZE] = -INFINITY;
@@ -207,6 +239,19 @@ __device__ __forceinline__ void topk_moe_warp(const bool active, const float * l
                 }
             }
 
+#if defined(GGML_USE_HIP) && defined(__GFX11__)
+            auto merge_u = [&](float val, int expert) {
+                if (val > max_val || (val == max_val && expert < max_expert)) {
+                    max_val    = val;
+                    max_expert = expert;
+                }
+            };
+            merge_u(topk_xor_f32<16>(max_val), (int) topk_xor_u32<16>((uint32_t) max_expert));
+            merge_u(topk_xor_f32<8>(max_val),  (int) topk_xor_u32<8>((uint32_t) max_expert));
+            merge_u(topk_xor_f32<4>(max_val),  (int) topk_xor_u32<4>((uint32_t) max_expert));
+            merge_u(topk_xor_f32<2>(max_val),  (int) topk_xor_u32<2>((uint32_t) max_expert));
+            merge_u(topk_xor_f32<1>(max_val),  (int) topk_xor_u32<1>((uint32_t) max_expert));
+#else
 #pragma unroll
             for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
                 const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
@@ -216,6 +261,7 @@ __device__ __forceinline__ void topk_moe_warp(const bool active, const float * l
                     max_expert = expert;
                 }
             }
+#endif
 
             if ((max_expert & (WARP_SIZE - 1)) == lane) {
                 wt[max_expert / WARP_SIZE] = -INFINITY;
@@ -287,11 +333,11 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 // the deferred router, launched as usual (ggml-cuda.cu)
 void ggml_cuda_router_flush(ggml_backend_cuda_context & ctx);
 
-// Leaves this top-k (softmax, n_used largest, normalized and scaled weights, no bias) to the hosted MoE block that
-// reads ids next: false if its configuration is not the one that block's entry kernel computes.
+// Leaves this top-k (softmax no-bias, or sigmoid+prob_bias, n_used largest, normalized and scaled weights) to the
+// hosted MoE block that reads ids next: false if its configuration is not one that block's entry kernel computes.
 bool ggml_cuda_topk_moe_defer(ggml_backend_cuda_context & ctx, const ggml_tensor * logits, ggml_tensor * weights,
                               ggml_tensor * ids, const ggml_tensor * clamp, const ggml_tensor * scale,
-                              const ggml_cuda_topk_moe_args & args);
+                              const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args);
 
 // Launches a deferred top-k (none: nothing)
 void ggml_cuda_topk_moe_pending_flush(ggml_backend_cuda_context & ctx);

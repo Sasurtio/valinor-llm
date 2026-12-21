@@ -283,7 +283,7 @@ static __global__ void dsv4_hc_post_norm_f32(
 
         if constexpr (block_size > WARP_SIZE) {
             // s_sum is reused by the next token's reduction
-            __syncthreads();
+            ggml_lds_barrier();
         }
     }
 }
@@ -569,7 +569,7 @@ static __global__ void wres_read_rms_norm_f32(
             }
         }
         if constexpr (BLOCK_SIZE > WARP_SIZE) {
-            __syncthreads();
+            ggml_lds_barrier();
         }
     }
 }
@@ -655,7 +655,7 @@ static __global__ void wres_read_rms_norm_s3_vec4_f32(
             }
         }
         if constexpr (BLOCK_SIZE > WARP_SIZE) {
-            __syncthreads();
+            ggml_lds_barrier();
         }
     }
 }
@@ -833,7 +833,7 @@ static __global__ void wres_read2_rms_norm_s3_vec4_f32(
             }
         }
         if constexpr (BLOCK_SIZE > WARP_SIZE) {
-            __syncthreads();
+            ggml_lds_barrier();
         }
     }
 }
@@ -870,8 +870,25 @@ void ggml_cuda_op_wres_read2_rms_norm(ggml_backend_cuda_context & ctx,
     }
 }
 
+static __device__ __forceinline__ float wres_load_mix_val(const void * mix, const int mix_type, const int idx) {
+    if (mix_type == 1) {
+        return __half2float(((const half *) mix)[idx]);
+    }
+    if (mix_type == 2) {
+        return ggml_cuda_cast<float>(((const nv_bfloat16 *) mix)[idx]);
+    }
+    return ((const float *) mix)[idx];
+}
+
+static int wres_mix_type_code(const ggml_tensor * mix) {
+    if (mix->type == GGML_TYPE_F16)  return 1;
+    if (mix->type == GGML_TYPE_BF16) return 2;
+    return 0;
+}
+
 static __global__ void wres_write_s3_vec4_f32(
-        const float * __restrict__ mix,
+        const void * __restrict__ mix,
+        const int mix_type,
         const float * __restrict__ weights,
         const float * __restrict__ streams,
         const float * __restrict__ update,
@@ -880,9 +897,9 @@ static __global__ void wres_write_s3_vec4_f32(
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
 
-    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
-    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
-    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float m00 = wres_load_mix_val(mix, mix_type, 0), m01 = wres_load_mix_val(mix, mix_type, 1), m02 = wres_load_mix_val(mix, mix_type, 2);
+    const float m10 = wres_load_mix_val(mix, mix_type, 3), m11 = wres_load_mix_val(mix, mix_type, 4), m12 = wres_load_mix_val(mix, mix_type, 5);
+    const float m20 = wres_load_mix_val(mix, mix_type, 6), m21 = wres_load_mix_val(mix, mix_type, 7), m22 = wres_load_mix_val(mix, mix_type, 8);
     const float w0 = weights[0], w1 = weights[1], w2 = weights[2];
 
     const float4 * st4 = (const float4 *) streams;
@@ -922,7 +939,8 @@ static __global__ void wres_write_s3_vec4_f32(
 
 template <int S>
 static __global__ void wres_write_scalar_f32(
-        const float * __restrict__ mix,
+        const void * __restrict__ mix,
+        const int mix_type,
         const float * __restrict__ weights,
         const float * __restrict__ streams,
         const float * __restrict__ update,
@@ -934,7 +952,7 @@ static __global__ void wres_write_scalar_f32(
     float m[S * S];
     float w[S];
 #pragma unroll
-    for (int i = 0; i < S * S; ++i) m[i] = mix[i];
+    for (int i = 0; i < S * S; ++i) m[i] = wres_load_mix_val(mix, mix_type, i);
 #pragma unroll
     for (int i = 0; i < S; ++i) w[i] = weights[i];
 
@@ -966,6 +984,7 @@ void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
     const ggml_tensor * streams = mm_mix->src[1];
 
     const int S = (int) mix->ne[0];
+    const int mix_type = wres_mix_type_code(mix);
     const int64_t N = streams->ne[1];
 
     constexpr int BLOCK_SIZE = 256;
@@ -977,7 +996,7 @@ void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
         const int64_t nb = std::min<int64_t>((n4 + BLOCK_SIZE - 1) / BLOCK_SIZE, 65535);
         const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned) nb, 1, 1), dim3(BLOCK_SIZE, 1, 1), 0, ctx.stream());
         ggml_cuda_kernel_launch(wres_write_s3_vec4_f32, launch_params,
-                (const float *) mix->data, (const float *) weights->data,
+                (const void *) mix->data, mix_type, (const float *) weights->data,
                 (const float *) streams->data, (const float *) update->data,
                 (float *) add->data, n4);
         return;
@@ -988,7 +1007,7 @@ void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
 #define WRES_WRITE_CASE(SN) \
     case SN: \
         ggml_cuda_kernel_launch(wres_write_scalar_f32<SN>, launch_params, \
-                (const float *) mix->data, (const float *) weights->data, \
+                (const void *) mix->data, mix_type, (const float *) weights->data, \
                 (const float *) streams->data, (const float *) update->data, \
                 (float *) add->data, N); \
         break;
@@ -1004,4 +1023,582 @@ void ggml_cuda_op_wres_write(ggml_backend_cuda_context & ctx,
         default: GGML_ABORT("wres_write: unsupported S=%d", S);
     }
 #undef WRES_WRITE_CASE
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// WP 5.1 (GGML_CUDA_WRES_FUSE_WRITE_READ=1): Fused Wide-Residual Write (+ optional add(u1, u2)) + Dual Normalized Read
+// ---------------------------------------------------------------------------------------------------------------------
+
+static __device__ __forceinline__ void wres_store_q8_1_vec4(
+        block_q8_1 * __restrict__ dst_q8, const int blk_idx, const int sub, const float4 v) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    float sum  = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask, 32));
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, mask, 32);
+    }
+    const float d = amax / 127.0f;
+    int8_t * qs = dst_q8[blk_idx].qs + sub * 4;
+    qs[0] = amax == 0.0f ? 0 : (int8_t) roundf(v.x / d);
+    qs[1] = amax == 0.0f ? 0 : (int8_t) roundf(v.y / d);
+    qs[2] = amax == 0.0f ? 0 : (int8_t) roundf(v.z / d);
+    qs[3] = amax == 0.0f ? 0 : (int8_t) roundf(v.w / d);
+    if (sub == 0) {
+        dst_q8[blk_idx].ds = make_half2(d, sum);
+    }
+}
+
+template <int BLOCK_SIZE, bool DUAL, bool ADD_U2, bool HAS_Q8 = false>
+static __global__ void __launch_bounds__(BLOCK_SIZE)
+wres_write_read_rms_norm_s3_vec4_f32(
+        const void * __restrict__ mix,
+        const int mix_type,
+        const float * __restrict__ w_write,
+        const float * __restrict__ streams_in,
+        const float * __restrict__ u1_ptr,
+        const float * __restrict__ u2_ptr,
+        float * __restrict__ streams_out,
+        const float * __restrict__ rw0,
+        const float * __restrict__ nw0,
+        float * __restrict__ dst0,
+        const float * __restrict__ rw1,
+        const float * __restrict__ nw1,
+        float * __restrict__ dst1,
+        const int D4,
+        const int64_t T,
+        const float eps0,
+        const float eps1,
+        block_q8_1 * __restrict__ dst0_q8_1 = nullptr,
+        block_q8_1 * __restrict__ dst1_q8_1 = nullptr) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const float m00 = wres_load_mix_val(mix, mix_type, 0), m01 = wres_load_mix_val(mix, mix_type, 1), m02 = wres_load_mix_val(mix, mix_type, 2);
+    const float m10 = wres_load_mix_val(mix, mix_type, 3), m11 = wres_load_mix_val(mix, mix_type, 4), m12 = wres_load_mix_val(mix, mix_type, 5);
+    const float m20 = wres_load_mix_val(mix, mix_type, 6), m21 = wres_load_mix_val(mix, mix_type, 7), m22 = wres_load_mix_val(mix, mix_type, 8);
+    const float ww0 = w_write[0], ww1 = w_write[1], ww2 = w_write[2];
+    const float r00 = rw0[0], r01 = rw0[1], r02 = rw0[2];
+    const float r10 = DUAL ? rw1[0] : 0.0f;
+    const float r11 = DUAL ? rw1[1] : 0.0f;
+    const float r12 = DUAL ? rw1[2] : 0.0f;
+
+    const int tid  = (int) threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int wave = tid / WARP_SIZE;
+    constexpr int N_WAVES = BLOCK_SIZE / WARP_SIZE;
+    const int D = D4 * 4;
+
+    const float4 * nw0_4 = (const float4 *) nw0;
+    const float4 * nw1_4 = DUAL ? (const float4 *) nw1 : nullptr;
+
+    __shared__ float s_sum[2 * 32];
+
+    for (int64_t t = blockIdx.x; t < T; t += gridDim.x) {
+        const float4 * st_in4  = (const float4 *) (streams_in  + t * (int64_t) D * 3);
+        float4 *       st_out4 = (float4 *)       (streams_out + t * (int64_t) D * 3);
+        const float4 * up1_4   = (const float4 *) (u1_ptr      + t * (int64_t) D);
+        const float4 * up2_4   = ADD_U2 ? (const float4 *) (u2_ptr + t * (int64_t) D) : nullptr;
+        float4 *       out0_4  = (float4 *)       (dst0        + t * (int64_t) D);
+        float4 *       out1_4  = DUAL ? (float4 *) (dst1       + t * (int64_t) D) : nullptr;
+
+        float sum_sq0 = 0.0f;
+        float sum_sq1 = 0.0f;
+
+        // Up to 3 float4s per thread (D <= 3072 for BLOCK_SIZE=256): compile-time unrolled so v0/v1 stay in VGPRs (0B scratch).
+        if (D4 <= 3 * BLOCK_SIZE) {
+            float4 v0[3];
+            float4 v1[3];
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const int c4 = tid + j * BLOCK_SIZE;
+                if (c4 < D4) {
+                    // Strict load-before-store ordering: load all inputs for c4 into registers before storing st_out4.
+                    const float4 a0 = st_in4[3 * c4 + 0];
+                    const float4 a1 = st_in4[3 * c4 + 1];
+                    const float4 a2 = st_in4[3 * c4 + 2];
+                    float4 u = up1_4[c4];
+                    if constexpr (ADD_U2) {
+                        const float4 u2 = up2_4[c4];
+                        u.x += u2.x; u.y += u2.y; u.z += u2.z; u.w += u2.w;
+                    }
+
+                    float4 d0, d1, d2;
+                    d0.x = fmaf(m00, a0.x, fmaf(m01, a0.y, fmaf(m02, a0.z, ww0 * u.x)));
+                    d0.y = fmaf(m10, a0.x, fmaf(m11, a0.y, fmaf(m12, a0.z, ww1 * u.x)));
+                    d0.z = fmaf(m20, a0.x, fmaf(m21, a0.y, fmaf(m22, a0.z, ww2 * u.x)));
+
+                    d0.w = fmaf(m00, a0.w, fmaf(m01, a1.x, fmaf(m02, a1.y, ww0 * u.y)));
+                    d1.x = fmaf(m10, a0.w, fmaf(m11, a1.x, fmaf(m12, a1.y, ww1 * u.y)));
+                    d1.y = fmaf(m20, a0.w, fmaf(m21, a1.x, fmaf(m22, a1.y, ww2 * u.y)));
+
+                    d1.z = fmaf(m00, a1.z, fmaf(m01, a1.w, fmaf(m02, a2.x, ww0 * u.z)));
+                    d1.w = fmaf(m10, a1.z, fmaf(m11, a1.w, fmaf(m12, a2.x, ww1 * u.z)));
+                    d2.x = fmaf(m20, a1.z, fmaf(m21, a1.w, fmaf(m22, a2.x, ww2 * u.z)));
+
+                    d2.y = fmaf(m00, a2.y, fmaf(m01, a2.z, fmaf(m02, a2.w, ww0 * u.w)));
+                    d2.z = fmaf(m10, a2.y, fmaf(m11, a2.z, fmaf(m12, a2.w, ww1 * u.w)));
+                    d2.w = fmaf(m20, a2.y, fmaf(m21, a2.z, fmaf(m22, a2.w, ww2 * u.w)));
+
+                    st_out4[3 * c4 + 0] = d0;
+                    st_out4[3 * c4 + 1] = d1;
+                    st_out4[3 * c4 + 2] = d2;
+
+                    float4 o0;
+                    o0.x = fmaf(r00, d0.x, fmaf(r01, d0.y, r02 * d0.z));
+                    o0.y = fmaf(r00, d0.w, fmaf(r01, d1.x, r02 * d1.y));
+                    o0.z = fmaf(r00, d1.z, fmaf(r01, d1.w, r02 * d2.x));
+                    o0.w = fmaf(r00, d2.y, fmaf(r01, d2.z, r02 * d2.w));
+                    v0[j] = o0;
+                    sum_sq0 = fmaf(o0.x, o0.x, fmaf(o0.y, o0.y, fmaf(o0.z, o0.z, fmaf(o0.w, o0.w, sum_sq0))));
+
+                    if constexpr (DUAL) {
+                        float4 o1;
+                        o1.x = fmaf(r10, d0.x, fmaf(r11, d0.y, r12 * d0.z));
+                        o1.y = fmaf(r10, d0.w, fmaf(r11, d1.x, r12 * d1.y));
+                        o1.z = fmaf(r10, d1.z, fmaf(r11, d1.w, r12 * d2.x));
+                        o1.w = fmaf(r10, d2.y, fmaf(r11, d2.z, r12 * d2.w));
+                        v1[j] = o1;
+                        sum_sq1 = fmaf(o1.x, o1.x, fmaf(o1.y, o1.y, fmaf(o1.z, o1.z, fmaf(o1.w, o1.w, sum_sq1))));
+                    }
+                }
+            }
+
+            // Single fused LDS barrier reduction for both norm0 and norm1.
+            sum_sq0 = warp_reduce_sum(sum_sq0);
+            if constexpr (DUAL) {
+                sum_sq1 = warp_reduce_sum(sum_sq1);
+            }
+            if (lane == 0) {
+                s_sum[wave] = sum_sq0;
+                if constexpr (DUAL) {
+                    s_sum[32 + wave] = sum_sq1;
+                }
+            }
+            ggml_lds_barrier();
+            float red0 = lane < N_WAVES ? s_sum[lane] : 0.0f;
+            sum_sq0 = warp_reduce_sum(red0);
+            float inv0 = rsqrtf(sum_sq0 / (float) D + eps0);
+            float inv1 = 0.0f;
+            if constexpr (DUAL) {
+                float red1 = lane < N_WAVES ? s_sum[32 + lane] : 0.0f;
+                sum_sq1 = warp_reduce_sum(red1);
+                inv1 = rsqrtf(sum_sq1 / (float) D + eps1);
+            }
+
+            block_q8_1 * q8_0_row = HAS_Q8 && dst0_q8_1 ? (dst0_q8_1 + t * (int64_t) (D >> 5)) : nullptr;
+            block_q8_1 * q8_1_row = (HAS_Q8 && DUAL && dst1_q8_1) ? (dst1_q8_1 + t * (int64_t) (D >> 5)) : nullptr;
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const int c4 = tid + j * BLOCK_SIZE;
+                if (c4 < D4) {
+                    const float4 n0 = nw0_4[c4];
+                    float4 o0;
+                    o0.x = v0[j].x * inv0 * n0.x;
+                    o0.y = v0[j].y * inv0 * n0.y;
+                    o0.z = v0[j].z * inv0 * n0.z;
+                    o0.w = v0[j].w * inv0 * n0.w;
+                    out0_4[c4] = o0;
+                    if constexpr (HAS_Q8) {
+                        if (q8_0_row) {
+                            wres_store_q8_1_vec4(q8_0_row, c4 >> 3, c4 & 7, o0);
+                        }
+                    }
+                    if constexpr (DUAL) {
+                        const float4 n1 = nw1_4[c4];
+                        float4 o1;
+                        o1.x = v1[j].x * inv1 * n1.x;
+                        o1.y = v1[j].y * inv1 * n1.y;
+                        o1.z = v1[j].z * inv1 * n1.z;
+                        o1.w = v1[j].w * inv1 * n1.w;
+                        out1_4[c4] = o1;
+                        if constexpr (HAS_Q8) {
+                            if (q8_1_row) {
+                                wres_store_q8_1_vec4(q8_1_row, c4 >> 3, c4 & 7, o1);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // General fallback for D > 3 * 4 * BLOCK_SIZE: pass 1 writes st_out4 + sums, pass 2 reads updated st_out4.
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE) {
+                const float4 a0 = st_in4[3 * c4 + 0];
+                const float4 a1 = st_in4[3 * c4 + 1];
+                const float4 a2 = st_in4[3 * c4 + 2];
+                float4 u = up1_4[c4];
+                if constexpr (ADD_U2) {
+                    const float4 u2 = up2_4[c4];
+                    u.x += u2.x; u.y += u2.y; u.z += u2.z; u.w += u2.w;
+                }
+
+                float4 d0, d1, d2;
+                d0.x = fmaf(m00, a0.x, fmaf(m01, a0.y, fmaf(m02, a0.z, ww0 * u.x)));
+                d0.y = fmaf(m10, a0.x, fmaf(m11, a0.y, fmaf(m12, a0.z, ww1 * u.x)));
+                d0.z = fmaf(m20, a0.x, fmaf(m21, a0.y, fmaf(m22, a0.z, ww2 * u.x)));
+
+                d0.w = fmaf(m00, a0.w, fmaf(m01, a1.x, fmaf(m02, a1.y, ww0 * u.y)));
+                d1.x = fmaf(m10, a0.w, fmaf(m11, a1.x, fmaf(m12, a1.y, ww1 * u.y)));
+                d1.y = fmaf(m20, a0.w, fmaf(m21, a1.x, fmaf(m22, a1.y, ww2 * u.y)));
+
+                d1.z = fmaf(m00, a1.z, fmaf(m01, a1.w, fmaf(m02, a2.x, ww0 * u.z)));
+                d1.w = fmaf(m10, a1.z, fmaf(m11, a1.w, fmaf(m12, a2.x, ww1 * u.z)));
+                d2.x = fmaf(m20, a1.z, fmaf(m21, a1.w, fmaf(m22, a2.x, ww2 * u.z)));
+
+                d2.y = fmaf(m00, a2.y, fmaf(m01, a2.z, fmaf(m02, a2.w, ww0 * u.w)));
+                d2.z = fmaf(m10, a2.y, fmaf(m11, a2.z, fmaf(m12, a2.w, ww1 * u.w)));
+                d2.w = fmaf(m20, a2.y, fmaf(m21, a2.z, fmaf(m22, a2.w, ww2 * u.w)));
+
+                st_out4[3 * c4 + 0] = d0;
+                st_out4[3 * c4 + 1] = d1;
+                st_out4[3 * c4 + 2] = d2;
+
+                const float x0 = fmaf(r00, d0.x, fmaf(r01, d0.y, r02 * d0.z));
+                const float y0 = fmaf(r00, d0.w, fmaf(r01, d1.x, r02 * d1.y));
+                const float z0 = fmaf(r00, d1.z, fmaf(r01, d1.w, r02 * d2.x));
+                const float w0 = fmaf(r00, d2.y, fmaf(r01, d2.z, r02 * d2.w));
+                sum_sq0 = fmaf(x0, x0, fmaf(y0, y0, fmaf(z0, z0, fmaf(w0, w0, sum_sq0))));
+
+                if constexpr (DUAL) {
+                    const float x1 = fmaf(r10, d0.x, fmaf(r11, d0.y, r12 * d0.z));
+                    const float y1 = fmaf(r10, d0.w, fmaf(r11, d1.x, r12 * d1.y));
+                    const float z1 = fmaf(r10, d1.z, fmaf(r11, d1.w, r12 * d2.x));
+                    const float w1 = fmaf(r10, d2.y, fmaf(r11, d2.z, r12 * d2.w));
+                    sum_sq1 = fmaf(x1, x1, fmaf(y1, y1, fmaf(z1, z1, fmaf(w1, w1, sum_sq1))));
+                }
+            }
+
+            sum_sq0 = warp_reduce_sum(sum_sq0);
+            if constexpr (DUAL) {
+                sum_sq1 = warp_reduce_sum(sum_sq1);
+            }
+            if (lane == 0) {
+                s_sum[wave] = sum_sq0;
+                if constexpr (DUAL) {
+                    s_sum[32 + wave] = sum_sq1;
+                }
+            }
+            ggml_lds_barrier();
+            float red0 = lane < N_WAVES ? s_sum[lane] : 0.0f;
+            sum_sq0 = warp_reduce_sum(red0);
+            float inv0 = rsqrtf(sum_sq0 / (float) D + eps0);
+            float inv1 = 0.0f;
+            if constexpr (DUAL) {
+                float red1 = lane < N_WAVES ? s_sum[32 + lane] : 0.0f;
+                sum_sq1 = warp_reduce_sum(red1);
+                inv1 = rsqrtf(sum_sq1 / (float) D + eps1);
+            }
+
+            for (int c4 = tid; c4 < D4; c4 += BLOCK_SIZE) {
+                const float4 d0 = st_out4[3 * c4 + 0];
+                const float4 d1 = st_out4[3 * c4 + 1];
+                const float4 d2 = st_out4[3 * c4 + 2];
+                const float4 n0 = nw0_4[c4];
+                float4 o0;
+                o0.x = fmaf(r00, d0.x, fmaf(r01, d0.y, r02 * d0.z)) * inv0 * n0.x;
+                o0.y = fmaf(r00, d0.w, fmaf(r01, d1.x, r02 * d1.y)) * inv0 * n0.y;
+                o0.z = fmaf(r00, d1.z, fmaf(r01, d1.w, r02 * d2.x)) * inv0 * n0.z;
+                o0.w = fmaf(r00, d2.y, fmaf(r01, d2.z, r02 * d2.w)) * inv0 * n0.w;
+                out0_4[c4] = o0;
+                if constexpr (DUAL) {
+                    const float4 n1 = nw1_4[c4];
+                    float4 o1;
+                    o1.x = fmaf(r10, d0.x, fmaf(r11, d0.y, r12 * d0.z)) * inv1 * n1.x;
+                    o1.y = fmaf(r10, d0.w, fmaf(r11, d1.x, r12 * d1.y)) * inv1 * n1.y;
+                    o1.z = fmaf(r10, d1.z, fmaf(r11, d1.w, r12 * d2.x)) * inv1 * n1.z;
+                    o1.w = fmaf(r10, d2.y, fmaf(r11, d2.z, r12 * d2.w)) * inv1 * n1.w;
+                    out1_4[c4] = o1;
+                }
+            }
+        }
+        if (t + gridDim.x < T) {
+            ggml_lds_barrier();
+        }
+    }
+}
+
+template <int S, int BLOCK_SIZE, bool DUAL, bool ADD_U2>
+static __global__ void __launch_bounds__(BLOCK_SIZE)
+wres_write_read_rms_norm_scalar_f32(
+        const void * __restrict__ mix,
+        const int mix_type,
+        const float * __restrict__ w_write,
+        const float * __restrict__ streams_in,
+        const float * __restrict__ u1_ptr,
+        const float * __restrict__ u2_ptr,
+        float * __restrict__ streams_out,
+        const float * __restrict__ rw0,
+        const float * __restrict__ nw0,
+        float * __restrict__ dst0,
+        const float * __restrict__ rw1,
+        const float * __restrict__ nw1,
+        float * __restrict__ dst1,
+        const int D,
+        const int64_t T,
+        const float eps0,
+        const float eps1) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    float m[S * S];
+    float ww[S];
+    float r0[S];
+    float r1[S];
+#pragma unroll
+    for (int i = 0; i < S * S; ++i) m[i] = wres_load_mix_val(mix, mix_type, i);
+#pragma unroll
+    for (int i = 0; i < S; ++i) {
+        ww[i] = w_write[i];
+        r0[i] = rw0[i];
+        r1[i] = DUAL ? rw1[i] : 0.0f;
+    }
+
+    const int tid  = (int) threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int wave = tid / WARP_SIZE;
+    constexpr int N_WAVES = BLOCK_SIZE / WARP_SIZE;
+    __shared__ float s_sum[2 * 32];
+
+    for (int64_t t = blockIdx.x; t < T; t += gridDim.x) {
+        const float * st_in  = streams_in  + t * (int64_t) D * S;
+        float *       st_out = streams_out + t * (int64_t) D * S;
+        const float * up1    = u1_ptr      + t * (int64_t) D;
+        const float * up2    = ADD_U2 ? (u2_ptr + t * (int64_t) D) : nullptr;
+        float *       o0_p   = dst0        + t * (int64_t) D;
+        float *       o1_p   = DUAL ? (dst1 + t * (int64_t) D) : nullptr;
+
+        float sum_sq0 = 0.0f;
+        float sum_sq1 = 0.0f;
+        for (int c = tid; c < D; c += BLOCK_SIZE) {
+            float s[S];
+            const float * sp = st_in + (int64_t) c * S;
+#pragma unroll
+            for (int k = 0; k < S; ++k) s[k] = sp[k];
+            const float u = ADD_U2 ? (up1[c] + up2[c]) : up1[c];
+
+            float d[S];
+            float * dp = st_out + (int64_t) c * S;
+#pragma unroll
+            for (int row = 0; row < S; ++row) {
+                float acc = ww[row] * u;
+#pragma unroll
+                for (int k = 0; k < S; ++k) acc = fmaf(m[row * S + k], s[k], acc);
+                d[row] = acc;
+                dp[row] = acc;
+            }
+            float v0 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < S; ++k) v0 = fmaf(r0[k], d[k], v0);
+            sum_sq0 = fmaf(v0, v0, sum_sq0);
+            if constexpr (DUAL) {
+                float v1 = 0.0f;
+#pragma unroll
+                for (int k = 0; k < S; ++k) v1 = fmaf(r1[k], d[k], v1);
+                sum_sq1 = fmaf(v1, v1, sum_sq1);
+            }
+        }
+
+        sum_sq0 = warp_reduce_sum(sum_sq0);
+        if constexpr (DUAL) {
+            sum_sq1 = warp_reduce_sum(sum_sq1);
+        }
+        if (lane == 0) {
+            s_sum[wave] = sum_sq0;
+            if constexpr (DUAL) {
+                s_sum[32 + wave] = sum_sq1;
+            }
+        }
+        ggml_lds_barrier();
+        float inv0 = rsqrtf(warp_reduce_sum(lane < N_WAVES ? s_sum[lane] : 0.0f) / (float) D + eps0);
+        float inv1 = DUAL ? rsqrtf(warp_reduce_sum(lane < N_WAVES ? s_sum[32 + lane] : 0.0f) / (float) D + eps1) : 0.0f;
+
+        for (int c = tid; c < D; c += BLOCK_SIZE) {
+            const float * dp = st_out + (int64_t) c * S;
+            float v0 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < S; ++k) v0 = fmaf(r0[k], dp[k], v0);
+            o0_p[c] = v0 * inv0 * nw0[c];
+            if constexpr (DUAL) {
+                float v1 = 0.0f;
+#pragma unroll
+                for (int k = 0; k < S; ++k) v1 = fmaf(r1[k], dp[k], v1);
+                o1_p[c] = v1 * inv1 * nw1[c];
+            }
+        }
+        if (t + gridDim.x < T) {
+            ggml_lds_barrier();
+        }
+    }
+}
+
+void ggml_cuda_op_wres_write_read_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm_wu, const ggml_tensor * mm_mix, ggml_tensor * add_streams,
+        const ggml_tensor * u1_opt, const ggml_tensor * u2_opt,
+        const ggml_tensor * mm0, const ggml_tensor * rms0, ggml_tensor * mul0,
+        const ggml_tensor * mm1_opt, const ggml_tensor * rms1_opt, ggml_tensor * mul1_opt,
+        void * dst0_q8_1, void * dst1_q8_1) {
+    const ggml_tensor * w_write = mm_wu->src[0];
+    const ggml_tensor * u1      = u1_opt ? u1_opt : mm_wu->src[1];
+    const ggml_tensor * u2      = u2_opt;
+    const ggml_tensor * mix     = mm_mix->src[0];
+    const ggml_tensor * st_in   = mm_mix->src[1];
+
+    const ggml_tensor * rw0     = mm0->src[0];
+    const ggml_tensor * nw0     = mul0->src[0] == rms0 ? mul0->src[1] : mul0->src[0];
+    const bool dual             = (mm1_opt != nullptr && rms1_opt != nullptr && mul1_opt != nullptr);
+    const ggml_tensor * rw1     = dual ? mm1_opt->src[0] : nullptr;
+    const ggml_tensor * nw1     = dual ? (mul1_opt->src[0] == rms1_opt ? mul1_opt->src[1] : mul1_opt->src[0]) : nullptr;
+
+    const int S        = (int) mix->ne[0];
+    const int mix_type = wres_mix_type_code(mix);
+    const int D        = (int) mul0->ne[0];
+    const int64_t T    = mul0->ne[1];
+    float eps0 = 0.0f, eps1 = 0.0f;
+    memcpy(&eps0, rms0->op_params, sizeof(float));
+    if (dual) {
+        memcpy(&eps1, rms1_opt->op_params, sizeof(float));
+    }
+
+    const dim3 grid_dims((unsigned) std::min<int64_t>(T, 65535), 1, 1);
+    const bool add_u2 = (u2 != nullptr);
+
+    const bool vec4_ok = (S == 3 && (D & 3) == 0 &&
+            ((uintptr_t) st_in->data       & 15) == 0 &&
+            ((uintptr_t) add_streams->data & 15) == 0 &&
+            ((uintptr_t) u1->data          & 15) == 0 &&
+            (!add_u2 || ((uintptr_t) u2->data & 15) == 0) &&
+            ((uintptr_t) nw0->data         & 15) == 0 &&
+            ((uintptr_t) mul0->data        & 15) == 0 &&
+            (!dual || (((uintptr_t) nw1->data & 15) == 0 && ((uintptr_t) mul1_opt->data & 15) == 0)));
+
+    constexpr int BLOCK_SIZE = 256;
+    const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(BLOCK_SIZE, 1, 1), 0, ctx.stream());
+
+    if (vec4_ok) {
+        const int D4 = D >> 2;
+        const bool has_q8 = (dst0_q8_1 != nullptr || (dual && dst1_q8_1 != nullptr)) &&
+                            D4 <= 3 * BLOCK_SIZE && (D % QK8_1) == 0;
+        block_q8_1 * q8_0 = has_q8 ? (block_q8_1 *) dst0_q8_1 : nullptr;
+        block_q8_1 * q8_1 = (has_q8 && dual) ? (block_q8_1 *) dst1_q8_1 : nullptr;
+        if (has_q8) {
+            if (dual && add_u2) {
+                ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, true, true, true>, lp,
+                        (const void *) mix->data, mix_type, (const float *) w_write->data,
+                        (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data,
+                        (float *) add_streams->data,
+                        (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
+                        (const float *) rw1->data, (const float *) nw1->data, (float *) mul1_opt->data,
+                        D4, T, eps0, eps1, q8_0, q8_1);
+            } else if (dual && !add_u2) {
+                ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, true, false, true>, lp,
+                        (const void *) mix->data, mix_type, (const float *) w_write->data,
+                        (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr,
+                        (float *) add_streams->data,
+                        (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
+                        (const float *) rw1->data, (const float *) nw1->data, (float *) mul1_opt->data,
+                        D4, T, eps0, eps1, q8_0, q8_1);
+            } else if (!dual && add_u2) {
+                ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, false, true, true>, lp,
+                        (const void *) mix->data, mix_type, (const float *) w_write->data,
+                        (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data,
+                        (float *) add_streams->data,
+                        (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
+                        (const float *) nullptr, (const float *) nullptr, (float *) nullptr,
+                        D4, T, eps0, eps1, q8_0, (block_q8_1 *) nullptr);
+            } else {
+                ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, false, false, true>, lp,
+                        (const void *) mix->data, mix_type, (const float *) w_write->data,
+                        (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr,
+                        (float *) add_streams->data,
+                        (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
+                        (const float *) nullptr, (const float *) nullptr, (float *) nullptr,
+                        D4, T, eps0, eps1, q8_0, (block_q8_1 *) nullptr);
+            }
+            return;
+        }
+        if (dual && add_u2) {
+            ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, true, true, false>, lp,
+                    (const void *) mix->data, mix_type, (const float *) w_write->data,
+                    (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data,
+                    (float *) add_streams->data,
+                    (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
+                    (const float *) rw1->data, (const float *) nw1->data, (float *) mul1_opt->data,
+                    D4, T, eps0, eps1, (block_q8_1 *) nullptr, (block_q8_1 *) nullptr);
+        } else if (dual && !add_u2) {
+            ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, true, false, false>, lp,
+                    (const void *) mix->data, mix_type, (const float *) w_write->data,
+                    (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr,
+                    (float *) add_streams->data,
+                    (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
+                    (const float *) rw1->data, (const float *) nw1->data, (float *) mul1_opt->data,
+                    D4, T, eps0, eps1, (block_q8_1 *) nullptr, (block_q8_1 *) nullptr);
+        } else if (!dual && add_u2) {
+            ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, false, true, false>, lp,
+                    (const void *) mix->data, mix_type, (const float *) w_write->data,
+                    (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data,
+                    (float *) add_streams->data,
+                    (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
+                    (const float *) nullptr, (const float *) nullptr, (float *) nullptr,
+                    D4, T, eps0, eps1, (block_q8_1 *) nullptr, (block_q8_1 *) nullptr);
+        } else {
+            ggml_cuda_kernel_launch(wres_write_read_rms_norm_s3_vec4_f32<BLOCK_SIZE, false, false, false>, lp,
+                    (const void *) mix->data, mix_type, (const float *) w_write->data,
+                    (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr,
+                    (float *) add_streams->data,
+                    (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data,
+                    (const float *) nullptr, (const float *) nullptr, (float *) nullptr,
+                    D4, T, eps0, eps1, (block_q8_1 *) nullptr, (block_q8_1 *) nullptr);
+        }
+        return;
+    }
+    GGML_ASSERT(dst0_q8_1 == nullptr && dst1_q8_1 == nullptr);
+
+#define WRES_WR_CASE(SN) \
+    case SN: \
+        if (dual && add_u2) { \
+            ggml_cuda_kernel_launch(wres_write_read_rms_norm_scalar_f32<SN, BLOCK_SIZE, true, true>, lp, \
+                    (const void *) mix->data, mix_type, (const float *) w_write->data, \
+                    (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data, \
+                    (float *) add_streams->data, \
+                    (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data, \
+                    (const float *) rw1->data, (const float *) nw1->data, (float *) mul1_opt->data, \
+                    D, T, eps0, eps1); \
+        } else if (dual) { \
+            ggml_cuda_kernel_launch(wres_write_read_rms_norm_scalar_f32<SN, BLOCK_SIZE, true, false>, lp, \
+                    (const void *) mix->data, mix_type, (const float *) w_write->data, \
+                    (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr, \
+                    (float *) add_streams->data, \
+                    (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data, \
+                    (const float *) rw1->data, (const float *) nw1->data, (float *) mul1_opt->data, \
+                    D, T, eps0, eps1); \
+        } else if (add_u2) { \
+            ggml_cuda_kernel_launch(wres_write_read_rms_norm_scalar_f32<SN, BLOCK_SIZE, false, true>, lp, \
+                    (const void *) mix->data, mix_type, (const float *) w_write->data, \
+                    (const float *) st_in->data, (const float *) u1->data, (const float *) u2->data, \
+                    (float *) add_streams->data, \
+                    (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data, \
+                    (const float *) nullptr, (const float *) nullptr, (float *) nullptr, \
+                    D, T, eps0, eps1); \
+        } else { \
+            ggml_cuda_kernel_launch(wres_write_read_rms_norm_scalar_f32<SN, BLOCK_SIZE, false, false>, lp, \
+                    (const void *) mix->data, mix_type, (const float *) w_write->data, \
+                    (const float *) st_in->data, (const float *) u1->data, (const float *) nullptr, \
+                    (float *) add_streams->data, \
+                    (const float *) rw0->data, (const float *) nw0->data, (float *) mul0->data, \
+                    (const float *) nullptr, (const float *) nullptr, (float *) nullptr, \
+                    D, T, eps0, eps1); \
+        } \
+        break;
+
+    switch (S) {
+        WRES_WR_CASE(2)
+        WRES_WR_CASE(3)
+        WRES_WR_CASE(4)
+        WRES_WR_CASE(5)
+        WRES_WR_CASE(6)
+        WRES_WR_CASE(7)
+        WRES_WR_CASE(8)
+        default: GGML_ABORT("wres_write_read_rms_norm: unsupported S=%d", S);
+    }
+#undef WRES_WR_CASE
 }

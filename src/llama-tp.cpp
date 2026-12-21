@@ -429,7 +429,11 @@ ggml_backend_buffer_t alloc_private(const ggml_tensor * t, size_t bytes, ggml_ba
         }
         buft = ggml_backend_dev_buffer_type(dev);
     }
-    return ggml_backend_buft_alloc_buffer(buft, bytes);
+    ggml_backend_buffer_t nb = ggml_backend_buft_alloc_buffer(buft, bytes);
+    if (nb) {
+        ggml_backend_buffer_set_usage(nb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    return nb;
 }
 
 void detach_into(ggml_tensor * t, ggml_backend_buffer_t nb, const uint8_t * src, size_t bytes) {
@@ -1174,5 +1178,7 @@ void ggml_backend_cuda_h2d_batch_end(void) {}
 bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t, int64_t) { return false; }
 const ggml_cuda_vtopk_row * ggml_backend_cuda_vtopk_async(ggml_backend_t, const struct ggml_tensor *, int32_t, int32_t) { return nullptr; }
 bool ggml_backend_cuda_vtopk_fetch(ggml_backend_t, int32_t, int64_t, float *, int64_t) { return false; }
+const ggml_cuda_gumbel_row * ggml_backend_cuda_gumbel_sample_async(
+        ggml_backend_t, const struct ggml_tensor *, int32_t, int32_t, float, float, uint64_t, int64_t) { return nullptr; }
 }
 #endif

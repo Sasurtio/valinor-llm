@@ -758,6 +758,9 @@ const void * ggml_cuda_q8_1_reuse(ggml_backend_cuda_context & ctx, const float *
     if (match) {
         return r.buf;
     }
+    if (const void * out_buf = ggml_cuda_q8_1_out_match(ctx, x, ne00, s01, s02, s03, ne0, ne1, ne2, ne3)) {
+        return out_buf;
+    }
     if (r.shared) {
         return nullptr;   // stream 1 may still be reading r.buf (SIDE_MIXER / SHEXP_STREAM)
     }
@@ -882,7 +885,7 @@ void ggml_cuda_q8_1_reuse_written(ggml_backend_cuda_context & ctx, const ggml_te
     const char * lo = (const char *) dst->data;
     const char * hi = lo + ggml_nbytes(dst);
     auto & r = ctx.q8_1_reuse;
-    if (r.valid && lo < r.hi && r.lo < hi) {
+    if (r.valid && !r.producer && lo < r.hi && r.lo < hi) {
         r.valid = false;
     }
     auto & o = ctx.q8_1_out;

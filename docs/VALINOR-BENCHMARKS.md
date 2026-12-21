@@ -3,39 +3,43 @@
 All Valinor measurements below were recorded on the same test host unless noted otherwise:
 **1× and 2× AMD Radeon RX 7900 XT (20 GiB, `gfx1100`)**, AMD Ryzen Threadripper 2920X, 128 GiB DDR4-2933, ROCm 10.2.
 
-For the visual summary cards, see the top of the [README](../README.md).
+For the cross-family overview graphic, see the top of the [README](../README.md). Each model family section below includes its full BetterBench category breakdown card.
 
 ---
 
 ## NemoChonk-Nano-95B-A7B-Preview (BetterBench `--quick`)
 
-Measured with BetterBench v26.12.2.2 (`--quick`, corpus v1.0, `T=0.7`, cold prefix cache, `262k` context, `-ctk q8_0 -ctv q4_0`, Native GPU DFlash2 `Q4_0_Q8cb` + `LLAMA_DFLASH_HEAD_Q4=1` + `LLAMA_DFLASH_CONF=0.20` + 65k Tekken draft vocab):
+<p align="center"><img src="../media/nemochonk-betterbench-card.png" alt="NemoChonk-Nano-95B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 
-| Config (262k ctx, DFlash2) | Weighted Decode | vs MTP | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Prefill (`2k` / `8k` / `16k` / `32k`) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **2× GPU TP · `IQ3_XXS`** (`36.5 GiB`) | **173.1 t/s** | **+7.2%** *(161.4)* | **211.3** | **181.4** | **197.8** | **179.1** | **184.3** | **149.8** | **143.3** | **141.5** | **3,293 / 2,547 / 2,853 / 2,923 t/s** |
-| **2× GPU TP · `MXFP4_MOE`** (`51.0 GiB`) | **152.0 t/s** | **+10.4%** *(137.7)* | 156.5 | 159.5 | **167.7** | 166.5 | 163.0 | 141.4 | 125.7 | 129.4 | **2,074 / 2,184 / 2,281 / 2,374 t/s** |
-| **1× GPU · `IQ3_XXS`** (`36.5 GiB`) | **132.9 t/s** | **+8.2%** *(122.8)* | **156.2** | 138.3 | 147.5 | 135.8 | 138.6 | 112.1 | 120.8 | 110.7 | **1,385 / 1,586 / 1,719 / 1,710 t/s** |
-| **1× GPU · `MXFP4_MOE`** (`51.0 GiB`) | **95.5 t/s** | **+5.5%** *(90.5)* | **111.7** | 103.3 | 109.0 | 88.3 | 109.6 | 84.8 | 91.3 | 82.0 | **829 / 1,172 / 1,336 / 1,327 t/s** |
+Measured Dec 21, 2026 with BetterBench v26.12.2.2 (`--quick`, corpus v1.0, `T=0.7`, cold prefix cache, `262k` context, `-ctk q8_0 -ctv q4_0`, Valinor Autopilot with Direct HIP P2P + fused TP/wres/RMSNorm + sparse column-major MXFP4 W2 + fused GDP + streaming prefill ring + Native GPU DFlash2 `Q4_0_Q8cb` + `LLAMA_DFLASH_HEAD_Q4=1` + 65k Tekken draft vocab):
 
-- **Prefill:** uniform BetterBench end-to-end (`prompt_tokens ÷ TTFT`) across all 4 configs (`-ub 2048` on 2× `IQ3_XXS`, `100.0%` decode cache hit, `141 ms` weighted TTFT; `-ub 4096` on 1× & `MXFP4_MOE`, `99.0% / 94.9% / 86.9%` hit).
-- **Stock MTP (`--spec-type draft-mtp`):** fully supported with zero regression (`161.4 / 137.7 / 122.8 / 90.5 t/s`).
-- **Custom DSpine `b=8` drafter (`NemoChonk-Nano-DSpine-b8-Q4_0_Q8cb-FR65k.gguf`, `721 MiB` VRAM, `1.83 ms/round`, `0` spills, `100.0%` first-draft parity):** **`153.9 t/s`** weighted (`T=0.7`, `177.5` math, `171.9` JSON, `100.0%` hit) and **`161.5 t/s`** greedy (`n_max=5`, **`149.1` reasoning** vs DFlash2 `146.2`, `17.6 ms` p99 vs `19.0 ms`). DFlash2 `65k` `n_max=7` (`173.1 t/s` `T=0.7`, `173.4 t/s` greedy) remains the overall throughput winner.
+| Config (262k ctx, DFlash2) | Weighted Decode | vs Dec 19 | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Hit | Prefill (`2k` / `8k` / `16k` / `32k`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **2× GPU TP · `IQ3_XXS`** (`36.5 GiB`) | **194.0 t/s** *(+45% vs 1×)* | **+12.1%** *(173.1)* | **225.1** | **209.9** | **219.8** | **200.3** | **215.1** | **158.5** | **169.5** | **171.2** | 100.0% | **3,318 / 3,682 / 4,033 / 3,878 t/s** |
+| **2× GPU TP · `MXFP4_MOE` *(Prod)*** (`51.0 GiB`) | **183.9 t/s** *(+65% vs 1×; up to 191.1)* | **+21.0%** *(152.0)* | **197.3** | **184.4** | **203.6** | **195.5** | **212.0** | **163.8** | **157.5** | **147.8** | 99.1% | **2,656 / 3,492 / 4,147 / 4,012 t/s** |
+| **1× GPU · `IQ3_XXS`** (`36.5 GiB`) | **133.9 t/s** | **+0.8%** *(132.9)* | 146.6 | 141.5 | **151.5** | 140.0 | 146.3 | 112.2 | 121.4 | 113.4 | 95.4% | **1,784 / 2,538 / 2,897 / 2,745 t/s** |
+| **1× GPU · `MXFP4_MOE`** (`51.0 GiB`) | **111.3 t/s** | **+16.5%** *(95.5)* | **127.3** | 119.2 | 116.3 | 108.5 | 116.1 | 100.9 | 104.9 | 93.6 | 88.3% | **1,361 / 2,308 / 2,866 / 2,721 t/s** |
+
+- **Prefill:** uniform BetterBench end-to-end (`prompt_tokens ÷ TTFT`) across all 4 configs (`-b/-ub 16384` streaming prefill ring + P2P prefill on 2× TP, concurrent CPU+ring split on 1× GPU): **`4,147 / 4,012 t/s`** at 16k/32k on 2× `MXFP4_MOE` (**+82% / +69%** vs Dec 19) and **`2,866 / 2,721 t/s`** on 1× `MXFP4_MOE` (**2.15×** vs Dec 19).
+- **MXFP4_MOE decode envelope:** across 4 single-binary `T=0.7` `--quick` passes (`CONF=0.15–0.16`), 2× TP `MXFP4_MOE` spans **`183.9–191.1 t/s`** with **`16.8–17.1 ms`** update p99 and **`99.1%`** cache hit.
+- **Stock MTP (`--spec-type draft-mtp`) & Custom DSpine `b=8`:** fully supported (`161.4 / 137.7 / 122.8 / 90.5 t/s` MTP; `153.9 t/s` `T=0.7` / `161.5 t/s` greedy DSpine `b=8`).
 
 ---
 
 ## Qwen3.8-Flash-Next 125B (BetterBench `--quick` & Head-to-Head TP)
 
+<p align="center"><img src="../media/flash-next-betterbench-card.png" alt="Qwen3.8-Flash-Next 125B (IQ3_KS &amp; Agnes IQ4_XS) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
+
 ### BetterBench `--quick` (`IQ3_KS` & `Agnes IQ4_XS`, 262k Context, DFlash2 `Q8_0-FR65k`)
 
-Measured with `-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`, BetterBench v26.12.2.2 `--quick`, `T=0.7`, cold prefix cache (`n_max=7` `IQ3_KS` / `n_max=5` `Agnes IQ4_XS`):
+Measured Dec 21, 2026 with Valinor Autopilot (`-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`, Direct HIP P2P prefill, `reserve=512 MiB`), BetterBench v26.12.2.2 `--quick`, `T=0.7`, cold prefix cache (`n_max=7` `IQ3_KS` / `n_max=5` `Agnes IQ4_XS`):
 
 | Config (262k ctx, DFlash2) | Weighted Decode | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Hit | Prefill (`2k` / `8k` / `16k` / `32k`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **2× TP · `IQ3_KS`** (`89.0 GiB`) | **165.1 t/s** *(+94% vs 1×)* | 199.9 | 189.1 | 209.0 | 163.5 | **216.6** | 122.6 | 135.7 | 110.3 | 96.3% | **1,311 / 2,588 / 3,320 / 3,721 t/s** |
-| **1× GPU · `IQ3_KS`** (`89.0 GiB`) | **85.3 t/s** | 90.3 | 88.8 | **99.0** | 83.3 | 88.2 | 83.7 | 82.5 | 82.0 | 84.4% | **1,293 / 2,504 / 3,092 / 3,334 t/s** |
-| **2× TP · `Agnes IQ4_XS`** (`101.8 GiB`) | **142.8 t/s** *(+102% vs 1×)* | 149.7 | 155.5 | 165.6 | 139.0 | **180.0** | 120.9 | 135.0 | 125.3 | 90.4% | **867 / 2,052 / 2,860 / 3,631 t/s** |
-| **1× GPU · `Agnes IQ4_XS`** (`101.8 GiB`) | **70.7 t/s** | 69.1 | 69.3 | **79.6** | 73.9 | 64.2 | 71.0 | 70.9 | 69.7 | 77.7% | **1,003 / 2,186 / 2,519 / 3,325 t/s** |
+| **2× TP · `IQ3_KS`** (`89.0 GiB`) | **164.0 t/s** *(+65% vs 1×)* | 193.7 | 183.5 | 200.2 | 172.8 | **201.4** | 125.1 | 129.4 | 119.7 | 97.1% | **1,260 / 2,643 / 3,498 / 4,088 t/s** |
+| **1× GPU · `IQ3_KS`** (`89.0 GiB`) | **99.1 t/s** *(+16.2% vs Dec 19)* | 110.1 | 103.8 | **121.9** | 101.4 | 100.3 | 88.7 | 92.5 | 83.2 | 85.9% | **1,213 / 2,472 / 3,065 / 3,264 t/s** |
+| **2× TP · `Agnes IQ4_XS`** (`101.8 GiB`) | **152.1 t/s** *(+75% vs 1×, +6.5% vs Dec 19)* | 164.5 | 159.0 | 174.5 | 154.5 | **184.8** | 126.1 | 139.1 | 107.6 | 91.5% | **849 / 2,022 / 2,952 / 3,821 t/s** |
+| **1× GPU · `Agnes IQ4_XS`** (`101.8 GiB`) | **87.0 t/s** *(+23.1% vs Dec 19)* | 89.2 | 93.0 | **100.5** | 89.9 | 83.8 | 78.7 | 85.6 | 79.6 | 79.5% | **976 / 2,154 / 2,522 / 3,267 t/s** |
 
 ### Head-to-Head 1-GPU vs 2-GPU TP (Long-Context Protocol)
 
@@ -66,16 +70,36 @@ Measured using `-c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0`, 65k-vo
 
 ## Qwen4-35B-A3B (BetterBench `--quick` & Greedy Curves)
 
-Measured with Native GPU DFlash2 (`dflash2-Qwen4-35B-A3B-Q8_0.gguf` + `--spec-draft-vocab data/draft-vocab/en-fr.bin`, `565 MiB` VRAM, `n_max=7`):
+<p align="center"><img src="../media/qwen4-betterbench-card.png" alt="Qwen4-35B-A3B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
+
+Measured Dec 21, 2026 with Valinor Autopilot (Auto `PRELOAD_ALL` ALL-RESIDENT on 2× TP + Fused Direct HIP P2P HC K1 + Native GPU DFlash2 `dflash2-Qwen4-35B-A3B-Q8_0.gguf` + `--spec-draft-vocab data/draft-vocab/en-fr.bin`, `565 MiB` VRAM, `n_max=7`):
 
 | Config (DFlash2 `en-fr` 65k, `n_max=7`) | Weighted Decode | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Hit | Prefill (`2k` / `8k` / `16k` / `32k`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **2× TP · `IQ4K`** (`262k` ctx, `-ub 32768`) | **238.3 t/s** *(+16% vs 1×)* | **300.7** | **252.3** | **330.0** | **264.0** | **223.5** | **161.6** | **210.5** | **160.8** | 99.1% | **4,463 / 5,574 / 6,037 / 6,443 t/s** |
-| **1× GPU · `IQ4K`** (`65k` ctx, `-ub 16384`) | **205.9 t/s** | 241.5 | 212.3 | **261.6** | 221.6 | 218.3 | 144.9 | 192.2 | 146.2 | 99.1% | **3,510 / 5,413 / 5,947 / 5,959 t/s** |
+| **2× TP · `IQ4K` *(ALL-RESIDENT)*** (`262k` ctx, `-ub 32768`) | **284.5 t/s** *(+36% vs 1×, +19.4% vs Dec 19)* | **375.3** | **308.2** | **391.9** | **299.7** | **280.3** | **187.9** | **256.4** | **226.1** | 100.0% | **4,850 / 6,066 / 6,806 / 7,140 t/s** |
+| **1× GPU · `IQ4K`** (`65k` ctx, `-ub 16384`) | **208.5 t/s** *(+1.3% vs Dec 19)* | 244.3 | 226.2 | **266.1** | 225.3 | 213.1 | 152.2 | 187.6 | 149.6 | 98.9% | **3,305 / 5,367 / 5,926 / 6,004 t/s** |
 
+- **Update p99:** `14.9 ms` on 2× TP (`100.0%` hit, `0` expert fills) and `162 ms` TTFT p50.
 - **Greedy `qwen4-curves` (`T=0`):** 2× TP `IQ4K` + DFlash2 (`en-fr.bin`) averages **`297.4 t/s` codegen** (`300.5 / 298.6 / 273.6`) and **`196.7–201.4 t/s` prose** — **+13.3% / +11.1%** over upstream Dec 19 (`262.4 / 177.1 t/s`, 1× HRX).
 - **1× RX 7900 XT `en.bin` (`502 MiB`, `1.16 ms` draft):** `180.9 t/s` mean / `189.6 t/s` median multi-turn (`228.6 t/s` code, `204.1 t/s` at 27.6k, `151.5 t/s` at 250k).
 - **Native Wave32 HIP DSpine2 (`b=8`):** Fully integrated (`8.09–8.69 ms/step` draft, 0 spills); DFlash2 remains the Qwen4 throughput winner (`~2×` faster draft/decode).
+
+---
+
+## Muse-Glimmer-1.5-30B (BetterBench `--quick`)
+
+<p align="center"><img src="../media/muse-glimmer-betterbench-card.png" alt="Muse-Glimmer-1.5-30B (UD-Q4_K_XL &amp; NVFP4) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
+
+Measured Dec 21, 2026 with Valinor Autopilot (30B Dense Hybrid SWA/Full-Attn, `262k` context, `-ctk q8_0 -ctv q4_0`, Direct HIP P2P + Fused TP Post-Add-Pre-Norm + K32 Fused SwiGLU + NVFP4 Decode-Once + Q4_0 Native GPU DFlash2 `2,290 MiB` VRAM + calibrated dense verification curve, `n_max=7`):
+
+| Config (262k ctx, Q4 DFlash2) | Weighted Decode | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | TTFT p50 | Prefill (`2k` / `8k` / `16k` / `32k`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **2× TP · `UD-Q4_K_XL`** (`14.6 GB`) | **121.6 t/s** *(+42% vs 1×)* | **148.1** | 130.9 | 125.7 | 118.9 | 140.3 | 91.2 | 114.4 | 124.0 | 325 ms | **1,372 / 1,410 / 1,430 / 1,438 t/s** |
+| **1× GPU · `UD-Q4_K_XL`** (`14.6 GB`) | **85.6 t/s** | 97.8 | **98.3** | 79.7 | 84.5 | 95.3 | 70.1 | 78.8 | 79.6 | 386 ms | **885 / 910 / 951 / 955 t/s** |
+| **2× TP · `NVFP4`** (`15.2 GB`) | **119.9 t/s** *(+42% vs 1×)* | 132.7 | 132.9 | 135.3 | 113.7 | **154.9** | 99.8 | 110.7 | 137.0 | 399 ms | **1,116 / 1,169 / 1,180 / 1,188 t/s** |
+| **1× GPU · `NVFP4`** (`15.2 GB`) | **84.2 t/s** | 97.2 | 93.2 | 90.9 | 83.1 | **106.0** | 61.5 | 77.8 | 80.3 | 494 ms | **657 / 734 / 762 / 709 t/s** |
+
+- **Dense kernel & TP speedup:** Fused `mul_mat_vec_q_k32_swiglu` + NVFP4 decode-once + Pass 3F fused TP Post/Pre-Norm + Autopilot Q4 DFlash2 weights/head (`4,345 → 2,290 MiB`, `-3.34 ms/step`) + dense `LLAMA_DFLASH_G` curve lifted 2× TP decode by **+29.2%** on `UD-Q4_K_XL` (`94.1 → 121.6 t/s`) and **+34.6%** on `NVFP4` (`89.1 → 119.9 t/s`), and 1× GPU decode by **+16.3% / +18.6%** (`73.6 → 85.6 t/s`, `71.0 → 84.2 t/s`).
 
 ---
 

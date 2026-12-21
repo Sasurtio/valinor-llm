@@ -88,6 +88,21 @@ GGML_BACKEND_API const ggml_cuda_vtopk_row * ggml_backend_cuda_vtopk_async(ggml_
 // queue the copy of the rows the last _async kept (ncols logits each) to dst, row r at dst + r * dst_stride
 GGML_BACKEND_API bool ggml_backend_cuda_vtopk_fetch(ggml_backend_t backend, int32_t n_rows, int64_t ncols, float * dst,
                                                     int64_t dst_stride);
+
+// WP 6.2 (GGML_CUDA_GUMBEL_SAMPLE=1): exact single-pass GPU Gumbel-Max full-vocab sampler (temperature + optional min_p,
+// deterministic per (seed, pos_base + row, token_id)). Composes exactly across TP shards by taking max(best_score).
+typedef struct ggml_cuda_gumbel_row {
+    float   best_score;
+    float   max_logit;
+    int32_t token_id;
+    int32_t argmax;
+} ggml_cuda_gumbel_row;
+
+GGML_BACKEND_API const ggml_cuda_gumbel_row * ggml_backend_cuda_gumbel_sample_async(
+        ggml_backend_t backend, const struct ggml_tensor * t,
+        int32_t n_rows, int32_t id_off,
+        float temp, float min_p, uint64_t seed, int64_t pos_base);
+
 // Synchronize and clear all captured CUDA/HIP graphs on this backend (returns number of captured graphs cleared).
 GGML_BACKEND_API int ggml_backend_cuda_reset_graphs(ggml_backend_t backend);
 #ifdef __cplusplus

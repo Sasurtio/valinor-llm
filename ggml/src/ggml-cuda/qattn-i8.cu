@@ -215,10 +215,10 @@ static __global__ void k_qattn_i8(const qattn_args a) {
     };
 
     for (int ci = 0; ci < n_chunks; ++ci) {
-        __syncthreads();
+        ggml_lds_barrier();
         load(ci);
         store();
-        __syncthreads();
+        ggml_lds_barrier();
 
         // scores
         if (!(skip & 4)) {
@@ -249,7 +249,7 @@ static __global__ void k_qattn_i8(const qattn_args a) {
                 sm.S[(part*16 + h)*QATTN_SP + cell] = sacc[i];
             }
         }
-        __syncthreads();
+        ggml_lds_barrier();
 
         // online softmax
         if (!(skip & 8)) {
@@ -286,7 +286,7 @@ static __global__ void k_qattn_i8(const qattn_args a) {
                 sm.R[hs] = r;
             }
         }
-        __syncthreads();
+        ggml_lds_barrier();
 
         // p * v_scale: int8 per (head, block of 32 values) over the 32 cells
         if (!(skip & 16)) {
@@ -305,7 +305,7 @@ static __global__ void k_qattn_i8(const qattn_args a) {
             }
             sm.pvs[h*8 + g] = amax/127.0f;
         }
-        __syncthreads();
+        ggml_lds_barrier();
 
         // output: the warp's 64 values
         if (!(skip & 32))
@@ -330,11 +330,11 @@ static __global__ void k_qattn_i8(const qattn_args a) {
         }
     }
 
-    __syncthreads();
+    ggml_lds_barrier();
     if ((t & 7) == 0) {
         sm.L[hs] = L;
     }
-    __syncthreads();
+    ggml_lds_barrier();
 #pragma unroll
     for (int gi = 0; gi < 2; ++gi) {
 #pragma unroll
@@ -865,7 +865,7 @@ static __global__ void __launch_bounds__(QATTN_PU_T) k_qattn_pair_union(const in
         c += !(k < na && A[k] == v);
     }
     cnt[t] = c;
-    __syncthreads();
+    ggml_lds_barrier();
     if (t == 0) {
         int run = 0;
         for (int i = 0; i < QATTN_PU_T; ++i) {
@@ -875,7 +875,7 @@ static __global__ void __launch_bounds__(QATTN_PU_T) k_qattn_pair_union(const in
         }
         s_tot = run;
     }
-    __syncthreads();
+    ggml_lds_barrier();
     // B-only cells: their place is #(A below) + the B-only cells before them
     int r = cnt[t];
     for (int j = b0; j < b1; ++j) {
@@ -982,7 +982,7 @@ static __global__ void __launch_bounds__(128) k_qattn_rdna2(const qattn_args a) 
         }
         S.qs[h][g] = amax/127.0f*a.scale;
     }
-    __syncthreads();
+    ggml_lds_barrier();
 
     for (int ci = 0; ci < n_chunks; ++ci) {
         // the scores of the thread's cell for the heads warp, warp + 4, warp + 8: int8 products (dp4a); row warp + 12
@@ -1022,7 +1022,7 @@ static __global__ void __launch_bounds__(128) k_qattn_rdna2(const qattn_args a) 
                 S.x[warp + 4*j][lane] = s[j] + m;
             }
         }
-        __syncthreads();
+        ggml_lds_barrier();
         // the online softmax: 8 threads a head, 4 cells each
         {
             const int r = t >> 3, sub = t & 7;
@@ -1056,7 +1056,7 @@ static __global__ void __launch_bounds__(128) k_qattn_rdna2(const qattn_args a) 
                 S.mrow[r]  = m_new;
             }
         }
-        __syncthreads();
+        ggml_lds_barrier();
         // the output: the running sums rescaled, then each cell's 2 values of V times its weight of every head
 #pragma unroll
         for (int h = 0; h < NH; ++h) {
@@ -1462,7 +1462,7 @@ static __global__ void k_qattn_i8_nv(const qattn_args a) {
                 sm.R[hs] = r;
             }
         }
-        __syncthreads();
+        ggml_lds_barrier();
 
         // output: the warp's 64 values (blocks 2 * warp and the next)
         if (!(skip & 32)) {

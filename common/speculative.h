@@ -99,6 +99,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// inform windowed drafters (e.g. DFlash2) how many prompt tokens remain AFTER the current prefill ubatch,
+// so non-tail prefill ubatches whose KV would be 100% evicted before generation can be skipped cleanly.
+void common_speculative_set_prompt_rem(common_speculative * spec, int32_t rem_after_batch);
+
 // true if a drafter reads common_speculative_draft_params::prompt (the n-gram ones): the others draft without it, and the
 // server does not copy the slot's whole context into it at each step (65k tokens: 39 us of the step's host path)
 bool common_speculative_reads_prompt(common_speculative * spec);

@@ -447,9 +447,18 @@ static __global__ void ssm_conv_cached_long_f32(const ssm_conv_cached_args a) {
     }
     __shared__ float qk_sum[32];
     const float * st = state + (ids != nullptr ? (int64_t) ids[0] : 0) * a.state_row + c * (d_conv - 1);
+    const char * xp = x;
+    int64_t xs0 = x_nb0, xs1 = x_nb1, lc = c;
+    if (a.x1 != nullptr && c >= a.ch0) {
+        if (a.x2 != nullptr && c >= a.ch1) {
+            xp = a.x2; xs0 = a.x2_nb0; xs1 = (int64_t) sizeof(float); lc = c - a.ch1;
+        } else {
+            xp = a.x1; xs0 = a.x1_nb0; xs1 = (int64_t) sizeof(float); lc = c - a.ch0;
+        }
+    }
     // the window: input t0 - (d_conv - 1) + k at k, from the state before the batch
     const auto input = [&](int64_t g) {   // g: column of concat(state, x), 0 <= g < d_conv - 1 + n_t
-        return g < d_conv - 1 ? st[g] : *(const float *) (x + (g - (d_conv - 1)) * x_nb0 + c * x_nb1);
+        return g < d_conv - 1 ? st[g] : *(const float *) (xp + (g - (d_conv - 1)) * xs0 + lc * xs1);
     };
     const int64_t n = min((int64_t) max_t, n_t - t0);
     float win[d_conv - 1 + max_t];
@@ -545,7 +554,8 @@ int ggml_cuda_ssm_conv_long_t() {
 void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float * state, const int32_t * ids, int64_t state_row,
         const ggml_tensor * x, const ggml_tensor * w, float * dst, int64_t n_ch, int64_t n_t, int64_t n_s, bool apply_silu,
         const ggml_cuda_ssm_conv_slots & slots, float * qk_out, int64_t n_qk, float qk_eps, float qk_scale,
-        bool qk_dst_unused, float * row_tail, bool qk_inplace, bool out_f16) {
+        bool qk_dst_unused, float * row_tail, bool qk_inplace, bool out_f16,
+        const ggml_tensor * x1, const ggml_tensor * x2) {
     GGML_ASSERT(w->ne[0] == 4 && (n_t <= GGML_CUDA_SSM_CONV_CACHED_MAX_T || n_s == 1));
     GGML_ASSERT(!out_f16 || (qk_inplace && n_ch % 128 == 0));
     const int threads = 128;
@@ -553,7 +563,25 @@ void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float *
     const dim3 grid((n_ch + threads - 1) / threads, n_s, 1);
     ssm_conv_cached_args a;
     a.state = state; a.ids = ids; a.state_row = state_row;
-    a.x = (const char *) x->data; a.x_nb0 = x->nb[0]; a.x_nb1 = x->nb[1]; a.x_nb2 = x->nb[2];
+    if (x1 != nullptr) {
+        // 3-source split (x=q_proj [c0, n_t*n_s], x1=k_proj [c1, n_t*n_s], x2=v_proj [c2, n_t*n_s]):
+        // token stride is nb[1], channel stride is sizeof(float), sequence stride is n_t * nb[1].
+        a.x      = (const char *) x->data;  a.x_nb0  = (int64_t) x->nb[1];  a.x_nb1 = (int64_t) sizeof(float); a.x_nb2  = (int64_t) x->nb[1]  * n_t;
+        a.x1     = (const char *) x1->data; a.x1_nb0 = (int64_t) x1->nb[1]; a.x1_nb2 = (int64_t) x1->nb[1] * n_t;
+        a.ch0    = x->ne[0];
+        if (x2 != nullptr) {
+            a.x2     = (const char *) x2->data; a.x2_nb0 = (int64_t) x2->nb[1]; a.x2_nb2 = (int64_t) x2->nb[1] * n_t;
+            a.ch1    = x->ne[0] + x1->ne[0];
+        } else {
+            a.x2     = nullptr; a.x2_nb0 = 0; a.x2_nb2 = 0;
+            a.ch1    = n_ch;
+        }
+    } else {
+        a.x = (const char *) x->data; a.x_nb0 = x->nb[0]; a.x_nb1 = x->nb[1]; a.x_nb2 = x->nb[2];
+        a.x1 = nullptr; a.x1_nb0 = 0; a.x1_nb2 = 0;
+        a.x2 = nullptr; a.x2_nb0 = 0; a.x2_nb2 = 0;
+        a.ch0 = n_ch; a.ch1 = n_ch;
+    }
     a.w = (const float *) w->data; a.w_nb1 = w->nb[1]; a.dst = dst; a.n_ch = n_ch; a.n_t = n_t; a.apply_silu = apply_silu;
     a.slots = slots; a.qk_out = qk_out; a.n_qk = n_qk; a.qk_eps = qk_eps; a.qk_scale = qk_scale; a.n_s = (int) n_s;
     a.qk_dst_unused = (qk_out != nullptr || qk_inplace) && qk_dst_unused;

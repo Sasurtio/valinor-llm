@@ -365,6 +365,17 @@ struct ggml_moe_cache_api {
     // ungated_prefill_zone_bytes: returns per-zone size (2 contiguous zones) for NemoChonk's double-buffered
     // miss staging buffer, or 0 if ungated streaming prefill does not apply on `backend`.
     size_t (*ungated_prefill_zone_bytes)(void * backend, const struct ggml_tensor * up_w, const struct ggml_tensor * down_w);
+
+    // WP 1.3 (GGML_CUDA_EMBED_MAPPED_HOST=1): register/unregister/query host-RAM tensor ranges (e.g. token_embd)
+    // mapped directly into GPU address space so GGML_OP_GET_ROWS runs on the GPU stream without a CPU graph split.
+    bool (*mapped_host_register)(const void * ptr, size_t size);
+    void (*mapped_host_unregister)(const void * ptr);
+    bool (*mapped_host_is_registered)(const void * ptr);
+
+    // WP 3.1 (GGML_MOE_SPARSE_W2=1): process-wide registry tagging ungated MXFP4 ffn_down_exps tensors whose
+    // host/VRAM bytes are stored in column-major striped MXFP4 layout (GGML_MOE_DOWN_COL_MXFP4).
+    void (*down_set_col_mxfp4)(const void * ptr, bool is_col);
+    bool (*down_is_col_mxfp4)(const void * ptr);
 };
 
 GGML_API struct ggml_moe_cache_api ggml_moe_cache;

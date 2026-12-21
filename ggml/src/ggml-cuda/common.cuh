@@ -532,18 +532,11 @@ static __device__ __forceinline__ float ggml_cuda_hip_dpp_xor_f32(float v) {
 }
 #endif
 
-// LDS-only workgroup barrier: on RDNA4 (gfx12), __syncthreads() emits global_inv scope:SCOPE_SE on both sides,
-// invalidating L0/L1 cache lines on every K-tile iteration. Scoping the fence to the local address space with an
-// explicit s_wait_dscnt 0 orders LDS traffic cleanly without flushing global L0/L1 caches (per Radiance libr4d).
+#include "amd-lds-barrier.cuh"
+
+// LDS-only workgroup barrier (RDNA3 gfx11 & RDNA4 gfx12): delegates to ggml_lds_barrier() in amd-lds-barrier.cuh.
 static __device__ __forceinline__ void ggml_cuda_lds_barrier() {
-#if defined(GGML_USE_HIP) && defined(RDNA4) && defined(__HIP_DEVICE_COMPILE__)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    asm volatile("s_wait_dscnt 0" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    ggml_lds_barrier();
 }
 
 // Pack two FP32 values into packed FP16x2 using hardware v_cvt_pkrtz_f16_f32 on RDNA4 (1 VALU instead of 2x cvt + pack).
@@ -1511,6 +1504,7 @@ struct ggml_cuda_graph {
     bool moe_gpu_fast = false;
     bool moe_guest_only = false;
     bool moe_nosplit = false;   // captured with the MOE_SPLIT kernels left out (adaptive variant)
+    bool moe_all_resident = false; // captured with no-op k_moe_hosted_merge skipped (100% resident fast path)
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
@@ -1814,6 +1808,7 @@ struct ggml_backend_cuda_context {
         const float * logits = nullptr;
         float * weights = nullptr;
         int32_t * ids = nullptr;
+        const float * bias = nullptr;
         const ggml_tensor * weights_t = nullptr;
         const ggml_tensor * ids_t = nullptr;
         int n_rows = 0;
@@ -1821,6 +1816,7 @@ struct ggml_backend_cuda_context {
         int n_used = 0;
         float clamp = -INFINITY;
         float scale = 1.0f;
+        bool use_sigmoid = false;
     } topk_pending;
 
     // the router (a MUL_MAT of BF16 weights) that produces a deferred top-k's logits, left to the hosted MoE block's
@@ -1837,6 +1833,7 @@ struct ggml_backend_cuda_context {
     bool moe_guest_only_captured = false;
     bool moe_nosplit = false;            // the graph variant this compute call uses (key + capture)
     bool moe_nosplit_captured = false;   // the graph being captured left a layer's MOE_SPLIT kernels out
+    bool moe_all_resident_captured = false; // the graph being captured skipped no-op k_moe_hosted_merge (100% resident)
 
     // GET_ROWS left to the node that reads the gathered rows, which reads the source rows itself: a recurrent state
     // (gated delta net, cached ssm_conv: ggml_cuda_gdn_state_gather_of), the pooled keys of the lightning indexer
@@ -2053,7 +2050,7 @@ struct ggml_cuda_mm_fusion_args_host {
     uint32_t   q8_stride = 0;
     unsigned * q8_count  = nullptr;
 };
-#define GGML_CUDA_MMVQ_MULTI_MAX 4
+#define GGML_CUDA_MMVQ_MULTI_MAX 6
 
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -2072,10 +2069,11 @@ struct ggml_cuda_mm_fusion_args_device {
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
     // mmvq over several matrices of one type and width reading the same activation (one launch): the
-    // rows of matrix m end at multi_row_end[m] (rows counted across the matrices), its output is
-    // multi_dst[m]; 0 = one matrix
+    // padded rows of matrix m end at multi_row_end[m], its actual row count is multi_nrows[m], its
+    // output is multi_dst[m]; 0 = one matrix
     int          multi_n = 0;
     uint32_t     multi_row_end[GGML_CUDA_MMVQ_MULTI_MAX] = {0};
+    uint32_t     multi_nrows[GGML_CUDA_MMVQ_MULTI_MAX]   = {0};
     const void * multi_x[GGML_CUDA_MMVQ_MULTI_MAX]       = {nullptr};
     float *      multi_dst[GGML_CUDA_MMVQ_MULTI_MAX]     = {nullptr};
     // the MoE cache's up / gate / GLU (q8_out): the result also written as the q8_1 activation of down, block b of row r
@@ -2215,3 +2213,17 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
 }
+
+// WP 1.3 (GGML_CUDA_EMBED_MAPPED_HOST=1): zero-copy mapped-host tensor registry (token_embd).
+bool         ggml_cuda_mapped_host_register(const void * ptr, size_t size);
+void         ggml_cuda_mapped_host_unregister(const void * ptr);
+bool         ggml_cuda_mapped_host_is_registered(const void * ptr);
+const void * ggml_cuda_mapped_host_resolve(const void * host_ptr);
+
+// WP 3.1 (GGML_MOE_SPARSE_W2=1): process-wide column-major MXFP4 down_exps tensor registry.
+// Host col_mxfp4 means both host RAM and VRAM are column-major; vram_col_mxfp4 means VRAM cache slots
+// are repacked to column-major on GPU load while read-only host RAM (valinor-memd / mmap) stays row-major.
+void ggml_cuda_down_set_col_mxfp4(const void * ptr, bool is_col);
+bool ggml_cuda_down_is_col_mxfp4(const void * ptr);
+void ggml_cuda_down_set_vram_col_mxfp4(const void * ptr, bool is_col);
+bool ggml_cuda_down_is_vram_col_mxfp4(const void * ptr);

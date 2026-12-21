@@ -1540,6 +1540,8 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         void          build_moe_routed_begin(ggml_tensor * routed, int il, ggml_tensor ** out_down, ggml_tensor ** out_weights);
         ggml_tensor * build_moe_routed_finish(ggml_tensor * x, ggml_tensor * down, ggml_tensor * weights, int il);
+        void          build_moe_prefill_hoist_begin(ggml_tensor * routed, int il, ggml_tensor ** out_latent, ggml_tensor ** out_ids, ggml_tensor ** out_weights);
+        ggml_tensor * build_moe_prefill_hoist_finish(ggml_tensor * x, ggml_tensor * latent, ggml_tensor * ids, ggml_tensor * weights, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
 };

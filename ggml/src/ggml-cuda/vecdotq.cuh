@@ -2324,6 +2324,47 @@ static __device__ __forceinline__ float vec_dot_mxfp4_decoded(
     return (dec.d * __low2float(bq8_1->ds)) * (float) sumi;
 }
 
+struct nvfp4_decoded {
+    int2  v0[VDR_NVFP4_Q8_1_MMVQ/2];
+    int2  v1[VDR_NVFP4_Q8_1_MMVQ/2];
+    float d[VDR_NVFP4_Q8_1_MMVQ/2];
+};
+
+template <bool nt_w = false>
+static __device__ __forceinline__ nvfp4_decoded nvfp4_decode(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs) {
+    const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
+    nvfp4_decoded dec;
+#pragma unroll
+    for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; ++i) {
+        const int32_t iqs0 = iqs + 2*i;
+        const int32_t iqs1 = iqs0 + 1;
+        const int32_t is   = iqs0 >> 1;
+        dec.v0[i] = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
+        dec.v1[i] = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_mxfp4);
+        dec.d[i]  = ggml_cuda_ue4m3_to_fp32(bq4->d[is]);
+    }
+    GGML_UNUSED(nt_w);
+    return dec;
+}
+
+static __device__ __forceinline__ float vec_dot_nvfp4_decoded(
+        const nvfp4_decoded & dec, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; ++i) {
+        const int32_t is       = (iqs + 2*i) >> 1;
+        const block_q8_1 * bq8 = bq8_1 + (is >> 1);
+        const int32_t i8       = ((is & 1) << 2);
+        int sumi = ggml_cuda_dp4a(dec.v0[i].x, get_int_b4(bq8->qs, i8 + 0), 0);
+        sumi     = ggml_cuda_dp4a(dec.v0[i].y, get_int_b4(bq8->qs, i8 + 2), sumi);
+        sumi     = ggml_cuda_dp4a(dec.v1[i].x, get_int_b4(bq8->qs, i8 + 1), sumi);
+        sumi     = ggml_cuda_dp4a(dec.v1[i].y, get_int_b4(bq8->qs, i8 + 3), sumi);
+        sum += (dec.d[i] * __low2float(bq8->ds)) * float(sumi);
+    }
+    return sum;
+}
+
 struct q6_k_decoded {
     int   v[QR6_K];
     int   sc[QR6_K];

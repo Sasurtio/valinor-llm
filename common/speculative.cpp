@@ -82,8 +82,9 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
-    {"ngram-mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"ngram-adaptive", COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -219,6 +220,13 @@ struct common_speculative_impl {
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+
+    // Called when this implementation did not draft for seq_id on this step (preempted or resting)
+    // so stateful GPU drafters (e.g. DFlash2) can commit pending target tap rows before the next decode.
+    virtual void on_draft_skipped(llama_seq_id /*seq_id*/) {}
+
+    // Inform sliding-window drafters how many prompt tokens remain after the upcoming prefill ubatch (0 = last/decode).
+    virtual void set_prompt_rem(int32_t /*rem_after_batch*/) {}
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
@@ -2420,7 +2428,9 @@ struct common_speculative_impl_draft_dspine2 : public common_speculative_impl {
     bool process(const common_batch &) override { return true; }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
-        if (seq_id != 0 || !d || is_other) return;
+        GGML_UNUSED(is_other);
+        // WP 2.1: always advance DSpine2 sequence state even when preempted by n-gram drafter
+        if (seq_id != 0 || !d) return;
         ensure_sinks_bound();
         const int32_t cl = (int32_t) n_accepted + 1;
         last_seq_len += cl;
@@ -2520,6 +2530,11 @@ bool common_speculative_dflash_dump_cb(struct ggml_tensor * t, bool ask, void * 
 }
 
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+    bool reads_prompt() const override {
+        const char * v = getenv("LLAMA_DFLASH_LOOKUP_CHAIN");
+        return v && atoi(v) > 0;
+    }
+
     common_params_speculative_draft params;
 
     common_batch batch;        // noise tokens
@@ -2576,6 +2591,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             uint64_t             n_boost = 0;
             uint64_t             n_chain_toks = 0;
             uint64_t             n_chain_calls = 0;
+            uint64_t             n_copy_skips = 0;
+            uint64_t             n_copy_toks = 0;
+            bool                 last_was_copy = false;
+            int                  copy_cooldown = 0;
 
             static uint64_t hash4(llama_token a, llama_token b, llama_token c, llama_token d) {
                 uint64_t h = (uint64_t) (uint32_t) a * 0x9e3779b97f4a7c15ull;
@@ -2720,7 +2739,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 nat.gpu_embd ? "GPU" : "host", this->params.n_max);
     }
 
+    int32_t nat_tail_window  = 0;
+    int32_t prompt_rem_after = 0;
+
+    void set_prompt_rem(int32_t rem_after_batch) override {
+        prompt_rem_after = rem_after_batch > 0 ? rem_after_batch : 0;
+    }
+
     bool nat_process(const common_batch & b) {
+        const int32_t rem_after = prompt_rem_after;
+        prompt_rem_after = 0;
         auto * ctx_tgt = this->params.ctx_tgt;
         const int32_t n = b.size();
         if (n <= 0 || !b.has_token()) {
@@ -2740,6 +2768,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             nat.pend_pos0 = -1;
             nat.pend_dev = false;
             nat.pend_dev_row0 = 0;
+        }
+        // Sliding-window prefill optimization (opt-out via LLAMA_DFLASH_SKIP_NONTAIL=0):
+        // when >= nat_tail_window prompt tokens remain AFTER this ubatch, every row in this ubatch would be
+        // completely evicted from DFlash2's fixed-size KV ring before generation starts -> skip context_dev cleanly!
+        static const bool skip_nontail = !(getenv("LLAMA_DFLASH_SKIP_NONTAIL") && atoi(getenv("LLAMA_DFLASH_SKIP_NONTAIL")) == 0) &&
+                                         !getenv("LLAMA_DFLASH_CAPTURE");
+        if (skip_nontail && nat_tail_window > 0 && rem_after >= nat_tail_window && n > block_size) {
+            nat.pend_n = 0;
+            nat.pend_dev = false;
+            nat.pend_dev_row0 = 0;
+            nat.ring_hi = std::max<int64_t>(nat.ring_hi, (int64_t) b.tokens[n - 1].pos[0] + 1);
+            return true;
         }
         // rows still held on the host (e.g. a prompt's last row or restored pending rows, no round since): into the ring first
         if (nat.pend_n > 0 && !nat.pend_dev && nat.pend_pos0 + nat.pend_n <= p0) {
@@ -2823,9 +2863,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             fwrite(h.data(), sizeof(ggml_fp16_t), h.size(), cf);
             fflush(cf);
         }
-        // Prompt prefill (all tokens are committed): ingest the entire sliding-window tail directly into the ring so
-        // multi-batch >32k prompts never lose boundary rows and the first draft runs the block-only graph exec[0].
-        const int32_t a = df2_no_taps() ? n : std::max<int32_t>(0, row_first);
+        // Prompt prefill (all tokens are committed): ingest only the surviving sliding-window tail directly into the ring.
+        int32_t a = df2_no_taps() ? n : std::max<int32_t>(0, row_first);
+        if (skip_nontail && nat_tail_window > 0 && rem_after > 0 && rem_after < nat_tail_window) {
+            const int32_t keep = nat_tail_window - rem_after;
+            if (keep < n) {
+                a = std::max<int32_t>(a, n - keep);
+            }
+        }
         if (a < n) {
             if (have_dev && nat.ctx_dev && dev_row0 <= a && dev_row0 + dev_rows >= n) {
                 nat.ctx_dev(nat.d, dev_layers, (int) target_layer_ids_n, a - dev_row0, n - a, b.tokens[a].pos[0]);
@@ -2851,6 +2896,83 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         auto & result = *dp.result;
         const int64_t apos = dp.pos0;
+
+        // Phase C3.1 / Pass 3C: read lookup_chain / copy_skip dynamically (supports /dev/reconfigure).
+        const int lookup_chain = []() {
+            const char * v = getenv("LLAMA_DFLASH_LOOKUP_CHAIN");
+            return v ? std::max(0, atoi(v)) : 0;
+        }();
+        const float lookup_prior = []() {
+            const char * v = getenv("LLAMA_DFLASH_LOOKUP_PRIOR");
+            return v ? std::min(0.99f, std::max(0.50f, (float) atof(v))) : 0.94f;
+        }();
+        const int copy_skip_min = [&]() {
+            const char * v = getenv("LLAMA_DFLASH_COPY_SKIP");
+            if (v) {
+                return std::max(0, atoi(v));
+            }
+            return lookup_chain > 0 ? 6 : 0;   // default 6-gram exact suffix triggers fast-path copy-skip
+        }();
+
+        int32_t anchor_match = -1;
+        if (lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4) {
+            const auto & hist = *dp.prompt;
+            nat.lookup.sync(hist);
+            const size_t hn = hist.size();
+            anchor_match = nat.lookup.find(hist, hist[hn - 3], hist[hn - 2], hist[hn - 1], dp.id_last);
+            static bool logged_lc = false;
+            if (!logged_lc) {
+                logged_lc = true;
+                fprintf(stderr, "[dflash2] C3.1 suffix-lookup chaining active (chain=%d, prior=%.2f, copy_skip=%d, LLAMA_DFLASH_LOOKUP_CHAIN=0 to disable)\n",
+                        lookup_chain, (double) lookup_prior, copy_skip_min);
+            }
+            // Fast-path copy-skip: when an exact >= copy_skip_min-gram matches history with >= 3 continuation
+            // tokens, commit any pending DFlash2 KV rows (0.18 ms) and skip the full 2.0 ms neural draft pass.
+            if (copy_skip_min >= 4 && anchor_match >= copy_skip_min - 1 && hn >= (size_t) (copy_skip_min - 1) &&
+                    nat.lookup.copy_cooldown == 0 && (size_t) (anchor_match + 1 + 3) <= hn) {
+                bool long_match = true;
+                for (int back = 4; back < copy_skip_min; ++back) {
+                    if (hist[(size_t) anchor_match - (size_t) back] != hist[hn - (size_t) back]) {
+                        long_match = false;
+                        break;
+                    }
+                }
+                if (long_match) {
+                    const int n_avail = (int) (hn - (size_t) (anchor_match + 1));
+                    const int n_copy  = std::min({ lookup_chain, this->params.n_max, n_avail });
+                    if (n_copy >= std::max(3, this->params.n_min)) {
+                        if (nat.pend_n > 0 && nat.pend_pos0 >= 0) {
+                            const int n_commit = (int) (apos - nat.pend_pos0);
+                            if (n_commit > 0 && n_commit <= nat.pend_n) {
+                                nat.pend_n = n_commit;
+                                nat_commit_pending_now();
+                            } else {
+                                nat.pend_n = 0;
+                                nat.pend_pos0 = -1;
+                                nat.pend_dev = false;
+                                nat.pend_dev_row0 = 0;
+                            }
+                        }
+                        if (adapt_on) {
+                            adapt.begin(0);
+                        }
+                        nat.stat_p.clear();
+                        for (int c = 0; c < n_copy; ++c) {
+                            result.push_back(hist[(size_t) anchor_match + 1 + (size_t) c]);
+                            nat.stat_p.push_back(lookup_prior);
+                            if (adapt_on) {
+                                adapt.push_chained(0, lookup_prior);
+                            }
+                        }
+                        nat.lookup.last_was_copy = true;
+                        nat.lookup.n_copy_skips++;
+                        nat.lookup.n_copy_toks += (uint64_t) n_copy;
+                        return;
+                    }
+                }
+            }
+        }
+        nat.lookup.last_was_copy = false;
         int n_new = 0;
         int64_t ctx_pos0 = apos;
         if (nat.pend_n > 0 && nat.pend_pos0 >= 0) {
@@ -2910,31 +3032,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         nat.stat_p.clear();
 
-        // Phase C3.1 (Carnelian --lookup-chain + ef42c2fd): O(1) suffix lookup agreement boost & chaining
-        static const int lookup_chain = []() {
-            const char * v = getenv("LLAMA_DFLASH_LOOKUP_CHAIN");
-            return v ? std::max(0, atoi(v)) : 0;
-        }();
-        static const float lookup_prior = []() {
-            const char * v = getenv("LLAMA_DFLASH_LOOKUP_PRIOR");
-            return v ? std::min(0.99f, std::max(0.50f, (float) atof(v))) : 0.94f;
-        }();
-        int32_t anchor_match = -1;
-        if (lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4) {
-            const auto & hist = *dp.prompt;
-            nat.lookup.sync(hist);
-            const size_t hn = hist.size();
-            anchor_match = nat.lookup.find(hist, hist[hn - 3], hist[hn - 2], hist[hn - 1], dp.id_last);
-            static bool logged_lc = false;
-            if (!logged_lc) {
-                logged_lc = true;
-                fprintf(stderr, "[dflash2] C3.1 suffix-lookup chaining active (chain=%d, prior=%.2f, LLAMA_DFLASH_LOOKUP_CHAIN=0 to disable)\n",
-                        lookup_chain, (double) lookup_prior);
-            }
-        }
-
         double conf_chain = 1.0;
-        const double conf_j = std::max(conf, spec_conf_at(apos));
+        const double conf_dyn = [&]() {
+            const char * cf = getenv("LLAMA_DFLASH_CONF");
+            return cf ? atof(cf) : conf;
+        }();
+        const double conf_j = std::max(conf_dyn, spec_conf_at(apos));
         bool suffix_agrees = anchor_match >= 0;
         const int max_blk_drafts = std::min(15, std::max(1, block_size - 1));
         for (int j = 0; j < this->params.n_max && j < max_blk_drafts; ++j) {
@@ -3198,6 +3301,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 tail_window = std::max(std::max(swa_w, 1024), std::min(req_fw, 16384));
             }
             if (tail_on && tail_window > 0) {
+                nat_tail_window = tail_window;
                 llama_set_embeddings_layer_inp_tail(ctx_tgt, (uint32_t) tail_window);
                 LOG_INF("%s: - the target's features of the last %d positions only (the draft's context window)\n",
                         __func__, tail_window);
@@ -3773,6 +3877,42 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
+    void nat_commit_pending_now() {
+        if (!nat.d || nat.pend_n <= 0 || nat.pend_pos0 < 0) {
+            return;
+        }
+        if (nat.pend_dev) {
+            if (nat.ctx_dev) {
+                auto * ctx_tgt = this->params.ctx_tgt;
+                const float * layers[8] = {};
+                bool ok = target_layer_ids_n > 0 && target_layer_ids_n <= 8;
+                for (uint32_t k = 0; k < target_layer_ids_n && ok; ++k) {
+                    layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], nullptr, nullptr);
+                    if (!layers[k]) {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    nat.ctx_dev(nat.d, layers, (int) target_layer_ids_n, nat.pend_dev_row0, nat.pend_n, nat.pend_pos0);
+                    nat.ring_hi = std::max<int64_t>(nat.ring_hi, nat.pend_pos0 + nat.pend_n);
+                }
+            }
+        } else if (!nat.pend_host.empty()) {
+            nat.ctx_host(nat.d, nat.pend_host.data(), nat.pend_n, nat.pend_pos0);
+            nat.ring_hi = std::max<int64_t>(nat.ring_hi, nat.pend_pos0 + nat.pend_n);
+        }
+        nat.pend_n        = 0;
+        nat.pend_pos0     = -1;
+        nat.pend_dev      = false;
+        nat.pend_dev_row0 = 0;
+    }
+
+    void on_draft_skipped(llama_seq_id seq_id) override {
+        if (seq_id == 0 && nat.d && nat.pend_n > 0) {
+            nat_commit_pending_now();
+        }
+    }
+
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         // a fixed draft (the server's warm-up): no statistics, the length rules learn nothing from it
         if (!is_other && seq_id >= 0 && (size_t) seq_id < fixed_last.size() && fixed_last[seq_id]) {
@@ -3788,8 +3928,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         if (nat.d) {
+            if (!is_other) {
+                if (nat.lookup.last_was_copy) {
+                    nat.lookup.last_was_copy = false;
+                    if (n_accepted < 2) {
+                        nat.lookup.copy_cooldown = 8;
+                    }
+                } else if (nat.lookup.copy_cooldown > 0) {
+                    nat.lookup.copy_cooldown--;
+                }
+            }
             if (nat.pend_n > 0) {
                 nat.pend_n = std::min(nat.pend_n, (int) n_accepted + 1);
+                if (is_other && seq_id == 0) {
+                    // WP 2.1: commit accepted verification tap rows immediately when preempted by another
+                    // drafter (e.g. ngram-adaptive) so the next target decode never overwrites t_layer_inp.
+                    nat_commit_pending_now();
+                }
             }
             if (!is_other) {
                 static const char * sf = getenv("LLAMA_DFLASH_STATS");
@@ -4592,9 +4747,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             // a verification keeps every row for accept(); a prompt batch only its last one (pending_h): copying
-            // the 8192 rows of a prompt batch took ~50 ms of host time between two ubatches of the prefill
-            const int32_t n_all  = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
-            const int32_t n_rows = n_all > this->params.n_max + 1 ? 1 : n_all;
+            // the 8192 rows of a prompt batch took ~50 ms of host time between two ubatches of the prefill.
+            // WP 2.1: allow up to max(n_max + 1, 17) rows so hybrid n-gram verifications retain all verify_h rows.
+            const int32_t n_all      = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+            const int32_t verify_cap = std::max<int32_t>(this->params.n_max + 1, 17);
+            const int32_t n_rows     = n_all > verify_cap ? 1 : n_all;
             const int32_t i_beg  = i_batch_end[seq_id] - n_rows + 1;
             verify_h_rows[seq_id] = n_rows;
             verify_h[seq_id].resize((size_t) n_rows * n_embd);
@@ -5696,6 +5853,270 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+// WP 2.1: Online-calibrated adaptive suffix n-gram drafter.
+// Indexes 3-grams via per-sequence singly-linked occurrence chains (walk <= 24, backward match <= 40),
+// tracks per-length-class acceptance rate via shadow EMA on every step (even when not chosen),
+// and preempts slower neural drafters only when calibrated acceptance exceeds LLAMA_SPEC_NGRAM_THRESH.
+struct common_speculative_impl_ngram_adaptive : public common_speculative_impl {
+    struct seq_state {
+        std::vector<llama_token>        hist;
+        std::unordered_map<uint64_t, int32_t> head;
+        std::vector<int32_t>            prev;
+        bool                            pending_shadow = false;
+        int                             pending_cls    = -1;
+        size_t                          pending_base   = 0;
+        std::vector<llama_token>        pending_pred;
+        bool                            last_emitted   = false;
+    };
+
+    const llama_vocab * vocab = nullptr;
+    std::vector<seq_state> seqs;
+    float rate[4] = { 0.35f, 0.50f, 0.70f, 0.85f };
+    float thresh  = 0.40f;
+    bool  hybrid  = false;
+
+    static uint64_t hash3(llama_token a, llama_token b, llama_token c) {
+        uint64_t h = (uint64_t) (uint32_t) a * 0x9e3779b97f4a7c15ull;
+        h ^= (uint64_t) (uint32_t) b * 0xbf58476d1ce4e5b9ull;
+        h = (h ^ (h >> 30)) * 0x94d049bb133111ebull;
+        h ^= (uint64_t) (uint32_t) c * 0x9e3779b97f4a7c15ull;
+        return h ^ (h >> 31);
+    }
+
+    static int class_of_len(int match_len) {
+        if (match_len <= 4)  return 0;
+        if (match_len <= 8)  return 1;
+        if (match_len <= 20) return 2;
+        return 3;
+    }
+
+    static bool is_stop_token(const llama_vocab * v, llama_token tok) {
+        return v != nullptr && (llama_vocab_is_eog(v, tok) || llama_vocab_is_control(v, tok));
+    }
+
+    void reset_seq(seq_state & s) {
+        s.hist.clear();
+        s.head.clear();
+        s.prev.clear();
+        s.pending_shadow = false;
+        s.pending_cls    = -1;
+        s.pending_base   = 0;
+        s.pending_pred.clear();
+        s.last_emitted   = false;
+    }
+
+    void index_upto(seq_state & s, size_t old_n) {
+        const size_t n = s.hist.size();
+        s.prev.resize(n, -1);
+        const size_t start = std::max<size_t>(2, old_n);
+        for (size_t i = start; i < n; ++i) {
+            const uint64_t key = hash3(s.hist[i - 2], s.hist[i - 1], s.hist[i]);
+            auto it = s.head.find(key);
+            s.prev[i] = (it != s.head.end()) ? it->second : -1;
+            s.head[key] = (int32_t) i;
+        }
+    }
+
+    void sync_hist(seq_state & s, const llama_tokens & prompt) {
+        const size_t pn = prompt.size();
+        bool need_reset = pn < s.hist.size();
+        if (!need_reset && !s.hist.empty()) {
+            const size_t chk0 = 0;
+            const size_t chk1 = s.hist.size() - 1;
+            if (prompt[chk0] != s.hist[chk0] || prompt[chk1] != s.hist[chk1]) {
+                need_reset = true;
+            }
+        }
+        if (need_reset) {
+            reset_seq(s);
+        }
+        const size_t old_n = s.hist.size();
+        if (pn > old_n) {
+            s.hist.insert(s.hist.end(), prompt.begin() + old_n, prompt.end());
+            index_upto(s, old_n);
+        }
+    }
+
+    void update_shadow(seq_state & s, const llama_tokens & prompt, llama_token id_last) {
+        if (!s.pending_shadow || s.pending_cls < 0 || s.pending_cls >= 4 || s.pending_pred.empty()) {
+            s.pending_shadow = false;
+            return;
+        }
+        const size_t total_len = prompt.size() + 1;
+        if (total_len <= s.pending_base) {
+            s.pending_shadow = false;
+            return;
+        }
+        const size_t avail = std::min(s.pending_pred.size(), total_len - s.pending_base);
+        constexpr float alpha = 0.06f;
+        for (size_t k = 0; k < avail; ++k) {
+            const size_t idx = s.pending_base + k;
+            const llama_token actual = (idx < prompt.size()) ? prompt[idx] : id_last;
+            const bool matched = (actual == s.pending_pred[k]);
+            rate[s.pending_cls] = (1.0f - alpha) * rate[s.pending_cls] + alpha * (matched ? 1.0f : 0.0f);
+            if (!matched) {
+                break;
+            }
+        }
+        s.pending_shadow = false;
+        s.pending_pred.clear();
+    }
+
+    common_speculative_impl_ngram_adaptive(const common_params_speculative & params, uint32_t n_seq, bool is_hybrid, int32_t max_len)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE, n_seq, max_len > 0 ? max_len : 16)
+        , seqs(n_seq)
+        , hybrid(is_hybrid)
+    {
+        if (params.draft.ctx_tgt != nullptr) {
+            vocab = llama_model_get_vocab(llama_get_model(params.draft.ctx_tgt));
+        }
+        const char * env_t = getenv("LLAMA_SPEC_NGRAM_THRESH");
+        if (env_t && *env_t) {
+            thresh = std::min(0.99f, std::max(0.05f, (float) atof(env_t)));
+        } else {
+            thresh = is_hybrid ? 0.80f : 0.40f;
+        }
+    }
+
+    bool process_early() const override { return true; }
+    bool reads_prompt()  const override { return true; }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        auto & s = seqs[seq_id];
+        reset_seq(s);
+        if (!prompt.empty()) {
+            s.hist = prompt;
+            index_upto(s, 0);
+        }
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || !dp.prompt || !dp.result) {
+                continue;
+            }
+            auto & s = seqs[seq_id];
+            const auto & prompt = *dp.prompt;
+            update_shadow(s, prompt, dp.id_last);
+            sync_hist(s, prompt);
+            s.last_emitted = false;
+
+            const size_t n = s.hist.size();
+            if (n < 3) {
+                continue;
+            }
+            const llama_token t0 = s.hist[n - 2];
+            const llama_token t1 = s.hist[n - 1];
+            const llama_token t2 = dp.id_last;
+            const uint64_t key = hash3(t0, t1, t2);
+            auto it = s.head.find(key);
+            if (it == s.head.end()) {
+                continue;
+            }
+
+            int32_t best_occ = -1;
+            int     best_len = 0;
+            int     walks    = 0;
+            for (int32_t occ = it->second; occ >= 2 && walks < 24; occ = s.prev[occ], ++walks) {
+                // Need at least 1 continuation token after occ within s.hist
+                if ((size_t) (occ + 1) >= n) {
+                    continue;
+                }
+                if (s.hist[occ] != t2 || s.hist[occ - 1] != t1 || s.hist[occ - 2] != t0) {
+                    continue;
+                }
+                int mlen = 3;
+                const int max_ext = std::min<int>(40, (int) std::min<size_t>((size_t) occ, n));
+                while (mlen < max_ext && s.hist[occ - mlen] == s.hist[n - mlen]) {
+                    ++mlen;
+                }
+                if (mlen > best_len) {
+                    best_len = mlen;
+                    best_occ = occ;
+                    if (best_len >= 40) {
+                        break;
+                    }
+                }
+            }
+            if (best_occ < 0 || best_len < 3) {
+                continue;
+            }
+
+            const int cls = class_of_len(best_len);
+            const float p = rate[cls];
+            const int32_t cap = std::min<int32_t>(this->n_max, dp.n_max > 0 ? dp.n_max : this->n_max);
+
+            // Always capture shadow continuation (up to 8 tokens) so online EMA calibrates even when not preempting
+            s.pending_pred.clear();
+            const size_t max_shadow = std::min<size_t>((size_t) std::max<int32_t>(cap, 8), n - (size_t) (best_occ + 1));
+            for (size_t k = 0; k < max_shadow; ++k) {
+                const llama_token cand = s.hist[(size_t) best_occ + 1 + k];
+                if (is_stop_token(vocab, cand)) {
+                    break;
+                }
+                s.pending_pred.push_back(cand);
+            }
+            if (s.pending_pred.empty()) {
+                continue;
+            }
+            s.pending_shadow = true;
+            s.pending_cls    = cls;
+            s.pending_base   = n + 1; // next token index after [prompt..., id_last]
+
+            if (p < thresh) {
+                continue;
+            }
+
+            // Dynamic draft length: continue while rate[cls]^k > 0.35
+            float prob_pow = p;
+            int k_emit = 0;
+            const int k_lim = std::min<int>(cap, (int) s.pending_pred.size());
+            while (k_emit < k_lim && (k_emit == 0 || prob_pow > 0.35f)) {
+                dp.result->push_back(s.pending_pred[k_emit]);
+                ++k_emit;
+                prob_pow *= p;
+            }
+            s.last_emitted = !dp.result->empty();
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        // Shadow EMA updates cleanly on the next draft() when exact committed tokens arrive in prompt/id_last.
+    }
+};
+
+static bool common_speculative_is_neural(common_speculative_type t) {
+    switch (t) {
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct common_speculative_rest_state {
+    double  ema_spec_tok     = 0.0;
+    double  ema_spec_ms      = 0.0;
+    double  ema_base_ms      = 0.0;
+    int64_t t_last_accept_us = 0;
+    int     rest_tokens      = 0;
+    int     spec_steps       = 0;
+    int     base_steps       = 0;
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -5706,6 +6127,10 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // WP 2.1 wall-clock auto-backoff controller (LLAMA_SPEC_ADAPT_REST=1, default 0)
+    bool adapt_rest = false;
+    std::vector<common_speculative_rest_state> rest;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -5763,9 +6188,10 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
-        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram-mod";
-        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram-cache";
-        default:                                    return "unknown";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE: return "ngram-adaptive";
+        default:                                     return "unknown";
     }
 }
 
@@ -5872,6 +6298,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE:
+                n_max = std::max(n_max, spec->draft.n_max > 0 ? spec->draft.n_max : (int32_t) 16);
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -6311,10 +6740,32 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+
+        // WP 2.1 (LLAMA_SPEC_NGRAM_HYBRID=1, default 0): auto-attach adaptive suffix n-gram drafter
+        // ahead of any configured neural drafter when no explicit n-gram drafter is already enabled.
+        static const bool ngram_hybrid_env = getenv("LLAMA_SPEC_NGRAM_HYBRID") && atoi(getenv("LLAMA_SPEC_NGRAM_HYBRID")) != 0;
+        const bool has_explicit_ngram = (enabled_configs & (
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE)   |
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K)    |
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V)  |
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD)      |
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE)    |
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE))) != 0;
+        const bool has_neural_avail =
+            ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE)) != 0) ||
+            ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3)) != 0 && params.draft.ctx_dft != nullptr) ||
+            ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP))    != 0 && params.draft.ctx_dft != nullptr) ||
+            ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) != 0 && params.draft.ctx_dft != nullptr) ||
+            ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) != 0 && params.draft.ctx_dft != nullptr) ||
+            ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2)) != 0 && g_ds2_pre != nullptr);
+        if (ngram_hybrid_env && has_neural_avail && !has_explicit_ngram) {
+            enabled_configs |= (1u << COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE);
+        }
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -6327,6 +6778,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2, g_ds2_pre != nullptr);
+    }
+
+    bool has_neural_in_configs = false;
+    for (const auto & c : configs) {
+        if (common_speculative_is_neural(c.type)) {
+            has_neural_in_configs = true;
+            break;
+        }
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -6399,6 +6858,16 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE: {
+                const int32_t lim = has_neural_in_configs && config.params.draft.n_max > 0
+                    ? config.params.draft.n_max
+                    : (config.params.draft.n_max > 0 ? config.params.draft.n_max : 16);
+                auto na = std::make_unique<common_speculative_impl_ngram_adaptive>(config.params, n_seq, has_neural_in_configs, lim);
+                SPC_INF("WP 2.1 ngram-adaptive enabled (hybrid=%d, thresh=%.2f, n_max=%d)\n",
+                        (int) has_neural_in_configs, (double) na->thresh, (int) na->n_max);
+                impls.push_back(std::move(na));
+                break;
+            }
             default:
                 break;
         }
@@ -6409,11 +6878,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         return nullptr;
     }
 
+    static const bool adapt_rest_env = getenv("LLAMA_SPEC_ADAPT_REST") && atoi(getenv("LLAMA_SPEC_ADAPT_REST")) != 0;
     common_speculative_ptr result(new common_speculative {
         /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .adapt_rest  = */ adapt_rest_env && has_neural_in_configs,
+        /* .rest        = */ std::vector<common_speculative_rest_state>(n_seq),
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -6471,6 +6943,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
     }
+    if (seq_id >= 0 && (size_t) seq_id < spec->rest.size()) {
+        spec->rest[seq_id] = {};
+    }
 }
 
 bool common_speculative_reads_prompt(common_speculative * spec) {
@@ -6511,6 +6986,15 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
+void common_speculative_set_prompt_rem(common_speculative * spec, int32_t rem_after_batch) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->set_prompt_rem(rem_after_batch);
+    }
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -6534,11 +7018,53 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // Reset impl_last for sequences attempting a new draft so resting / non-drafting steps are distinguished cleanly.
+    std::vector<bool> want_draft(dparams.size(), false);
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        if (dparams[seq_id].drafting) {
+            want_draft[seq_id] = true;
+            spec->impl_last[seq_id] = nullptr;
+        }
+    }
+
     for (auto & impl : spec->impls) {
-        {
+        // WP 2.1 wall-clock auto-backoff: temporarily skip neural drafters for resting sequences
+        // while still allowing free n-gram suffix copies to run.
+        const bool is_neural = common_speculative_is_neural(impl->type);
+        std::vector<bool> held_rest;
+        bool any_active_for_impl = false;
+        if (spec->adapt_rest && is_neural) {
+            held_rest.assign(dparams.size(), false);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                if (dparams[seq_id].drafting && spec->rest[seq_id].rest_tokens > 0) {
+                    held_rest[seq_id] = true;
+                    dparams[seq_id].drafting = false;
+                }
+                if (dparams[seq_id].drafting) {
+                    any_active_for_impl = true;
+                }
+            }
+        } else {
+            for (const auto & dp : dparams) {
+                if (dp.drafting) {
+                    any_active_for_impl = true;
+                    break;
+                }
+            }
+        }
+
+        if (any_active_for_impl) {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
+        }
+
+        if (!held_rest.empty()) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                if (held_rest[seq_id]) {
+                    dparams[seq_id].drafting = true;
+                }
+            }
         }
 
         int n_drafting = 0;
@@ -6591,12 +7117,38 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
-    // these sequences failed to generate a draft
+    // Notify any stateful neural drafter whose draft() was skipped (preempted by n-gram or resting)
+    // so pending target verification tap rows are committed before the next target decode.
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        if (!want_draft[seq_id]) {
+            continue;
+        }
+        for (auto & impl : spec->impls) {
+            if (spec->impl_last[seq_id] != impl.get()) {
+                impl->on_draft_skipped(seq_id);
+            }
+        }
+    }
+
+    // these sequences failed to generate a draft (or rested with no n-gram hit)
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         auto & dp = dparams[seq_id];
 
         if (dp.drafting) {
             dp.drafting = false;
+            if (spec->adapt_rest && spec->rest[seq_id].rest_tokens > 0) {
+                const int64_t now_us = ggml_time_us();
+                auto & rs = spec->rest[seq_id];
+                if (rs.t_last_accept_us > 0) {
+                    const double dt_ms = (double) (now_us - rs.t_last_accept_us) / 1000.0;
+                    if (dt_ms >= 0.5 && dt_ms <= 5000.0) {
+                        rs.ema_base_ms = rs.base_steps == 0 ? dt_ms : (0.85 * rs.ema_base_ms + 0.15 * dt_ms);
+                        rs.base_steps++;
+                    }
+                }
+                rs.t_last_accept_us = now_us;
+                rs.rest_tokens = std::max(0, rs.rest_tokens - 1);
+            }
         }
     }
 }
@@ -6634,6 +7186,38 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         if (impl_other.get() != impl) {
             impl_other->accept(seq_id, n_accepted, true);
         }
+    }
+
+    // WP 2.1 wall-clock auto-backoff accounting
+    if (spec->adapt_rest && seq_id >= 0 && (size_t) seq_id < spec->rest.size()) {
+        auto & rs = spec->rest[seq_id];
+        const int64_t now_us = ggml_time_us();
+        const double tok_step = (double) n_accepted + 1.0;
+        if (rs.t_last_accept_us > 0) {
+            const double dt_ms = (double) (now_us - rs.t_last_accept_us) / 1000.0;
+            if (dt_ms >= 0.5 && dt_ms <= 5000.0) {
+                if (common_speculative_is_neural(impl->type)) {
+                    rs.ema_spec_tok = rs.spec_steps == 0 ? tok_step : (0.90 * rs.ema_spec_tok + 0.10 * tok_step);
+                    rs.ema_spec_ms  = rs.spec_steps == 0 ? dt_ms    : (0.90 * rs.ema_spec_ms  + 0.10 * dt_ms);
+                    rs.spec_steps++;
+                    if (rs.spec_steps >= 16) {
+                        if (rs.base_steps == 0 && rs.ema_spec_tok < 1.35) {
+                            // Short 4-token baseline probe to measure unspeculated ms/tok before deciding to rest
+                            rs.rest_tokens = 4;
+                        } else if (rs.base_steps > 0 && rs.ema_base_ms > 0.0) {
+                            const double spec_ms_per_tok = rs.ema_spec_ms / std::max(1.0, rs.ema_spec_tok);
+                            if (spec_ms_per_tok > 1.02 * rs.ema_base_ms) {
+                                rs.rest_tokens = 60;
+                                rs.spec_steps  = 0;
+                            }
+                        }
+                    }
+                } else if (rs.rest_tokens > 0) {
+                    rs.rest_tokens = std::max(0, rs.rest_tokens - (int) tok_step);
+                }
+            }
+        }
+        rs.t_last_accept_us = now_us;
     }
 }
 

@@ -1136,6 +1136,7 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
                                    env_is_set("LLAMA_DFLASH_CONF") || env_is_set("LLAMA_DFLASH_FULL_WINDOW");
     ov.dflash_native_off         = env_is_set("LLAMA_DFLASH_NATIVE") && std::atoi(std::getenv("LLAMA_DFLASH_NATIVE")) == 0;
     ov.tp_vocab_split_env_explicit = env_is_set("LLAMA_TP_VOCAB_SPLIT");
+    ov.nextgen_perf_enabled      = env_truthy("VALINOR_NEXTGEN_PERF", true);
 
     return ov;
 }
@@ -1207,10 +1208,11 @@ valinor_plan valinor_compute_plan(
     // -------------------------------------------------------------------------
     // 1. GPU selection & TP=2 vs single-GPU topology
     // -------------------------------------------------------------------------
+    const bool user_forced_tp  = (ov.tp_explicit && ov.tp_value);
     const bool user_blocked_tp = (ov.tp_explicit && !ov.tp_value) ||
-                                 ov.split_mode_explicit ||
-                                 ov.main_gpu_explicit ||
-                                 ov.device_explicit;
+                                 (!user_forced_tp && (ov.split_mode_explicit ||
+                                                      ov.main_gpu_explicit ||
+                                                      ov.device_explicit));
 
     // Find a compatible pair of free discrete GPUs (matching RDNA generation: RDNA4, RDNA3, or RDNA2).
     int pair_a = -1;
@@ -1359,12 +1361,19 @@ valinor_plan valinor_compute_plan(
             : ((double) model.mmproj_bytes / (double) VALINOR_MIB);
         double draft_vram_mib = 0.0;
         if (model.draft_kind != VALINOR_DRAFT_NONE) {
-            const double post_w_free = (double) gpu0.vram_free_mib - dense_rank_est - mmproj_mib;
-            if (post_w_free < 8192.0) {
-                muse_draft_head_q4 = true;
-            }
-            if (post_w_free < 6144.0) {
+            if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
+                // Q4_0 drafter weights + 202k head save ~2.05 GiB VRAM and ~3.3 ms/step on Muse-Glimmer
+                // even on 2x TP where raw VRAM is ample (4345 MiB -> 2290 MiB).
+                muse_draft_head_q4   = true;
                 muse_draft_weight_q4 = true;
+            } else {
+                const double post_w_free = (double) gpu0.vram_free_mib - dense_rank_est - mmproj_mib;
+                if (post_w_free < 8192.0) {
+                    muse_draft_head_q4 = true;
+                }
+                if (post_w_free < 6144.0) {
+                    muse_draft_weight_q4 = true;
+                }
             }
             // 2.8B DFlash2 drafter + 202k head: ~4.4 GiB in Q8_0, ~3.7 GiB w/ Q4 head, ~2.4 GiB w/ Q4 weights+head
             draft_vram_mib = muse_draft_weight_q4 ? 2450.0 : (muse_draft_head_q4 ? 3700.0 : 4400.0);
@@ -1434,6 +1443,8 @@ valinor_plan valinor_compute_plan(
         plan.cache_reserve_mib = 768;
     } else if (hw.is_windows && min_free_vram_mib < 11264) {
         plan.cache_reserve_mib = 1280;
+    } else if (is_qwen38 && !hw.is_windows && min_free_vram_mib >= 18432) {
+        plan.cache_reserve_mib = 512;
     } else {
         plan.cache_reserve_mib = is_nemochonk ? 768 : 1024;
     }
@@ -1613,9 +1624,10 @@ valinor_plan valinor_compute_plan(
         }
     } else if (is_nemochonk) {
         plan.add_cpu_moe = true;
-        if (!plan.same_gpu_tp && min_free_vram_mib >= 18432 && headroom_mib >= 16 * 1024 && expert_mib >= 40 * 1024) {
-            plan.n_batch  = 4096;
-            plan.n_ubatch = 4096;
+        if (!plan.same_gpu_tp && min_free_vram_mib >= 18432 && headroom_mib >= 16 * 1024 && expert_mib >= 30 * 1024) {
+            const int32_t b = ov.nextgen_perf_enabled ? 16384 : (expert_mib >= 40 * 1024 ? 4096 : 2048);
+            plan.n_batch  = b;
+            plan.n_ubatch = b;
         } else {
             plan.n_batch  = 2048;
             plan.n_ubatch = 2048;
@@ -1772,6 +1784,10 @@ valinor_plan valinor_compute_plan(
             if (muse_draft_weight_q4) {
                 add_env("LLAMA_DFLASH_WEIGHT_Q4", "1");
             }
+            if (plan.use_tp && !plan.same_gpu_tp && ov.nextgen_perf_enabled) {
+                // Calibrated dense 2x TP verification curve (~0.8 ms/extra draft vs 125B MoE +2.5 ms/draft).
+                add_env("LLAMA_DFLASH_G", "22.0,22.8,23.6,24.4,25.2,26.0,26.8,27.6");
+            }
         }
     } else if (is_nemochonk) {
         add_env("LLAMA_TP_EXPERT_VRAM", "0");
@@ -1780,7 +1796,7 @@ valinor_plan valinor_compute_plan(
         }
         if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_HEAD_Q4", "1");
-            add_env("LLAMA_DFLASH_CONF", "0.20");
+            add_env("LLAMA_DFLASH_CONF", ov.nextgen_perf_enabled ? "0.15" : "0.20");
             add_env("LLAMA_DFLASH_FULL_WINDOW", "4096");
         } else if (model.draft_kind == VALINOR_DRAFT_MTP) {
             add_env("LLAMA_MTP_WINDOW", "4096");
@@ -1789,22 +1805,10 @@ valinor_plan valinor_compute_plan(
         add_env("GGML_CUDA_QWEN4_HC_DP4A", "1");
         add_env("GGML_CUDA_QWEN4_HC_REPACK", "3");
         add_env("GGML_CUDA_MMQ_J_MAX", "64");
-        // Shared-expert side-stream overlap + 3 HW queues is proven only on Linux ROCm KFD Navi 31 (gfx1100).
-        // On Windows WDDM, RDNA4 (gfx120x), RDNA3 Navi 32/33 (gfx1101/1102), RDNA3.5 Strix Halo (gfx1151),
-        // RDNA2 (gfx103x), and same-GPU TP, keep the side stream disabled for queue safety and throughput.
-        const bool safe_linux_navi31 = !hw.is_windows && !plan.same_gpu_tp && !gpu0.is_unified &&
-                                       active_arch == VALINOR_GPU_RDNA3 && gpu0.gfx_target_version == 110000;
-        if (safe_linux_navi31) {
-            if (!ov.shexp_stream_env_explicit) {
-                add_env("GGML_CUDA_MOE_SHEXP_STREAM", "5");
-            }
-            if (!ov.hw_queues_env_explicit) {
-                add_env("GPU_MAX_HW_QUEUES", "3");
-            }
-        } else {
-            if (!ov.shexp_stream_env_explicit) {
-                add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
-            }
+        // Keep shared-expert side-stream off by default: on ROCm 10.2 with HIP Graph capture + TP=2,
+        // SHEXP_STREAM=5 + GPU_MAX_HW_QUEUES=3 caused ~25% decode regression and intermittent HIP graph deadlocks.
+        if (!ov.shexp_stream_env_explicit) {
+            add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
         }
         if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_NT", "1");
@@ -1815,6 +1819,72 @@ valinor_plan valinor_compute_plan(
 
     if (!ov.preload_env_explicit && !model.discovered_ranking_path.empty()) {
         add_env("GGML_CUDA_MOE_CACHE_PRELOAD", model.discovered_ranking_path);
+    }
+
+    // WP 7.1: Verified Valinor nextgen perf profile (default ON after X399 Linux + RX 9070 XT sign-off;
+    // disable with VALINOR_NEXTGEN_PERF=0; individual env vars always override via set_env_if_unset).
+    if (ov.nextgen_perf_enabled) {
+        if (hw.is_windows) {
+            add_env("GGML_CPU_WIN_PIN", "1");
+        }
+        const bool is_rdna3_or_4 = (active_arch == VALINOR_GPU_RDNA3 || active_arch == VALINOR_GPU_RDNA4);
+        if (is_rdna3_or_4) {
+            add_env("GGML_CUDA_EMBED_MAPPED_HOST", "1");
+            if (!is_muse_glimmer) {
+                // FP16-pair router WMMA targets MoE router gates; dense Muse-Glimmer has no router and
+                // loses ~2.5 ms/step when F32 projections hit the router kernel.
+                add_env("GGML_CUDA_ROUTER_F16_PAIR", "1");
+            }
+            if (hw.is_windows) {
+                // On Linux 1x GPU where MOE_SPLIT=1 is active, throttling eviction starves GPU residency
+                // and shifts cold experts onto CPU; keep smooth-swap Windows-only where WDDM PCIe bursts hurt.
+                add_env("GGML_CUDA_MOE_SMOOTH_SWAP", "1");
+            }
+            if (plan.use_tp && !plan.same_gpu_tp && !hw.is_windows) {
+                add_env("GGML_TP_PREFILL_P2P", "1");
+                if (!is_qwen38) {
+                    // On 125B heavy-streaming MoE (Qwen3.8-Flash-Next), continuous PCIe H2D expert fills collide with
+                    // BAR1 P2P writes on PCIe 3.0 root complexes (+22-25% fill latency); keep host-RAM fused K1 there.
+                    // On NemoChonk, Qwen4-35B (all-resident / 99%+ hit), and dense Muse-Glimmer, direct P2P wins cleanly.
+                    add_env("GGML_TP_DECODE_P2P", "1");
+                }
+            }
+        }
+        if (is_nemochonk) {
+            add_env("GGML_MOE_SPARSE_W2", "1");
+            add_env("GGML_CUDA_MOE_ROUTER_F32", "1");
+            add_env("GGML_CUDA_NEMOCHONK_PREFILL_RING", "1");
+            add_env("GGML_CUDA_MOE_RING_PROMOTE", "1");
+            add_env("GGML_CUDA_MOE_FUSE_MERGE_REDUCE", "1");
+            add_env("GGML_CUDA_OOM_SPARE_MB", "256");
+            if (!plan.use_tp) {
+                // On 2x TP, both ranks contend on the single CPU thread pool and stall GPUs on cpu_tail_wait;
+                // keep concurrent CPU+ring prefill split enabled on single-GPU where the GPU owns all CPU cores.
+                add_env("GGML_CUDA_MOE_PREFILL_CPU_SPLIT", "1");
+            }
+            add_env("LLAMA_NEMOCHONK_PREFILL_HOIST", "1");
+            add_env("GGML_CUDA_WRES_FUSE_WRITE_READ", "1");
+            if (is_rdna3_or_4) {
+                add_env("GGML_CUDA_GDP_FUSED_DECODE", "1");
+                if (plan.use_tp && !plan.same_gpu_tp && !hw.is_windows) {
+                    add_env("LLAMA_TP_SHEXP_SPLIT", "1");
+                    add_env("GGML_TP_FUSE_RMS_NORM", "1");
+                    add_env("GGML_TP_FUSE_WRES", "1");
+                }
+            }
+            // Note: keep GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH manual opt-in (its per-token shexp grid
+            // re-reads s1/s2 T times on multi-token verify and bypasses Wave32 router deferral).
+            if (model.draft_kind != VALINOR_DRAFT_NONE) {
+                add_env("LLAMA_NEMOCHONK_GDP_REPLAY", "1");
+            }
+            if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
+                add_env("LLAMA_DFLASH_LOOKUP_CHAIN", "7");
+                add_env("LLAMA_DFLASH_COPY_SKIP", "6");
+            }
+        }
+        if (plan.add_cpu_moe && model.expert_bytes > 0) {
+            add_env("GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW", "1");
+        }
     }
 
     return plan;

@@ -25,12 +25,15 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "../ggml/src/ggml-backend-moe-cache.h"
+#include "../ggml/src/ggml-moe-mxfp4-col.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -1348,6 +1351,16 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    if (tok_embd && tok_embd->data && ggml_moe_cache.mapped_host_unregister) {
+        ggml_moe_cache.mapped_host_unregister(tok_embd->data);
+    }
+    if (ggml_moe_cache.down_set_col_mxfp4) {
+        for (const auto & l : layers) {
+            if (l.ffn_down_exps && l.ffn_down_exps->data) {
+                ggml_moe_cache.down_set_col_mxfp4(l.ffn_down_exps->data, false);
+            }
+        }
+    }
     llama_tp_erase_output_source(output);
     for (auto * lora : loras) {
         delete lora;
@@ -2206,6 +2219,92 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
     if (arch == LLM_ARCH_NEMOCHONK && !ml.no_alloc) {
         llama_nemochonk_upcast_1d_bf16(*this);
+    }
+
+    // WP 1.3 (GGML_CUDA_EMBED_MAPPED_HOST=1): map host-RAM token_embd into GPU address space
+    // so GGML_OP_GET_ROWS runs directly on the GPU stream without a CPU graph split (0 extra VRAM).
+    if (!ml.no_alloc && tok_embd && tok_embd->data && tok_embd->buffer &&
+            ggml_backend_buffer_is_host(tok_embd->buffer) &&
+            getenv("GGML_CUDA_EMBED_MAPPED_HOST") && atoi(getenv("GGML_CUDA_EMBED_MAPPED_HOST")) != 0 &&
+            ggml_moe_cache.mapped_host_register) {
+        const size_t emb_bytes = ggml_nbytes(tok_embd);
+        if (ggml_moe_cache.mapped_host_register(tok_embd->data, emb_bytes)) {
+            LLAMA_LOG_INFO("%s: GGML_CUDA_EMBED_MAPPED_HOST=1 mapped token_embd (%.1f MiB, 0 VRAM)\n",
+                    __func__, emb_bytes / 1048576.0);
+        }
+    }
+
+    // WP 3.1 (GGML_MOE_SPARSE_W2=1, default 0): in-place column-major striped MXFP4 repacking
+    // for ungated clamped-ReLU^2 MoE ffn_down_exps (shared identically by CPU sparse W2, GPU decode, GPU prefill).
+    if (!ml.no_alloc && getenv("GGML_MOE_SPARSE_W2") && atoi(getenv("GGML_MOE_SPARSE_W2")) != 0 &&
+            ggml_moe_cache.down_set_col_mxfp4) {
+        size_t n_repacked_layers = 0;
+        size_t n_repacked_experts = 0;
+        const int64_t t_rep0 = ggml_time_us();
+        for (auto & l : layers) {
+            ggml_tensor * wd = l.ffn_down_exps;
+            if (!wd || l.ffn_gate_exps != nullptr || wd->type != GGML_TYPE_MXFP4 || !wd->data || !wd->buffer) {
+                continue;
+            }
+            if (ggml_moe_cache.down_is_col_mxfp4 && ggml_moe_cache.down_is_col_mxfp4(wd->data)) {
+                continue; // already repacked (e.g., TP rank 1 sharing rank 0's host-backed tensor)
+            }
+            const int64_t I_cols   = wd->ne[0];
+            const int64_t L_rows   = wd->ne[1];
+            const int64_t n_expert = wd->ne[2];
+            const size_t  exp_b    = ggml_mxfp4_col_total_bytes(I_cols, L_rows);
+            if (!ggml_mxfp4_col_shape_ok(I_cols, L_rows) || (size_t) wd->nb[1] * (size_t) L_rows != exp_b) {
+                continue;
+            }
+            const bool is_host = ggml_backend_buffer_is_host(wd->buffer);
+            if (is_host) {
+                const char * bname = ggml_backend_buffer_name(wd->buffer);
+                if (ml.use_mmap && bname && strstr(bname, "Mapped") != nullptr) {
+                    if (n_repacked_layers == 0) {
+                        LLAMA_LOG_INFO("%s: GGML_MOE_SPARSE_W2=1 deferring read-only mmap buffer '%s' to moe-cache direct-load/arena repack\n",
+                                __func__, bname);
+                    }
+                    break;
+                }
+                const size_t stride = (size_t) wd->nb[2];
+                const unsigned n_hw = std::max(1u, std::min<unsigned>(16u, std::thread::hardware_concurrency()));
+                const unsigned n_thr = (unsigned) std::min<int64_t>(n_hw, std::max<int64_t>(1, n_expert));
+                std::vector<std::thread> workers;
+                workers.reserve(n_thr);
+                for (unsigned t = 0; t < n_thr; ++t) {
+                    workers.emplace_back([&, t]() {
+                        std::vector<uint8_t> scratch(exp_b);
+                        for (int64_t e = (int64_t) t; e < n_expert; e += (int64_t) n_thr) {
+                            char * ep = (char *) wd->data + (size_t) e * stride;
+                            ggml_repack_mxfp4_row_to_col_inplace(ep, scratch.data(), I_cols, L_rows);
+                        }
+                    });
+                }
+                for (auto & w : workers) {
+                    w.join();
+                }
+                ggml_moe_cache.down_set_col_mxfp4(wd->data, true);
+                n_repacked_layers++;
+                n_repacked_experts += (size_t) n_expert;
+            } else if ((size_t) wd->nb[2] == exp_b) {
+                // Device-resident expert tensor (e.g. 2x TP direct VRAM): repack via host staging buffer
+                std::vector<uint8_t> raw(exp_b);
+                std::vector<uint8_t> col(exp_b);
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    const size_t off = (size_t) e * exp_b;
+                    ggml_backend_tensor_get(wd, raw.data(), off, exp_b);
+                    ggml_repack_mxfp4_row_to_col(raw.data(), col.data(), I_cols, L_rows);
+                    ggml_backend_tensor_set(wd, col.data(), off, exp_b);
+                }
+                ggml_moe_cache.down_set_col_mxfp4(wd->data, true);
+                n_repacked_layers++;
+                n_repacked_experts += (size_t) n_expert;
+            }
+        }
+        if (n_repacked_layers > 0) {
+            LLAMA_LOG_INFO("%s: GGML_MOE_SPARSE_W2=1 repacked %zu ungated MXFP4 ffn_down_exps layers (%zu experts) to column-major striped layout in %.1f ms\n",
+                    __func__, n_repacked_layers, n_repacked_experts, (ggml_time_us() - t_rep0) / 1000.0);
+        }
     }
 
     // The PLE table in RAM: read once now, in order, with O_DIRECT into anonymous memory at its mapped address

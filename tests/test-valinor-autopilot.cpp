@@ -104,7 +104,7 @@ static void test_single_7900xt_64gb_nemochonk_iq3() {
     CHECK(plan.arena_margin_mib == 5120); // 8.5% of 60 GiB rounded down to 512 MiB
     CHECK(plan.cache_ram_mib == 8192);    // smooth 45% of excess headroom above 4 GiB
     CHECK(plan.n_ctx == 262144);
-    CHECK(plan.n_batch == 2048);
+    CHECK(plan.n_batch == 16384);
     CHECK(plan.add_cpu_moe);
     CHECK(plan.cache_reserve_mib == 768);
     CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
@@ -144,8 +144,8 @@ static void test_dual_7900xt_128gb_qwen38_dflash2() {
     CHECK(plan.spec_n_max == 6);
     CHECK(find_env(plan, "LLAMA_TP") == "1");
     CHECK(find_env(plan, "GGML_TP_FP16") == "1");
-    CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "5");
-    CHECK(find_env(plan, "GPU_MAX_HW_QUEUES") == "3");
+    CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+    CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
     CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
 }
 
@@ -361,7 +361,7 @@ static void test_overrides_and_apply_params_sentinels() {
     CHECK(params.cache_ram_mib == 2048);
 
     // Unset values filled in
-    CHECK(params.n_ubatch == 2048);
+    CHECK(params.n_ubatch == 16384);
     CHECK(params.n_gpu_layers == 99);
     CHECK(params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED);
     CHECK(params.cache_type_k == GGML_TYPE_Q8_0);
@@ -784,8 +784,8 @@ static void test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp() {
         CHECK(plan.use_tp);
         CHECK(plan.set_hip_visible && plan.hip_visible_value == "1,0");
         CHECK(plan.tp_expert_pct0 >= 57 && plan.tp_expert_pct0 <= 65);
-        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "5");
-        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES") == "3");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
     }
     // 7) RDNA2 PRO W6800 (32 GB, gfx1030): ctx=262144, SHEXP_STREAM=0
     {
@@ -943,8 +943,8 @@ static void test_user_override_reflection_and_partial_arena_margin() {
         CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
         // Other Autopilot settings stay intact
         CHECK(find_env(plan, "LLAMA_TP") == "1");
-        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "5");
-        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES") == "3");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GPU_MAX_HW_QUEUES").empty());
 
         const std::string compact = valinor_format_plan_summary(plan, false);
         CHECK(compact.find("45/55 [user]") != std::string::npos);
@@ -999,6 +999,123 @@ static void test_user_override_reflection_and_partial_arena_margin() {
     }
 }
 
+static void test_nextgen_perf_autopilot_profile() {
+    // 1) Opt-out (VALINOR_NEXTGEN_PERF=0): ZERO nextgen env vars emitted (strict legacy baseline invariance).
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 54 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+        valinor_user_overrides ov;
+        ov.nextgen_perf_enabled = false;
+        const auto plan = valinor_compute_plan(hw, make_nemochonk(45864, 4500, VALINOR_DRAFT_DFLASH2, 737), ov);
+        CHECK(plan.active);
+        CHECK(find_env(plan, "GGML_CPU_WIN_PIN").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SMOOTH_SWAP").empty());
+        CHECK(find_env(plan, "GGML_MOE_SPARSE_W2").empty());
+        CHECK(find_env(plan, "GGML_CUDA_WRES_FUSE_WRITE_READ").empty());
+        CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR").empty());
+        CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR").empty());
+        CHECK(find_env(plan, "GGML_CUDA_GDP_FUSED_DECODE").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH").empty());
+        CHECK(find_env(plan, "LLAMA_SPEC_NGRAM_HYBRID").empty());
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P").empty());
+    }
+
+    // 2) Default promoted nextgen profile on Windows RDNA4 + NemoChonk + DFlash2: emits full NemoChonk + Windows suite.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 54 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, make_nemochonk(45864, 4500, VALINOR_DRAFT_DFLASH2, 737), ov);
+        CHECK(plan.active);
+        CHECK(find_env(plan, "GGML_CPU_WIN_PIN") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_EMBED_MAPPED_HOST") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SMOOTH_SWAP") == "1");
+        CHECK(find_env(plan, "GGML_MOE_SPARSE_W2") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ROUTER_F32") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_NEMOCHONK_PREFILL_RING") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_RING_PROMOTE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_MERGE_REDUCE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_CPU_SPLIT") == "1");
+        CHECK(find_env(plan, "LLAMA_NEMOCHONK_PREFILL_HOIST") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_WRES_FUSE_WRITE_READ") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_GDP_FUSED_DECODE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH").empty());
+        CHECK(find_env(plan, "LLAMA_NEMOCHONK_GDP_REPLAY") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN") == "7");
+        CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP") == "6");
+        CHECK(find_env(plan, "LLAMA_DFLASH_CONF") == "0.15");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P").empty());
+        // Pending/manual opt-in flags must stay off in default VALINOR_NEXTGEN_PERF profile
+        CHECK(find_env(plan, "LLAMA_SPEC_NGRAM_HYBRID").empty());
+        CHECK(find_env(plan, "LLAMA_MTP_SKIP_COLD").empty());
+    }
+
+    // 3) Default promoted nextgen profile on Linux 2x 7900 XT TP=2 + NemoChonk MXFP4 + DFlash2: emits P2P + fused TP + shexp split.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = false;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, make_nemochonk(45864, 4500, VALINOR_DRAFT_DFLASH2, 794), ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.n_batch == 16384 && plan.n_ubatch == 16384);
+        CHECK(find_env(plan, "GGML_TP_PREFILL_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_FUSE_RMS_NORM") == "1");
+        CHECK(find_env(plan, "GGML_TP_FUSE_WRES") == "1");
+        CHECK(find_env(plan, "LLAMA_TP_SHEXP_SPLIT") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_CPU_SPLIT").empty()); // 1x GPU only
+        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "256");
+    }
+
+    // 4) Default promoted nextgen profile on Linux RDNA3 + Qwen3.8 + explicit --spec-type: no Windows or NemoChonk-only flags.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = false;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+        valinor_user_overrides ov;
+        ov.spec_type_explicit   = true; // user passed --spec-type explicitly
+        const auto plan = valinor_compute_plan(hw, make_qwen38(81000, 5500, VALINOR_DRAFT_DFLASH2, 1100), ov);
+        CHECK(plan.active);
+        CHECK(find_env(plan, "GGML_CPU_WIN_PIN").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SMOOTH_SWAP").empty());
+        CHECK(find_env(plan, "GGML_MOE_SPARSE_W2").empty());
+        CHECK(find_env(plan, "GGML_CUDA_WRES_FUSE_WRITE_READ").empty());
+        CHECK(find_env(plan, "GGML_CUDA_GDP_FUSED_DECODE").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH").empty());
+        CHECK(find_env(plan, "LLAMA_SPEC_NGRAM_HYBRID").empty());
+        CHECK(find_env(plan, "GGML_CUDA_EMBED_MAPPED_HOST") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR").empty());
+        CHECK(find_env(plan, "GGML_TP_PREFILL_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P").empty());
+        CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN").empty());
+        CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
+        CHECK(plan.cache_reserve_mib == 512);
+    }
+}
+
 static valinor_model_snapshot make_muse_glimmer(uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0, uint64_t mmproj_mib = 0) {
     valinor_model_snapshot m;
     m.probed       = true;
@@ -1045,6 +1162,10 @@ static void test_muse_glimmer_quants_and_tp() {
         CHECK(find_env(plan, "LLAMA_TP") == "1");
         CHECK(find_env(plan, "GGML_TP_FP16") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_HEAD_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_WEIGHT_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_G") == "22.0,22.8,23.6,24.4,25.2,26.0,26.8,27.6");
+        CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
         CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
         CHECK(valinor_format_plan_summary(plan, false).find("TP=2 (dense)") != std::string::npos);
@@ -1168,6 +1289,7 @@ int main() {
     test_unusual_ram_capacities_linux_and_windows();
     test_gpu_matrix_rdna2_rdna3_strix_rdna4_and_same_gpu_tp();
     test_user_override_reflection_and_partial_arena_margin();
+    test_nextgen_perf_autopilot_profile();
     test_muse_glimmer_quants_and_tp();
 
     if (g_failed != 0) {

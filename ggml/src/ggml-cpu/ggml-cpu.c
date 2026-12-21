@@ -5019,10 +5019,12 @@ static void ggml_cpu_moe_team_spin(bool spin) {
     }
     // On Windows with GGML_CPU_WIN_PIN=1, keep active spin bounded to 2 ms (bridges inter-layer
     // decode gap without starving WDDM / WIN_PAGE_CACHE paging) and 0 ms when passive.
+    // On Linux, preserve dflt verbatim: moe_hosted_team_passive() sets blocktime=0 on TP caller
+    // threads that run PLE GET_ROWS so their OpenMP teams never spin on top of moe_hosted_server_loop.
 #ifdef _WIN32
     const int active_bt = ggml_win_pin_enabled() ? 2 : dflt;
 #else
-    const int active_bt = dflt > 0 ? dflt : 200;
+    const int active_bt = dflt;
 #endif
     kmp_set_blocktime(spin ? active_bt : 0);
 #else

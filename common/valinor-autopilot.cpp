@@ -1361,12 +1361,19 @@ valinor_plan valinor_compute_plan(
             : ((double) model.mmproj_bytes / (double) VALINOR_MIB);
         double draft_vram_mib = 0.0;
         if (model.draft_kind != VALINOR_DRAFT_NONE) {
-            const double post_w_free = (double) gpu0.vram_free_mib - dense_rank_est - mmproj_mib;
-            if (post_w_free < 8192.0) {
-                muse_draft_head_q4 = true;
-            }
-            if (post_w_free < 6144.0) {
+            if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
+                // Q4_0 drafter weights + 202k head save ~2.05 GiB VRAM and ~3.3 ms/step on Muse-Glimmer
+                // even on 2x TP where raw VRAM is ample (4345 MiB -> 2290 MiB).
+                muse_draft_head_q4   = true;
                 muse_draft_weight_q4 = true;
+            } else {
+                const double post_w_free = (double) gpu0.vram_free_mib - dense_rank_est - mmproj_mib;
+                if (post_w_free < 8192.0) {
+                    muse_draft_head_q4 = true;
+                }
+                if (post_w_free < 6144.0) {
+                    muse_draft_weight_q4 = true;
+                }
             }
             // 2.8B DFlash2 drafter + 202k head: ~4.4 GiB in Q8_0, ~3.7 GiB w/ Q4 head, ~2.4 GiB w/ Q4 weights+head
             draft_vram_mib = muse_draft_weight_q4 ? 2450.0 : (muse_draft_head_q4 ? 3700.0 : 4400.0);
@@ -1436,6 +1443,8 @@ valinor_plan valinor_compute_plan(
         plan.cache_reserve_mib = 768;
     } else if (hw.is_windows && min_free_vram_mib < 11264) {
         plan.cache_reserve_mib = 1280;
+    } else if (is_qwen38 && !hw.is_windows && min_free_vram_mib >= 18432) {
+        plan.cache_reserve_mib = 512;
     } else {
         plan.cache_reserve_mib = is_nemochonk ? 768 : 1024;
     }
@@ -1775,6 +1784,10 @@ valinor_plan valinor_compute_plan(
             if (muse_draft_weight_q4) {
                 add_env("LLAMA_DFLASH_WEIGHT_Q4", "1");
             }
+            if (plan.use_tp && !plan.same_gpu_tp && ov.nextgen_perf_enabled) {
+                // Calibrated dense 2x TP verification curve (~0.8 ms/extra draft vs 125B MoE +2.5 ms/draft).
+                add_env("LLAMA_DFLASH_G", "22.0,22.8,23.6,24.4,25.2,26.0,26.8,27.6");
+            }
         }
     } else if (is_nemochonk) {
         add_env("LLAMA_TP_EXPERT_VRAM", "0");
@@ -1783,7 +1796,7 @@ valinor_plan valinor_compute_plan(
         }
         if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_HEAD_Q4", "1");
-            add_env("LLAMA_DFLASH_CONF", ov.nextgen_perf_enabled ? "0.16" : "0.20");
+            add_env("LLAMA_DFLASH_CONF", ov.nextgen_perf_enabled ? "0.15" : "0.20");
             add_env("LLAMA_DFLASH_FULL_WINDOW", "4096");
         } else if (model.draft_kind == VALINOR_DRAFT_MTP) {
             add_env("LLAMA_MTP_WINDOW", "4096");
@@ -1817,7 +1830,11 @@ valinor_plan valinor_compute_plan(
         const bool is_rdna3_or_4 = (active_arch == VALINOR_GPU_RDNA3 || active_arch == VALINOR_GPU_RDNA4);
         if (is_rdna3_or_4) {
             add_env("GGML_CUDA_EMBED_MAPPED_HOST", "1");
-            add_env("GGML_CUDA_ROUTER_F16_PAIR", "1");
+            if (!is_muse_glimmer) {
+                // FP16-pair router WMMA targets MoE router gates; dense Muse-Glimmer has no router and
+                // loses ~2.5 ms/step when F32 projections hit the router kernel.
+                add_env("GGML_CUDA_ROUTER_F16_PAIR", "1");
+            }
             if (hw.is_windows) {
                 // On Linux 1x GPU where MOE_SPLIT=1 is active, throttling eviction starves GPU residency
                 // and shifts cold experts onto CPU; keep smooth-swap Windows-only where WDDM PCIe bursts hurt.
@@ -1825,7 +1842,12 @@ valinor_plan valinor_compute_plan(
             }
             if (plan.use_tp && !plan.same_gpu_tp && !hw.is_windows) {
                 add_env("GGML_TP_PREFILL_P2P", "1");
-                add_env("GGML_TP_DECODE_P2P", "1");
+                if (!is_qwen38) {
+                    // On 125B heavy-streaming MoE (Qwen3.8-Flash-Next), continuous PCIe H2D expert fills collide with
+                    // BAR1 P2P writes on PCIe 3.0 root complexes (+22-25% fill latency); keep host-RAM fused K1 there.
+                    // On NemoChonk, Qwen4-35B (all-resident / 99%+ hit), and dense Muse-Glimmer, direct P2P wins cleanly.
+                    add_env("GGML_TP_DECODE_P2P", "1");
+                }
             }
         }
         if (is_nemochonk) {

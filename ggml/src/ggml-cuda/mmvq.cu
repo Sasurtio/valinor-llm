@@ -875,6 +875,117 @@ static __global__ void mul_mat_vec_q_k32(const void * __restrict__ vx_arg, const
     }
 }
 
+// Fused gate + up + SwiGLU variant of mul_mat_vec_q_k32 (Q4_K, Q5_K, Q6_K at 2 - 8 columns):
+// decodes each 32-weight sub-block of up and gate ONCE across all ncols_dst verification columns,
+// avoiding the 2-8x redundant K-quant dequantization in the generic fused MMVQ path.
+template <ggml_type type, int ncols_dst>
+__launch_bounds__(128, 1)
+static __global__ void mul_mat_vec_q_k32_swiglu(const void * __restrict__ vx, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
+        const int ncols_x, const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        const ggml_cuda_mm_fusion_args_device fusion) {
+    const int lane = threadIdx.x % 32;
+    const int row0 = 4 * blockIdx.x;
+    const int row  = row0 + threadIdx.x / 32;
+    ggml_cuda_pdl_sync();
+    if (row < nrows_x) {
+        constexpr size_t bs = ggml_cuda_type_traits<type>::bs;
+        const char * vup   = (const char *) vx          + (size_t) row * stride_row_x * bs;
+        const char * vgate = (const char *) fusion.gate + (size_t) row * stride_row_x * bs;
+        const int nsb = ncols_x / 32;
+        float sum_up[ncols_dst]   = {0.0f};
+        float sum_gate[ncols_dst] = {0.0f};
+        for (int sb = lane; sb < nsb; sb += 32) {
+            int v[8];
+            float a0, a1;
+            mmvq_k32_load<type>(vup, sb, v, a0, a1);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const block_q8_1 * b = y + (size_t) j*stride_col_y + sb;
+                int d0 = 0, d1 = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    d0 = ggml_cuda_dp4a(v[k],     get_int_b4(b->qs, k),     d0);
+                    d1 = ggml_cuda_dp4a(v[k + 4], get_int_b4(b->qs, k + 4), d1);
+                }
+                const float2 ds = __half22float2(b->ds);
+                if constexpr (type == GGML_TYPE_Q6_K) {
+                    sum_up[j] += ds.x * (a0*d0 + a1*d1);
+                } else {
+                    sum_up[j] += ds.x * (a0 * (d0 + d1)) - a1 * ds.y;
+                }
+            }
+            mmvq_k32_load<type>(vgate, sb, v, a0, a1);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const block_q8_1 * b = y + (size_t) j*stride_col_y + sb;
+                int d0 = 0, d1 = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    d0 = ggml_cuda_dp4a(v[k],     get_int_b4(b->qs, k),     d0);
+                    d1 = ggml_cuda_dp4a(v[k + 4], get_int_b4(b->qs, k + 4), d1);
+                }
+                const float2 ds = __half22float2(b->ds);
+                if constexpr (type == GGML_TYPE_Q6_K) {
+                    sum_gate[j] += ds.x * (a0*d0 + a1*d1);
+                } else {
+                    sum_gate[j] += ds.x * (a0 * (d0 + d1)) - a1 * ds.y;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float u = warp_reduce_sum<32>(sum_up[j]);
+            const float g = warp_reduce_sum<32>(sum_gate[j]);
+            if (lane == 0) {
+                dst[(size_t) j*stride_col_dst + row] = u * ggml_cuda_op_silu_single(g);
+            }
+        }
+    }
+    if (fusion.q8_dst) {
+        __syncthreads();
+        constexpr int blocks_per_q8 = QK8_1 / 4;
+        const uint32_t nrows = (uint32_t) stride_col_dst;
+        const uint32_t ib    = (uint32_t) row0 / QK8_1;
+        unsigned * count     = fusion.q8_count + ib;
+        ggml_cuda_fence_release_device();
+        unsigned prev = 0;
+        if (threadIdx.x == 0) {
+            prev = atomicAdd(count, 1u);
+        }
+        prev = __shfl_sync(0xffffffff, prev, 0, 32);
+        if (prev == blocks_per_q8 - 1 && threadIdx.x < QK8_1) {
+            ggml_cuda_fence_acquire_device();
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float xi = dst[(size_t) j*stride_col_dst + ib*QK8_1 + threadIdx.x];
+                float amax = fabsf(xi);
+                float sum  = xi;
+                amax = warp_reduce_max<QK8_1>(amax);
+                sum  = warp_reduce_sum<QK8_1>(sum);
+                const float  d = amax / 127.0f;
+                const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+                block_q8_1 * yq = (block_q8_1 *) fusion.q8_dst + (size_t) j*fusion.q8_stride + ib;
+                yq->qs[threadIdx.x] = q;
+                if (threadIdx.x == 0) {
+                    yq->ds = make_half2(d, sum);
+                }
+                if (ib == nrows/QK8_1 - 1) {
+                    for (uint32_t b = nrows/QK8_1; b < fusion.q8_stride; ++b) {
+                        block_q8_1 * yp = (block_q8_1 *) fusion.q8_dst + (size_t) j*fusion.q8_stride + b;
+                        yp->qs[threadIdx.x] = 0;
+                        if (threadIdx.x == 0) {
+                            yp->ds = make_half2(0.0f, 0.0f);
+                        }
+                    }
+                }
+            }
+            if (threadIdx.x == 0) {
+                *count = 0;
+            }
+        }
+    }
+}
+
 // swiglu: the fused gate is a SwiGLU, known when compiled (the generic kernel holds every GLU op, chosen at run time)
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool nt_w = false,
           bool swiglu = false, bool kdec = false>
@@ -1082,8 +1193,9 @@ static __global__ void mul_mat_vec_q(
 
         if constexpr (ncols_dst >= 2 && (
                 type == GGML_TYPE_IQ4_XS  || type == GGML_TYPE_Q6_K   || type == GGML_TYPE_MXFP4  ||
-                type == GGML_TYPE_IQ4_NL  || type == GGML_TYPE_IQ4_KS || type == GGML_TYPE_IQ4_K  ||
-                type == GGML_TYPE_IQ3_KS  || type == GGML_TYPE_IQ3_S  || type == GGML_TYPE_IQ3_XXS)) {
+                type == GGML_TYPE_NVFP4   || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_KS ||
+                type == GGML_TYPE_IQ4_K   || type == GGML_TYPE_IQ3_KS || type == GGML_TYPE_IQ3_S  ||
+                type == GGML_TYPE_IQ3_XXS)) {
             const auto accum_row = [&](const void * w, const int kbx_i, float (&dst_acc)[ncols_dst][rows_per_cuda_block], const int i) {
                 if constexpr (type == GGML_TYPE_IQ4_XS) {
                     const iq4_xs_decoded dec = iq4_xs_decode<nt_w>(w, kbx_i, kqs);
@@ -1102,6 +1214,12 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
                     for (int j = 0; j < ncols_dst; ++j) {
                         dst_acc[j][i] += vec_dot_mxfp4_decoded(dec, &y[j*stride_col_y + kby], kqs);
+                    }
+                } else if constexpr (type == GGML_TYPE_NVFP4) {
+                    const nvfp4_decoded dec = nvfp4_decode<nt_w>(w, kbx_i, kqs);
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        dst_acc[j][i] += vec_dot_nvfp4_decoded(dec, &y[j*stride_col_y + kby], kqs);
                     }
                 } else if constexpr (type == GGML_TYPE_IQ4_NL) {
                     const iq4_nl_decoded dec = iq4_nl_decode<nt_w>(w, kbx_i, kqs);
@@ -3137,6 +3255,17 @@ static void mul_mat_vec_q_switch_fusion(
     // against 322 unfused, Q8_0, 3 columns)
     if (has_fusion && fusion.gate != nullptr && fusion.glu_op == GGML_GLU_OP_SWIGLU &&
         fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
+        if constexpr (mmvq_kdec_type(type) && c_ncols_dst > 1 && !nt_w) {
+            static const bool kdec_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_KDEC"); return e == nullptr || atoi(e) != 0; }();
+            if (kdec_on) {
+                const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, nt_w, true, true>, launch_params,
+                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                     channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                     sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+                return;
+            }
+        }
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
         ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, nt_w, true>, launch_params,
              vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
@@ -3545,6 +3674,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
                         dim3((nrows_x + 3) / 4, 1, 1), dim3(128, 1, 1), 0, stream);
                 ggml_cuda_kernel_launch(mul_mat_vec_q_k32<type, c_ncols_dst>, launch_params, vx, (const block_q8_1 *) vy, dst,
+                        ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, fusion);
+                return;
+            }
+            if (kdec_mode == 2 && warp_size == 32 && !has_ids &&
+                    fusion.gate != nullptr && fusion.glu_op == GGML_GLU_OP_SWIGLU &&
+                    fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                    fusion.x_scale == nullptr && fusion.gate_scale == nullptr &&
+                    fusion.shared_up == nullptr && fusion.multi_n == 0 &&
+                    nchannels_dst == 1 && nsamples_dst == 1 && ncols_x % 32 == 0 &&
+                    (!fusion.q8_dst || (nrows_x % QK8_1 == 0 && stride_col_dst % QK8_1 == 0))) {
+                const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+                        dim3((nrows_x + 3) / 4, 1, 1), dim3(128, 1, 1), 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q_k32_swiglu<type, c_ncols_dst>, launch_params, vx, (const block_q8_1 *) vy, dst,
                         ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, fusion);
                 return;
             }

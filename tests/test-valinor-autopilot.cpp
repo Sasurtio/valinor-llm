@@ -1053,7 +1053,7 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "LLAMA_NEMOCHONK_GDP_REPLAY") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN") == "7");
         CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP") == "6");
-        CHECK(find_env(plan, "LLAMA_DFLASH_CONF") == "0.16");
+        CHECK(find_env(plan, "LLAMA_DFLASH_CONF") == "0.15");
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
         CHECK(find_env(plan, "GGML_TP_DECODE_P2P").empty());
         // Pending/manual opt-in flags must stay off in default VALINOR_NEXTGEN_PERF profile
@@ -1108,10 +1108,11 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR") == "1");
         CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR").empty());
         CHECK(find_env(plan, "GGML_TP_PREFILL_P2P") == "1");
-        CHECK(find_env(plan, "GGML_TP_DECODE_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P").empty());
         CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN").empty());
         CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
+        CHECK(plan.cache_reserve_mib == 512);
     }
 }
 
@@ -1161,6 +1162,10 @@ static void test_muse_glimmer_quants_and_tp() {
         CHECK(find_env(plan, "LLAMA_TP") == "1");
         CHECK(find_env(plan, "GGML_TP_FP16") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_HEAD_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_WEIGHT_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_G") == "22.0,22.8,23.6,24.4,25.2,26.0,26.8,27.6");
+        CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
         CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
         CHECK(valinor_format_plan_summary(plan, false).find("TP=2 (dense)") != std::string::npos);

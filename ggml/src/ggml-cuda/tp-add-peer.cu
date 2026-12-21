@@ -1930,6 +1930,366 @@ tp_exchange_p2p_wres_write_read_s3_vec4_kernel(
         }
     }
 }
+
+// Multi-block direct HIP P2P decode AllReduce (<<<n_tokens, 256>>>) for wide embeddings / larger decode T
+// where single-block MAX_CHUNK <= 5 would overflow (e.g. Muse-Glimmer n_embd=6656 at T=7..16).
+// 100% wire-compatible with tp_exchange_spin_1blk_p2p_kernel (same per-row my_mine / seq / parity*32+t layout).
+template <bool use_fp16>
+static __global__ void __launch_bounds__(256)
+tp_exchange_spin_multiblk_p2p_kernel(
+        const float * __restrict__ self,
+        float       * __restrict__ dst,
+        uint32_t    * my_mine,
+        uint32_t    * my_recv_seq,
+        uint32_t    * peer_recv_seq,
+        const void  * my_recv_pay,
+        void        * peer_recv_pay,
+        tp_hdr      * hdr,
+        const int     n_embd,
+        const int     n_tokens,
+        const int     self_idx,
+        const uint64_t wait_ticks) {
+    constexpr int BLOCK_SIZE = 256;
+    const int t   = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    (void) n_tokens;
+
+    __shared__ uint32_t s_mine;
+    __shared__ int      s_ok;
+
+    if (tid == 0) {
+        const uint32_t next_v = my_mine[t] + 1u;
+        my_mine[t] = next_v;
+        s_mine     = next_v;
+        s_ok       = 1;
+    }
+    __syncthreads();
+
+    const uint32_t mine_t = s_mine;
+    const int      parity = (int) (mine_t & 1u);
+    const float4 * self_4 = (const float4 *) (self + (int64_t) t * n_embd);
+    float4       * dst_4  = (float4 *)       (dst  + (int64_t) t * n_embd);
+
+    if constexpr (use_fp16) {
+        const int n8_row = n_embd >> 3;
+        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + t) * n_embd;
+        for (int col = tid; col < n8_row; col += BLOCK_SIZE) {
+            const float4 a = self_4[col * 2 + 0];
+            const float4 b = self_4[col * 2 + 1];
+            half2 h0 = __floats2half2_rn(a.x, a.y);
+            half2 h1 = __floats2half2_rn(a.z, a.w);
+            half2 h2 = __floats2half2_rn(b.x, b.y);
+            half2 h3 = __floats2half2_rn(b.z, b.w);
+            uint4 pack;
+            pack.x = *(uint32_t *) &h0;
+            pack.y = *(uint32_t *) &h1;
+            pack.z = *(uint32_t *) &h2;
+            pack.w = *(uint32_t *) &h3;
+            ((uint4 *) peer_pay_row)[col] = pack;
+        }
+    } else {
+        const int n4_row = n_embd >> 2;
+        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + t) * n_embd;
+        for (int col = tid; col < n4_row; col += BLOCK_SIZE) {
+            ((float4 *) peer_pay_row)[col] = self_4[col];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    if (tid == 0) {
+        __hip_atomic_store(&peer_recv_seq[t], mine_t, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint64_t t0 = tp_gpu_clock();
+        uint32_t iters = 0;
+        if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            s_ok = 0;
+        }
+        while (s_ok) {
+            const uint32_t peer = __hip_atomic_load(&my_recv_seq[t], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if ((int32_t) (peer - mine_t) >= 0) {
+                break;
+            }
+            if ((++iters & 15u) == 0u) {
+                if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+                const uint64_t now_t = tp_gpu_clock();
+                if (now_t > t0 && (now_t - t0) > wait_ticks) {
+                    s_ok = 0;
+                    if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
+                        hdr->rank = self_idx;
+                        hdr->row  = t;
+                        hdr->mine = mine_t;
+                        hdr->peer = peer;
+                        __threadfence_system();
+                    }
+                    break;
+                }
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+
+    const int ok = s_ok;
+    if constexpr (use_fp16) {
+        const int n8_row = n_embd >> 3;
+        const half * local_pay_row = (const half *) my_recv_pay + ((size_t) parity * 32 + t) * n_embd;
+        for (int col = tid; col < n8_row; col += BLOCK_SIZE) {
+            float4 a = self_4[col * 2 + 0];
+            float4 b = self_4[col * 2 + 1];
+            if (ok) {
+                const tp_u32x4 pv = __builtin_nontemporal_load(((const tp_u32x4 *) local_pay_row) + col);
+                half2 h0, h1, h2, h3;
+                *(uint32_t *) &h0 = pv[0];
+                *(uint32_t *) &h1 = pv[1];
+                *(uint32_t *) &h2 = pv[2];
+                *(uint32_t *) &h3 = pv[3];
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                const float2 f2 = __half22float2(h2);
+                const float2 f3 = __half22float2(h3);
+                a.x += f0.x; a.y += f0.y; a.z += f1.x; a.w += f1.y;
+                b.x += f2.x; b.y += f2.y; b.z += f3.x; b.w += f3.y;
+            }
+            dst_4[col * 2 + 0] = a;
+            dst_4[col * 2 + 1] = b;
+        }
+    } else {
+        const int n4_row = n_embd >> 2;
+        const float * local_pay_row = (const float *) my_recv_pay + ((size_t) parity * 32 + t) * n_embd;
+        for (int col = tid; col < n4_row; col += BLOCK_SIZE) {
+            float4 a = self_4[col];
+            if (ok) {
+                const tp_f32x4 p = __builtin_nontemporal_load(((const tp_f32x4 *) local_pay_row) + col);
+                a.x += p[0]; a.y += p[1]; a.z += p[2]; a.w += p[3];
+            }
+            dst_4[col] = a;
+        }
+    }
+}
+
+// Pass 3F: Fused multi-block P2P decode AllReduce + Post-RMSNorm*w1 + Residual Add + Pre-RMSNorm*w2 (+ optional Q8_1)
+// Eliminates 520 kernel launches & ~110 MiB DRAM traffic per verify step on Muse-Glimmer (D=6656, 104 sites/pass).
+template <bool use_fp16, bool HAS_Q8, int MAX_J>
+static __global__ void __launch_bounds__(256)
+tp_exchange_p2p_post_add_pre_norm_q8_kernel(
+        const float * __restrict__ self,
+        uint32_t    * my_mine,
+        uint32_t    * my_recv_seq,
+        uint32_t    * peer_recv_seq,
+        const void  * my_recv_pay,
+        void        * peer_recv_pay,
+        tp_hdr      * hdr,
+        const float * __restrict__ post_w,
+        const float * __restrict__ res_in,
+        float       * __restrict__ res_add_dst,
+        const float * __restrict__ pre_w,
+        float       * __restrict__ pre_mul_dst,
+        block_q8_1  * __restrict__ pre_q8_out,
+        const int     D4,
+        const int     pad_blks,
+        const int     n_tokens,
+        const int     self_idx,
+        const float   eps1,
+        const float   eps2,
+        const uint64_t wait_ticks) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int N_WAVES    = BLOCK_SIZE / WARP_SIZE;
+    const int t    = (int) blockIdx.x;
+    const int tid  = (int) threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int wave = tid / WARP_SIZE;
+    const int D    = D4 * 4;
+    (void) n_tokens;
+
+    __shared__ uint32_t s_mine;
+    __shared__ int      s_ok;
+    __shared__ float    s_sum[32];
+
+    if (tid == 0) {
+        const uint32_t next_v = my_mine[t] + 1u;
+        my_mine[t] = next_v;
+        s_mine     = next_v;
+        s_ok       = 1;
+    }
+    __syncthreads();
+
+    const uint32_t mine_t = s_mine;
+    const int      parity = (int) (mine_t & 1u);
+    const float4 * self_4 = (const float4 *) (self + (int64_t) t * D);
+
+    // Phase 1: Push row t to peer VRAM over PCIe BAR1
+    if constexpr (use_fp16) {
+        const int n8_row = D >> 3;
+        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + t) * D;
+        for (int col = tid; col < n8_row; col += BLOCK_SIZE) {
+            const float4 a = self_4[col * 2 + 0];
+            const float4 b = self_4[col * 2 + 1];
+            half2 h0 = __floats2half2_rn(a.x, a.y);
+            half2 h1 = __floats2half2_rn(a.z, a.w);
+            half2 h2 = __floats2half2_rn(b.x, b.y);
+            half2 h3 = __floats2half2_rn(b.z, b.w);
+            uint4 pack;
+            pack.x = *(uint32_t *) &h0;
+            pack.y = *(uint32_t *) &h1;
+            pack.z = *(uint32_t *) &h2;
+            pack.w = *(uint32_t *) &h3;
+            ((uint4 *) peer_pay_row)[col] = pack;
+        }
+    } else {
+        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + t) * D;
+        for (int col = tid; col < D4; col += BLOCK_SIZE) {
+            ((float4 *) peer_pay_row)[col] = self_4[col];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    // Phase 2: Release seq & spin on local uncached my_recv_seq[t]
+    if (tid == 0) {
+        __hip_atomic_store(&peer_recv_seq[t], mine_t, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint64_t t0 = tp_gpu_clock();
+        uint32_t iters = 0;
+        if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            s_ok = 0;
+        }
+        while (s_ok) {
+            const uint32_t peer = __hip_atomic_load(&my_recv_seq[t], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if ((int32_t) (peer - mine_t) >= 0) {
+                break;
+            }
+            if ((++iters & 15u) == 0u) {
+                if (__hip_atomic_load(&hdr->err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    s_ok = 0;
+                    break;
+                }
+                const uint64_t now_t = tp_gpu_clock();
+                if (now_t > t0 && (now_t - t0) > wait_ticks) {
+                    s_ok = 0;
+                    if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
+                        hdr->rank = self_idx;
+                        hdr->row  = t;
+                        hdr->mine = mine_t;
+                        hdr->peer = peer;
+                        __threadfence_system();
+                    }
+                    break;
+                }
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: Compute u = self + peer in registers & accumulate post-RMSNorm sum_sq1
+    const int ok = s_ok;
+    const void * local_pay_row = use_fp16
+        ? (const void *) ((const half *)  my_recv_pay + ((size_t) parity * 32 + t) * D)
+        : (const void *) ((const float *) my_recv_pay + ((size_t) parity * 32 + t) * D);
+    typedef uint32_t tp_u32x2 __attribute__((ext_vector_type(2)));
+
+    float4 u[MAX_J];
+    float sum_sq1 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < MAX_J; ++j) {
+        const int c4 = tid + j * BLOCK_SIZE;
+        if (c4 < D4) {
+            float4 v = self_4[c4];
+            if (ok) {
+                if constexpr (use_fp16) {
+                    const tp_u32x2 pv = __builtin_nontemporal_load(((const tp_u32x2 *) local_pay_row) + c4);
+                    half2 h0, h1;
+                    *(uint32_t *) &h0 = pv[0];
+                    *(uint32_t *) &h1 = pv[1];
+                    const float2 f0 = __half22float2(h0);
+                    const float2 f1 = __half22float2(h1);
+                    v.x += f0.x; v.y += f0.y; v.z += f1.x; v.w += f1.y;
+                } else {
+                    const tp_f32x4 p = __builtin_nontemporal_load(((const tp_f32x4 *) local_pay_row) + c4);
+                    v.x += p[0]; v.y += p[1]; v.z += p[2]; v.w += p[3];
+                }
+            }
+            u[j] = v;
+            sum_sq1 = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq1))));
+        }
+    }
+
+    sum_sq1 = warp_reduce_sum(sum_sq1);
+    if (lane == 0) {
+        s_sum[wave] = sum_sq1;
+    }
+    ggml_lds_barrier();
+    float red1 = lane < N_WAVES ? s_sum[lane] : 0.0f;
+    sum_sq1 = warp_reduce_sum(red1);
+    const float inv1 = rsqrtf(sum_sq1 / (float) D + eps1);
+
+    // Phase 4: res_add = u * inv1 * post_w + res_in -> store res_add_dst & accumulate pre-RMSNorm sum_sq2
+    const float4 * post_w4 = (const float4 *) post_w;
+    const float4 * res_in4 = (const float4 *) (res_in      + (int64_t) t * D);
+    float4 *       res_o4  = (float4 *)       (res_add_dst + (int64_t) t * D);
+    float sum_sq2 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < MAX_J; ++j) {
+        const int c4 = tid + j * BLOCK_SIZE;
+        if (c4 < D4) {
+            const float4 pw = post_w4[c4];
+            const float4 ri = res_in4[c4];
+            float4 x;
+            x.x = fmaf(u[j].x * inv1, pw.x, ri.x);
+            x.y = fmaf(u[j].y * inv1, pw.y, ri.y);
+            x.z = fmaf(u[j].z * inv1, pw.z, ri.z);
+            x.w = fmaf(u[j].w * inv1, pw.w, ri.w);
+            res_o4[c4] = x;
+            u[j] = x;
+            sum_sq2 = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, sum_sq2))));
+        }
+    }
+
+    sum_sq2 = warp_reduce_sum(sum_sq2);
+    if (lane == 0) {
+        s_sum[wave] = sum_sq2;
+    }
+    ggml_lds_barrier();
+    float red2 = lane < N_WAVES ? s_sum[lane] : 0.0f;
+    sum_sq2 = warp_reduce_sum(red2);
+    const float inv2 = rsqrtf(sum_sq2 / (float) D + eps2);
+
+    // Phase 5: pre_mul = res_add * inv2 * pre_w -> store pre_mul_dst (+ optional Q8_1)
+    const float4 * pre_w4 = (const float4 *) pre_w;
+    float4 *       pre_o4 = (float4 *)       (pre_mul_dst + (int64_t) t * D);
+    block_q8_1 *   q8_row = (HAS_Q8 && pre_q8_out) ? (pre_q8_out + (int64_t) t * pad_blks) : nullptr;
+#pragma unroll
+    for (int j = 0; j < MAX_J; ++j) {
+        const int c4 = tid + j * BLOCK_SIZE;
+        if (c4 < D4) {
+            const float4 nw = pre_w4[c4];
+            float4 y;
+            y.x = u[j].x * inv2 * nw.x;
+            y.y = u[j].y * inv2 * nw.y;
+            y.z = u[j].z * inv2 * nw.z;
+            y.w = u[j].w * inv2 * nw.w;
+            pre_o4[c4] = y;
+            if constexpr (HAS_Q8) {
+                if (q8_row) {
+                    tp_wres_store_q8_1_vec4(q8_row, c4 >> 3, c4 & 7, y);
+                }
+            }
+        }
+    }
+    if constexpr (HAS_Q8) {
+        if (q8_row) {
+            const int n_blks = D >> 5;
+            for (int b = n_blks + tid; b < pad_blks; b += BLOCK_SIZE) {
+                q8_row[b].ds = make_half2(0.0f, 0.0f);
+                for (int k = 0; k < QK8_1; ++k) {
+                    q8_row[b].qs[k] = 0;
+                }
+            }
+        }
+    }
+}
 #endif
 
 // Tier 3.3b (GGML_TP_DECODE_Q8=1): the decode/verification exchange with a Q8_0 payload instead of FP16. Same
@@ -2453,6 +2813,91 @@ void ggml_cuda_op_tp_add_peer_wres_write_read(ggml_backend_cuda_context & ctx,
 #endif
 }
 
+bool ggml_cuda_tp_p2p_post_add_pre_norm_can_run(ggml_backend_cuda_context & ctx, const ggml_tensor * tp_node) {
+#if defined(GGML_USE_HIP)
+    GGML_DEV_ENV_BOOL(p2p_dec_env, "GGML_TP_DECODE_P2P", false);
+    GGML_DEV_ENV_BOOL(fuse_pp_env, "GGML_TP_FUSE_POST_PRE_NORM", true);
+    static const bool dec_q8 = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
+    if (!p2p_dec_env || !fuse_pp_env || dec_q8 || tp_same_gpu_mode() || !g_tp_mem || !g_tp_pay) {
+        return false;
+    }
+    if (!g_tp_p2p_dec_ready.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const ggml_tensor * self = tp_node->src[0];
+    const int n_embd   = (int) self->ne[0];
+    const int n_tokens = (int) ggml_nrows(self);
+    if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) ||
+            n_tokens < 1 || n_tokens > 32 || n_tokens > (int) g_tp_n_max ||
+            n_embd < 32 || (n_embd % 8) != 0 || n_embd > 8192 || n_embd > g_tp_p2p_dec_embd) {
+        return false;
+    }
+    (void) ctx;
+    return true;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(tp_node);
+    return false;
+#endif
+}
+
+void ggml_cuda_op_tp_add_peer_post_add_pre_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * tp_node,
+        const ggml_tensor * post_rms, const ggml_tensor * post_w,
+        const ggml_tensor * res_in, ggml_tensor * res_add_dst,
+        const ggml_tensor * pre_rms, const ggml_tensor * pre_w, ggml_tensor * pre_mul_dst,
+        void * pre_q8_1_out) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * self = tp_node->src[0];
+    const int32_t self_idx   = ggml_get_op_params_i32(tp_node, 0);
+    const int peer_idx       = 1 - self_idx;
+    const int D              = (int) self->ne[0];
+    const int D4             = D >> 2;
+    const int n_tokens       = (int) ggml_nrows(self);
+    const int pad_blks       = (int) (GGML_PAD(D, MATRIX_ROW_PADDING) / QK8_1);
+    float eps1 = 1e-8f, eps2 = 1e-5f;
+    memcpy(&eps1, post_rms->op_params, sizeof(float));
+    memcpy(&eps2, pre_rms->op_params, sizeof(float));
+
+    static const bool fp16_all = !getenv("GGML_TP_FP16") || atoi(getenv("GGML_TP_FP16")) != 0;
+    static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
+    const uint64_t wait_ticks = std::min<uint64_t>(tp_timeout_ms(), spin_cap_ms) * tp_wall_clock_khz(ctx.device);
+    const bool has_q8 = (pre_q8_1_out != nullptr) && ((D % QK8_1) == 0);
+    block_q8_1 * q8_ptr = has_q8 ? (block_q8_1 *) pre_q8_1_out : nullptr;
+
+    auto launch = [&]<bool FP16, bool Q8_ON, int MJ>() {
+        tp_exchange_p2p_post_add_pre_norm_q8_kernel<FP16, Q8_ON, MJ><<<n_tokens, 256, 0, ctx.stream()>>>(
+            (const float *) self->data,
+            g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx], g_tp_p2p_dec_seq[peer_idx],
+            g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx], tp_hdr_ptr(),
+            (const float *) post_w->data, (const float *) res_in->data, (float *) res_add_dst->data,
+            (const float *) pre_w->data, (float *) pre_mul_dst->data, q8_ptr,
+            D4, pad_blks, n_tokens, self_idx, eps1, eps2, wait_ticks);
+    };
+    auto dispatch_mj = [&]<bool FP16, bool Q8_ON>() {
+        if (D4 <= 4 * 256)      { launch.template operator()<FP16, Q8_ON, 4>(); }
+        else if (D4 <= 7 * 256) { launch.template operator()<FP16, Q8_ON, 7>(); }
+        else                    { launch.template operator()<FP16, Q8_ON, 8>(); }
+    };
+    auto dispatch_q8 = [&]<bool FP16>() {
+        if (has_q8) { dispatch_mj.template operator()<FP16, true>(); }
+        else        { dispatch_mj.template operator()<FP16, false>(); }
+    };
+    if (fp16_all) { dispatch_q8.template operator()<true>(); }
+    else          { dispatch_q8.template operator()<false>(); }
+    CUDA_CHECK(cudaGetLastError());
+
+    static std::atomic<bool> logged_pp{false};
+    if (!logged_pp.exchange(true)) {
+        fprintf(stderr, "[tp-peer] Pass 3F fused P2P AllReduce+PostNorm+Add+PreNorm active (D=%d, q8=%d)\n",
+                D, has_q8 ? 1 : 0);
+    }
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(tp_node); GGML_UNUSED(post_rms); GGML_UNUSED(post_w);
+    GGML_UNUSED(res_in); GGML_UNUSED(res_add_dst); GGML_UNUSED(pre_rms); GGML_UNUSED(pre_w);
+    GGML_UNUSED(pre_mul_dst); GGML_UNUSED(pre_q8_1_out);
+#endif
+}
+
 void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * self = dst->src[0];
 
@@ -2587,6 +3032,23 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 case 3: launch_p2p.template operator()<3>(); break;
                 case 4: launch_p2p.template operator()<4>(); break;
                 default: launch_p2p.template operator()<5>(); break;
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (p2p_dec_env && g_tp_p2p_dec_ready.load(std::memory_order_acquire) &&
+                pay == g_tp_pay && n_embd <= g_tp_p2p_dec_embd) {
+            const int peer_idx = 1 - self_idx;
+            if (use_fp16) {
+                tp_exchange_spin_multiblk_p2p_kernel<true><<<n_tokens, 256, 0, ctx.stream()>>>(
+                    self_d, dst_d, g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx],
+                    g_tp_p2p_dec_seq[peer_idx], g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx],
+                    hdr, n_embd, n_tokens, self_idx, wait_ticks);
+            } else {
+                tp_exchange_spin_multiblk_p2p_kernel<false><<<n_tokens, 256, 0, ctx.stream()>>>(
+                    self_d, dst_d, g_tp_p2p_dec_mine[self_idx], g_tp_p2p_dec_seq[self_idx],
+                    g_tp_p2p_dec_seq[peer_idx], g_tp_p2p_dec_pay[self_idx], g_tp_p2p_dec_pay[peer_idx],
+                    hdr, n_embd, n_tokens, self_idx, wait_ticks);
             }
             CUDA_CHECK(cudaGetLastError());
             return;

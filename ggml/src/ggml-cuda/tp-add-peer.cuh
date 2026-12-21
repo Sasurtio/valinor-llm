@@ -22,6 +22,16 @@ void ggml_cuda_op_tp_add_peer_wres_write_read(ggml_backend_cuda_context & ctx,
         const ggml_tensor * mm1_opt, const ggml_tensor * rms1_opt, ggml_tensor * mul1_opt,
         void * dst0_q8_1, void * dst1_q8_1);
 
+// Pass 3F: fused multi-block P2P decode AllReduce + Post-RMSNorm*w1 + Residual Add + Pre-RMSNorm*w2 (+ optional q8_1)
+// Targets wide dense residual blocks like Muse-Glimmer (n_embd=6656, 104 sites/pass, T=1..32).
+bool ggml_cuda_tp_p2p_post_add_pre_norm_can_run(ggml_backend_cuda_context & ctx, const ggml_tensor * tp_node);
+void ggml_cuda_op_tp_add_peer_post_add_pre_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * tp_node,
+        const ggml_tensor * post_rms, const ggml_tensor * post_w,
+        const ggml_tensor * res_in, ggml_tensor * res_add_dst,
+        const ggml_tensor * pre_rms, const ggml_tensor * pre_w, ggml_tensor * pre_mul_dst,
+        void * pre_q8_1_out);
+
 // Tier 3.1 (GGML_TP_FUSE_K1=1): what a kernel needs to run a decode exchange itself. The fused form keeps the
 // per-row protocol and the FP16 payload of the captured single-block exchange, so a rank that fuses and a rank
 // that does not stay compatible.

@@ -7950,7 +7950,6 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (skip > 0) {
             return skip;
         }
-        // Pass 3C: fuse P2P decode AllReduce + RMS_NORM + MUL(norm_w) (+ q8_1_out) (e.g. NemoChonk ffn_routed_norm)
         const auto next_real_tp = [&](int from) {
             while (from < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[from])) {
                 from++;
@@ -7962,6 +7961,76 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const char * pa = (const char *) a->data, * pb = (const char *) b->data;
             return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
         };
+        // Pass 3F: fuse P2P decode AllReduce + Post-RMSNorm*w1 + Residual Add + Pre-RMSNorm*w2 (+ q8_1_out)
+        // Must run BEFORE Pass 3C (which would greedily consume just TP + Post-RMSNorm*w1).
+        if (ggml_cuda_tp_p2p_post_add_pre_norm_can_run(*cuda_ctx, node) && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            const int i_rms1 = next_real_tp(i + 1);
+            const int i_mul1 = i_rms1 < cgraph->n_nodes ? next_real_tp(i_rms1 + 1) : cgraph->n_nodes;
+            const int i_add  = i_mul1 < cgraph->n_nodes ? next_real_tp(i_mul1 + 1) : cgraph->n_nodes;
+            const int i_rms2 = i_add  < cgraph->n_nodes ? next_real_tp(i_add  + 1) : cgraph->n_nodes;
+            const int i_mul2 = i_rms2 < cgraph->n_nodes ? next_real_tp(i_rms2 + 1) : cgraph->n_nodes;
+            const int count  = i_mul2 - i + 1;
+            if (i_mul2 < cgraph->n_nodes && count <= 16) {
+                const ggml_tensor * rms1 = cgraph->nodes[i_rms1];
+                const ggml_tensor * mul1 = cgraph->nodes[i_mul1];
+                ggml_tensor *       add  = cgraph->nodes[i_add];
+                const ggml_tensor * rms2 = cgraph->nodes[i_rms2];
+                ggml_tensor *       mul2 = cgraph->nodes[i_mul2];
+                const ggml_tensor * post_w = (mul1->op == GGML_OP_MUL)
+                    ? ((ggml_cuda_view_root(mul1->src[0]) == rms1) ? mul1->src[1]
+                       : (ggml_cuda_view_root(mul1->src[1]) == rms1) ? mul1->src[0] : nullptr)
+                    : nullptr;
+                const ggml_tensor * res_in = (add->op == GGML_OP_ADD)
+                    ? ((ggml_cuda_view_root(add->src[0]) == mul1) ? add->src[1]
+                       : (ggml_cuda_view_root(add->src[1]) == mul1) ? add->src[0] : nullptr)
+                    : nullptr;
+                const ggml_tensor * pre_w = (mul2->op == GGML_OP_MUL)
+                    ? ((ggml_cuda_view_root(mul2->src[0]) == rms2) ? mul2->src[1]
+                       : (ggml_cuda_view_root(mul2->src[1]) == rms2) ? mul2->src[0] : nullptr)
+                    : nullptr;
+                const int64_t n_embd   = node->ne[0];
+                const int64_t n_tokens = ggml_nrows(node);
+                if (rms1->op == GGML_OP_RMS_NORM && ggml_cuda_view_root(rms1->src[0]) == node &&
+                        post_w != nullptr && res_in != nullptr &&
+                        rms2->op == GGML_OP_RMS_NORM && ggml_cuda_view_root(rms2->src[0]) == add &&
+                        pre_w != nullptr &&
+                        node->type == GGML_TYPE_F32 && rms1->type == GGML_TYPE_F32 &&
+                        mul1->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+                        rms2->type == GGML_TYPE_F32 && mul2->type == GGML_TYPE_F32 &&
+                        post_w->type == GGML_TYPE_F32 && res_in->type == GGML_TYPE_F32 && pre_w->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(node) && ggml_is_contiguous(post_w) &&
+                        ggml_is_contiguous(res_in) && ggml_is_contiguous(add) &&
+                        ggml_is_contiguous(pre_w) && ggml_is_contiguous(mul2) &&
+                        ggml_nelements(post_w) == n_embd && ggml_nelements(pre_w) == n_embd &&
+                        ggml_nelements(res_in) == n_embd * n_tokens &&
+                        ggml_nelements(add) == n_embd * n_tokens &&
+                        ggml_nelements(mul2) == n_embd * n_tokens &&
+                        add->ne[0] == n_embd && mul2->ne[0] == n_embd &&
+                        !(rms1->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        !(mul1->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        !(rms2->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    enum ggml_op ops[16];
+                    int outs[16];
+                    int n_outs = 0;
+                    for (int k = 0; k < count; ++k) {
+                        ops[k] = cgraph->nodes[i + k]->op;
+                        if (i + k == i_add || i + k == i_mul2 || ggml_cuda_is_view_or_noop(cgraph->nodes[i + k])) {
+                            outs[n_outs++] = i + k;
+                        }
+                    }
+                    const ggml_tensor * self_t = node->src[0];
+                    if (!ov_tp(add, self_t) && !ov_tp(add, post_w) && !ov_tp(add, pre_w) &&
+                            !ov_tp(mul2, self_t) && !ov_tp(mul2, res_in) && !ov_tp(mul2, add) &&
+                            !ov_tp(mul2, post_w) && !ov_tp(mul2, pre_w) &&
+                            ggml_can_fuse_subgraph(cgraph, i, count, ops, outs, n_outs)) {
+                        void * q8_out = ggml_cuda_q8_1_produce_out(*cuda_ctx, cgraph, i_mul2);
+                        ggml_cuda_op_tp_add_peer_post_add_pre_norm(*cuda_ctx, node, rms1, post_w, res_in, add, rms2, pre_w, mul2, q8_out);
+                        return i_mul2 - i;
+                    }
+                }
+            }
+        }
+        // Pass 3C: fuse P2P decode AllReduce + RMS_NORM + MUL(norm_w) (+ q8_1_out) (e.g. NemoChonk ffn_routed_norm)
         if (ggml_cuda_tp_p2p_rms_norm_mul_can_run(*cuda_ctx, node)) {
             const int i_rms = next_real_tp(i + 1);
             const int i_mul = i_rms < cgraph->n_nodes ? next_real_tp(i_rms + 1) : cgraph->n_nodes;
@@ -12926,6 +12995,37 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     if (wm.r1_idx >= 0) {
                         params->add_alloc_dep(params->user_data, mul0, until);
                     }
+                }
+            }
+            if (cgraph->nodes[i]->op == GGML_OP_TP_ADD_PEER && cgraph->nodes[i]->src[0]) {
+                // Pass 3F (TP -> RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL): keep self & res_in alive until mul2
+                auto next_real = [&](int idx) {
+                    while (idx < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[idx])) {
+                        ++idx;
+                    }
+                    return idx;
+                };
+                const int i_rms1 = next_real(i + 1);
+                const int i_mul1 = i_rms1 < cgraph->n_nodes ? next_real(i_rms1 + 1) : cgraph->n_nodes;
+                const int i_add  = i_mul1 < cgraph->n_nodes ? next_real(i_mul1 + 1) : cgraph->n_nodes;
+                const int i_rms2 = i_add  < cgraph->n_nodes ? next_real(i_add  + 1) : cgraph->n_nodes;
+                const int i_mul2 = i_rms2 < cgraph->n_nodes ? next_real(i_rms2 + 1) : cgraph->n_nodes;
+                if (i_mul2 < cgraph->n_nodes && i_mul2 - i < 16 &&
+                        cgraph->nodes[i_rms1]->op == GGML_OP_RMS_NORM &&
+                        cgraph->nodes[i_mul1]->op == GGML_OP_MUL &&
+                        cgraph->nodes[i_add]->op  == GGML_OP_ADD &&
+                        cgraph->nodes[i_rms2]->op == GGML_OP_RMS_NORM &&
+                        cgraph->nodes[i_mul2]->op == GGML_OP_MUL) {
+                    ggml_tensor * tp_n = cgraph->nodes[i];
+                    ggml_tensor * mul1 = cgraph->nodes[i_mul1];
+                    ggml_tensor * add  = cgraph->nodes[i_add];
+                    ggml_tensor * mul2 = cgraph->nodes[i_mul2];
+                    ggml_tensor * s0   = tp_n->src[0];
+                    ggml_tensor * res  = (add->src[0] == mul1 || (add->src[0] && add->src[0]->view_src == mul1))
+                                             ? add->src[1] : add->src[0];
+                    if (s0)  { params->add_alloc_dep(params->user_data, s0->view_src  ? s0->view_src  : s0,  mul2); }
+                    if (res) { params->add_alloc_dep(params->user_data, res->view_src ? res->view_src : res, mul2); }
+                    params->add_alloc_dep(params->user_data, add, mul2);
                 }
             }
             if (ggml_cuda_match_wres_write(cgraph, i, /*check_data=*/ false)) {

@@ -7438,7 +7438,57 @@ static bool moe_cache_preload_zones() {
 }
 
 static void moe_cache_preload(const moe_cache_session & session, moe_cache_device & device) {
-    const bool preload_all = getenv("GGML_CUDA_MOE_PRELOAD_ALL") && atoi(getenv("GGML_CUDA_MOE_PRELOAD_ALL")) != 0;
+    const char * preload_all_env = getenv("GGML_CUDA_MOE_PRELOAD_ALL");
+    bool preload_all = preload_all_env && atoi(preload_all_env) != 0;
+    const bool preload_all_disabled = preload_all_env && atoi(preload_all_env) == 0;
+    if (!preload_all && !preload_all_disabled && !device.pools.empty()) {
+        // Auto-enable ALL-RESIDENT preload when 100% of this card's owned experts fit inside usable VRAM pool slots
+        // (e.g. Qwen4-35B-A3B on 2x 7900 XT TP: ~9.4-10.2 GiB owned vs 16.3+ GiB pool -> 100% VRAM hit from token #1).
+        std::vector<size_t> owned_by_pool(device.pools.size(), 0);
+        size_t total_owned = 0;
+        for (const auto & kv : device.layers) {
+            const int lnum = kv.first;
+            const moe_cache_layer & cl = kv.second;
+            if (cl.shape < 0 || cl.guest || (size_t) cl.shape >= device.shapes.size()) {
+                continue;
+            }
+            const int pool_index = device.shapes[(size_t) cl.shape].pool;
+            if (pool_index < 0 || (size_t) pool_index >= device.pools.size()) {
+                continue;
+            }
+            for (int e = 0; e < cl.n_expert; ++e) {
+                if (!moe_tp_expert_split() || moe_tp_owns_expert(lnum, e, device.logical, device.main_last)) {
+                    owned_by_pool[(size_t) pool_index]++;
+                    total_owned++;
+                }
+            }
+        }
+        size_t total_usable = 0;
+        bool all_fit = (total_owned > 0);
+        for (size_t p = 0; p < device.pools.size() && all_fit; ++p) {
+            const moe_cache_pool & pool = *device.pools[p];
+            size_t usable = 0;
+            for (const int c : pool.free_slots) {
+                bool kv_row = false;
+                for (const auto & kv : pool.kv) {
+                    kv_row = kv_row || (c >= kv.first && c < kv.first + kv.count);
+                }
+                const bool zone = c >= pool.zone_begin && c < pool.zone_end;
+                if (!kv_row && (!zone || moe_cache_preload_zones())) {
+                    usable++;
+                }
+            }
+            total_usable += usable;
+            if (owned_by_pool[p] > usable) {
+                all_fit = false;
+            }
+        }
+        if (all_fit) {
+            preload_all = true;
+            MOE_CACHE_LOG("[moe-cache] CUDA%d auto-enabling PRELOAD_ALL (%zu owned experts fit in %zu usable VRAM slots; GGML_CUDA_MOE_PRELOAD_ALL=0 to disable)\n",
+                    device.physical, total_owned, total_usable);
+        }
+    }
     const char * path = moe_cache_preload_path();
     std::vector<moe_cache_ranked_expert> ranking;
     uint32_t n_layers = 0, n_experts = 0;
@@ -18487,7 +18537,10 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         g_hosted_pending.warm = moe_warm_collect(ctx, cgraph, i, down, rows, layer->d_expect + 1);
     }
     GGML_DEV_ENV_BOOL(skip_merge_on, "GGML_CUDA_MOE_SKIP_RESIDENT_MERGE", true);
-    GGML_DEV_ENV_BOOL(fuse_merge_on, "GGML_CUDA_MOE_FUSE_MERGE_REDUCE", true);
+    // Keep general fused merge+reduce opt-in (default false): when misses occur, n_tokens*(n_embd/256)
+    // CTAs polling m_flag concurrently contends with H2D fills more than k_moe_hosted_merge's 1-CTA/row.
+    // All-resident layers still skip k_moe_hosted_merge cleanly via skip_merge_on (row_mask).
+    GGML_DEV_ENV_BOOL(fuse_merge_on, "GGML_CUDA_MOE_FUSE_MERGE_REDUCE", false);
     const bool merge_common_ok = gpu_fast && !is_guest &&
             !split_on && !cards && !sg.x && !side && !side4 && !side5_active &&
             !want_guest_renorm_w && g_hosted_pending.warm.nblocks == 0;

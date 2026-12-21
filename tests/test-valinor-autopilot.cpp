@@ -1038,7 +1038,7 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "GGML_CPU_WIN_PIN") == "1");
         CHECK(find_env(plan, "GGML_CUDA_EMBED_MAPPED_HOST") == "1");
         CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR") == "1");
-        CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR") == "0");
+        CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_SMOOTH_SWAP") == "1");
         CHECK(find_env(plan, "GGML_MOE_SPARSE_W2") == "1");
         CHECK(find_env(plan, "GGML_CUDA_MOE_ROUTER_F32") == "1");
@@ -1106,7 +1106,7 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "LLAMA_SPEC_NGRAM_HYBRID").empty());
         CHECK(find_env(plan, "GGML_CUDA_EMBED_MAPPED_HOST") == "1");
         CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR") == "1");
-        CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_Q8_PLANAR").empty());
         CHECK(find_env(plan, "GGML_TP_PREFILL_P2P") == "1");
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
     }

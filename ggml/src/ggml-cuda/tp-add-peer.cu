@@ -2687,6 +2687,14 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     p2p_ok = start_p2p(1);
                 }
                 for (int c = 0; c < n_chunks; ++c) {
+                    // Release slot (c - 2) BEFORE start_p2p(c + 2) waits on peer's consumed counter;
+                    // otherwise n_chunks >= 5 with 4 P2P slots deadlocks at c == 2 (mine = base + 5).
+                    if (c >= 2) {
+                        const uint64_t old_mine = chunk_mine[(c - 2) & 63];
+                        const int old_slot = (int) (old_mine & 3ull);
+                        CUDA_CHECK(cudaEventSynchronize(g_tp_add_ev[self_idx][old_slot]));
+                        g_tp_p2p_consumed[self_idx].store(old_mine, std::memory_order_release);
+                    }
                     const int rows = rows_of(c);
                     const int row0 = c * (int) g_tp_n_max;
                     const uint64_t mine = chunk_mine[c & 63];
@@ -2731,12 +2739,6 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     CUDA_CHECK(cudaGetLastError());
                     CUDA_CHECK(cudaEventRecord(g_tp_add_ev[self_idx][slot], ctx.stream()));
                     g_tp_add_ev_used[self_idx][slot] = true;
-                    if (c >= 2) {
-                        const uint64_t old_mine = chunk_mine[(c - 2) & 63];
-                        const int old_slot = (int) (old_mine & 3ull);
-                        CUDA_CHECK(cudaEventSynchronize(g_tp_add_ev[self_idx][old_slot]));
-                        g_tp_p2p_consumed[self_idx].store(old_mine, std::memory_order_release);
-                    }
                 }
                 CUDA_CHECK(cudaStreamSynchronize(g_tp_d2h_stream[self_idx]));
                 const int tail_start = std::max(0, n_chunks - 2);

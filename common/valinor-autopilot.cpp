@@ -1830,9 +1830,6 @@ valinor_plan valinor_compute_plan(
         if (is_rdna3_or_4) {
             add_env("GGML_CUDA_EMBED_MAPPED_HOST", "1");
             add_env("GGML_CUDA_ROUTER_F16_PAIR", "1");
-            if (!is_nemochonk) {
-                add_env("GGML_CUDA_Q8_PLANAR", "1");
-            }
             if (hw.is_windows) {
                 // On Linux 1x GPU where MOE_SPLIT=1 is active, throttling eviction starves GPU residency
                 // and shifts cold experts onto CPU; keep smooth-swap Windows-only where WDDM PCIe bursts hurt.
@@ -1852,7 +1849,6 @@ valinor_plan valinor_compute_plan(
             add_env("GGML_CUDA_MOE_RING_PROMOTE", "1");
             add_env("GGML_CUDA_MOE_FUSE_MERGE_REDUCE", "1");
             add_env("GGML_CUDA_OOM_SPARE_MB", "256");
-            add_env("GGML_CUDA_Q8_PLANAR", "0");
             if (!plan.use_tp) {
                 // On 2x TP, both ranks contend on the single CPU thread pool and stall GPUs on cpu_tail_wait;
                 // keep concurrent CPU+ring prefill split enabled on single-GPU where the GPU owns all CPU cores.

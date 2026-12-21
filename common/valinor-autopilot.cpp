@@ -208,21 +208,26 @@ static bool gguf_read_str_key(const gguf_context * ctx, const char * key, std::s
     return true;
 }
 
-static bool is_host_only_tensor_name(const char * name) {
+static bool is_ple_tensor_name(const char * name) {
+    return name != nullptr && std::strstr(name, "per_layer_token_embd") != nullptr;
+}
+
+static bool is_expert_tensor_name(const char * name) {
     if (!name) {
         return false;
     }
     return std::strstr(name, "_exps") != nullptr ||
-           std::strstr(name, "ffn_exps_packed") != nullptr ||
-           std::strstr(name, "per_layer_token_embd") != nullptr;
+           std::strstr(name, "ffn_exps_packed") != nullptr;
 }
 
-static void accumulate_shard_tensors(const gguf_context * ctx, uint64_t & expert_bytes, uint64_t & dense_bytes) {
+static void accumulate_shard_tensors(const gguf_context * ctx, uint64_t & expert_bytes, uint64_t & ple_bytes, uint64_t & dense_bytes) {
     const int64_t nt = gguf_get_n_tensors(ctx);
     for (int64_t i = 0; i < nt; ++i) {
         const char * name = gguf_get_tensor_name(ctx, i);
         const uint64_t sz = (uint64_t) gguf_get_tensor_size(ctx, i);
-        if (is_host_only_tensor_name(name)) {
+        if (is_ple_tensor_name(name)) {
+            ple_bytes += sz;
+        } else if (is_expert_tensor_name(name)) {
             expert_bytes += sz;
         } else {
             dense_bytes += sz;
@@ -907,7 +912,7 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
         m.split_count = (uint32_t) val;
     }
 
-    accumulate_shard_tensors(ctx, m.expert_bytes, m.dense_bytes);
+    accumulate_shard_tensors(ctx, m.expert_bytes, m.ple_bytes, m.dense_bytes);
     gguf_free(ctx);
 
     // For sharded GGUF files, peek remaining shard headers (no_alloc, header-only).
@@ -921,12 +926,12 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
             if (!sctx) {
                 continue;
             }
-            accumulate_shard_tensors(sctx, m.expert_bytes, m.dense_bytes);
+            accumulate_shard_tensors(sctx, m.expert_bytes, m.ple_bytes, m.dense_bytes);
             gguf_free(sctx);
         }
     }
 
-    m.total_bytes = m.expert_bytes + m.dense_bytes;
+    m.total_bytes = m.expert_bytes + m.ple_bytes + m.dense_bytes;
 
     // Fallback if tensor table sum came up 0 (unexpected malformed metadata)
     if (m.total_bytes == 0) {
@@ -1125,6 +1130,10 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
     if (env_is_set("GGML_CUDA_MOE_ARENA_MARGIN_MB")) {
         ov.margin_env_explicit = true;
         ov.margin_env_value    = std::atoll(std::getenv("GGML_CUDA_MOE_ARENA_MARGIN_MB"));
+    }
+    if (env_is_set("LLAMA_PLE_RAM")) {
+        ov.ple_ram_env_explicit = true;
+        ov.ple_ram_env_value    = (std::atoi(std::getenv("LLAMA_PLE_RAM")) != 0);
     }
     if (env_is_set("GGML_CUDA_MOE_CACHE_RESERVE_MB")) {
         ov.reserve_env_explicit = true;
@@ -1479,12 +1488,14 @@ valinor_plan valinor_compute_plan(
         : 0;
     int64_t raw_avail_mib = (int64_t) hw.ram_avail_mib;
     const int64_t expert_mib    = (int64_t) (model.expert_bytes / VALINOR_MIB);
+    const int64_t ple_mib       = (int64_t) (model.ple_bytes    / VALINOR_MIB);
+    plan.has_ple                = (ple_mib > 0);
 #if defined(__linux__)
     if (const char * memd_sock = std::getenv("VALINOR_MEMD_SOCK"); memd_sock && memd_sock[0] != '\0') {
         const uint64_t memd_bytes = valinor_memd_query_resident_bytes(memd_sock);
         if (memd_bytes > 0 && raw_avail_mib > 0) {
             const int64_t memd_mib = (int64_t) (memd_bytes / VALINOR_MIB);
-            const int64_t credit = std::min(memd_mib, expert_mib);
+            const int64_t credit = std::min(memd_mib, expert_mib + ple_mib);
             raw_avail_mib = std::min<int64_t>((int64_t) hw.ram_total_mib, raw_avail_mib + credit);
         }
     }
@@ -1541,7 +1552,6 @@ valinor_plan valinor_compute_plan(
     plan.arena_margin_mib = margin_mib;
 
     const int64_t ram_room_mib = avail_mib > margin_mib ? (avail_mib - margin_mib) : 0;
-    const int64_t headroom_mib = ram_room_mib - expert_mib;
 
     plan.partial_arena_expected = (!is_muse_glimmer && avail_mib > 0 && expert_mib > 0 && expert_mib > ram_room_mib);
     if (is_muse_glimmer) {
@@ -1552,6 +1562,53 @@ valinor_plan valinor_compute_plan(
         plan.host_tier_desc = plan.partial_arena_expected ? "PARTIAL_ARENA" : "PIN_ALL";
     }
 
+    // PLE (per_layer_token_embd) n-gram hash table decision:
+    // Mirrors llama-model.cpp (host + ple + 2 * margin <= room), and also leaves PLE on disk
+    // (emitting LLAMA_PLE_RAM=0) if an explicit user --cache-ram would not fit alongside a RAM-resident PLE.
+    if (ple_mib > 0) {
+        const bool llama_model_ple_fits = (avail_mib > 0 && !plan.partial_arena_expected &&
+                                           (expert_mib + ple_mib + 2 * margin_mib <= avail_mib));
+        if (ov.ple_ram_env_explicit) {
+            plan.ple_ram_from_user = true;
+            plan.ple_in_ram        = ov.ple_ram_env_value;
+            if (plan.ple_in_ram && avail_mib > 0 && (expert_mib + ple_mib + margin_mib > avail_mib)) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                        "LLAMA_PLE_RAM=1 forced by user, but experts (%.1f GiB) + PLE (%.1f GiB) exceed available RAM room (%.1f GiB)",
+                        (double) expert_mib / 1024.0, (double) ple_mib / 1024.0, (double) ram_room_mib / 1024.0);
+                plan.warnings.push_back(buf);
+            }
+        } else {
+            plan.ple_in_ram = llama_model_ple_fits;
+            if (plan.ple_in_ram && ov.cache_ram_explicit && ov.cache_ram_value != 0) {
+                // Leave 1024 MiB buffer for runtime/context overhead between llama_model_load and server-context cache_ram clamp.
+                const int64_t post_ple_cache_room = avail_mib - expert_mib - ple_mib - margin_mib - 1024;
+                if (ov.cache_ram_value < 0 || (int64_t) ov.cache_ram_value > post_ple_cache_room) {
+                    plan.ple_in_ram       = false;
+                    plan.emit_ple_ram_env = true;
+                    char buf[256];
+                    if (ov.cache_ram_value < 0) {
+                        std::snprintf(buf, sizeof(buf),
+                                "PLE table (%.1f GiB) left on disk (LLAMA_PLE_RAM=0) to give unlimited --cache-ram room alongside experts (%.1f GiB)",
+                                (double) ple_mib / 1024.0, (double) expert_mib / 1024.0);
+                    } else {
+                        std::snprintf(buf, sizeof(buf),
+                                "PLE table (%.1f GiB) left on disk (LLAMA_PLE_RAM=0) so requested --cache-ram %d MiB fits alongside experts (%.1f GiB)",
+                                (double) ple_mib / 1024.0, ov.cache_ram_value, (double) expert_mib / 1024.0);
+                    }
+                    plan.warnings.push_back(buf);
+                }
+            }
+            if (!plan.ple_in_ram) {
+                // Ensure llama-model.cpp agrees with Autopilot even if live MemAvailable fluctuates slightly at load time.
+                plan.emit_ple_ram_env = true;
+            }
+        }
+    }
+
+    const int64_t resident_host_mib = expert_mib + (plan.ple_in_ram ? ple_mib : 0);
+    const int64_t headroom_mib      = ram_room_mib - resident_host_mib;
+
     if (ov.cache_ram_explicit) {
         plan.cache_ram_mib       = ov.cache_ram_value;
         plan.cache_ram_from_user = true;
@@ -1559,10 +1616,12 @@ valinor_plan valinor_compute_plan(
         if (plan.partial_arena_expected || headroom_mib < 6144) {
             plan.cache_ram_mib = 0; // protect host expert arena / page cache from prompt-cache RAM pressure
         } else {
-            // Smoothly allocate 45% (Linux) or 40% (Windows) of excess headroom above a 4 GiB safety buffer.
-            const int64_t excess_mib = headroom_mib - 4096;
-            const int64_t share_pct  = hw.is_windows ? 40 : 45;
-            const int64_t cache_cap  = gpu0.is_unified ? 8192 : 32768;
+            // Smoothly allocate excess headroom above a 4 GiB safety buffer.
+            // When a large PLE table is mmap'd on disk, stay gentler so plenty of OS page cache stays warm for PLE reads.
+            const int64_t excess_mib  = headroom_mib - 4096;
+            const bool    ple_on_disk = (ple_mib > 0 && !plan.ple_in_ram);
+            const int64_t share_pct   = ple_on_disk ? (hw.is_windows ? 25 : 30) : (hw.is_windows ? 40 : 45);
+            const int64_t cache_cap   = gpu0.is_unified ? 8192 : (ple_on_disk ? 12288 : 32768);
             plan.cache_ram_mib = (int32_t) std::clamp<int64_t>(
                     round_down_512((excess_mib * share_pct) / 100), 1024, cache_cap);
         }
@@ -1766,6 +1825,9 @@ valinor_plan valinor_compute_plan(
     if (!is_muse_glimmer && !hw.is_windows && !ov.margin_env_explicit) {
         add_env("GGML_CUDA_MOE_ARENA_MARGIN_MB", std::to_string(plan.arena_margin_mib));
     }
+    if (plan.emit_ple_ram_env && !ov.ple_ram_env_explicit) {
+        add_env("LLAMA_PLE_RAM", "0");
+    }
     if (!is_muse_glimmer && !ov.reserve_env_explicit) {
         add_env("GGML_CUDA_MOE_CACHE_RESERVE_MB", std::to_string(plan.cache_reserve_mib));
     }
@@ -1924,10 +1986,14 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
 
     // Line 2: detected model & draft
     const uint64_t exp_mib   = plan.model.expert_bytes / VALINOR_MIB;
+    const uint64_t ple_mib   = plan.model.ple_bytes / VALINOR_MIB;
     const uint64_t dense_mib = plan.model.dense_bytes / VALINOR_MIB;
     oss << "[valinor-auto] model: arch=" << plan.model.arch
-        << " (experts " << (exp_mib / 1024) << "." << ((exp_mib % 1024) * 10 / 1024) << " GiB, "
-        << "dense " << (dense_mib / 1024) << "." << ((dense_mib % 1024) * 10 / 1024) << " GiB, "
+        << " (experts " << (exp_mib / 1024) << "." << ((exp_mib % 1024) * 10 / 1024) << " GiB, ";
+    if (ple_mib > 0) {
+        oss << "ple " << (ple_mib / 1024) << "." << ((ple_mib % 1024) * 10 / 1024) << " GiB, ";
+    }
+    oss << "dense " << (dense_mib / 1024) << "." << ((dense_mib % 1024) * 10 / 1024) << " GiB, "
         << plan.model.split_count << " shard(s))";
     if (plan.model.draft_kind != VALINOR_DRAFT_NONE) {
         oss << " | draft=" << valinor_draft_kind_name(plan.model.draft_kind);
@@ -1951,6 +2017,9 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
     oss << ", host=" << plan.host_tier_desc;
     if (plan.model.arch != "muse-glimmer") {
         oss << " (margin " << plan.arena_margin_mib << " MiB" << (plan.margin_from_user ? " [user]" : "") << ")";
+    }
+    if (plan.has_ple) {
+        oss << ", ple=" << (plan.ple_in_ram ? "RAM" : "disk") << (plan.ple_ram_from_user ? " [user]" : "");
     }
     oss << ", cache_ram=" << plan.cache_ram_mib << " MiB" << (plan.cache_ram_from_user ? " [user]" : "")
         << ", ckpts=" << plan.ctx_checkpoints << (plan.ctx_checkpoints_from_user ? " [user]" : "")
@@ -1980,6 +2049,9 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
         }
         if (plan.margin_from_user) {
             oss << "  GGML_CUDA_MOE_ARENA_MARGIN_MB=" << plan.arena_margin_mib << "  [user env kept]\n";
+        }
+        if (plan.ple_ram_from_user) {
+            oss << "  LLAMA_PLE_RAM=" << (plan.ple_in_ram ? 1 : 0) << "  [user env kept]\n";
         }
         if (plan.reserve_from_user) {
             oss << "  GGML_CUDA_MOE_CACHE_RESERVE_MB=" << plan.cache_reserve_mib << "  [user env kept]\n";
@@ -2133,6 +2205,7 @@ void valinor_autopilot_apply_params(
     }
     if (!ov.cache_ram_explicit) {
         params.cache_ram_mib = plan.cache_ram_mib;
+        params.cache_ram_set = true;
     }
     if (!ov.ctx_checkpoints_explicit && plan.ctx_checkpoints >= 0) {
         params.n_ctx_checkpoints = plan.ctx_checkpoints;

@@ -79,6 +79,7 @@ enum ControlId : int {
     IDC_EDIT_PORT        = 1211,
     IDC_EDIT_EXTRA_ARGS  = 1212,
     IDC_LBL_PLAN_SUMMARY = 1213,
+    IDC_CHK_PLE_RAM      = 1214,
 
     IDC_LIST_REQUESTS    = 1301,
     IDC_EDIT_LOG         = 1302,
@@ -466,6 +467,7 @@ struct LauncherConfig {
     std::string mmproj_path;
 
     bool        autopilot   = true;
+    int         ple_ram     = 0;             // 0=Auto (Autopilot), 1=Force RAM (LLAMA_PLE_RAM=1), 2=Force Disk (LLAMA_PLE_RAM=0)
     int         n_ctx       = 65536;
     int         n_batch     = 8192;
     int         n_ubatch    = 8192;
@@ -529,6 +531,7 @@ struct LauncherApp {
 
     HWND grp_cfg         = nullptr;
     HWND chk_autopilot   = nullptr;
+    HWND chk_ple_ram     = nullptr;
     HWND lbl_ctx         = nullptr, cmb_ctx       = nullptr;
     HWND lbl_ngl         = nullptr, edit_ngl      = nullptr;
     HWND lbl_batch       = nullptr, cmb_batch     = nullptr;
@@ -754,6 +757,17 @@ static void compute_safe_defaults_from_hw(LauncherApp & app, bool overwrite_fiel
     valinor_user_overrides ov;
     ov.model_path = app.cfg.model_path;
     ov.draft_path = app.cfg.draft_path;
+    if (!overwrite_fields && app.cfg.cache_ram >= 0) {
+        ov.cache_ram_explicit = true;
+        ov.cache_ram_value    = app.cfg.cache_ram;
+    }
+    if (app.cfg.ple_ram == 1) {
+        ov.ple_ram_env_explicit = true;
+        ov.ple_ram_env_value    = true;
+    } else if (app.cfg.ple_ram == 2) {
+        ov.ple_ram_env_explicit = true;
+        ov.ple_ram_env_value    = false;
+    }
     if (app.cfg.topology == 1) {
         ov.tp_explicit = true;
         ov.tp_value    = false;
@@ -816,9 +830,15 @@ static std::string format_plan_strip(const LauncherApp & app) {
             }
         }
         oss << "  |  " << p.model.arch
-            << " (exp " << (int) ((double) p.model.expert_bytes / (1024.0 * 1024.0 * 1024.0) + 0.5)
-            << "G, dense " << (int) ((double) p.model.dense_bytes / (1024.0 * 1024.0 * 1024.0) + 0.5) << "G)";
+            << " (exp " << (int) ((double) p.model.expert_bytes / (1024.0 * 1024.0 * 1024.0) + 0.5) << "G";
+        if (p.model.ple_bytes > 0) {
+            oss << ", ple " << (int) ((double) p.model.ple_bytes / (1024.0 * 1024.0 * 1024.0) + 0.5) << "G";
+        }
+        oss << ", dense " << (int) ((double) p.model.dense_bytes / (1024.0 * 1024.0 * 1024.0) + 0.5) << "G)";
         oss << "  |  " << p.host_tier_desc;
+        if (p.has_ple) {
+            oss << "  |  PLE=" << (p.ple_in_ram ? "RAM" : "disk");
+        }
         if (p.model.draft_kind != VALINOR_DRAFT_NONE) {
             oss << "  |  draft=" << valinor_draft_kind_name(p.model.draft_kind);
         }
@@ -938,6 +958,15 @@ static LaunchSpec build_launch_spec(const LauncherApp & app) {
         split_extra_args(c.extra_args, spec.args);
     }
 
+    // PLE table placement env override (Auto leaves unset for Autopilot / llama-model.cpp; omit for non-PLE models)
+    if (!app.current_plan.active || app.current_plan.has_ple) {
+        if (c.ple_ram == 1) {
+            spec.env_overrides.push_back({ "LLAMA_PLE_RAM", "1" });
+        } else if (c.ple_ram == 2) {
+            spec.env_overrides.push_back({ "LLAMA_PLE_RAM", "0" });
+        }
+    }
+
     // Topology env overrides
     if (c.topology == 1) {
         spec.env_overrides.push_back({ "LLAMA_TP", "0" });
@@ -1008,6 +1037,8 @@ static bool read_config_from_ini(const std::wstring & ini_path, LauncherConfig &
         }
         int topo = (int) GetPrivateProfileIntW(L"Config", L"Topology", cfg.topology, ini_path.c_str());
         cfg.topology   = (topo >= 0 && topo <= 3) ? topo : 0;
+        int ple = (int) GetPrivateProfileIntW(L"Config", L"PleRam", cfg.ple_ram, ini_path.c_str());
+        cfg.ple_ram    = (ple >= 0 && ple <= 2) ? ple : 0;
         cfg.draft_nmax = read_str(L"DraftNMax", cfg.draft_nmax);
         if (cfg.draft_nmax.empty()) {
             cfg.draft_nmax = "Auto";
@@ -1039,6 +1070,7 @@ static bool write_config_to_ini(const std::wstring & ini_path, const LauncherCon
     write_str(L"CacheRam",   std::to_string(cfg.cache_ram));
     write_str(L"KvPreset",   cfg.kv_preset);
     write_str(L"Topology",   std::to_string(cfg.topology));
+    write_str(L"PleRam",     std::to_string(cfg.ple_ram));
     write_str(L"DraftNMax",  cfg.draft_nmax);
     return ok;
 }
@@ -1237,6 +1269,20 @@ static void push_config_to_ui(LauncherApp & app) {
     set_ctrl_text(app.edit_mmproj, app.cfg.mmproj_path);
 
     SendMessageW(app.chk_autopilot, BM_SETCHECK, app.cfg.autopilot ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (app.chk_ple_ram) {
+        const bool non_ple_model = (app.current_plan.active && !app.current_plan.has_ple);
+        const bool ple_checked   = !non_ple_model &&
+                                   (app.cfg.ple_ram == 1 ||
+                                    (app.cfg.ple_ram == 0 && app.current_plan.active && app.current_plan.ple_in_ram));
+        SendMessageW(app.chk_ple_ram, BM_SETCHECK, ple_checked ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (non_ple_model) {
+            SetWindowTextW(app.chk_ple_ram, L"PLE in RAM (N/A)");
+            EnableWindow(app.chk_ple_ram, FALSE);
+        } else {
+            SetWindowTextW(app.chk_ple_ram, app.cfg.ple_ram == 0 ? L"PLE in RAM (Auto)" : L"PLE in RAM");
+            EnableWindow(app.chk_ple_ram, TRUE);
+        }
+    }
     set_combo_text_or_select(app.cmb_ctx,       std::to_string(app.cfg.n_ctx));
     set_ctrl_text(app.edit_ngl,                 std::to_string(app.cfg.n_gpu_layers));
     set_combo_text_or_select(app.cmb_batch,     std::to_string(app.cfg.n_batch));
@@ -1992,7 +2038,10 @@ static void layout_window(LauncherApp & app, int W, int H) {
     const int fw2 = std::max(app.s(60), half - lw2 - app.s(4));
 
     int cy = cfg_y + app.s(22);
-    MoveWindow(app.chk_autopilot, cx, cy, cw, app.s(22), TRUE);
+    const int ple_w = app.s(138);
+    const int ap_w  = std::max(app.s(140), cw - ple_w - app.s(8));
+    MoveWindow(app.chk_autopilot, cx, cy, ap_w, app.s(22), TRUE);
+    MoveWindow(app.chk_ple_ram,   cx + cw - ple_w, cy, ple_w, app.s(22), TRUE);
     cy += app.s(26);
 
     auto place_pair = [&](HWND l1, HWND c1, HWND l2, HWND c2, int drop_h1, int drop_h2) {
@@ -2095,7 +2144,8 @@ static void create_controls(LauncherApp & app, HWND hwnd) {
 
     // Config group
     app.grp_cfg       = make_ctrl(hwnd, hi, L"BUTTON", L"Configuration (Hardware-Safe Defaults)", BS_GROUPBOX, 0, 0, app.font_ui_bold);
-    app.chk_autopilot = make_ctrl(hwnd, hi, L"BUTTON", L"Enable Valinor Autopilot (hardware-tuned kernels && env defaults)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, IDC_CHK_AUTOPILOT, app.font_ui);
+    app.chk_autopilot = make_ctrl(hwnd, hi, L"BUTTON", L"Valinor Autopilot (auto kernels && defaults)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, IDC_CHK_AUTOPILOT, app.font_ui);
+    app.chk_ple_ram   = make_ctrl(hwnd, hi, L"BUTTON", L"PLE in RAM (Auto)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, IDC_CHK_PLE_RAM, app.font_ui);
 
     app.lbl_ctx       = make_ctrl(hwnd, hi, L"STATIC", L"Context (-c):", SS_LEFT, 0, 0, app.font_ui);
     app.cmb_ctx       = make_ctrl(hwnd, hi, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, IDC_CMB_CTX, app.font_ui);
@@ -2452,7 +2502,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             app.lbl_draft, app.edit_draft, app.btn_browse_draft,
                             app.lbl_vocab, app.edit_vocab, app.btn_browse_vocab,
                             app.lbl_mmproj, app.edit_mmproj, app.btn_browse_mmproj,
-                            app.chk_autopilot, app.lbl_ctx, app.cmb_ctx, app.lbl_ngl, app.edit_ngl,
+                            app.chk_autopilot, app.chk_ple_ram, app.lbl_ctx, app.cmb_ctx, app.lbl_ngl, app.edit_ngl,
                             app.lbl_batch, app.cmb_batch, app.lbl_ubatch, app.cmb_ubatch,
                             app.lbl_cache_ram, app.cmb_cache_ram, app.lbl_kv, app.cmb_kv,
                             app.lbl_topo, app.cmb_topo, app.lbl_nmax, app.cmb_nmax,
@@ -2588,8 +2638,35 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (id == IDC_BTN_RESET_SAFE && code == BN_CLICKED) {
                 pull_ui_to_config(app);
                 app.cfg.autopilot = true;
+                app.cfg.ple_ram   = 0;
                 app.cfg.topology  = 0;
                 compute_safe_defaults_from_hw(app, true);
+                push_config_to_ui(app);
+                return 0;
+            }
+
+            if (id == IDC_CHK_PLE_RAM && code == BN_CLICKED && !app.updating_ui) {
+                pull_ui_to_config(app);
+                const bool want_ram = (SendMessageW(app.chk_ple_ram, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                app.cfg.ple_ram = want_ram ? 1 : 2;
+                compute_safe_defaults_from_hw(app, false);
+                push_config_to_ui(app);
+                save_settings(app);
+                return 0;
+            }
+
+            if (id == IDC_CMB_CACHE_RAM && (code == CBN_SELCHANGE || code == CBN_KILLFOCUS) && !app.updating_ui) {
+                pull_ui_to_config(app);
+                if (code == CBN_SELCHANGE) {
+                    const LRESULT sel = SendMessageW(app.cmb_cache_ram, CB_GETCURSEL, 0, 0);
+                    if (sel != CB_ERR) {
+                        wchar_t wbuf[64] = {};
+                        if (SendMessageW(app.cmb_cache_ram, CB_GETLBTEXT, (WPARAM) sel, (LPARAM) wbuf) != CB_ERR) {
+                            app.cfg.cache_ram = (int) std::wcstol(wbuf, nullptr, 10);
+                        }
+                    }
+                }
+                compute_safe_defaults_from_hw(app, false);
                 push_config_to_ui(app);
                 return 0;
             }
@@ -2884,6 +2961,7 @@ static int run_self_test(bool rocm_ok, const std::string & model_path, const std
         p1.n_gpu_layers = 48;
         p1.kv_preset    = "q8_0 / q8_0";
         p1.topology     = 2;
+        p1.ple_ram      = 2;
         p1.draft_nmax   = "5";
         p1.host         = "0.0.0.0";
         p1.port         = 19001;
@@ -2915,6 +2993,7 @@ static int run_self_test(bool rocm_ok, const std::string & model_path, const std
                    && loaded.n_gpu_layers == p1.n_gpu_layers
                    && loaded.kv_preset    == p1.kv_preset
                    && loaded.topology     == p1.topology
+                   && loaded.ple_ram      == p1.ple_ram
                    && loaded.draft_nmax   == p1.draft_nmax
                    && loaded.host         == p1.host
                    && loaded.port         == p1.port
@@ -2936,6 +3015,23 @@ static int run_self_test(bool rocm_ok, const std::string & model_path, const std
         prof_ok = prof_ok && listed3.size() == 1;
 
         fs::remove_all(tmp_prof_dir, ec);
+
+        // Verify PLE env emission in build_launch_spec (0=Auto omitted, 1=RAM -> 1, 2=Disk -> 0)
+        LauncherApp spec_app;
+        spec_app.cfg.model_path = p1.model_path;
+        auto find_override = [](const LaunchSpec & sp, const char * k) -> std::string {
+            for (const auto & kv : sp.env_overrides) {
+                if (kv.first == k) return kv.second;
+            }
+            return "";
+        };
+        spec_app.cfg.ple_ram = 0;
+        prof_ok = prof_ok && find_override(build_launch_spec(spec_app), "LLAMA_PLE_RAM").empty();
+        spec_app.cfg.ple_ram = 1;
+        prof_ok = prof_ok && find_override(build_launch_spec(spec_app), "LLAMA_PLE_RAM") == "1";
+        spec_app.cfg.ple_ram = 2;
+        prof_ok = prof_ok && find_override(build_launch_spec(spec_app), "LLAMA_PLE_RAM") == "0";
+
         oss << "Config Profiles round-trip: " << (prof_ok ? "PASS" : "FAIL") << "\n";
         if (!prof_ok) {
             all_ok = false;

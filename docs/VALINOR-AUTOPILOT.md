@@ -64,19 +64,20 @@ This prints your detected GPUs, free VRAM, available RAM, model expert size, and
 
 Valinor keeps dense weights and the hot MoE expert cache in VRAM, and holds cold MoE experts (+ PLE tables) in host RAM. Rather than brittle 32/64/128 GB step cliffs, Autopilot uses smooth 512-MiB-aligned proportional formulas so non-power-of-two capacities (**24, 48, 80, 96, 192 GB**) are sized accurately without wasting RAM or risking OOM:
 
-- **OS/runtime safety margin (`GGML_CUDA_MOE_ARENA_MARGIN_MB`):** `clamp(floor_512(avail * 8.5%), min_m, 10240)` on Linux (`10%` on Windows), with a generalized `-1024 MiB` rescue nudge if experts barely miss fitting 100% in RAM (`PIN_ALL`). When experts still spill into Linux `PARTIAL_ARENA` (leaving zero spare expert headroom for mmap'd PLE, KFD page tables, and long-prompt buffers), the proportional margin rises to `11%` (with a `6144 MiB` floor at ≥ 48 GiB available RAM). Higher values keep **more** system RAM free outside the arena.
-- **Prompt cache (`--cache-ram`):** `0` whenever `PARTIAL_ARENA` / `WIN_PAGING` is expected or post-expert headroom is `< 6 GiB`; otherwise `clamp(floor_512((headroom - 4096) * 45%), 1024, 32768)` on Linux (`40%` on Windows, capped at `8192` on Strix Halo unified memory).
+- **OS/runtime safety margin (`GGML_CUDA_MOE_ARENA_MARGIN_MB`):** `clamp(floor_512(avail * 8.5%), min_m, 10240)` on Linux (`10%` on Windows), with a generalized `-1024 MiB` rescue nudge if routed experts barely miss fitting 100% in RAM (`PIN_ALL`). When routed experts still spill into Linux `PARTIAL_ARENA`, the proportional margin rises to `11%` (with a `6144 MiB` floor at ≥ 48 GiB available RAM, `+2048 MiB` under dual-GPU TP=2). Higher values keep **more** system RAM free outside the arena.
+- **PLE n-gram table (`per_layer_token_embd`, `~35.8 GiB` on Qwen3.8):** Tracked separately from routed MoE experts (`~48.6 GiB` on `IQ3_KS`, `~62 GiB` on `Agnes IQ4_XS`). Autopilot only keeps PLE in RAM when `experts + ple + 2 × margin ≤ avail` **and** any user-requested `--cache-ram` still fits alongside it; otherwise Autopilot automatically emits `LLAMA_PLE_RAM=0` so PLE stays mmap'd in the OS page cache while 100% of routed experts stay `PIN_ALL` in RAM (e.g. 96 GB hosts, or 128 GB hosts with `--cache-ram 32768`). Override explicitly with `LLAMA_PLE_RAM=1` or `LLAMA_PLE_RAM=0` (or the **PLE in RAM** toggle in `valinor-launcher.exe`).
+- **Prompt cache (`--cache-ram`):** `0` whenever `PARTIAL_ARENA` / `WIN_PAGING` is expected or post-resident headroom is `< 6 GiB`; otherwise `clamp(floor_512((headroom - 4096) * 45%), 1024, 32768)` on Linux (`40%` on Windows, capped at `8192` on Strix Halo unified memory). When a large PLE table is mmap'd on disk, auto `--cache-ram` scales more gently (`30%` Linux / `25%` Windows, capped at `12288 MiB`) to keep plenty of OS page cache warm for PLE reads.
 
-| Host RAM (Typical Avail) | Auto Margin (Linux / Win) | Qwen4-35B (`~31 GiB` host) | NemoChonk IQ3 (`32.9 GiB` exp) | NemoChonk MXFP4 (`45.9 GiB` exp) | Qwen3.8 IQ3 (`~81 GiB` exp) |
+| Host RAM (Typical Avail) | Auto Margin (Linux / Win) | Qwen4-35B (`~31 GiB` host) | NemoChonk IQ3 (`32.9 GiB` exp) | NemoChonk MXFP4 (`45.9 GiB` exp) | Qwen3.8 IQ3 (`48.6 GiB` exp + `35.8 GiB` PLE) |
 |---|---|---|---|---|---|
-| **24 GB** (~22 GiB) | `2048` / `2048` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` |
-| **32 GB** (~29 GiB) | `2048` / `3072` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` |
-| **48 GB** (~44 GiB) | `3584` / `4096` | `PIN_ALL`, `cram=2048` | `PIN_ALL`, `cram=1536` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` |
-| **64 GB** (~60 GiB) | `5120` / `5632` | `PIN_ALL`, `cram=8704` | `PIN_ALL`, `cram=8192` | `PIN_ALL`/`PARTIAL` (`cram=0`) | `PARTIAL`, `cram=0` |
-| **80 GB** (~74 GiB) | `6144` / `7168` | `PIN_ALL`, `cram=14848` | `PIN_ALL`, `cram=13824` | `PIN_ALL`, `cram=8192` | `PARTIAL`, `cram=0` |
-| **96 GB** (~90 GiB) | `7680` / `9216` | `PIN_ALL`, `cram=21504` | `PIN_ALL`, `cram=20480` | `PIN_ALL`, `cram=14848` | `PIN_ALL`, `cram=0` |
-| **128 GB** (~120 GiB) | `10240` / `10240` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=26624` | `PIN_ALL`, `cram=12288` |
-| **192–256 GB** | `10240` / `10240` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` |
+| **24 GB** (~22 GiB) | `2048` / `2048` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `ple=disk`, `cram=0` |
+| **32 GB** (~29 GiB) | `2048` / `3072` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `cram=0` | `PARTIAL`, `ple=disk`, `cram=0` |
+| **48 GB** (~44 GiB) | `3584` / `4096` | `PIN_ALL`, `cram=2048` | `PIN_ALL`, `cram=1536` | `PARTIAL`, `cram=0` | `PARTIAL`, `ple=disk`, `cram=0` |
+| **64 GB** (~60 GiB) | `5120` / `5632` | `PIN_ALL`, `cram=8704` | `PIN_ALL`, `cram=8192` | `PIN_ALL`/`PARTIAL` (`cram=0`) | `PIN_ALL`, `ple=disk`, `cram=0` |
+| **80 GB** (~74 GiB) | `6144` / `7168` | `PIN_ALL`, `cram=14848` | `PIN_ALL`, `cram=13824` | `PIN_ALL`, `cram=8192` | `PIN_ALL`, `ple=disk`, `cram=4608` |
+| **96 GB** (~90 GiB) | `7680` / `9216` | `PIN_ALL`, `cram=21504` | `PIN_ALL`, `cram=20480` | `PIN_ALL`, `cram=14848` | `PIN_ALL`, `ple=disk`, `cram=8704` |
+| **128 GB** (~120 GiB) | `10240` / `10240` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=26624` | `PIN_ALL`, `ple=RAM`, `cram=9728` |
+| **192–256 GB** | `10240` / `10240` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `cram=32768` | `PIN_ALL`, `ple=RAM`, `cram=32768` |
 
 > **64 GB RAM recommendation:** For NemoChonk-Nano on 64 GB DDR5, **IQ3_XXS (`32.9 GiB` experts)** is 100% RAM-resident (`PIN_ALL`) with zero SSD reads after load. **MXFP4 (`45.9 GiB` experts)** runs via the partial host arena (`--cache-ram 0` automatically set to prevent prompt-cache RAM pressure) and streams cold experts from your NVMe during prefill.
 
@@ -120,6 +121,7 @@ Explicit CLI flag  >  Explicit environment variable  >  Valinor Autopilot  >  C+
 | Keep more GPU VRAM free (avoid VRAM OOM on long prompts) | `GGML_CUDA_MOE_CACHE_RESERVE_MB=2048` (higher = more free VRAM per card) |
 | Override context / batch / prompt cache | `-c 131072`, `-b 4096 -ub 4096`, `--cache-ram 0` |
 | Disable host expert arena (use OS page cache) | `GGML_CUDA_MOE_ARENA_MB=0` (or `GGML_CUDA_MOE_ARENA_MB=0 GGML_CUDA_MOE_PIN=0`) |
+| Control PLE n-gram table RAM residency | `LLAMA_PLE_RAM=0` (keep mmap'd on disk/page cache) or `LLAMA_PLE_RAM=1` (force resident in RAM) |
 | Opt back into NemoChonk direct VRAM experts | `LLAMA_TP_EXPERT_VRAM=1` |
 | Disable FP16 TP allreduce | `GGML_TP_FP16=0` |
 

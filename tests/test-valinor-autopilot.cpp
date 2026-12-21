@@ -59,7 +59,7 @@ static valinor_model_snapshot make_nemochonk(uint64_t exp_mib, uint64_t dense_mi
     return m;
 }
 
-static valinor_model_snapshot make_qwen38(uint64_t exp_mib, uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0) {
+static valinor_model_snapshot make_qwen38(uint64_t exp_mib, uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0, uint64_t ple_mib = 0) {
     valinor_model_snapshot m;
     m.probed       = true;
     m.path         = "/models/Qwen3.8-Flash-Next-00001-of-00033.gguf";
@@ -68,8 +68,9 @@ static valinor_model_snapshot make_qwen38(uint64_t exp_mib, uint64_t dense_mib, 
     m.expert_count = 512;
     m.split_count  = 33;
     m.expert_bytes = exp_mib * 1024ull * 1024ull;
+    m.ple_bytes    = ple_mib * 1024ull * 1024ull;
     m.dense_bytes  = dense_mib * 1024ull * 1024ull;
-    m.total_bytes  = m.expert_bytes + m.dense_bytes;
+    m.total_bytes  = m.expert_bytes + m.ple_bytes + m.dense_bytes;
     m.draft_kind   = draft;
     m.draft_bytes  = draft_mib * 1024ull * 1024ull;
     if (draft != VALINOR_DRAFT_NONE) {
@@ -504,6 +505,20 @@ static void test_gguf_probe_and_companion_discovery() {
     // Mismatched expert count in ranking file must be rejected
     write_strp_ranking(ranking, 28, 256);
     CHECK(valinor_probe_model(s1, "").discovered_ranking_path.empty());
+
+    // PLE tensor (per_layer_token_embd.weight) must be classified into ple_bytes separately from expert_bytes
+    const std::string q38_ple = (tmp / "Qwen3.8-PLE-Test.gguf").string();
+    write_synthetic_gguf(q38_ple, "qwen4exp", 48, 512, 1, 0, {
+        { "blk.0.attn_q.weight", 1000 },
+        { "blk.1.ffn_up_exps.weight", 2500 },
+        { "per_layer_token_embd.weight", 4000 },
+    });
+    const auto m_ple = valinor_probe_model(q38_ple, "");
+    CHECK(m_ple.probed);
+    CHECK(m_ple.dense_bytes  == 4000);
+    CHECK(m_ple.expert_bytes == 10000);
+    CHECK(m_ple.ple_bytes    == 16000);
+    CHECK(m_ple.total_bytes  == 30000);
 
     fs::remove_all(tmp, ec);
 }
@@ -1269,6 +1284,199 @@ static void test_muse_glimmer_quants_and_tp() {
     }
 }
 
+static void test_ple_ram_accounting_and_cache_ram_eviction() {
+    constexpr uint64_t IQ3_EXP_MIB   = 49743; // ~48.6 GiB routed experts
+    constexpr uint64_t AGNES_EXP_MIB = 63488; // ~62.0 GiB routed experts
+    constexpr uint64_t PLE_MIB       = 36659; // ~35.8 GiB n-gram PLE table
+
+    // 1) 96 GB Linux (~90 GiB avail) + 2x 7900 XTX + Flash-Next IQ3_KS (48.6 GiB exp + 35.8 GiB PLE):
+    //    Experts fit 100% PIN_ALL; PLE stays on disk (LLAMA_PLE_RAM=0); gentle auto cache_ram (~8 GiB) enabled; full batch=32768.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 96 * 1024;
+        hw.ram_avail_mib = 90 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
+
+        const auto m_iq3 = make_qwen38(IQ3_EXP_MIB, 5120, VALINOR_DRAFT_DFLASH2, 1100, PLE_MIB);
+        const auto plan  = valinor_compute_plan(hw, m_iq3, {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(!plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "PIN_ALL");
+        CHECK(plan.has_ple);
+        CHECK(!plan.ple_in_ram);
+        CHECK(plan.emit_ple_ram_env);
+        CHECK(find_env(plan, "LLAMA_PLE_RAM") == "0");
+        CHECK(plan.cache_ram_mib == 8704); // 30% of (82.5 - 48.6 - 4.0) GiB = 8.97 GiB -> 8704 MiB
+        CHECK(plan.n_batch == 32768 && plan.n_ubatch == 32768);
+        const std::string s = valinor_format_plan_summary(plan, false);
+        CHECK(s.find("ple 35.7 GiB") != std::string::npos || s.find("ple 35.8 GiB") != std::string::npos);
+        CHECK(s.find("ple=disk") != std::string::npos);
+
+        // Verify valinor_autopilot_apply_params marks cache_ram_set=true so server-context doesn't wipe auto cache_ram on >RAM total GGUF!
+        common_params params;
+        params.tensor_buft_overrides.assign(4, { nullptr, nullptr });
+        valinor_autopilot_apply_params(plan, params, {});
+        CHECK(params.cache_ram_mib == 8704);
+        CHECK(params.cache_ram_set);
+    }
+
+    // 2) 96 GB Linux (~90 GiB avail) + 2x 7900 XTX + Agnes IQ4_XS (62 GiB exp + 35.8 GiB PLE = 101.8 GiB total):
+    //    Experts still fit 100% PIN_ALL with PLE on disk, auto cache_ram=4608 MiB, batch=32768!
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 96 * 1024;
+        hw.ram_avail_mib = 90 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
+
+        const auto m_agnes = make_qwen38(AGNES_EXP_MIB, 5120, VALINOR_DRAFT_DFLASH2, 1100, PLE_MIB);
+        const auto plan    = valinor_compute_plan(hw, m_agnes, {});
+        CHECK(plan.active);
+        CHECK(!plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "PIN_ALL");
+        CHECK(plan.has_ple && !plan.ple_in_ram);
+        CHECK(find_env(plan, "LLAMA_PLE_RAM") == "0");
+        CHECK(plan.cache_ram_mib == 4608);
+        CHECK(plan.n_batch == 32768 && plan.n_ubatch == 32768);
+    }
+
+    // 3) 64 GB Linux (~55.4 GiB avail) + 2x 7900 XTX:
+    //    - IQ3_KS (48.6 GiB exp): PIN_ALL (fits!), PLE on disk, cache_ram=0 (tight headroom < 6 GiB), ckpts=4
+    //    - Agnes IQ4_XS (62 GiB exp): PARTIAL_ARENA (margin 8192), PLE on disk, cache_ram=0, batch=8192
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 56730; // 55.4 GiB
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
+
+        const auto p_iq3 = valinor_compute_plan(hw, make_qwen38(IQ3_EXP_MIB, 5120, VALINOR_DRAFT_DFLASH2, 1100, PLE_MIB), {});
+        CHECK(p_iq3.active);
+        CHECK(!p_iq3.partial_arena_expected);
+        CHECK(p_iq3.host_tier_desc == "PIN_ALL");
+        CHECK(!p_iq3.ple_in_ram && find_env(p_iq3, "LLAMA_PLE_RAM") == "0");
+        CHECK(p_iq3.cache_ram_mib == 0);
+        CHECK(p_iq3.ctx_checkpoints == 4);
+
+        const auto p_agnes = valinor_compute_plan(hw, make_qwen38(AGNES_EXP_MIB, 5120, VALINOR_DRAFT_DFLASH2, 1100, PLE_MIB), {});
+        CHECK(p_agnes.active);
+        CHECK(p_agnes.partial_arena_expected);
+        CHECK(p_agnes.host_tier_desc == "PARTIAL_ARENA");
+        CHECK(p_agnes.arena_margin_mib == 8192);
+        CHECK(!p_agnes.ple_in_ram && find_env(p_agnes, "LLAMA_PLE_RAM") == "0");
+        CHECK(p_agnes.cache_ram_mib == 0);
+        CHECK(p_agnes.n_batch == 8192);
+    }
+
+    // 4) 128 GB Linux (120 GiB avail) + 2x 7900 XT + Flash-Next IQ3_KS:
+    //    - Default: PLE fits in RAM! (48.6 + 35.8 + 2*10 = 104.4 <= 120 GiB), auto cache_ram ~9.5 GiB
+    //    - Modest explicit --cache-ram 16384: still fits with PLE in RAM -> keeps ple=RAM
+    //    - Large explicit --cache-ram 32768: would not fit alongside PLE -> auto-leaves PLE on disk (LLAMA_PLE_RAM=0) + note!
+    //    - Unlimited explicit --cache-ram -1: auto-leaves PLE on disk (LLAMA_PLE_RAM=0)!
+    //    - Explicit LLAMA_PLE_RAM=0 user override: keeps user env, ple=disk [user], auto cache_ram capped at 12288 for PLE page cache
+    //    - Explicit LLAMA_PLE_RAM=1 user override with --cache-ram 32768: honors user's LLAMA_PLE_RAM=1
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+        const auto m_iq3 = make_qwen38(IQ3_EXP_MIB, 5120, VALINOR_DRAFT_DFLASH2, 1100, PLE_MIB);
+
+        // 4a) Default: PLE in RAM
+        const auto p_def = valinor_compute_plan(hw, m_iq3, {});
+        CHECK(p_def.active);
+        CHECK(!p_def.partial_arena_expected);
+        CHECK(p_def.has_ple && p_def.ple_in_ram);
+        CHECK(!p_def.emit_ple_ram_env);
+        CHECK(find_env(p_def, "LLAMA_PLE_RAM").empty());
+        CHECK(p_def.cache_ram_mib == 9728); // 45% of (110 - 48.6 - 35.8 - 4.0) GiB = 9.7 GiB -> 9728 MiB
+        CHECK(valinor_format_plan_summary(p_def, false).find("ple=RAM") != std::string::npos);
+
+        // 4b) Modest explicit --cache-ram 16384 still fits alongside RAM-resident PLE
+        valinor_user_overrides ov_modest;
+        ov_modest.cache_ram_explicit = true;
+        ov_modest.cache_ram_value    = 16384;
+        const auto p_modest = valinor_compute_plan(hw, m_iq3, ov_modest);
+        CHECK(p_modest.ple_in_ram);
+        CHECK(find_env(p_modest, "LLAMA_PLE_RAM").empty());
+        CHECK(p_modest.cache_ram_mib == 16384 && p_modest.cache_ram_from_user);
+
+        // 4c) Large explicit --cache-ram 32768 evicts PLE to disk automatically
+        valinor_user_overrides ov_large;
+        ov_large.cache_ram_explicit = true;
+        ov_large.cache_ram_value    = 32768;
+        const auto p_large = valinor_compute_plan(hw, m_iq3, ov_large);
+        CHECK(!p_large.ple_in_ram);
+        CHECK(p_large.emit_ple_ram_env);
+        CHECK(find_env(p_large, "LLAMA_PLE_RAM") == "0");
+        CHECK(p_large.cache_ram_mib == 32768 && p_large.cache_ram_from_user);
+        CHECK(!p_large.warnings.empty());
+        CHECK(p_large.warnings[0].find("LLAMA_PLE_RAM=0") != std::string::npos);
+        CHECK(p_large.warnings[0].find("32768") != std::string::npos);
+
+        // 4d) Unlimited --cache-ram -1 evicts PLE to disk automatically
+        valinor_user_overrides ov_unlim;
+        ov_unlim.cache_ram_explicit = true;
+        ov_unlim.cache_ram_value    = -1;
+        const auto p_unlim = valinor_compute_plan(hw, m_iq3, ov_unlim);
+        CHECK(!p_unlim.ple_in_ram);
+        CHECK(find_env(p_unlim, "LLAMA_PLE_RAM") == "0");
+
+        // 4e) Explicit user LLAMA_PLE_RAM=0 override
+        valinor_user_overrides ov_ple_off;
+        ov_ple_off.ple_ram_env_explicit = true;
+        ov_ple_off.ple_ram_env_value    = false;
+        const auto p_ple_off = valinor_compute_plan(hw, m_iq3, ov_ple_off);
+        CHECK(!p_ple_off.ple_in_ram && p_ple_off.ple_ram_from_user);
+        CHECK(find_env(p_ple_off, "LLAMA_PLE_RAM").empty()); // never re-emit user env
+        CHECK(p_ple_off.cache_ram_mib == 12288);             // capped at 12 GiB while PLE uses OS page cache
+        CHECK(valinor_format_plan_summary(p_ple_off, false).find("ple=disk [user]") != std::string::npos);
+        CHECK(valinor_format_plan_summary(p_ple_off, true).find("LLAMA_PLE_RAM=0  [user env kept]") != std::string::npos);
+
+        // 4f) Explicit user LLAMA_PLE_RAM=1 override with large --cache-ram still honors user's explicit LLAMA_PLE_RAM=1
+        valinor_user_overrides ov_ple_on;
+        ov_ple_on.ple_ram_env_explicit = true;
+        ov_ple_on.ple_ram_env_value    = true;
+        ov_ple_on.cache_ram_explicit   = true;
+        ov_ple_on.cache_ram_value      = 32768;
+        const auto p_ple_on = valinor_compute_plan(hw, m_iq3, ov_ple_on);
+        CHECK(p_ple_on.ple_in_ram && p_ple_on.ple_ram_from_user);
+        CHECK(find_env(p_ple_on, "LLAMA_PLE_RAM").empty());
+        CHECK(valinor_format_plan_summary(p_ple_on, false).find("ple=RAM [user]") != std::string::npos);
+    }
+
+    // 5) 128 GB Linux (120 GiB avail) + Agnes IQ4_XS (62 GiB exp + 35.8 GiB PLE):
+    //    Default fits PLE in RAM (62 + 35.8 + 20 = 117.8 <= 120), cache_ram=3584; --cache-ram 16384 auto-evicts PLE to disk!
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+        const auto m_agnes = make_qwen38(AGNES_EXP_MIB, 5120, VALINOR_DRAFT_DFLASH2, 1100, PLE_MIB);
+
+        const auto p_def = valinor_compute_plan(hw, m_agnes, {});
+        CHECK(p_def.ple_in_ram);
+        CHECK(find_env(p_def, "LLAMA_PLE_RAM").empty());
+        CHECK(p_def.cache_ram_mib == 3584);
+
+        valinor_user_overrides ov_16g;
+        ov_16g.cache_ram_explicit = true;
+        ov_16g.cache_ram_value    = 16384;
+        const auto p_16g = valinor_compute_plan(hw, m_agnes, ov_16g);
+        CHECK(!p_16g.ple_in_ram);
+        CHECK(find_env(p_16g, "LLAMA_PLE_RAM") == "0");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1291,6 +1499,7 @@ int main() {
     test_user_override_reflection_and_partial_arena_margin();
     test_nextgen_perf_autopilot_profile();
     test_muse_glimmer_quants_and_tp();
+    test_ple_ram_accounting_and_cache_ram_eviction();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

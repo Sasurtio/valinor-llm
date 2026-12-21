@@ -6,6 +6,19 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-21 — Autopilot PLE Accounting, Large `--cache-ram` Auto-Eviction, & Launcher PLE Toggle
+
+- **Separate PLE (`per_layer_token_embd`) tracking in Autopilot (`common/valinor-autopilot.{h,cpp}`):**
+  - Split `ple_bytes` out from `expert_bytes` during GGUF header probing so routed MoE expert arena sizing (`PIN_ALL` vs `PARTIAL_ARENA`) reflects actual MoE experts (`~48.6–62 GiB` on Qwen3.8-Flash-Next/Agnes) rather than double-counting the `~35.8 GiB` n-gram PLE table.
+  - Mirrors `llama-model.cpp`'s PLE RAM residency check (`experts + ple + 2 × margin ≤ avail`) and **automatically emits `LLAMA_PLE_RAM=0`** when an explicit user `--cache-ram` (including `-1` unlimited) would not fit alongside a RAM-resident PLE table (e.g., 128 GB hosts passing `--cache-ram 32768`), while always honoring explicit `LLAMA_PLE_RAM=0/1` overrides.
+  - Sizes auto `--cache-ram` cleanly on 80–96 GB hosts with disk-backed PLE (`30%` Linux / `25%` Windows of excess headroom, capped at `12288 MiB` to preserve OS page cache for PLE reads) and marks `params.cache_ram_set = true` so `server-context.cpp` does not zero out Autopilot's prompt cache when total GGUF size exceeds physical RAM.
+- **Windows `LLAMA_PLE_RAM` support (`src/llama-mmap.cpp`):**
+  - Implemented `llama_mmap::make_resident()` on Windows via chunked `PrefetchVirtualMemory` and `llama_host_room_bytes()` via `GlobalMemoryStatusEx` (`ullAvailPhys`) so `LLAMA_PLE_RAM=0/1` and auto-fit behave consistently on Windows and Linux.
+- **UI toggle in `valinor-launcher.exe` (`tools/valinor-launcher/valinor-launcher.cpp`):**
+  - Added the **PLE in RAM** toggle (`Auto` / `RAM` / `Disk`) beside the Autopilot checkbox with live plan re-evaluation when `Cache RAM` changes, `LLAMA_PLE_RAM` env emission for Launch & Copy CLI, `PleRam` persistence in `launcher.ini` and saved profiles, and automated `--self-test` verification.
+
+---
+
 ## 2026-12-20 — Muse-Glimmer-1.5-30B Full Support (All Quants, Zero-Bloat TP=2, Native GPU DFlash2, Vision & Autopilot)
 
 - **Model graph, NVFP4 scale fix, & `inkling2` tokenizer (`src/models/muse-glimmer.cpp`, `src/llama-vocab.cpp`, `src/llama-graph.{h,cpp}`, `src/models/dflash.cpp`):**

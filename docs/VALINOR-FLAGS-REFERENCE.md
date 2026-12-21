@@ -116,6 +116,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `GGML_CUDA_MOE_CACHE_RANKING_PRELOAD` | unset | unset | Alias for `GGML_CUDA_MOE_CACHE_PRELOAD`. |
 | `GGML_CUDA_MOE_ARENA_MARGIN_MB` | `4096` | `10240` (128 GB), `4096` (64 GB), `2048` (32 GB) | System RAM (MiB) left free when auto-sizing the host expert arena. |
 | `GGML_CUDA_MOE_ARENA_MB` | auto | auto | Fix the host expert arena to an exact size in MiB (`0` disables the arena and uses OS page cache). |
+| `LLAMA_PLE_RAM` | auto (`host + ple + 2×margin ≤ room`) | auto (emits `0` when PLE doesn't fit alongside experts + requested `--cache-ram`) | Load `per_layer_token_embd` n-gram table into RAM (`1` = force RAM, `0` = keep mmap'd in OS page cache). |
 | `GGML_CUDA_MOE_MLOCK` | `1` | `1` | Lock host-arena experts in RAM (`mlock`) so Linux compaction cannot move them (`0` disables). |
 | `GGML_CUDA_MOE_PIN` | `1` | `1` | Register host expert memory with the GPU driver for zero-copy DMA (`0` disables). |
 | `GGML_CUDA_MOE_GPU_FAST` | `1` under `LLAMA_TP=1`, `0` on 1-GPU | `1` (TP=2 & NemoChonk) | Enable GPU-direct fast-path MoE execution when all active experts are cache hits. |

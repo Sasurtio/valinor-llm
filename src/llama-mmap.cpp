@@ -757,6 +757,40 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    size_t make_resident(size_t first, size_t last) {
+        if (!addr || last <= first || first >= size) {
+            return 0;
+        }
+        last = std::min(last, size);
+#if _WIN32_WINNT >= 0x602
+        BOOL (WINAPI *pPrefetchVirtualMemory) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        pPrefetchVirtualMemory = (decltype(pPrefetchVirtualMemory))(void *) GetProcAddress(hKernel32, "PrefetchVirtualMemory");
+        if (!pPrefetchVirtualMemory) {
+            return 0;
+        }
+        const size_t piece = (size_t) 64 << 20;
+        size_t done = 0;
+        for (size_t off = first; off < last; off += piece) {
+            const size_t len = std::min(piece, last - off);
+            WIN32_MEMORY_RANGE_ENTRY entry;
+            entry.VirtualAddress = (char *) addr + off;
+            entry.NumberOfBytes  = (SIZE_T) len;
+            if (!pPrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0)) {
+                LLAMA_LOG_WARN("warning: PrefetchVirtualMemory failed: %s\n",
+                        llama_format_win_err(GetLastError()).c_str());
+                break;
+            }
+            done += len;
+        }
+        return done;
+#else
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return 0;
+#endif
+    }
+
     ~impl() {
         if (hMapping) {
             if (addr) {
@@ -805,6 +839,10 @@ void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragme
 size_t llama_mmap::make_resident(const struct llama_file * file, size_t first, size_t last, int n_threads) {
 #ifdef _POSIX_MAPPED_FILES
     return pimpl->make_resident(file->file_id(), first, last, n_threads);
+#elif defined(_WIN32)
+    GGML_UNUSED(file);
+    GGML_UNUSED(n_threads);
+    return pimpl->make_resident(first, last);
 #else
     GGML_UNUSED(file); GGML_UNUSED(first); GGML_UNUSED(last); GGML_UNUSED(n_threads);
     return 0;
@@ -1083,6 +1121,13 @@ size_t llama_host_room_bytes() {
         }
     }
     return room;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        return (size_t) ms.ullAvailPhys;
+    }
+    return SIZE_MAX;
 #else
     return SIZE_MAX;
 #endif

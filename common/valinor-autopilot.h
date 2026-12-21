@@ -66,6 +66,7 @@ struct valinor_model_snapshot {
     uint32_t          split_count  = 1;
     uint64_t          total_bytes  = 0;
     uint64_t          expert_bytes = 0;
+    uint64_t          ple_bytes    = 0; // per_layer_token_embd (n-gram hash table, e.g. ~35.8 GiB on Qwen3.8)
     uint64_t          dense_bytes  = 0;
 
     std::string       draft_path;
@@ -131,6 +132,8 @@ struct valinor_user_overrides {
     int         pct0_env_value          = 50;
     bool        margin_env_explicit     = false;
     int64_t     margin_env_value        = 0;
+    bool        ple_ram_env_explicit    = false;
+    bool        ple_ram_env_value       = false;
     bool        reserve_env_explicit    = false;
     int32_t     reserve_env_value       = 0;
     bool        shexp_stream_env_explicit = false;
@@ -160,6 +163,10 @@ struct valinor_plan {
     std::string host_tier_desc;         // "PIN_ALL" or "PARTIAL_ARENA"
     int64_t     arena_margin_mib        = 4096;
     bool        margin_from_user        = false;
+    bool        has_ple                 = false;
+    bool        ple_in_ram              = false;
+    bool        ple_ram_from_user       = false;
+    bool        emit_ple_ram_env        = false; // emit LLAMA_PLE_RAM=0 when Autopilot keeps PLE on disk
     int32_t     cache_reserve_mib       = 1024;
     bool        reserve_from_user       = false;
     int32_t     cache_ram_mib           = 0;

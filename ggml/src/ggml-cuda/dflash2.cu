@@ -263,9 +263,12 @@ struct ggml_cuda_dflash2 {
     static constexpr int kMetaAncPos  = 33;  // anchor position s
     static constexpr int kMetaEpoch   = 34;  // ring epoch
     static constexpr int kMetaRow0    = 35;  // tap row0
-    static constexpr int kMetaDevTaps = 36;  // use_dev_taps
-    static constexpr int kMetaDevEmbd = 37;  // use_dev_embd
-    static constexpr int kMetaSize    = 64;
+    static constexpr int kMetaDevTaps  = 36;  // use_dev_taps
+    static constexpr int kMetaDevEmbd  = 37;  // use_dev_embd
+    static constexpr int kMetaTempBits = 38;  // float bits of draft temperature (0 = greedy)
+    static constexpr int kMetaSeed     = 39;  // uint32_t per-round PRNG seed
+    static constexpr int kMetaWantQ    = 40;  // 1 = sample from softmax(sc / temp) & export top_k q
+    static constexpr int kMetaSize     = 64;
 
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
 
@@ -332,6 +335,8 @@ struct ggml_cuda_dflash2 {
     int32_t  * h_out = nullptr;
     int32_t  * out_tok = nullptr;
     float    * out_prob = nullptr;
+    int32_t  * h_out_q_tok = nullptr, * out_q_tok = nullptr;
+    float    * h_out_q_prob = nullptr, * out_q_prob = nullptr;
 
     float    * kring[8]   = {}, * vring[8]   = {};
     uint16_t * kring16[8] = {}, * vring16[8] = {};
@@ -378,7 +383,9 @@ struct ggml_cuda_dflash2 {
     int32_t * d_batch_meta = nullptr;
     int32_t * h_batch_meta = nullptr, * m_batch_meta = nullptr;
     float   * h_embd_batch = nullptr, * m_embd_batch = nullptr;
-    int32_t * h_out_batch  = nullptr, * out_tok_batch = nullptr;
+    int32_t * h_out_batch        = nullptr, * out_tok_batch    = nullptr;
+    int32_t * h_out_q_tok_batch  = nullptr, * out_q_tok_batch  = nullptr;
+    float   * h_out_q_prob_batch = nullptr, * out_q_prob_batch = nullptr;
     int       batch_meta_ints = 0;
     int ndraft = 7;
     int64_t rounds = 0;
@@ -516,10 +523,14 @@ struct ggml_cuda_dflash2 {
         if (h_meta)       { cudaFreeHost(h_meta); }
         if (h_tap_ptrs)   { cudaFreeHost(h_tap_ptrs); }
         if (h_embd)       { cudaFreeHost(h_embd); }
-        if (h_out)        { cudaFreeHost(h_out); }
-        if (h_batch_meta) { cudaFreeHost(h_batch_meta); }
-        if (h_embd_batch) { cudaFreeHost(h_embd_batch); }
-        if (h_out_batch)  { cudaFreeHost(h_out_batch); }
+        if (h_out)              { cudaFreeHost(h_out); }
+        if (h_out_q_tok)        { cudaFreeHost(h_out_q_tok); }
+        if (h_out_q_prob)       { cudaFreeHost(h_out_q_prob); }
+        if (h_batch_meta)       { cudaFreeHost(h_batch_meta); }
+        if (h_embd_batch)       { cudaFreeHost(h_embd_batch); }
+        if (h_out_batch)        { cudaFreeHost(h_out_batch); }
+        if (h_out_q_tok_batch)  { cudaFreeHost(h_out_q_tok_batch); }
+        if (h_out_q_prob_batch) { cudaFreeHost(h_out_q_prob_batch); }
         if (cs) { cudaStreamDestroy(cs); }
     }
 
@@ -834,7 +845,7 @@ struct ggml_cuda_dflash2 {
                   dev(&pair_scratch, pair_n) &&
                   dev(&topscratch, Ds_b * (size_t) kDf2TopBlocks * (size_t) top_k * 2) && dev(&landing, Bs_b * tap_n) && dev(&ctx_taps, 64 * tap_n) && dev(&ctx_pos, 64);
         if (ok && max_batch > 1) {
-            batch_meta_ints = (int) (Bs_b + 64 + (size_t) max_batch * 4);
+            batch_meta_ints = (int) (Bs_b + 64 + (size_t) max_batch * 8);
             ok = dev(&xqp_head, Ds_b * (size_t) N + 4096) &&
                  dev(&xdp_head, Ds_b * (size_t) (N / 32) + 64) &&
                  dev(&d_batch_meta, (size_t) batch_meta_ints);
@@ -917,6 +928,10 @@ struct ggml_cuda_dflash2 {
         h_embd = (float *) hd; m_embd = (float *) dd;
         if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
         h_out = (int32_t *) hd; out_tok = (int32_t *) dd; out_prob = (float *) dd + 16;
+        if (!mapped((size_t) kMaxRows * 32 * 4, &hd, &dd)) { err = "dflash2: mapped q_tok"; return false; }
+        h_out_q_tok = (int32_t *) hd; out_q_tok = (int32_t *) dd;
+        if (!mapped((size_t) kMaxRows * 32 * 4, &hd, &dd)) { err = "dflash2: mapped q_prob"; return false; }
+        h_out_q_prob = (float *) hd; out_q_prob = (float *) dd;
         if (max_batch > 1) {
             if (!mapped((size_t) batch_meta_ints * 4, &hd, &dd)) { err = "dflash2: mapped batch meta"; return false; }
             h_batch_meta = (int32_t *) hd; m_batch_meta = (int32_t *) dd;
@@ -924,6 +939,10 @@ struct ggml_cuda_dflash2 {
             h_embd_batch = (float *) hd; m_embd_batch = (float *) dd;
             if (!mapped((size_t) max_batch * 32 * 4, &hd, &dd)) { err = "dflash2: mapped batch output"; return false; }
             h_out_batch = (int32_t *) hd; out_tok_batch = (int32_t *) dd;
+            if (!mapped((size_t) max_batch * (size_t) kMaxRows * 32 * 4, &hd, &dd)) { err = "dflash2: mapped batch q_tok"; return false; }
+            h_out_q_tok_batch = (int32_t *) hd; out_q_tok_batch = (int32_t *) dd;
+            if (!mapped((size_t) max_batch * (size_t) kMaxRows * 32 * 4, &hd, &dd)) { err = "dflash2: mapped batch q_prob"; return false; }
+            h_out_q_prob_batch = (float *) hd; out_q_prob_batch = (float *) dd;
         }
         rt_blk = rt_ctx + (size_t) kMaxRows * 128;   // a round's table: rows 0..15 its context rows, 16..16+B-1 its block's (one launch)
         cudaMemset(rt_ctx, 0, rt_total_rows * 128 * 4);
@@ -1292,7 +1311,9 @@ struct ggml_cuda_dflash2 {
         const Tensor & sc = find("candidate_selector.successor_codebook");
         const Df2CbFmt cb_fmt = pc.dtype == "q4_0" ? DF2_CB_Q4_0 : (pc.dtype == "q8_0" ? DF2_CB_Q8_0 : DF2_CB_BF16);
         df2_select_fmt(hsel, topval, toptok, blob + pc.off, blob + sc.off, rank, ndraft, d_meta + kMetaAnchor,
-                       out_tok, out_prob, cs, cb_fmt, pair_scratch, top_k);
+                       out_tok, out_prob, cs, cb_fmt, pair_scratch, top_k,
+                       d_meta + kMetaTempBits, reinterpret_cast<const uint32_t *>(d_meta + kMetaSeed),
+                       d_meta + kMetaWantQ, out_q_tok, out_q_prob);
     }
 
     void profile_round(int n_new, int slot = 0) {
@@ -1520,7 +1541,9 @@ struct ggml_cuda_dflash2 {
         const Tensor & sc = find("candidate_selector.successor_codebook");
         const Df2CbFmt cb_fmt = pc.dtype == "q4_0" ? DF2_CB_Q4_0 : (pc.dtype == "q8_0" ? DF2_CB_Q8_0 : DF2_CB_BF16);
         df2_select_fmt(hsel, topval, toptok, blob + pc.off, blob + sc.off, rank, ndraft, d_meta + kMetaAnchor,
-                       out_tok, out_prob, cs, cb_fmt, pair_scratch, top_k);
+                       out_tok, out_prob, cs, cb_fmt, pair_scratch, top_k,
+                       d_meta + kMetaTempBits, reinterpret_cast<const uint32_t *>(d_meta + kMetaSeed),
+                       d_meta + kMetaWantQ, out_q_tok, out_q_prob);
         rec(ev_sel);
         cudaStreamSynchronize(cs);
 
@@ -1751,10 +1774,16 @@ struct ggml_cuda_dflash2 {
         //   [off_anc .. off_anc + S)       : anchor token IDs
         //   [off_apos .. off_apos + S)     : anchor positions
         //   [off_ep .. off_ep + S)         : per-slot ring epochs
-        const int off_ctx  = M_blk;
-        const int off_anc  = off_ctx + 64;
-        const int off_apos = off_anc + max_batch;
-        const int off_ep   = off_apos + max_batch;
+        //   [off_temp .. off_temp + S)     : per-slot float temperature bits
+        //   [off_seed .. off_seed + S)     : per-slot uint32 PRNG seeds
+        //   [off_wantq .. off_wantq + S)   : per-slot want_q flag (1 = sample & export top_k q)
+        const int off_ctx   = M_blk;
+        const int off_anc   = off_ctx + 64;
+        const int off_apos  = off_anc + max_batch;
+        const int off_ep    = off_apos + max_batch;
+        const int off_temp  = off_ep + max_batch;
+        const int off_seed  = off_temp + max_batch;
+        const int off_wantq = off_seed + max_batch;
 
         for (int i = 0; i < S; ++i) {
             const auto & r = reqs[i];
@@ -1768,6 +1797,14 @@ struct ggml_cuda_dflash2 {
             h_batch_meta[off_anc  + i] = r.anchor;
             h_batch_meta[off_apos + i] = (int32_t) s_pos;
             h_batch_meta[off_ep   + i] = slot_epoch[(size_t) r.slot];
+            const bool want_q_i = (r.temp > 0.0f && r.q_tok != nullptr && r.q_prob != nullptr && r.q_stride >= top_k);
+            int32_t tbits = 0;
+            if (want_q_i) {
+                std::memcpy(&tbits, &r.temp, sizeof(int32_t));
+            }
+            h_batch_meta[off_temp  + i] = tbits;
+            h_batch_meta[off_seed  + i] = (int32_t) r.seed;
+            h_batch_meta[off_wantq + i] = want_q_i ? 1 : 0;
             if (!use_dev_embd) {
                 if (!r.anchor_embd) { return false; }
                 std::memcpy(h_embd_batch + (size_t) i * (size_t) N, r.anchor_embd, (size_t) N * sizeof(float));
@@ -1778,7 +1815,7 @@ struct ggml_cuda_dflash2 {
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
-        const int meta_copy_n = off_ep + S;
+        const int meta_copy_n = off_wantq + S;
         df2_copy_i32_kernel<<<(unsigned) ((meta_copy_n + 255) / 256), 256, 0, cs>>>(m_batch_meta, d_batch_meta, meta_copy_n);
 
         // 1. Batched context update across all slots with n_new > 0 (reads fc, k_proj, v_proj weights ONCE!)
@@ -1912,11 +1949,17 @@ struct ggml_cuda_dflash2 {
             const int32_t * anc_i = d_batch_meta + off_anc + i;
             int32_t * ot_i = out_tok_batch + i * 32;
             float   * op_i = reinterpret_cast<float *>(out_tok_batch + i * 32 + 16);
+            const size_t q_slot_off = (size_t) i * (size_t) kMaxRows * 32;
             df2_select_fmt(hsel + (size_t) i * ndraft_eff * rank,
                            topval + (size_t) i * ndraft_eff * top_k,
                            toptok + (size_t) i * ndraft_eff * top_k,
                            blob + pc.off, blob + sc.off, rank, ndraft_eff, anc_i,
-                           ot_i, op_i, cs, cb_fmt, pair_scratch, top_k);
+                           ot_i, op_i, cs, cb_fmt, pair_scratch, top_k,
+                           d_batch_meta + off_temp + i,
+                           reinterpret_cast<const uint32_t *>(d_batch_meta + off_seed + i),
+                           d_batch_meta + off_wantq + i,
+                           out_q_tok_batch + q_slot_off,
+                           out_q_prob_batch + q_slot_off);
         }
         if (cudaStreamSynchronize(cs) != cudaSuccess) {
             std::fprintf(stderr, "dflash2 draft_batch: %s\n", cudaGetErrorString(cudaGetLastError()));
@@ -1927,6 +1970,19 @@ struct ggml_cuda_dflash2 {
             for (int j = 0; j < cap_i; ++j) {
                 reqs[i].drafts[j] = ((volatile int32_t *) h_out_batch)[i * 32 + j];
                 reqs[i].probs[j]  = ((volatile float *) h_out_batch)[i * 32 + 16 + j];
+            }
+            const bool want_q_i = (reqs[i].temp > 0.0f && reqs[i].q_tok != nullptr && reqs[i].q_prob != nullptr && reqs[i].q_stride >= top_k);
+            if (want_q_i) {
+                if (reqs[i].out_top_k) { *reqs[i].out_top_k = top_k; }
+                const size_t q_slot_off = (size_t) i * (size_t) kMaxRows * 32;
+                for (int j = 0; j < cap_i; ++j) {
+                    for (int k = 0; k < top_k; ++k) {
+                        reqs[i].q_tok [(size_t) j * reqs[i].q_stride + k] = ((volatile int32_t *) h_out_q_tok_batch )[q_slot_off + (size_t) j * top_k + k];
+                        reqs[i].q_prob[(size_t) j * reqs[i].q_stride + k] = ((volatile float   *) h_out_q_prob_batch)[q_slot_off + (size_t) j * top_k + k];
+                    }
+                }
+            } else if (reqs[i].out_top_k) {
+                *reqs[i].out_top_k = 0;
             }
         }
         rounds++;
@@ -2245,7 +2301,9 @@ bool ggml_backend_cuda_dflash2_read_dev_taps(ggml_cuda_dflash2 * d, const float 
 }
 
 static bool df2_draft_single_slot(ggml_cuda_dflash2 * d, int slot, const float * const * layers, int n_layers, int64_t row0, const float * taps_host,
-                                  int n_new, int64_t pos0, int32_t anchor, const float * anchor_embd, int32_t * drafts, float * probs, int max_out) {
+                                  int n_new, int64_t pos0, int32_t anchor, const float * anchor_embd, int32_t * drafts, float * probs, int max_out,
+                                  float temp = 0.0f, uint32_t seed = 0, int32_t q_stride = 0,
+                                  int32_t * q_tok = nullptr, float * q_prob = nullptr, int32_t * out_top_k = nullptr) {
     if (!d || !d->bound || slot < 0 || slot >= d->n_slots || n_new < 0 || n_new > d->B) {
         return false;
     }
@@ -2286,6 +2344,14 @@ static bool df2_draft_single_slot(ggml_cuda_dflash2 * d, int slot, const float *
     d->h_meta[ggml_cuda_dflash2::kMetaRow0]    = (int32_t) row0;
     d->h_meta[ggml_cuda_dflash2::kMetaDevTaps] = use_dev_taps ? 1 : 0;
     d->h_meta[ggml_cuda_dflash2::kMetaDevEmbd] = use_dev_embd ? 1 : 0;
+    const bool want_q = (!d->is_dspine && temp > 0.0f && q_tok != nullptr && q_prob != nullptr && q_stride >= d->top_k);
+    int32_t tbits = 0;
+    if (want_q) {
+        std::memcpy(&tbits, &temp, sizeof(int32_t));
+    }
+    d->h_meta[ggml_cuda_dflash2::kMetaTempBits] = tbits;
+    d->h_meta[ggml_cuda_dflash2::kMetaSeed]     = (int32_t) seed;
+    d->h_meta[ggml_cuda_dflash2::kMetaWantQ]    = want_q ? 1 : 0;
     if (!use_dev_embd) {
         std::memcpy(d->h_embd, anchor_embd, (size_t) N * 4);
     }
@@ -2426,6 +2492,18 @@ static bool df2_draft_single_slot(ggml_cuda_dflash2 * d, int slot, const float *
         drafts[i] = made ? ((volatile int32_t *) d->h_out)[i] : 0;
         probs[i]  = made ? ((volatile float *) d->h_out)[16 + i] : 0.0f;
     }
+    if (want_q) {
+        if (out_top_k) { *out_top_k = d->top_k; }
+        for (int i = 0; i < n_out; ++i) {
+            const bool made = i < d->ndraft;
+            for (int k = 0; k < d->top_k; ++k) {
+                q_tok [(size_t) i * q_stride + k] = made ? ((volatile int32_t *) d->h_out_q_tok )[(size_t) i * d->top_k + k] : 0;
+                q_prob[(size_t) i * q_stride + k] = made ? ((volatile float   *) d->h_out_q_prob)[(size_t) i * d->top_k + k] : 0.0f;
+            }
+        }
+    } else if (out_top_k) {
+        *out_top_k = 0;
+    }
     d->rounds++;
     return true;
 }
@@ -2454,7 +2532,8 @@ bool ggml_backend_cuda_dflash2_draft_batch(ggml_cuda_dflash2 * d, const ggml_cud
         for (int i = 0; i < n_reqs; ++i) {
             const auto & r = reqs[i];
             if (!df2_draft_single_slot(d, r.slot, r.use_dev_taps ? dev_layers : nullptr, r.use_dev_taps ? n_layers : 0,
-                                       r.row0, r.taps_host, r.n_new, r.pos0, r.anchor, r.anchor_embd, r.drafts, r.probs, r.max_drafts)) {
+                                       r.row0, r.taps_host, r.n_new, r.pos0, r.anchor, r.anchor_embd, r.drafts, r.probs, r.max_drafts,
+                                       r.temp, r.seed, r.q_stride, r.q_tok, r.q_prob, r.out_top_k)) {
                 return false;
             }
         }
@@ -2477,7 +2556,8 @@ bool ggml_backend_cuda_dflash2_draft_batch(ggml_cuda_dflash2 * d, const ggml_cud
         if (S == 1) {
             const auto & r = reqs[i0];
             if (!df2_draft_single_slot(d, r.slot, r.use_dev_taps ? dev_layers : nullptr, r.use_dev_taps ? n_layers : 0,
-                                       r.row0, r.taps_host, r.n_new, r.pos0, r.anchor, r.anchor_embd, r.drafts, r.probs, r.max_drafts)) {
+                                       r.row0, r.taps_host, r.n_new, r.pos0, r.anchor, r.anchor_embd, r.drafts, r.probs, r.max_drafts,
+                                       r.temp, r.seed, r.q_stride, r.q_tok, r.q_prob, r.out_top_k)) {
                 return false;
             }
         } else {

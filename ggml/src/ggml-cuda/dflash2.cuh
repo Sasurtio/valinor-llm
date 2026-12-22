@@ -67,6 +67,13 @@ struct ggml_cuda_dflash2_draft_req {
     int32_t       max_drafts;    // per-request draft cap (<= 0 => d->ndraft)
     int32_t     * drafts;        // output [max_drafts]
     float       * probs;         // output [max_drafts]
+    // Optional lossless speculative rejection sampling (temp > 0 && q_tok && q_prob && q_stride >= top_k):
+    float         temp;          // > 0: sample from softmax(sc / temp) & export top_k q; <= 0: greedy
+    uint32_t      seed;          // per-round PRNG seed for GPU selector sampling
+    int32_t       q_stride;      // caller buffer stride per draft position (>= top_k, e.g. 32)
+    int32_t     * q_tok;         // optional output [max_drafts * q_stride]
+    float       * q_prob;        // optional output [max_drafts * q_stride]
+    int32_t     * out_top_k;     // optional: receives selector top_k (16 or 32) when q is exported
 };
 
 struct ggml_cuda_dflash2_tensor_desc {

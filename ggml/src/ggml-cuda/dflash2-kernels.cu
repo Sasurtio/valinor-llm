@@ -2446,11 +2446,67 @@ __device__ __forceinline__ float q8row_at(const uint8_t* row, int i) {
     return (float) ((int8_t) blk[2 + (i & 31)]) * d;
 }
 
+// Per-row selector pick: bitwise-identical greedy argmax when !do_sample; exact temperature-scaled softmax
+// sampling + top-K distribution export for lossless speculative rejection sampling when do_sample.
+template <int TOP_K>
+__device__ __forceinline__ int df2_select_step(
+    const float* sc, const int32_t* row_tok, int row_idx,
+    bool do_sample, float inv_t, uint32_t& rng_state,
+    int32_t* out_tok, float* out_prob, int32_t* out_q_tok, float* out_q_prob) {
+    int bj = 0;
+    float bv = sc[0];
+    for (int j = 1; j < TOP_K; ++j)
+        if (sc[j] > bv) { bv = sc[j]; bj = j; }
+    float z = 0.0f;
+    for (int j = 0; j < TOP_K; ++j) z += __expf(sc[j] - bv);
+    int sj = bj;
+    if (do_sample) {
+        float w[TOP_K];
+        float z_t = 0.0f;
+        if (isfinite(bv)) {
+            for (int j = 0; j < TOP_K; ++j) {
+                w[j] = __expf((sc[j] - bv) * inv_t);
+                z_t += w[j];
+            }
+        } else {
+            for (int j = 0; j < TOP_K; ++j) w[j] = (j == bj) ? 1.0f : 0.0f;
+            z_t = 1.0f;
+        }
+        const float inv_zt = 1.0f / z_t;
+        rng_state += 0x9e3779b9u;
+        uint32_t r = rng_state;
+        r = (r ^ (r >> 16)) * 0x85ebca6bu;
+        r = (r ^ (r >> 13)) * 0xc2b2ae35u;
+        r = r ^ (r >> 16);
+        const float u = (float) (r >> 8) * (1.0f / 16777216.0f);
+        bool picked = false;
+        float cdf = 0.0f;
+        const int base = row_idx * TOP_K;
+        for (int j = 0; j < TOP_K; ++j) {
+            const float qj = w[j] * inv_zt;
+            out_q_tok[base + j]  = row_tok[j];
+            out_q_prob[base + j] = qj;
+            if (!picked && qj > 0.0f) {
+                cdf += qj;
+                if (u < cdf) {
+                    sj = j;
+                    picked = true;
+                }
+            }
+        }
+    }
+    out_tok[row_idx]  = row_tok[sj];
+    out_prob[row_idx] = 1.0f / z;
+    return sj;
+}
+
 // ---- the selector's walk: one block of 256 threads (fallback when rows <= 1 or no pair scratch)
 template <int CB_FMT, int TOP_K>
 __global__ void select_kernel(const float* hp_, const float* unary_, const int32_t* tok_,
                               const void* pred_cb, const void* succ_cb, int rank, int rows,
-                              const int32_t* anchor_tok_, int32_t* out_tok_, float* out_prob_) {
+                              const int32_t* anchor_tok_, int32_t* out_tok_, float* out_prob_,
+                              const int32_t* temp_bits_ = nullptr, const uint32_t* seed_ = nullptr, const int32_t* want_q_ = nullptr,
+                              int32_t* out_q_tok_ = nullptr, float* out_q_prob_ = nullptr) {
     constexpr int J_PER_W = TOP_K / 8;
     const float* DF2_PDL_RESTRICT hp = hp_;
     const float* DF2_PDL_RESTRICT unary = unary_;
@@ -2463,7 +2519,20 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
     __shared__ int prev;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     pdl_wait();
-    if (tid == 0) prev = *anchor_tok;
+    bool do_sample = false;
+    float inv_t = 1.0f;
+    uint32_t rng_state = 0u;
+    if (tid == 0) {
+        prev = *anchor_tok;
+        if (want_q_ != nullptr && *want_q_ != 0 && temp_bits_ != nullptr && out_q_tok_ != nullptr && out_q_prob_ != nullptr) {
+            const float temp = __int_as_float(*temp_bits_);
+            if (temp > 0.0f) {
+                do_sample = true;
+                inv_t = 1.0f / fmaxf(temp, 1e-5f);
+                rng_state = seed_ ? *seed_ : 0u;
+            }
+        }
+    }
     ggml_lds_barrier();
     for (int i = 0; i < rows; ++i) {
         if constexpr (CB_FMT == DF2_CB_Q4_0) {
@@ -2506,14 +2575,8 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
         ggml_lds_barrier();
         if (i == rows - 1) pdl_trigger();
         if (tid == 0) {
-            int bj = 0;
-            float bv = sc[0];
-            for (int j = 1; j < TOP_K; ++j)
-                if (sc[j] > bv) { bv = sc[j]; bj = j; }
-            float z = 0.0f;
-            for (int j = 0; j < TOP_K; ++j) z += __expf(sc[j] - bv);
-            out_tok[i] = tok[i * TOP_K + bj];
-            out_prob[i] = 1.0f / z;
+            df2_select_step<TOP_K>(sc, tok + i * TOP_K, i, do_sample, inv_t, rng_state,
+                                   out_tok, out_prob, out_q_tok_, out_q_prob_);
             prev = out_tok[i];
         }
         ggml_lds_barrier();
@@ -2586,25 +2649,32 @@ __global__ void select_pair_kernel(const float* hp_, const float* unary_, const 
 }
 
 template <int TOP_K>
-__global__ void select_walk_kernel(const float* pair_sc_, const int32_t* tok_, int rows, int32_t* out_tok_, float* out_prob_) {
+__global__ void select_walk_kernel(const float* pair_sc_, const int32_t* tok_, int rows, int32_t* out_tok_, float* out_prob_,
+                                   const int32_t* temp_bits_ = nullptr, const uint32_t* seed_ = nullptr, const int32_t* want_q_ = nullptr,
+                                   int32_t* out_q_tok_ = nullptr, float* out_q_prob_ = nullptr) {
     const float* DF2_PDL_RESTRICT pair_sc = pair_sc_;
     const int32_t* DF2_PDL_RESTRICT tok = tok_;
     int32_t* DF2_PDL_RESTRICT out_tok = out_tok_;
     float* DF2_PDL_RESTRICT out_prob = out_prob_;
     pdl_wait();
     if (threadIdx.x == 0) {
+        bool do_sample = false;
+        float inv_t = 1.0f;
+        uint32_t rng_state = 0u;
+        if (want_q_ != nullptr && *want_q_ != 0 && temp_bits_ != nullptr && out_q_tok_ != nullptr && out_q_prob_ != nullptr) {
+            const float temp = __int_as_float(*temp_bits_);
+            if (temp > 0.0f) {
+                do_sample = true;
+                inv_t = 1.0f / fmaxf(temp, 1e-5f);
+                rng_state = seed_ ? *seed_ : 0u;
+            }
+        }
         int b = 0;
         for (int i = 0; i < rows; ++i) {
             const float* sc = pair_sc + b * TOP_K;
-            int bj = 0;
-            float bv = sc[0];
-            for (int j = 1; j < TOP_K; ++j)
-                if (sc[j] > bv) { bv = sc[j]; bj = j; }
-            float z = 0.0f;
-            for (int j = 0; j < TOP_K; ++j) z += __expf(sc[j] - bv);
-            out_tok[i] = tok[i * TOP_K + bj];
-            out_prob[i] = 1.0f / z;
-            b = 1 + i * TOP_K + bj;
+            const int sj = df2_select_step<TOP_K>(sc, tok + i * TOP_K, i, do_sample, inv_t, rng_state,
+                                                  out_tok, out_prob, out_q_tok_, out_q_prob_);
+            b = 1 + i * TOP_K + sj;
         }
     }
     __syncwarp();
@@ -3314,7 +3384,8 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 }
 
 void df2_select_fmt(const float* hp, const float* unary, const int32_t* tok, const void* pred_cb, const void* succ_cb, int rank, int rows,
-                    const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, Df2CbFmt cb_fmt, float* pair_scratch, int top_k) {
+                    const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, Df2CbFmt cb_fmt, float* pair_scratch, int top_k,
+                    const int32_t* temp_bits, const uint32_t* seed, const int32_t* want_q, int32_t* out_q_tok, float* out_q_prob) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     if (top_k != 16 && top_k != 32) throw std::invalid_argument("df2_select: top_k must be 16 or 32");
     cudaStream_t st = (cudaStream_t) stream;
@@ -3327,7 +3398,7 @@ void df2_select_fmt(const float* hp, const float* unary, const int32_t* tok, con
                 default:          launch_pdl(select_pair_kernel<DF2_CB_BF16, 32>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch); break;
             }
             check("select_pair");
-            launch_pdl(select_walk_kernel<32>, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob);
+            launch_pdl(select_walk_kernel<32>, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob, temp_bits, seed, want_q, out_q_tok, out_q_prob);
             check("select_walk");
         } else {
             switch (cb_fmt) {
@@ -3336,22 +3407,22 @@ void df2_select_fmt(const float* hp, const float* unary, const int32_t* tok, con
                 default:          launch_pdl(select_pair_kernel<DF2_CB_BF16, 16>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch); break;
             }
             check("select_pair");
-            launch_pdl(select_walk_kernel<16>, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob);
+            launch_pdl(select_walk_kernel<16>, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob, temp_bits, seed, want_q, out_q_tok, out_q_prob);
             check("select_walk");
         }
         return;
     }
     if (top_k == 32) {
         switch (cb_fmt) {
-            case DF2_CB_Q4_0: launch_pdl(select_kernel<DF2_CB_Q4_0, 32>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob); break;
-            case DF2_CB_Q8_0: launch_pdl(select_kernel<DF2_CB_Q8_0, 32>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob); break;
-            default:          launch_pdl(select_kernel<DF2_CB_BF16, 32>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob); break;
+            case DF2_CB_Q4_0: launch_pdl(select_kernel<DF2_CB_Q4_0, 32>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, temp_bits, seed, want_q, out_q_tok, out_q_prob); break;
+            case DF2_CB_Q8_0: launch_pdl(select_kernel<DF2_CB_Q8_0, 32>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, temp_bits, seed, want_q, out_q_tok, out_q_prob); break;
+            default:          launch_pdl(select_kernel<DF2_CB_BF16, 32>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, temp_bits, seed, want_q, out_q_tok, out_q_prob); break;
         }
     } else {
         switch (cb_fmt) {
-            case DF2_CB_Q4_0: launch_pdl(select_kernel<DF2_CB_Q4_0, 16>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob); break;
-            case DF2_CB_Q8_0: launch_pdl(select_kernel<DF2_CB_Q8_0, 16>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob); break;
-            default:          launch_pdl(select_kernel<DF2_CB_BF16, 16>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob); break;
+            case DF2_CB_Q4_0: launch_pdl(select_kernel<DF2_CB_Q4_0, 16>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, temp_bits, seed, want_q, out_q_tok, out_q_prob); break;
+            case DF2_CB_Q8_0: launch_pdl(select_kernel<DF2_CB_Q8_0, 16>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, temp_bits, seed, want_q, out_q_tok, out_q_prob); break;
+            default:          launch_pdl(select_kernel<DF2_CB_BF16, 16>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, temp_bits, seed, want_q, out_q_tok, out_q_prob); break;
         }
     }
     check("select");

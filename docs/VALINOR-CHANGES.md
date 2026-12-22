@@ -6,6 +6,26 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-22 — DFlash2 Lossless Speculative Rejection Sampling, `set_state` Reset Fix, & NemoChonk `CONF=0.20`
+
+- **DFlash2 Lossless Speculative Rejection Sampling (`ggml/src/ggml-cuda/{dflash2.cuh,dflash2-strata.cuh,dflash2-kernels.cu,dflash2.cu}`, `common/speculative.cpp`, `common/sampling.cpp`):**
+  - Extended DFlash2's selector walk (`select_walk_kernel`, `select_kernel`, `draft_batch_micro`, and `ggml` `draft_ref`) to sample from temperature-scaled top-`K` softmax (`softmax(sc / (temp * LLAMA_DFLASH_TEMP_SCALE))`), condition subsequent block positions on the sampled predecessor token, and export `result_q` (`top_k = 16/32`) so `server-context.cpp` runs `common_sampler_sample_and_accept_n_rejection` instead of greedy exact-match whenever `temp > 0`.
+  - HIP-graph-safe with zero extra VRAM: `temp`, `seed`, and `want_q` travel through `d_meta` / `d_batch_meta` and mapped pinned staging (`h_out_q_tok`/`h_out_q_prob`), keeping `T=0` greedy bitwise identical with zero graph invalidation.
+  - Deterministic `C3.1` `copy_skip` and 4-gram suffix-lookup chained tokens emit lossless point-mass `{tok, 1.0}` entries in `result_q`; all `n_min` clears and hybrid multi-slot `min_len` truncations resize `result_q` in lockstep. Added EOG early-break guard to `common_sampler_sample_and_accept_n_rejection` matching `common_sampler_sample_and_accept_n`.
+  - **Runtime env overrides (live-reloadable via `/dev/reconfigure`):** `LLAMA_DFLASH_REJECT=0` disables rejection sampling (default `1`); `LLAMA_DFLASH_TEMP_SCALE=<float>` scales draft softmax temperature (default `0.7`, compensating for DFlash2's softer selector logits vs 95B target logits while remaining 100% mathematically lossless).
+- **Dormant `set_state(seq_id, {})` Reset Fix (`common/speculative.cpp`):**
+  - When `set_state(seq_id, data)` receives an empty snapshot (e.g., KV checkpoint restored without companion DFlash2 ring state), bumps the slot's GPU ring epoch (`nat_reset_slot`) and clears `ring_hi`, pending taps, and `ring_stale` so stale K/V entries from an earlier request cannot match in attention.
+- **Autopilot (`common/valinor-autopilot.cpp`, `tests/test-valinor-autopilot.cpp`, `docs/VALINOR-{AUTOPILOT,FLAGS-REFERENCE}.md`):**
+  - Restored NemoChonk DFlash2/DSpine default `LLAMA_DFLASH_CONF` from `0.15` to `0.20` under `VALINOR_NEXTGEN_PERF=1`. Override anytime via `LLAMA_DFLASH_CONF=<val>`.
+  - Changed high-VRAM dual-GPU TP (`2× 20+ GiB`, `min_free ≥ 18 GiB/card`) `--kv-host-sparse` default to **off (VRAM KV)** through `512K` context (and `1M` NemoChonk / `1M` Qwen4-35B on `2× 24 GiB`), auto-enabling only when sparse KV would exceed `≥ 3.5 GiB` AND `≥ 22%` of post-dense VRAM per GPU (e.g. `1M` Qwen4/Qwen3.8 on `2× 7900 XT`). Single-GPU and `≤ 16 GiB/card` setups retain the existing protection threshold. Override anytime via `--kv-host-sparse` / `--no-kv-host-sparse`.
+- **Verified live A-B-A on CT 121 (`NemoChonk-Nano-95B MXFP4_MOE` + `DFlash2-Q4_0_Q8cb`, 2× RX 7900 XT TP=2, `--parallel 2`, `T=0.8`):**
+  - `LLAMA_DFLASH_CONF` `0.15 → 0.20`: `128.3 → 134.7–134.8 t/s` (`+5.0%`) at `512k` (`kv_host_sparse=on`), `144.0 → 153.3 t/s` (`+6.5%`) at `262k`.
+  - Rebuilt frequency-ranked `nemochonk-en65k.bin` (51.2M English/code/on-policy tokens, `22,603` IDs `>111,029`, zero extra VRAM): held-out ASCII OOV **`4.19% → 0.39%` (10.7× drop)**, total OOV **`5.00% → 0.92%`**, `+5.6 to +19 t/s` on technical/systems prompts.
+  - Lossless rejection sampling (`LLAMA_DFLASH_REJECT=1, TEMP_SCALE=0.7, CONF=0.20`): **`130.6 → 134.5 t/s`** (`+3.0%`, `acc 45.7% → 47.8%`, `a/st 1.02 → 1.09`) on `512k kv_host_sparse=on` (and `136.4 t/s` at `CONF=0.15, TS=0.6`), `152.7 → 154.4 t/s` (`acc 47.3% → 48.2%`) on `512k --no-kv-host-sparse`, and clean concurrent `s=2` batched execution.
+  - Measured `512k --no-kv-host-sparse` (full VRAM KV): **`151.8–154.4 t/s`** (`ms/st 13.38–13.58 ms`, **`+17–18%`** vs `kv_host_sparse=on` at `130.6 t/s`, `ROCm0 kv=2309 MiB`, `4,844` experts / `97.7%` MoE cache hit rate).
+
+---
+
 ## 2026-12-22 — Multi-Stream Concurrency Architecture & Dense/MoE Scaling (Phases 0–4)
 
 - **Phase 0 — Graph Cache, `vtopk`, & Batch-Shape Scaling (`src/llama-context.{h,cpp}`, `ggml/src/ggml-cuda/{common.cuh,ggml-cuda.cu,tp-vtopk.cu}`, `common/sampling.cpp`):**

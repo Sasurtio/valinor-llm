@@ -4431,9 +4431,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // LLAMA_MTP_WINDOW skips prompt rows before the tail window. Non-M-RoPE draft models require
     // consecutive KV positions (Y == X + 1), so clear only this sequence's draft KV before a
-    // window-induced discontinuity. Returns false if the draft memory cannot clear the sequence
-    // (caller falls back to unwindowed decode for that batch). Never touches ctx_tgt.
+    // window-induced discontinuity. M-RoPE / IMRoPE draft models (n_pos_per_embd > 1) allow forward
+    // position jumps and retain their prior draft KV. Returns false if the draft memory cannot clear
+    // the sequence (caller falls back to unwindowed decode for that batch). Never touches ctx_tgt.
     bool ensure_draft_kv_for_window(llama_context * ctx_dft, llama_seq_id seq_id, llama_pos first_pos) {
+        if (!ctx_dft) {
+            return true;
+        }
+        if (const auto * model_dft = llama_get_model(ctx_dft)) {
+            const auto rope_type = llama_model_rope_type(model_dft);
+            if (rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE) {
+                return true;
+            }
+        }
         auto * mem_dft = llama_get_memory(ctx_dft);
         if (!mem_dft) {
             return true;

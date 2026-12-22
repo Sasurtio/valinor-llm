@@ -4249,6 +4249,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     llama_seq_id rows_cb_seq  = -1;
     int64_t      rows_cb_n    = 0;       // its rows taken so far
     int64_t      rows_cb_done = -1;      // the size of the batch taken whole, until process() sees it
+    bool         rows_cb_window_ok = true; // cleared if draft KV seq_rm fails on a windowed batch
 
     static bool rows_cb(void * user, const llama_nextn_rows * r) {
         return static_cast<common_speculative_impl_draft_mtp *>(user)->on_rows(*r);
@@ -4428,6 +4429,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
+    // LLAMA_MTP_WINDOW skips prompt rows before the tail window. Non-M-RoPE draft models require
+    // consecutive KV positions (Y == X + 1), so clear only this sequence's draft KV before a
+    // window-induced discontinuity. Returns false if the draft memory cannot clear the sequence
+    // (caller falls back to unwindowed decode for that batch). Never touches ctx_tgt.
+    bool ensure_draft_kv_for_window(llama_context * ctx_dft, llama_seq_id seq_id, llama_pos first_pos) {
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        if (!mem_dft) {
+            return true;
+        }
+        const llama_pos kv_pos_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+        if (kv_pos_max < 0 || first_pos <= kv_pos_max + 1) {
+            return true;
+        }
+        if (!llama_memory_seq_rm(mem_dft, seq_id, -1, -1)) {
+            SPC_WRN("LLAMA_MTP_WINDOW: failed to clear draft KV for seq %d (kv_pos_max=%d, first_pos=%d); "
+                    "disabling window for this batch\n", (int) seq_id, (int) kv_pos_max, (int) first_pos);
+            return false;
+        }
+        return true;
+    }
+
     // the target's decode of a batch of several ubatches (pipeline stages): r.rows == NULL asks whether this impl takes
     // the batch; then each ubatch's rows, on the device until this returns: decoded by the draft as process() would
     // through llama_set_mtp_h_from, row 0 of each ubatch paired with the last row of the one before (pending_h)
@@ -4437,6 +4459,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             rows_cb_done = -1;
             rows_cb_n    = 0;
             rows_cb_seq  = r.seq_id;
+            rows_cb_window_ok = true;
             rows_cb_ok   = r.tokens && r.seq_id >= 0 && r.seq_id < (llama_seq_id) n_seq;
             return rows_cb_ok;
         }
@@ -4472,7 +4495,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // each, alternated): 501.4 tokens accepted of 600 against 503.5 (500 - 504 against 502 - 504), the step 29.85 ms
         // against 29.56: the generation 1.2 % slower. Off by default
         static const int mtp_window_cb = getenv("LLAMA_MTP_WINDOW") ? atoi(getenv("LLAMA_MTP_WINDOW")) : 0;
-        const int64_t win0    = mtp_window_cb > 0 && r.n_total > mtp_window_cb ? r.n_total - mtp_window_cb : 0;
+        if (r.row0 == 0 && mtp_window_cb > 0 && r.n_total > mtp_window_cb && !r.ev_done) {
+            const int64_t win0_raw = r.n_total - mtp_window_cb;
+            const llama_pos est_first_pos = win0_raw < r.n_rows ? r.pos[win0_raw] : (r.pos[0] + (llama_pos) win0_raw);
+            if (!ensure_draft_kv_for_window(ctx_dft, seq_id, est_first_pos)) {
+                rows_cb_window_ok = false;
+            }
+        }
+        const int64_t win0    = (rows_cb_window_ok && mtp_window_cb > 0 && r.n_total > mtp_window_cb) ? r.n_total - mtp_window_cb : 0;
         const int64_t k_first = std::min<int64_t>(std::max<int64_t>(win0 - r.row0, 0), r.n_rows);
         if (k_first == r.n_rows && !r.ev_done) {
             ggml_backend_tensor_get(r.rows, pending_h[seq_id].data(), (size_t) (r.n_rows - 1) * r.rows->nb[1],
@@ -4482,6 +4512,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 rows_cb_done = r.n_total;
             }
             return true;
+        }
+        const int64_t i_beg = r.ev_done ? 0 : k_first;
+        if (win0 > 0 && !r.ev_done && i_beg < r.n_rows) {
+            if (!ensure_draft_kv_for_window(ctx_dft, seq_id, r.pos[i_beg])) {
+                SPC_ERR("LLAMA_MTP_WINDOW: draft KV discontinuity at pos=%d could not be cleared\n", (int) r.pos[i_beg]);
+                return false;
+            }
         }
         if (!llama_set_mtp_h_rows_ev(ctx_dft, r.rows, r.n_rows, r.backend, pending_h[seq_id].data(), r.ev_ready)) {
             SPC_ERR("%s", "the draft has no backend on the device of the target's rows\n");
@@ -4761,11 +4798,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                             seq_k_first[seq_id] = n_seq_tok > mtp_window
                                 ? (i_batch_end[seq_id] + 1 - mtp_window)
                                 : i_batch_beg[seq_id];
+                            if (seq_k_first[seq_id] > i_batch_beg[seq_id]) {
+                                const llama_pos first_pos = batch_in.tokens[seq_k_first[seq_id]].pos[0];
+                                if (!ensure_draft_kv_for_window(ctx_dft, seq_id, first_pos)) {
+                                    seq_k_first[seq_id] = i_batch_beg[seq_id];
+                                }
+                            }
                         }
                     }
                 }
 
-                const int k_first = h_dev && mtp_window > 0 && n_tokens > mtp_window ? n_tokens - mtp_window : 0;
+                int k_first = h_dev && mtp_window > 0 && n_tokens > mtp_window ? n_tokens - mtp_window : 0;
+                if (k_first > 0) {
+                    const llama_pos first_pos = batch_in.tokens[k_first].pos[0];
+                    if (!ensure_draft_kv_for_window(ctx_dft, seq_in, first_pos)) {
+                        k_first = 0;
+                    }
+                }
                 if (k_first > 0) {
                     llama_set_mtp_h_window(ctx_dft, k_first);
                 }

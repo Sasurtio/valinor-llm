@@ -5691,6 +5691,8 @@ static void moe_cache_session_leave(void * opaque) {
 // expert tensor of the graph, twice, before the first graph) and serves them through the MoE block hosted by the GPU
 // only (ggml_cuda_moe_hosted_block): no node is computed here, the CPU's MUL_MAT_ID computes the batches the hosted MoE
 // does not take. Returns nullptr.
+static void moe_ring_clear_nc_hist(moe_ring_state * r);
+
 static void * moe_cache_begin(
         const char * name, const void * host_base, size_t expert_size,
         int64_t n_in, int64_t n_out, int wtype, int64_t n_expert,
@@ -5730,6 +5732,9 @@ static void * moe_cache_begin(
         moe_cache_device & device = *device_ptr;
         if ((only >= 0 && device.logical != only) || device.dead.load() || !moe_cache_prepare_budget(*session, device)) {
             continue;
+        }
+        if (n_tokens < 8192 && device.ring) {
+            moe_ring_clear_nc_hist(device.ring);
         }
         try {
             (void) moe_cache_discover_pool(*session, device, name, host_base, tensor_size, expert_size, stride, wtype, n_expert, n_in);
@@ -15824,6 +15829,11 @@ struct moe_ring_state {
     uint64_t copies = 0, in_place = 0, from_arena = 0, from_transit = 0, from_mapping = 0, from_ahead = 0;
     uint64_t calls = 0;              // the copies submitted (a run of experts is one)
     double ahead_wait_us = 0.0;
+    struct nc_ahead_hist {
+        std::vector<uint8_t> routed;
+        bool filter_active = false;
+    };
+    std::unordered_map<const void *, nc_ahead_hist> nc_hist;
 
     // the CPU's share of a ring block (GGML_CUDA_MOE_RING_CPU, on by default on HIP; 0 turns it off): the copies wait for
     // the routing (the bounds read back), the absent experts copied by batches before it (the hottest of the profile
@@ -15986,6 +15996,12 @@ static void moe_ring_ahead_cancel_locked(moe_cache_device & device) {
 static void moe_ring_ahead_stop(moe_cache_device & device) {
     if (device.ring) {
         device.ring->ahead.stop_join();
+    }
+}
+
+static void moe_ring_clear_nc_hist(moe_ring_state * r) {
+    if (r && !r->nc_hist.empty()) {
+        r->nc_hist.clear();
     }
 }
 
@@ -19045,6 +19061,8 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
     auto sh_arena = use_arena ? device->arena_shared : nullptr;
     std::vector<std::pair<moe_expert_arena *, int>> local_arena_pins;
     int ahead_idx = -1;
+    static const bool nc_ring_ahead_adapt = !getenv("GGML_CUDA_NEMOCHONK_RING_AHEAD_ADAPT") ||
+            atoi(getenv("GGML_CUDA_NEMOCHONK_RING_AHEAD_ADAPT")) != 0;
     if (use_arena && owns_ring && sh_arena && sh_arena->readers) {
         static const bool nc_ring_ahead = !getenv("GGML_CUDA_MOE_RING_AHEAD") || atoi(getenv("GGML_CUDA_MOE_RING_AHEAD")) != 0;
         static const int64_t nc_ring_ahead_min_tok = [] {
@@ -19052,6 +19070,12 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
             return e ? atoll(e) : (int64_t) 8192;
         }();
         const int64_t n_tok = cgraph->nodes[i + 0]->src[2]->ne[1];
+        if (n_tok < nc_ring_ahead_min_tok) {
+            std::lock_guard<std::mutex> lock(session.mu);
+            if (!device->ring->nc_hist.empty()) {
+                device->ring->nc_hist.clear();
+            }
+        }
         if (nc_ring_ahead && n_tok >= nc_ring_ahead_min_tok) {
             auto & A = device->ring->ahead;
             std::lock_guard<std::mutex> lock(session.mu);
@@ -19106,6 +19130,13 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                             if (d != pp.direct.end() && e < (int32_t) d->second.size() && d->second[e] >= 0 &&
                                     pp.slots[d->second[e]].state == moe_cache_slot_state::valid) {
                                 return false;
+                            }
+                            if (nc_ring_ahead_adapt && dp->ring) {
+                                const auto hit = dp->ring->nc_hist.find(L.id);
+                                if (hit != dp->ring->nc_hist.end() && hit->second.filter_active &&
+                                        e >= 0 && e < (int32_t) hit->second.routed.size() && !hit->second.routed[e]) {
+                                    return false;
+                                }
                             }
                             moe_cache_job_sources(cl_l, pp, e, jb);
                             return moe_arena_wanted(*dp, L.ar, jb, pp);
@@ -19191,6 +19222,8 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                 }
             }
 
+            int32_t ahead_total = 0;
+            int32_t ahead_used = 0;
             if (s.owns_ring && s.ahead_idx >= 0) {
                 auto & A = s.device->ring->ahead;
                 auto & r = *s.device->ring;
@@ -19208,6 +19241,7 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                             std::lock_guard<std::mutex> alk(sh->mu);
                             for (const auto & pin : A.take_locked(s.ahead_idx)) {
                                 ar->prefill_loads++;
+                                ahead_total++;
                                 const int32_t e = pin.first;
                                 const int slot = pin.second;
                                 if (e >= 0 && e < n_exp && want[e] && !up[e] && slot >= 0 &&
@@ -19215,6 +19249,7 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                                     dest_pins.push_back({ar, slot});
                                     up[e] = ar->slots[slot].part[MOE_ROLE_UP];
                                     down[e] = ar->slots[slot].part[MOE_ROLE_DOWN];
+                                    ahead_used++;
                                     r.from_ahead++;
                                     r.from_transit++;
                                 } else if (slot >= 0) {
@@ -19251,44 +19286,78 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                 }
                 pp = s.device->pools[pi].get();
                 key = moe_layer_key(*cl);
-                std::lock_guard<std::mutex> alk(sh->mu);
-                for (int32_t e : misses) {
-                    if (e < 0 || e >= n_exp || up[e] != nullptr) {
-                        continue;
+                {
+                    std::lock_guard<std::mutex> alk(sh->mu);
+                    for (int32_t e : misses) {
+                        if (e < 0 || e >= n_exp || up[e] != nullptr) {
+                            continue;
+                        }
+                        const int a = ar->acquire(moe_cache_key{key, e}, false);
+                        if (a >= 0) {
+                            if (ar->slots[a].part[MOE_ROLE_UP] && ar->slots[a].part[MOE_ROLE_DOWN]) {
+                                dest_pins.push_back({ar, a});
+                                up[e] = ar->slots[a].part[MOE_ROLE_UP];
+                                down[e] = ar->slots[a].part[MOE_ROLE_DOWN];
+                                if (s.owns_ring) {
+                                    s.device->ring->from_arena++;
+                                }
+                            } else {
+                                ar->release(a);
+                            }
+                            continue;
+                        }
+                        moe_cache_job jb;
+                        moe_cache_job_sources(*cl, *pp, e, jb);
+                        if (!moe_arena_wanted(*s.device, ar, jb, *pp)) {
+                            continue;
+                        }
+                        if (!s.device->arena_zone_lent) {
+                            if (!ar->zone_active) {
+                                ar->lend();
+                                sh->gen++;
+                            }
+                            sh->zone_lenders++;
+                            s.device->arena_zone_lent = true;
+                        }
+                        if (s.owns_ring) {
+                            sh->zone_ring = true;
+                        }
+                        const int t = ar->transit_take(moe_cache_key{key, e}, pi);
+                        if (t >= 0) {
+                            loads.push_back({t, e, jb});
+                        }
                     }
-                    const int a = ar->acquire(moe_cache_key{key, e}, false);
-                    if (a >= 0) {
-                        if (ar->slots[a].part[MOE_ROLE_UP] && ar->slots[a].part[MOE_ROLE_DOWN]) {
-                            dest_pins.push_back({ar, a});
-                            up[e] = ar->slots[a].part[MOE_ROLE_UP];
-                            down[e] = ar->slots[a].part[MOE_ROLE_DOWN];
-                            if (s.owns_ring) {
-                                s.device->ring->from_arena++;
+                }
+                if (nc_ring_ahead_adapt && s.owns_ring && s.ahead_idx >= 0) {
+                    auto & hist_map = s.device->ring->nc_hist;
+                    auto & h = hist_map[cl];
+                    if ((int64_t) h.routed.size() != n_exp) {
+                        h.routed.assign((size_t) n_exp, 0u);
+                    }
+                    const int32_t sync_loads = (int32_t) loads.size();
+                    if (!h.filter_active) {
+                        if (ahead_total >= 64 && ahead_used * 100 < ahead_total * 85) {
+                            h.filter_active = true;
+                            std::fill(h.routed.begin(), h.routed.end(), 0u);
+                            for (int32_t e : misses) {
+                                if (e >= 0 && e < n_exp) {
+                                    h.routed[e] = 1u;
+                                }
+                            }
+                        }
+                    } else {
+                        if (sync_loads > std::max<int32_t>(16, (int32_t) misses.size() / 8)) {
+                            // Domain shift detected: immediately revert all layers to full prefetch.
+                            for (auto & kv : hist_map) {
+                                kv.second.filter_active = false;
                             }
                         } else {
-                            ar->release(a);
+                            for (int32_t e : misses) {
+                                if (e >= 0 && e < n_exp) {
+                                    h.routed[e] = 1u;
+                                }
+                            }
                         }
-                        continue;
-                    }
-                    moe_cache_job jb;
-                    moe_cache_job_sources(*cl, *pp, e, jb);
-                    if (!moe_arena_wanted(*s.device, ar, jb, *pp)) {
-                        continue;
-                    }
-                    if (!s.device->arena_zone_lent) {
-                        if (!ar->zone_active) {
-                            ar->lend();
-                            sh->gen++;
-                        }
-                        sh->zone_lenders++;
-                        s.device->arena_zone_lent = true;
-                    }
-                    if (s.owns_ring) {
-                        sh->zone_ring = true;
-                    }
-                    const int t = ar->transit_take(moe_cache_key{key, e}, pi);
-                    if (t >= 0) {
-                        loads.push_back({t, e, jb});
                     }
                 }
             }

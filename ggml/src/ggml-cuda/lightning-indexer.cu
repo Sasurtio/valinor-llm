@@ -893,7 +893,12 @@ static bool lightning_indexer_f16_on(const int cc) {
 // token left without room for a pass has them reduced to its top k by one wave, the threshold raised to the k-th. The
 // selection is ggml_top_k's: the k largest scores, the lowest keys first among equal ones (a later key never beats an equal
 // earlier one, so the dropped equal ones never come back); the output is in key order. Masked keys score -inf as there.
-#define LI_TOPK_CAP 1024
+static constexpr int LI_TOPK_CAP_SMALL = 1024;
+static constexpr int LI_TOPK_CAP_LARGE = 2560;
+
+static inline int li_topk_cap_for(const int k_top) {
+    return k_top <= LI_TOPK_CAP_SMALL - 128 ? LI_TOPK_CAP_SMALL : LI_TOPK_CAP_LARGE;
+}
 
 static __device__ __forceinline__ uint32_t li_float_to_ord(const float v) {
     const uint32_t bits = __float_as_uint(v);
@@ -906,9 +911,10 @@ static __device__ __forceinline__ float li_ord_to_float(const uint32_t o) {
 
 // one wave: the n candidates c (score key, key; in key order) cut to the top k in place, in order; *cnt = k and *thr the
 // k-th score key (later keys enter above it only)
+template <int CAP>
 static __device__ __forceinline__ void li_topk_compact(uint2 * __restrict__ c, const int n, const int k, const int lane,
         int * cnt, int64_t * thr) {
-    constexpr int PER = LI_TOPK_CAP/32;
+    constexpr int PER = CAP/32;
     const uint64_t below = (1ull << lane) - 1;
     uint32_t h[PER];
 #pragma unroll
@@ -1000,7 +1006,7 @@ static __global__ void __launch_bounds__(1024) lightning_indexer_pass_smin(const
     }
 }
 
-template <bool K16>
+template <int K_KIND, int CAP>
 static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
         const float * Q, const char * K, const float * W, int32_t * dst, uint2 * __restrict__ cand,
         const int64_t n_batch, const int64_t n_kv, const int k_top,
@@ -1078,7 +1084,7 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
     const int o_r = tid >> 3, o_c = (tid & 7)*16;
     const int64_t o_batch = start_batch + o_r;
     const int32_t o_pos = o_batch < n_batch ? tpos[o_batch] : -1;
-    uint2 * c_row = cand + (o_batch < n_batch ? o_batch : 0)*LI_TOPK_CAP;
+    uint2 * c_row = cand + (o_batch < n_batch ? o_batch : 0)*CAP;
     const int n_pass = (int) ((n_kv + KT - 1)/KT);
 #pragma unroll 1
     for (int kp = 0; kp < n_pass; kp++) {
@@ -1127,8 +1133,20 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
             for (int kk = 0; kk < 8; kk++) {
 #if defined(LIGHTNING_INDEXER_F16_GFX12)
                 li_u4 t;
-                if constexpr (K16) {
+                if constexpr (K_KIND == 1) {
                     t = ((const li_u4 *) k_row)[2*kk + hi];
+                } else if constexpr (K_KIND == 2) {
+                    const block_q8_0 * blk = (const block_q8_0 *) k_row + (kk >> 1);
+                    const _Float16 d = live ? __builtin_bit_cast(_Float16, *(const uint16_t *) &blk->d) : (_Float16) 0.0f;
+                    const li_h2 sc = {d, d};
+                    const int8_t * qs_k = blk->qs + 16 * (kk & 1) + 8 * hi;
+                    uint32_t hw[4];
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const li_h2 v = {(_Float16) (float) qs_k[2*q], (_Float16) (float) qs_k[2*q + 1]};
+                        hw[q] = __builtin_bit_cast(uint32_t, v * sc);
+                    }
+                    t = li_u4{hw[0], hw[1], hw[2], hw[3]};
                 } else {
                     uint32_t hw[4];
 #pragma unroll
@@ -1144,9 +1162,22 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
                 kf[kk] = __builtin_bit_cast(li_h8, t);
 #else
                 struct { li_u4 a, b; } t;
-                if constexpr (K16) {
+                if constexpr (K_KIND == 1) {
                     t.a = ((const li_u4 *) k_row)[2*kk];
                     t.b = ((const li_u4 *) k_row)[2*kk + 1];
+                } else if constexpr (K_KIND == 2) {
+                    const block_q8_0 * blk = (const block_q8_0 *) k_row + (kk >> 1);
+                    const _Float16 d = live ? __builtin_bit_cast(_Float16, *(const uint16_t *) &blk->d) : (_Float16) 0.0f;
+                    const li_h2 sc = {d, d};
+                    const int8_t * qs_k = blk->qs + 16 * (kk & 1);
+                    uint32_t hw[8];
+#pragma unroll
+                    for (int q = 0; q < 8; q++) {
+                        const li_h2 v = {(_Float16) (float) qs_k[2*q], (_Float16) (float) qs_k[2*q + 1]};
+                        hw[q] = __builtin_bit_cast(uint32_t, v * sc);
+                    }
+                    t.a = li_u4{hw[0], hw[1], hw[2], hw[3]};
+                    t.b = li_u4{hw[4], hw[5], hw[6], hw[7]};
                 } else {
                     uint32_t hw[8];
 #pragma unroll
@@ -1239,8 +1270,8 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
 #pragma unroll 1
         for (int r = wave; r < TOK; r += 8) {
             const int n = s_cnt[r];
-            if (start_batch + r < n_batch && n > LI_TOPK_CAP - KT) {
-                li_topk_compact(cand + (start_batch + r)*LI_TOPK_CAP, n, k_top, lane, &s_cnt[r], &s_thr[r]);
+            if (start_batch + r < n_batch && n > CAP - KT) {
+                li_topk_compact<CAP>(cand + (start_batch + r)*CAP, n, k_top, lane, &s_cnt[r], &s_thr[r]);
             }
         }
         __syncthreads();
@@ -1251,10 +1282,10 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16(
         if (start_batch + r >= n_batch) {
             continue;
         }
-        uint2 * c = cand + (start_batch + r)*LI_TOPK_CAP;
+        uint2 * c = cand + (start_batch + r)*CAP;
         const int n = s_cnt[r];
         if (n > k_top) {
-            li_topk_compact(c, n, k_top, lane, &s_cnt[r], &s_thr[r]);
+            li_topk_compact<CAP>(c, n, k_top, lane, &s_cnt[r], &s_thr[r]);
         }
         int32_t * d_idx = dst + (start_batch + r)*k_top;
         float   * d_sc  = (float *) (dst + n_batch*k_top) + (start_batch + r)*k_top;
@@ -1277,10 +1308,11 @@ static bool lightning_indexer_topk_device(const int cc) {
 // the scratch of the fused top-k (the candidates), 0 where the node is not one or its kernel does not run
 size_t ggml_cuda_lightning_indexer_scratch_size(const ggml_tensor * dst) {
 #if defined(GGML_USE_HIP)
-    if (dst->op != GGML_OP_LIGHTNING_INDEXER || ggml_get_op_params_i32(dst, GGML_LIGHTNING_INDEXER_TOPK_PARAM) <= 0) {
+    const int k_top = ggml_get_op_params_i32(dst, GGML_LIGHTNING_INDEXER_TOPK_PARAM);
+    if (dst->op != GGML_OP_LIGHTNING_INDEXER || k_top <= 0) {
         return 0;
     }
-    return (size_t) dst->src[0]->ne[2]*LI_TOPK_CAP*sizeof(uint2);
+    return (size_t) dst->src[0]->ne[2]*(size_t) li_topk_cap_for(k_top)*sizeof(uint2);
 #else
     GGML_UNUSED(dst);
     return 0;
@@ -1325,19 +1357,23 @@ static void ggml_cuda_lightning_indexer_topk(ggml_backend_cuda_context & ctx, gg
     const int32_t * tpos = (const int32_t *) dst->src[GGML_LIGHTNING_INDEXER_TOK_POS_SRC]->data;
     const int k_top = ggml_get_op_params_i32(dst, GGML_LIGHTNING_INDEXER_TOPK_PARAM);
     const int64_t n_batch = q->ne[2], n_kv = k->ne[2];
-    GGML_ASSERT(q->ne[0] == 128 && q->ne[1] == 4 && q->ne[3] == 1 && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32));
-    GGML_ASSERT(k_top > 0 && k_top <= LI_TOPK_CAP - 128 && n_kv >= k_top && n_kv <= INT32_MAX);
+    GGML_ASSERT(q->ne[0] == 128 && q->ne[1] == 4 && q->ne[3] == 1 &&
+                (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_Q8_0));
+    GGML_ASSERT(k_top > 0 && k_top <= LI_TOPK_CAP_LARGE - 128 && n_kv >= k_top && n_kv <= INT32_MAX);
     GGML_ASSERT(q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && (uintptr_t) q->data % 16 == 0);
-    GGML_ASSERT(k->nb[2] % 16 == 0 && (uintptr_t) k->data % 16 == 0 && (uintptr_t) cpos % 16 == 0);
+    GGML_ASSERT((k->type == GGML_TYPE_Q8_0 ? (k->nb[2] % 2 == 0 && (uintptr_t) k->data % 2 == 0)
+                                           : (k->nb[2] % 16 == 0 && (uintptr_t) k->data % 16 == 0)) &&
+                (uintptr_t) cpos % 16 == 0);
 
+    const int cap = li_topk_cap_for(k_top);
     const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
-    const size_t need = (size_t) n_batch*LI_TOPK_CAP*sizeof(uint2);
+    const size_t need = (size_t) n_batch*(size_t) cap*sizeof(uint2);
     ggml_cuda_pool_alloc<uint2> cand_alloc(ctx.pool());
     uint2 * cand = nullptr;
     if (scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= need) {
         cand = (uint2 *) scratch_t->data;
     } else {
-        cand = cand_alloc.alloc((size_t) n_batch*LI_TOPK_CAP);
+        cand = cand_alloc.alloc((size_t) n_batch*(size_t) cap);
     }
     // the passes' suffix minima of the keys' positions (lightning_indexer_pass_smin): a block of queries stops at the
     // first pass it cannot see (the last ~ubatch / depth of the passes masked). GGML_CUDA_INDEXER_STOP=0: every pass
@@ -1351,12 +1387,24 @@ static void ggml_cuda_lightning_indexer_topk(ggml_backend_cuda_context & ctx, gg
     }
     const dim3 block(32, 8);
     const dim3 grid(1, (unsigned) ((n_batch + LIGHTNING_INDEXER_F16_TOK - 1)/LIGHTNING_INDEXER_F16_TOK), 1);
-#define LI_TOPK(K16) lightning_indexer_topk_f16<K16><<<grid, block, 0, ctx.stream()>>>((const float *) q->data, (const char *) k->data, \
+#define LI_TOPK(KKIND, CAP) lightning_indexer_topk_f16<KKIND, CAP><<<grid, block, 0, ctx.stream()>>>((const float *) q->data, (const char *) k->data, \
         (const float *) w->data, (int32_t *) dst->data, cand, n_batch, n_kv, k_top, q->nb[1], q->nb[2], k->nb[2], w->nb[1], k_idx, cpos, tpos, smin)
-    if (k->type == GGML_TYPE_F16) {
-        LI_TOPK(true);
+    if (cap == LI_TOPK_CAP_SMALL) {
+        if (k->type == GGML_TYPE_F16) {
+            LI_TOPK(1, LI_TOPK_CAP_SMALL);
+        } else if (k->type == GGML_TYPE_Q8_0) {
+            LI_TOPK(2, LI_TOPK_CAP_SMALL);
+        } else {
+            LI_TOPK(0, LI_TOPK_CAP_SMALL);
+        }
     } else {
-        LI_TOPK(false);
+        if (k->type == GGML_TYPE_F16) {
+            LI_TOPK(1, LI_TOPK_CAP_LARGE);
+        } else if (k->type == GGML_TYPE_Q8_0) {
+            LI_TOPK(2, LI_TOPK_CAP_LARGE);
+        } else {
+            LI_TOPK(0, LI_TOPK_CAP_LARGE);
+        }
     }
 #undef LI_TOPK
 #else
@@ -1631,8 +1679,9 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
 #if defined(GGML_USE_HIP)
         const int k_top = ggml_get_op_params_i32(dst, GGML_LIGHTNING_INDEXER_TOPK_PARAM);
         return lightning_indexer_topk_device(ggml_cuda_info().devices[device].cc) && neq1 == 4 && neq3 == 1 &&
-            (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32) && m->type == GGML_TYPE_I32 &&
-            k_top <= LI_TOPK_CAP - 128 && nek2 >= k_top && nbq0 == sizeof(float) && nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbk2 % 16 == 0;
+            (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_Q8_0) && m->type == GGML_TYPE_I32 &&
+            k_top <= LI_TOPK_CAP_LARGE - 128 && nek2 >= k_top && nbq0 == sizeof(float) && nbq1 % 16 == 0 && nbq2 % 16 == 0 &&
+            (k->type == GGML_TYPE_Q8_0 ? nbk2 % 2 == 0 : nbk2 % 16 == 0);
 #else
         return false;
 #endif // defined(GGML_USE_HIP)

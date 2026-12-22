@@ -868,8 +868,10 @@ struct nemochonk_prefill_dev {
     cudaEvent_t  fb_ready[2]      = { nullptr, nullptr };
     cudaEvent_t  fb_free[2]       = { nullptr, nullptr };
     cudaEvent_t  last_compute     = nullptr;
+    cudaEvent_t  nc_copy_done     = nullptr;
     bool         compute_used     = false;
     bool         copy_used        = false;
+    std::atomic<bool> copy_ev_armed{false};
     void *       last_stage_base  = nullptr;
 
     // Persistent pinned host staging for routing ids (never freed during inference to avoid ROCm hipHostFree syncs)
@@ -1001,11 +1003,12 @@ void nc_ensure_init(nemochonk_prefill_dev & st, int device) {
         CUDA_CHECK(cudaEventCreateWithFlags(&st.fb_free[b],   cudaEventDisableTiming));
     }
     CUDA_CHECK(cudaEventCreateWithFlags(&st.last_compute,    cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&st.nc_copy_done,    cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&st.hoist_ready_ev,  cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&st.hoist_ev,        cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&st.x_d2h_ev,        cudaEventDisableTiming));
     CUDA_CHECK(cudaStreamCreateWithFlags(&st.hoist_d2h_stream, cudaStreamNonBlocking));
-    constexpr int64_t init_cap = 262144; // 1 MiB: covers up to 26,214 tokens x 10 experts (ub=16384 pinned)
+    constexpr int64_t init_cap = 524288; // 2 MiB: covers up to 32,768 tokens x 16 experts (ub=32768 pinned)
     void * p = nullptr;
     if (cudaHostAlloc(&p, (size_t) init_cap * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess) {
         st.h_ids_pinned = (int32_t *) p;
@@ -1118,8 +1121,10 @@ void ggml_cuda_nemochonk_prefill_hoist_notify(
     st.hoist_armed   = true;
 
     // Also hoist latent_down activation D2H onto the dedicated SDMA stream while GDP/MQA runs!
+    // Skip when PARTIAL_ARENA is active because CPU split is disabled there (avoids pinning/copying unused latent).
     st.hoist_x_armed = false;
-    if (nc_prefill_cpu_split_enabled() && latent_opt && latent_opt->data &&
+    if (nc_prefill_cpu_split_enabled() && !ggml_cuda_moe_device_has_arena(ctx.device) &&
+            latent_opt && latent_opt->data &&
             latent_opt->type == GGML_TYPE_F32 && ggml_is_contiguous(latent_opt)) {
         const int64_t x_floats = latent_opt->ne[0] * latent_opt->ne[1];
         if (x_floats > 0 && nc_ensure_cpu_split_bufs(st, (size_t) x_floats, 0, 0)) {
@@ -1148,6 +1153,7 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats) {
         CUDA_CHECK(cudaStreamSynchronize(st.last_copy_stream));
         st.copy_used = false;
     }
+    st.copy_ev_armed.store(false, std::memory_order_release);
     if (st.compute_used && st.last_compute) {
         CUDA_CHECK(cudaEventSynchronize(st.last_compute));
         st.compute_used = false;
@@ -1203,6 +1209,22 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats) {
     }
 }
 
+void ggml_cuda_nemochonk_prefill_wait_copy(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    nemochonk_prefill_dev & st = g_nc_dev[device];
+    if (!st.init || !st.copy_ev_armed.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.copy_ev_armed.load(std::memory_order_relaxed) && st.nc_copy_done) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaEventSynchronize(st.nc_copy_done));
+        st.copy_ev_armed.store(false, std::memory_order_release);
+    }
+}
+
 int ggml_cuda_nemochonk_prefill_exec(
         ggml_backend_cuda_context & ctx,
         const ggml_cgraph * cgraph,
@@ -1218,7 +1240,8 @@ int ggml_cuda_nemochonk_prefill_exec(
         int64_t * out_resident,
         int64_t * out_copied,
         bool tp_split,
-        std::vector<ggml_cuda_nemochonk_staged_expert> * out_intact_staged) {
+        std::vector<ggml_cuda_nemochonk_staged_expert> * out_intact_staged,
+        const ggml_cuda_nc_arena_sources * arena) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc)) {
         return 0;
@@ -1363,7 +1386,15 @@ int ggml_cuda_nemochonk_prefill_exec(
     const double hit_rate = (res_count + raw_miss_count) > 0
             ? (double) res_count / (double) (res_count + raw_miss_count) : 1.0;
 
-    if (nc_prefill_cpu_split_enabled() && raw_miss_count > 2 && hit_rate < 0.95 &&
+    std::vector<const void *> up_sources, dn_sources;
+    if (arena && raw_miss_count) {
+        up_sources.resize(n_expert);
+        dn_sources.resize(n_expert);
+        arena->acquire(arena->context, miss_experts, up_sources.data(), dn_sources.data());
+    }
+    const auto * arena_up = arena ? up_sources.data() : nullptr;
+    const auto * arena_dn = arena ? dn_sources.data() : nullptr;
+    if (!arena && nc_prefill_cpu_split_enabled() && raw_miss_count > 2 && hit_rate < 0.95 &&
             ggml_moe_cache.cpu_experts_ungated != nullptr && x->type == GGML_TYPE_F32 &&
             x->nb[2] == (size_t) E * sizeof(float)) {
         const double pcie_ovr = nc_prefill_pcie_us_override();
@@ -1681,6 +1712,7 @@ int ggml_cuda_nemochonk_prefill_exec(
 
     uint64_t layer_dma_calls = 0;
     uint64_t layer_dma_bytes = 0;
+    int layer_arena_sources = 0;
 
     auto issue_miss_chunk = [&](int g) {
         const int b  = g % R;
@@ -1697,15 +1729,17 @@ int ggml_cuda_nemochonk_prefill_exec(
         if (is_packed) {
             for (int k = k0; k < k1; ) {
                 int r = 1;
-                if (packed_stage_stride == up_host_stride) {
+                if (!arena_up && packed_stage_stride == up_host_stride) {
                     while (k + r < k1 && gpu_miss_experts[k + r] == gpu_miss_experts[k + r - 1] + 1) {
                         r++;
                     }
                 }
                 const int32_t e0 = gpu_miss_experts[k];
                 const size_t  nb = (size_t) r * up_host_stride;
+                const void * src = arena_up ? arena_up[e0] : nullptr;
                 nc_h2d_copy(up_dst_base + (size_t) (k - k0) * packed_stage_stride,
-                            up_host + (size_t) e0 * up_host_stride, nb, up_pinned, active_copy);
+                            src ? static_cast<const char *>(src) : up_host + (size_t) e0 * up_host_stride,
+                            nb, src || up_pinned, active_copy);
                 layer_dma_calls++;
                 layer_dma_bytes += nb;
                 k += r;
@@ -1713,28 +1747,36 @@ int ggml_cuda_nemochonk_prefill_exec(
         } else {
             for (int k = k0; k < k1; ) {
                 int r = 1;
-                if (up_stride == up_bytes && up_host_stride == up_bytes) {
+                if (!arena_up && up_stride == up_bytes && up_host_stride == up_bytes) {
                     while (k + r < k1 && gpu_miss_experts[k + r] == gpu_miss_experts[k + r - 1] + 1) {
                         r++;
                     }
                 }
                 const int32_t e0  = gpu_miss_experts[k];
                 const size_t  nb  = (size_t) r * up_bytes;
-                nc_h2d_copy(up_dst_base + (size_t) (k - k0) * up_stride, up_host + (size_t) e0 * up_host_stride, nb, up_pinned, active_copy);
+                const void * src = arena_up ? arena_up[e0] : nullptr;
+                layer_arena_sources += src != nullptr;
+                nc_h2d_copy(up_dst_base + (size_t) (k - k0) * up_stride,
+                            src ? static_cast<const char *>(src) : up_host + (size_t) e0 * up_host_stride,
+                            nb, src || up_pinned, active_copy);
                 layer_dma_calls++;
                 layer_dma_bytes += nb;
                 k += r;
             }
             for (int k = k0; k < k1; ) {
                 int r = 1;
-                if (dn_stride == dn_bytes && dn_host_stride == dn_bytes) {
+                if (!arena_dn && dn_stride == dn_bytes && dn_host_stride == dn_bytes) {
                     while (k + r < k1 && gpu_miss_experts[k + r] == gpu_miss_experts[k + r - 1] + 1) {
                         r++;
                     }
                 }
                 const int32_t e0  = gpu_miss_experts[k];
                 const size_t  nb  = (size_t) r * dn_bytes;
-                nc_h2d_copy(dn_dst_base + (size_t) (k - k0) * dn_stride, dn_host + (size_t) e0 * dn_host_stride, nb, dn_pinned, active_copy);
+                const void * src = arena_dn ? arena_dn[e0] : nullptr;
+                layer_arena_sources += src != nullptr;
+                nc_h2d_copy(dn_dst_base + (size_t) (k - k0) * dn_stride,
+                            src ? static_cast<const char *>(src) : dn_host + (size_t) e0 * dn_host_stride,
+                            nb, src || dn_pinned, active_copy);
                 layer_dma_calls++;
                 layer_dma_bytes += nb;
                 k += r;
@@ -1779,7 +1821,17 @@ int ggml_cuda_nemochonk_prefill_exec(
     // takes <50 us CPU and overlaps SDMA with resident WMMA immediately. When unpinned (pageable bounce),
     // launch resident WMMA FIRST (and flush stream) so the GPU stays 100% busy while the CPU stages
     // the first 2 chunks via bounce memcpy instead of stalling GPU startup for ~90 ms!
-    const bool both_pinned = up_pinned && dn_pinned;
+    bool arena_all_pinned = (arena_up != nullptr && arena_dn != nullptr && miss_count > 0);
+    if (arena_all_pinned) {
+        for (int k = 0; k < miss_count; ++k) {
+            const int32_t e = gpu_miss_experts[k];
+            if (!arena_up[e] || !arena_dn[e]) {
+                arena_all_pinned = false;
+                break;
+            }
+        }
+    }
+    const bool both_pinned = (up_pinned && dn_pinned) || arena_all_pinned;
     const int pre_issue = std::min(n_chunks, both_pinned ? R : std::min(R, 2));
     if (both_pinned) {
         for (int g = 0; g < pre_issue; ++g) {
@@ -1807,6 +1859,10 @@ int ggml_cuda_nemochonk_prefill_exec(
         if (g + pre_issue < n_chunks) {
             issue_miss_chunk(g + pre_issue);
         }
+    }
+    if (!use_fallback_stage && n_chunks > 0 && st.nc_copy_done) {
+        CUDA_CHECK(cudaEventRecord(st.nc_copy_done, active_copy));
+        st.copy_ev_armed.store(true, std::memory_order_release);
     }
 
     const int64_t t_after_gpu_launch = ggml_time_us();
@@ -1879,6 +1935,14 @@ int ggml_cuda_nemochonk_prefill_exec(
     }
 
     st.layers_run++;
+    if (layer_arena_sources > 0) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            // Match the existing Stage 4 telemetry; the server log filter can suppress ggml INFO.
+            fprintf(stderr, "[moe-cache] NemoChonk prefill arena: direct sources (%d in first fused layer)\n", layer_arena_sources);
+            fflush(stderr);
+        }
+    }
     st.exp_resident += (uint64_t) res_count;
     st.exp_copied   += (uint64_t) miss_count;
     st.dma_calls    += layer_dma_calls;

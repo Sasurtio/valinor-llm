@@ -84,6 +84,12 @@ void ggml_cuda_nemochonk_prefill_hoist_notify(
         const struct ggml_tensor * ids,
         const struct ggml_tensor * latent_opt);
 
+// Called after routing, before any H2D copies. Only nonresident experts with rows need I/O.
+struct ggml_cuda_nc_arena_sources {
+    void * context;
+    void (*acquire)(void *, const std::vector<int32_t> &, const void **, const void **);
+};
+
 // Executes the 7-node ungated NemoChonk prefill block at cgraph->nodes[i] using RDNA3 FP16 WMMA:
 // - All resident owned experts (res_up[e] != 0 && res_dn[e] != 0) execute immediately in-place from moe-cache VRAM.
 // - Missed owned experts stream over PCIe via copy_stream into multi-slot ring overlapped with WMMA compute,
@@ -104,11 +110,19 @@ int ggml_cuda_nemochonk_prefill_exec(
         int64_t * out_resident,
         int64_t * out_copied,
         bool tp_split = false,
-        std::vector<ggml_cuda_nemochonk_staged_expert> * out_intact_staged = nullptr);
+        std::vector<ggml_cuda_nemochonk_staged_expert> * out_intact_staged = nullptr,
+        const ggml_cuda_nc_arena_sources * arena = nullptr);
 
 // Synchronizes any in-flight Stage 4 compute/copy work on `device` before unpinning resident cache slots
 // or returning the lent staging zone to moe-cache.
 void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats);
+
+// Synchronizes only the latest async H2D copy event on `device` (not compute_stream), so host arena
+// slots read by the previous layer's H2D copies can be released without stalling GPU compute.
+void ggml_cuda_nemochonk_prefill_wait_copy(int device);
+
+// Returns true when `device` has an active partial host expert arena in the current moe-cache session.
+bool ggml_cuda_moe_device_has_arena(int device);
 
 // Stream-1 ungated shared-expert overlap (GGML_CUDA_MOE_SHEXP_STREAM=5) for NemoChonk:
 // Matches the 7-node ungated shared expert right after the hosted MoE block at cgraph->nodes[start]:

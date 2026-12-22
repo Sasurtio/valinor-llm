@@ -577,6 +577,162 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
 
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
+    static const bool dsa_tiles_env = [] {
+        if (const char * e = getenv("LLAMA_NEMOCHONK_DSA_TILES")) {
+            return atoi(e) != 0;
+        }
+        if (const char * e = getenv("LLAMA_QSA_TILES")) {
+            return atoi(e) != 0;
+        }
+        return true;
+    }();
+    const bool qsa_tiles_be = !ggml_moe_cache.qsa_tiles || ggml_moe_cache.qsa_tiles();
+    const auto * cache = inp_idx ? static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx() : nullptr;
+    auto * inp_attn = inp->get_attn();
+    const auto * mctx_attn = inp_attn->mctx;
+    const int64_t n_head_kv_l = hparams.n_head_kv(il);
+    const int64_t gqa_ratio = n_head_kv_l > 0 ? n_head / n_head_kv_l : 0;
+    const int64_t n_kv = cache ? cache->get_n_kv() : 0;
+    const bool use_dsa_tiles = dsa_tiles_env && qsa_tiles_be && inp_idx && inp_idx->pos_mode && cache &&
+            cparams.fused_lid && cparams.flash_attn && n_tokens > 8 &&
+            n_embd_head_k == 256 && n_embd_head_v == 256 &&
+            n_head_kv_l > 0 && n_head % n_head_kv_l == 0 && gqa_ratio % 4 == 0 && gqa_ratio <= 16 &&
+            n_kv > hparams.indexer_top_k && n_kv <= (480 << 10) && n_kv % 256 == 0 &&
+            hparams.indexer_top_k % 32 == 0;
+    if (use_dsa_tiles && cache->get_k(ctx0, il)->ne[3] == 1 && mctx_attn->get_k(ctx0, il)->ne[3] == 1) {
+        const int64_t dim   = hparams.indexer_head_size;
+        const int64_t heads = hparams.indexer_n_head;
+        const int64_t top_k_n = hparams.indexer_top_k;
+
+        // Store indexer K for the full batch first.
+        auto * k_idx = build_lora_mm(l.indexer_attn_k, x);
+        k_idx = build_norm(k_idx, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
+        k_idx = ggml_reshape_3d(ctx0, k_idx, dim, 1, n_tokens);
+        cb(k_idx, "indexer_k", il);
+        ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k_idx, inp_idx->k_idxs, il));
+
+        // Store attention K and V for the full batch first.
+        auto * k_mm = build_lora_mm(l.wk, x);
+        auto * v_mm = build_lora_mm(l.wv, x);
+        ggml_build_forward_expand(gf, k_mm);
+        ggml_build_forward_expand(gf, v_mm);
+        auto * k_cur = ggml_reshape_3d(ctx0, k_mm, n_embd_head_k, n_head_kv_l, n_tokens);
+        auto * v_cur = ggml_reshape_3d(ctx0, v_mm, n_embd_head_v, n_head_kv_l, n_tokens);
+        cb(k_cur, "Kcur", il);
+        cb(v_cur, "Vcur", il);
+        if (inp_attn->self_k_rot) {
+            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp_attn->self_k_rot);
+        }
+        if (inp_attn->self_v_rot) {
+            v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp_attn->self_v_rot);
+        }
+        ggml_build_forward_expand(gf, v_cur);
+        ggml_build_forward_expand(gf, mctx_attn->cpy_v(ctx0, v_cur, inp_attn->get_v_idxs(), il));
+        ggml_build_forward_expand(gf, k_cur);
+        ggml_build_forward_expand(gf, mctx_attn->cpy_k(ctx0, k_cur, inp_attn->get_k_idxs(), il));
+
+        ggml_tensor * keys = cache->get_k(ctx0, il);
+        ggml_tensor * k    = mctx_attn->get_k(ctx0, il);
+        ggml_tensor * v    = mctx_attn->get_v(ctx0, il);
+        const bool kv_direct = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0;
+        if (ggml_is_quantized(k->type) && !kv_direct) {
+            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+        } else if (n_tokens >= 64) {
+            k = llama_kv_cache::stage_host_kv_to_vram(ctx0, k);
+        }
+        if (ggml_is_quantized(v->type) && !kv_direct) {
+            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+        } else if (n_tokens >= 64) {
+            v = llama_kv_cache::stage_host_kv_to_vram(ctx0, v);
+        }
+
+        static const bool li_topk_env = !getenv("LLAMA_LI_TOPK") || atoi(getenv("LLAMA_LI_TOPK")) != 0;
+        const bool li_topk = li_topk_env && dim == 128 && heads == 4 && top_k_n <= 2432 &&
+            (keys->type == GGML_TYPE_F16 || keys->type == GGML_TYPE_F32 || keys->type == GGML_TYPE_Q8_0) &&
+            ggml_moe_cache.indexer_topk && ggml_moe_cache.indexer_topk();
+
+        static const int64_t att_slice = [] {
+            const char * e = getenv("LLAMA_NEMOCHONK_ATT_SLICE");
+            return e ? std::max<int64_t>(64, (int64_t) atoll(e)) : (int64_t) 4096;
+        }();
+        const int64_t n_sl      = (n_tokens + att_slice - 1) / att_slice;
+        const int64_t slice_lo  = n_tokens / n_sl;
+        const int64_t slice_rem = n_tokens % n_sl;
+        const int64_t slice_q   = slice_lo + (slice_rem > 0 ? 1 : 0);
+        const float   kq_scale  = 1.0f / sqrtf((float) n_embd_head_k);
+        static std::atomic<bool> logged_dsa{false};
+        if (!logged_dsa.exchange(true)) {
+            fprintf(stderr, "[nemochonk] DSA tiles active: slice=%lld, li_topk=%d, kv_direct=%d\n",
+                    (long long) slice_q, (int) li_topk, (int) kv_direct);
+        }
+
+        const int64_t q_chunk = n_kv <= 16384 ? 2048 : (n_kv <= 32768 ? 1024 : (n_kv <= 65536 ? 512 : (n_kv <= 131072 ? 256 : 128)));
+        ggml_tensor * out = nullptr;
+        int64_t c0 = 0;
+        for (int64_t sl = 0; sl < n_sl; ++sl) {
+            const int64_t nc = slice_lo + (sl < slice_rem ? 1 : 0);
+            ggml_tensor * x_c  = nc == n_tokens ? x : ggml_view_2d(ctx0, x, x->ne[0], nc, x->nb[1], c0 * x->nb[1]);
+            ggml_tensor * tp_c = nc == n_tokens ? inp_idx->tok_pos : ggml_view_1d(ctx0, inp_idx->tok_pos, nc, c0 * sizeof(int32_t));
+
+            auto * q_idx_c = build_norm(x_c, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
+            q_idx_c = ggml_reshape_4d(ctx0, build_lora_mm(l.indexer_attn_q_b, q_idx_c), dim, heads, nc, 1);
+            cb(q_idx_c, "indexer_q", il);
+            auto * w_idx_c = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x_c), 1.0f / sqrtf((float) (dim * heads)));
+            w_idx_c = ggml_reshape_4d(ctx0, w_idx_c, heads, nc, 1, 1);
+            cb(w_idx_c, "indexer_weights", il);
+
+            ggml_tensor * tk_c = nullptr;
+            ggml_tensor * sc_c = nullptr;
+            if (li_topk) {
+                ggml_tensor * li_c = ggml_lightning_indexer_pos_topk(ctx0, q_idx_c, keys, w_idx_c, inp_idx->cell_pos, tp_c, (int) top_k_n);
+                res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, li_c, il});
+                cb(li_c, "indexer_topk", il);
+                tk_c = ggml_view_2d(ctx0, li_c, top_k_n, nc, li_c->nb[1], 0);
+                sc_c = ggml_view_2d(ctx0, li_c, top_k_n, nc, li_c->nb[1], li_c->nb[2]);
+                sc_c->type = GGML_TYPE_F32;
+            } else {
+                for (int64_t s0 = 0; s0 < nc; s0 += q_chunk) {
+                    const int64_t ns = std::min<int64_t>(q_chunk, nc - s0);
+                    ggml_tensor * q_s  = ns == nc ? q_idx_c : ggml_view_4d(ctx0, q_idx_c, dim, heads, ns, 1, q_idx_c->nb[1], q_idx_c->nb[2], q_idx_c->nb[3], s0 * q_idx_c->nb[2]);
+                    ggml_tensor * w_s  = ns == nc ? w_idx_c : ggml_view_4d(ctx0, w_idx_c, heads, ns, 1, 1, w_idx_c->nb[1], w_idx_c->nb[2], w_idx_c->nb[3], s0 * w_idx_c->nb[1]);
+                    ggml_tensor * tp_s = ns == nc ? tp_c : ggml_view_1d(ctx0, tp_c, ns, s0 * sizeof(int32_t));
+                    ggml_tensor * score_s = ggml_lightning_indexer_pos(ctx0, q_s, keys, w_s, inp_idx->cell_pos, tp_s);
+                    res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score_s, il});
+                    ggml_tensor * top_k_s = ggml_cont(ctx0, ggml_top_k(ctx0, score_s, top_k_n));
+                    tk_c = tk_c ? ggml_concat(ctx0, tk_c, top_k_s, 1) : top_k_s;
+                    ggml_build_forward_expand(gf, tk_c);
+                }
+                tk_c = ggml_reshape_2d(ctx0, tk_c, top_k_n, nc);
+                sc_c = ggml_view_2d(ctx0, inp_idx->dummy_score, 1, nc, inp_idx->dummy_score->nb[1], c0 * inp_idx->dummy_score->nb[1]);
+            }
+            cb(tk_c, "indexer_top_k", il);
+
+            ggml_tensor * tiles_c = ggml_qsa_select_tiles(ctx0, tk_c, sc_c, inp_idx->cell_pos, tp_c, 1, 1);
+            cb(tiles_c, "indexer_sel_tiles", il);
+
+            ggml_tensor * q_c = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x_c), n_embd_head_k, n_head, nc);
+            cb(q_c, "Qcur", il);
+            if (inp_attn->self_k_rot) {
+                q_c = llama_mul_mat_hadamard(ctx0, q_c, inp_attn->self_k_rot);
+            }
+            ggml_tensor * o_c = build_attn_mha(q_c, k, v, nullptr, tiles_c, nullptr, nullptr, top_k_n, kq_scale, il);
+            cb(o_c, "kqv_out", il);
+            if (inp_attn->self_v_rot) {
+                o_c = llama_mul_mat_hadamard(ctx0, o_c, inp_attn->self_v_rot);
+            }
+            o_c = build_lora_mm(l.wo, o_c);
+            ggml_build_forward_expand(gf, o_c);
+            if (out == nullptr) {
+                out = nc < n_tokens ? ggml_pad(ctx0, o_c, 0, (int) (n_tokens - nc), 0, 0) : o_c;
+            } else {
+                out = ggml_set_2d_inplace(ctx0, out, o_c, out->nb[1], c0 * out->nb[1]);
+            }
+            ggml_build_forward_expand(gf, out);
+            c0 += nc;
+        }
+        return out;
+    }
+
     // Emit wq, wk, wv consecutively on the same input x so ggml-cuda's mmvq_multi fuses all 3 into 1 launch
     auto * q_mm = build_lora_mm(l.wq, x);
     auto * k_mm = build_lora_mm(l.wk, x);

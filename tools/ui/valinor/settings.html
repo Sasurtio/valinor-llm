@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Valinor · Settings</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<script>try{var t=localStorage.getItem('valinor-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
 <link rel="stylesheet" href="style.css">
 <style>
 .cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--gap);align-items:start}
@@ -26,8 +27,8 @@ input.bad{border-color:var(--hot)}
 .switch input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
 .switch span{position:absolute;inset:0;border-radius:16px;background:var(--sunk);border:1px solid var(--line);transition:background .15s}
 .switch span::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:var(--mute);transition:transform .15s,background .15s}
-.switch input:checked+span{background:color-mix(in srgb,var(--dec) 35%,var(--sunk));border-color:rgba(52,211,153,.5)}
-.switch input:checked+span::after{transform:translateX(22px);background:var(--ink)}
+.switch input:checked+span{background:color-mix(in srgb,var(--dec) 35%,var(--sunk));border-color:color-mix(in srgb,var(--dec) 50%,transparent)}
+.switch input:checked+span::after{transform:translateX(22px);background:var(--switch-knob-on)}
 .switch input:focus-visible+span{outline:2px solid var(--dec);outline-offset:2px}
 .actions{position:sticky;bottom:0;z-index:2;background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(6px);border-top:1px solid var(--line)}
 .actions .band{display:flex;flex-wrap:wrap;align-items:center;gap:12px 16px;padding-top:14px;padding-bottom:14px}
@@ -51,7 +52,10 @@ input.bad{border-color:var(--hot)}
   <a class="brand" href="./" id="brand"></a>
   <nav class="tabs" aria-label="Pages"><a href="./">Live</a><a href="stats">Long-term</a><a href="chat">Chat</a><a href="settings" aria-current="page">Settings</a></nav>
   <div class="meta" id="meta">Connecting…</div>
-  <span class="pill" id="pill"><i></i><span id="pillt">Connecting</span></span>
+  <div class="top-right">
+    <div class="theme-picker" id="theme-picker"></div>
+    <span class="pill" id="pill"><i></i><span id="pillt">Connecting</span></span>
+  </div>
 </div>
 
 <div class="band" style="padding-top:14px">
@@ -75,6 +79,11 @@ input.bad{border-color:var(--hot)}
     </div>
 
     <div class="col" id="col-right">
+      <section class="panel" id="appearance">
+        <h2>Appearance</h2>
+        <div class="note">Choose a dashboard color palette. Saved in this browser's <code>localStorage</code> and applied across every page.</div>
+        <div class="theme-cards" id="theme-cards"></div>
+      </section>
       <div id="groups-right" style="display:grid;gap:var(--gap)"></div>
       <section class="panel">
         <h2>Browser API Key</h2>
@@ -108,6 +117,7 @@ input.bad{border-color:var(--hot)}
 <script>
 {
 renderBrand('brand');
+renderThemeCards('theme-cards');
 
 let S = null, draft = {}, names = {};
 

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Valinor · Live Monitor</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<script>try{var t=localStorage.getItem('valinor-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
 <link rel="stylesheet" href="style.css">
 <style>
 .kpis{margin-top:var(--gap)}
@@ -30,14 +31,14 @@ tr.run td{background:color-mix(in srgb,var(--pre) 8%,transparent)}
 tr.run.decode td{background:color-mix(in srgb,var(--dec) 9%,transparent)}
 .pager{display:flex;gap:6px}
 .pager button{min-width:44px;padding:0 12px}
-.pager button[aria-current="page"]{border-color:var(--dec);color:var(--dec-hi);background:rgba(16,185,129,.14)}
+.pager button[aria-current="page"]{border-color:var(--dec);color:var(--dec-hi);background:var(--seg-active-bg)}
 #reqs td{height:44px}
 #reqs tr.pad td{border-bottom-color:transparent}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--gap)}
 .two.solo{grid-template-columns:minmax(0,1fr)}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(clamp(260px,18vw,340px),1fr));gap:14px}
 .card{background:var(--sunk);border:1px solid var(--line);border-radius:12px;padding:18px;display:grid;gap:12px;align-content:start}
-.card h3{font-size:1rem;margin:0;font-weight:650;display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 10px;color:#f3faf6}
+.card h3{font-size:1rem;margin:0;font-weight:650;display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 10px;color:var(--ink-hi)}
 .card h3 span{color:var(--mute);font-weight:500;font-size:.86rem}
 .stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
 .stats div{font-size:.84rem;color:var(--mute)}
@@ -51,7 +52,10 @@ tr.run.decode td{background:color-mix(in srgb,var(--dec) 9%,transparent)}
   <a class="brand" href="./" id="brand"></a>
   <nav class="tabs" aria-label="Pages"><a href="./" aria-current="page">Live</a><a href="stats">Long-term</a><a href="chat">Chat</a><a href="settings">Settings</a></nav>
   <div class="meta" id="meta">Connecting…</div>
-  <span class="pill" id="pill"><i></i><span id="pillt">Connecting</span></span>
+  <div class="top-right">
+    <div class="theme-picker" id="theme-picker"></div>
+    <span class="pill" id="pill"><i></i><span id="pillt">Connecting</span></span>
+  </div>
 </div>
 <div class="banner" id="banner"><div id="bannert"></div></div>
 

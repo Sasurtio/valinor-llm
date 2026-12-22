@@ -150,18 +150,238 @@ function apiStream(url, handlers) {
   return { close() { closed = true; if (ctrl) ctrl.abort(); } };
 }
 
+/* ---- Theme registry, persistence & picker ---- */
+const THEME_STORAGE = 'valinor-theme';
+const VALINOR_THEMES = [
+  {
+    id: 'classic',
+    name: 'Valinor Classic',
+    desc: 'Obsidian forest · emerald · antique gold',
+    swatches: [
+      { name: 'Obsidian', hex: '#060d09' },
+      { name: 'Forest',   hex: '#0b1a12' },
+      { name: 'Emerald',  hex: '#34d399' },
+      { name: 'Mithril',  hex: '#5eead4' },
+      { name: 'Gold',     hex: '#f3d27a' }
+    ]
+  },
+  {
+    id: 'soft-dark',
+    name: 'Valinor Soft Dark',
+    desc: 'Velvet evergreen · moss · soft sage',
+    swatches: [
+      { name: 'Evergreen', hex: '#344c3d' },
+      { name: 'Moss',      hex: '#738a6e' },
+      { name: 'Sage',      hex: '#8ea58c' },
+      { name: 'Mint',      hex: '#bfcfbb' },
+      { name: 'Sage Hint', hex: '#d9e5d7' }
+    ]
+  },
+  {
+    id: 'soft-light',
+    name: 'Valinor Soft Light',
+    desc: 'Sage mist · mint · deep evergreen',
+    swatches: [
+      { name: 'Sage Hint', hex: '#d9e5d7' },
+      { name: 'Mint',      hex: '#bfcfbb' },
+      { name: 'Sage',      hex: '#8ea58c' },
+      { name: 'Moss',      hex: '#738a6e' },
+      { name: 'Evergreen', hex: '#344c3d' }
+    ]
+  },
+  {
+    id: 'soft-blue-dark',
+    name: 'Valinor Soft Blue Dark',
+    desc: 'Deep marine · harbor · soft sky',
+    swatches: [
+      { name: 'Marine', hex: '#1e3f66' },
+      { name: 'Harbor', hex: '#2e5984' },
+      { name: 'Slate',  hex: '#528aae' },
+      { name: 'Steel',  hex: '#73a5c6' },
+      { name: 'Sky',    hex: '#91bad6' },
+      { name: 'Powder', hex: '#bcd2e8' }
+    ]
+  },
+  {
+    id: 'soft-blue-light',
+    name: 'Valinor Soft Blue Light',
+    desc: 'Powder mist · sky · deep marine',
+    swatches: [
+      { name: 'Powder', hex: '#bcd2e8' },
+      { name: 'Sky',    hex: '#91bad6' },
+      { name: 'Steel',  hex: '#73a5c6' },
+      { name: 'Slate',  hex: '#528aae' },
+      { name: 'Harbor', hex: '#2e5984' },
+      { name: 'Marine', hex: '#1e3f66' }
+    ]
+  },
+  {
+    id: 'dark-purple',
+    name: 'Valinor Dark Purple',
+    desc: 'Midnight indigo · twilight · lavender',
+    swatches: [
+      { name: 'Midnight', hex: '#061429' },
+      { name: 'Astral',   hex: '#182f55' },
+      { name: 'Twilight', hex: '#4c5c8a' },
+      { name: 'Lavender', hex: '#b8a6e3' },
+      { name: 'Lilac',    hex: '#f6f3ff' }
+    ]
+  }
+];
+
+function normalizeThemeId(id) {
+  if (id === 'soft') return 'soft-light';
+  return VALINOR_THEMES.some(t => t.id === id) ? id : 'classic';
+}
+
+function getThemeId() {
+  let saved = '';
+  try { saved = localStorage.getItem(THEME_STORAGE) || ''; } catch (_) {}
+  return normalizeThemeId(saved);
+}
+
+function getThemeDef(id) {
+  const norm = normalizeThemeId(id);
+  return VALINOR_THEMES.find(t => t.id === norm) || VALINOR_THEMES[0];
+}
+
+function applyTheme(id, persist = false) {
+  const def = getThemeDef(id);
+  document.documentElement.dataset.theme = def.id;
+  if (persist) {
+    try { localStorage.setItem(THEME_STORAGE, def.id); } catch (_) {}
+  }
+  syncThemeUi(def.id);
+  window.dispatchEvent(new CustomEvent('valinor-theme-changed', { detail: { id: def.id, theme: def } }));
+  return def;
+}
+
+function syncThemeUi(id) {
+  const def = getThemeDef(id);
+  document.querySelectorAll('.theme-picker').forEach(root => {
+    const label = root.querySelector('.theme-btn-name');
+    const dots = root.querySelector('.swatches');
+    if (label) label.textContent = def.name;
+    if (dots) {
+      const n = def.swatches.length;
+      const picks = [def.swatches[0], def.swatches[Math.floor(n / 2)], def.swatches[n - 1]];
+      dots.innerHTML = picks.map(s => '<i style="background:' + s.hex + '"></i>').join('');
+    }
+    root.querySelectorAll('.theme-opt').forEach(opt => {
+      opt.setAttribute('aria-checked', String(opt.dataset.theme === def.id));
+    });
+  });
+  document.querySelectorAll('.theme-card').forEach(card => {
+    const active = card.dataset.theme === def.id;
+    card.setAttribute('aria-pressed', String(active));
+    const badge = card.querySelector('.theme-card-badge');
+    if (badge) {
+      badge.textContent = active ? 'Active' : 'Select';
+      badge.className = 'tag ' + (active ? 'decode ' : '') + 'theme-card-badge';
+    }
+  });
+}
+
+function initThemePicker(slotId) {
+  const el = $(slotId || 'theme-picker');
+  if (!el || el.dataset.ready) return;
+  el.dataset.ready = '1';
+  const cur = getThemeDef(getThemeId());
+  const n = cur.swatches.length;
+  const picks = [cur.swatches[0], cur.swatches[Math.floor(n / 2)], cur.swatches[n - 1]];
+  el.innerHTML =
+    '<button type="button" class="theme-btn" aria-haspopup="menu" aria-expanded="false" aria-label="Choose dashboard theme">' +
+      '<span class="swatches">' + picks.map(s => '<i style="background:' + s.hex + '"></i>').join('') + '</span>' +
+      '<span class="theme-btn-name">' + esc(cur.name) + '</span>' +
+      '<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>' +
+    '</button>' +
+    '<div class="theme-menu" role="menu" aria-label="Color theme">' +
+      '<div class="theme-menu-hdr">Color Theme</div>' +
+      VALINOR_THEMES.map(t =>
+        '<button type="button" class="theme-opt" role="menuitemradio" data-theme="' + esc(t.id) + '" aria-checked="' + String(t.id === cur.id) + '">' +
+          '<span class="theme-opt-name">' + esc(t.name) + '</span>' +
+          '<span class="theme-opt-desc">' + esc(t.desc) + '</span>' +
+          '<span class="theme-opt-check" aria-hidden="true">✓</span>' +
+          '<span class="theme-bar" aria-hidden="true">' + t.swatches.map(s => '<span style="background:' + s.hex + '"></span>').join('') + '</span>' +
+        '</button>'
+      ).join('') +
+    '</div>';
+
+  const btn = el.querySelector('.theme-btn');
+  const menu = el.querySelector('.theme-menu');
+  const setOpen = open => {
+    if (open) {
+      const rect = btn.getBoundingClientRect();
+      menu.classList.toggle('align-left', rect.right < 330);
+    }
+    menu.classList.toggle('open', open);
+    btn.setAttribute('aria-expanded', String(open));
+  };
+
+  btn.addEventListener('click', e => {
+    e.stopPropagation();
+    setOpen(!menu.classList.contains('open'));
+  });
+  menu.addEventListener('click', e => {
+    const opt = e.target.closest('.theme-opt');
+    if (!opt) return;
+    applyTheme(opt.dataset.theme, true);
+    setOpen(false);
+    btn.focus();
+  });
+  document.addEventListener('click', e => {
+    if (!el.contains(e.target)) setOpen(false);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && menu.classList.contains('open')) {
+      setOpen(false);
+      btn.focus();
+    }
+  });
+}
+
+function renderThemeCards(slotId) {
+  const el = $(slotId || 'theme-cards');
+  if (!el) return;
+  const curId = getThemeId();
+  el.innerHTML = VALINOR_THEMES.map(t => {
+    const active = t.id === curId;
+    return '<button type="button" class="theme-card" data-theme="' + esc(t.id) + '" aria-pressed="' + String(active) + '">' +
+      '<div class="theme-card-top"><b>' + esc(t.name) + '</b><span class="tag ' + (active ? 'decode' : '') + ' theme-card-badge">' + (active ? 'Active' : 'Select') + '</span></div>' +
+      '<div class="theme-card-desc">' + esc(t.desc) + '</div>' +
+      '<div class="theme-card-pills" style="--n:' + t.swatches.length + '">' +
+        t.swatches.map(s => '<div class="theme-card-pill" title="' + esc(s.name + ' · ' + s.hex.toUpperCase()) + '"><i style="background:' + s.hex + '"></i><span>' + esc(s.name) + '</span></div>').join('') +
+      '</div>' +
+    '</button>';
+  }).join('');
+  if (!el.dataset.bound) {
+    el.dataset.bound = '1';
+    el.addEventListener('click', e => {
+      const card = e.target.closest('.theme-card');
+      if (!card) return;
+      applyTheme(card.dataset.theme, true);
+    });
+  }
+}
+
+applyTheme(getThemeId(), false);
+window.addEventListener('storage', e => {
+  if (e.key === THEME_STORAGE) applyTheme(getThemeId(), false);
+});
+
 /* ---- Brand SVG helper ---- */
 const VALINOR_MARK_HTML =
   '<svg viewBox="0 0 64 64" aria-hidden="true">' +
-  '<defs><linearGradient id="vmGold" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fef08a"/><stop offset="50%" stop-color="#d9a441"/><stop offset="100%" stop-color="#855814"/></linearGradient>' +
-  '<linearGradient id="vmEm" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" stop-color="#059669"/><stop offset="55%" stop-color="#34d399"/><stop offset="100%" stop-color="#f3d27a"/></linearGradient></defs>' +
-  '<circle cx="32" cy="32" r="29.5" fill="#060d09" stroke="url(#vmGold)" stroke-width="2.6"/>' +
+  '<defs><linearGradient id="vmGold" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" style="stop-color:var(--mark-ring-1)"/><stop offset="50%" style="stop-color:var(--mark-ring-2)"/><stop offset="100%" style="stop-color:var(--mark-ring-3)"/></linearGradient>' +
+  '<linearGradient id="vmEm" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" style="stop-color:var(--mark-star-1)"/><stop offset="55%" style="stop-color:var(--mark-star-2)"/><stop offset="100%" style="stop-color:var(--mark-star-3)"/></linearGradient></defs>' +
+  '<circle cx="32" cy="32" r="29.5" style="fill:var(--mark-bg)" stroke="url(#vmGold)" stroke-width="2.6"/>' +
   '<path d="M32 10 L35.8 25.5 L48 16 L38.5 28.2 L54 32 L38.5 35.8 L48 48 L35.8 38.5 L32 54 L28.2 38.5 L16 48 L25.5 35.8 L10 32 L25.5 28.2 L16 16 L28.2 25.5 Z" fill="url(#vmEm)"/>' +
-  '<circle cx="32" cy="32" r="4.2" fill="#060d09" stroke="#f3d27a" stroke-width="1.8"/><circle cx="32" cy="32" r="1.7" fill="#fef08a"/></svg>';
+  '<circle cx="32" cy="32" r="4.2" style="fill:var(--mark-bg);stroke:var(--mark-core-stroke)" stroke-width="1.8"/><circle cx="32" cy="32" r="1.7" style="fill:var(--mark-core-dot)"/></svg>';
 
 function renderBrand(slotId) {
   const el = $(slotId || 'brand');
   if (el) el.innerHTML = VALINOR_MARK_HTML + '<span class="word">Valinor</span><span class="submark">Engine</span>';
+  initThemePicker('theme-picker');
 }
 
 /* ---- Header line for pages that don't hold the live stream open ---- */

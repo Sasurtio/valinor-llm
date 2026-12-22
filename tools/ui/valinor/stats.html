@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Valinor · Long-term</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<script>try{var t=localStorage.getItem('valinor-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
 <link rel="stylesheet" href="style.css">
 <style>
 .ctl{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px 20px}
@@ -23,7 +24,7 @@
 .share{display:inline-block;width:84px;height:10px;border-radius:5px;background:var(--sunk);border:1px solid var(--line);vertical-align:middle;margin-left:10px;overflow:hidden}
 .share i{display:block;height:100%;background:var(--dec-g)}
 #clients td:first-child{max-width:300px;overflow:hidden;text-overflow:ellipsis}
-.tip{position:absolute;pointer-events:none;background:var(--sunk);border:1px solid var(--line-gold);border-radius:10px;padding:9px 13px;font-size:.88rem;white-space:nowrap;display:none;z-index:2;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+.tip{position:absolute;pointer-events:none;background:var(--sunk);border:1px solid var(--line-gold);border-radius:10px;padding:9px 13px;font-size:.88rem;white-space:nowrap;display:none;z-index:2;box-shadow:var(--tip-shadow)}
 .tip b{color:var(--ink)}
 @media(max-width:1100px){.two{grid-template-columns:minmax(0,1fr)}}
 </style>
@@ -33,7 +34,10 @@
   <a class="brand" href="./" id="brand"></a>
   <nav class="tabs" aria-label="Pages"><a href="./">Live</a><a href="stats" aria-current="page">Long-term</a><a href="chat">Chat</a><a href="settings">Settings</a></nav>
   <div class="meta" id="meta">Connecting…</div>
-  <span class="pill" id="pill"><i></i><span id="pillt">Connecting</span></span>
+  <div class="top-right">
+    <div class="theme-picker" id="theme-picker"></div>
+    <span class="pill" id="pill"><i></i><span id="pillt">Connecting</span></span>
+  </div>
 </div>
 
 <div class="band" style="padding-top:12px">

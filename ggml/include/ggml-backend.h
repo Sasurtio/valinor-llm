@@ -219,6 +219,8 @@ extern "C" {
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
+    // Allocate pinned host memory mapped for in-place device access ("ggml_backend_dev_mapped_buffer_alloc"; NULL if unsupported; size == 0 returns an empty measuring buffer)
+    typedef ggml_backend_buffer_t        (*ggml_backend_dev_mapped_buffer_alloc_t)(ggml_backend_dev_t device, size_t size);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
     struct ggml_backend_feature {
         const char * name;

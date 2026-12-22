@@ -1855,9 +1855,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const bool kv_direct = k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0);
         if (ggml_is_quantized(k->type) && !kv_direct) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+        } else if (n_tokens >= 64) {
+            k = llama_kv_cache::stage_host_kv_to_vram(ctx0, k);
         }
         if (ggml_is_quantized(v->type) && !kv_direct) {
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+        } else if (n_tokens >= 64) {
+            v = llama_kv_cache::stage_host_kv_to_vram(ctx0, v);
         }
         ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel.tiles, nullptr, nullptr, n_sel, kq_scale, il);
         cb(cur, "kqv_out", il);
@@ -1877,9 +1881,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             k->ne[2] >= 65536;
         if (ggml_is_quantized(k->type) && !kv_direct) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+        } else if (n_tokens >= 64) {
+            k = llama_kv_cache::stage_host_kv_to_vram(ctx0, k);
         }
         if (ggml_is_quantized(v->type) && !kv_direct) {
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+        } else if (n_tokens >= 64) {
+            v = llama_kv_cache::stage_host_kv_to_vram(ctx0, v);
         }
         const int64_t n_tok = q->ne[2];
         ggml_tensor * cur = nullptr;
@@ -1904,6 +1912,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * kq_mask = inp->get_kq_mask();
     ggml_tensor * mask    = ggml_reshape_4d(ctx0, sel.dense, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
     cb(mask, "kq_mask_qsa", il);
+
+    if (n_tokens >= 64) {
+        k = llama_kv_cache::stage_host_kv_to_vram(ctx0, k);
+        v = llama_kv_cache::stage_host_kv_to_vram(ctx0, v);
+    }
 
     ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, mask, nullptr, nullptr, n_sel, kq_scale, il);
     cb(cur, "kqv_out", il);
@@ -2096,9 +2109,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_qsa_sliced(
     const bool kv_direct = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0;
     if (ggml_is_quantized(k->type) && !kv_direct) {
         k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+    } else if (n_tokens >= 64) {
+        k = llama_kv_cache::stage_host_kv_to_vram(ctx0, k);
     }
     if (ggml_is_quantized(v->type) && !kv_direct) {
         v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+    } else if (n_tokens >= 64) {
+        v = llama_kv_cache::stage_host_kv_to_vram(ctx0, v);
     }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;

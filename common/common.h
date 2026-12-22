@@ -617,6 +617,7 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    bool kv_host_sparse    = false; // keep sparse attention K/V in GPU-mapped pinned host memory
     bool defer_reserve     = false; // see llama_context_params.defer_reserve; common_init_from_params
                                     // then leaves the warmup to common_init_result::warmup()
 

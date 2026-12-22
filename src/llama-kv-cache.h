@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -115,9 +116,19 @@ public:
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share,
         // a model can hold more than one cache, so the tensor names have to stay unique
-                 const char *   name_tag = "");
+                 const char *   name_tag = "",
+        // layers whose K/V go into GPU-mapped pinned host memory (--kv-host-sparse)
+        const layer_filter_cb & filter_host = nullptr);
 
     ~llama_kv_cache() = default;
+
+    // true when t (or its view_src) lives in a GPU-mapped pinned host KV buffer
+    static bool tensor_in_pinned_host(const ggml_tensor * t);
+
+    // for multi-tile prefill over a GPU-mapped pinned host KV tensor, stage the active [n_kv] window once into
+    // a temporary VRAM buffer (preserving its quantized type via raw f32 copy) so FlashAttention avoids re-reading
+    // the same KV rows over PCIe across every query tile; returns t unchanged if not host-mapped or over budget
+    static ggml_tensor * stage_host_kv_to_vram(ggml_context * ctx, ggml_tensor * t);
 
     //
     // llama_memory_i
@@ -133,6 +144,8 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+
+    uint32_t n_layers_in_host() const override;
 
     void clear(bool data) override;
 
@@ -332,6 +345,9 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+
+    // layers whose K/V tensors live in GPU-mapped pinned host memory (--kv-host-sparse)
+    std::set<int32_t> kv_host_layers;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

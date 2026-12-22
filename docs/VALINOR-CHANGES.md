@@ -6,6 +6,24 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-21 — GPU-Mapped Pinned Host Sparse KV (`--kv-host-sparse`) + Prefill Staging + Autopilot Auto-Sizing
+
+- **Zero-split GPU-mapped pinned host buffer (`ggml/include/ggml-backend.h`, `ggml/include/ggml-cuda.h`, `ggml/src/ggml-cuda/ggml-cuda.cu`):**
+  - Added `ROCm<n>_Mapped` / `CUDA<n>_Mapped` (`ggml_backend_dev_mapped_buffer_alloc_t` / `ggml_backend_cuda_mapped_buffer_alloc`), backed by `hipHostMalloc(hipHostMallocMapped | hipHostMallocPortable)` / `cudaHostAlloc(Mapped | Portable)` with strict `dev_ptr == host_ptr` verification so GPU kernels and host checkpointing/serialization share a single address without CPU graph splits (`splits = 1`, single-split HIP graph decode preserved on both Windows WDDM and Linux ROCm KFD).
+- **Sparse-layer host KV placement, coalesced writes, & one-copy prefill staging (`include/llama.h`, `src/llama-kv-cache.{h,cpp}`, `src/llama-memory-hybrid*.{h,cpp}`, `src/llama-model.cpp`, `src/models/{qwen4exp,nemochonk}.cpp`, `common/{common,arg,speculative}.*`):**
+  - Added `--kv-host-sparse` / `--no-kv-host-sparse` (env `LLAMA_ARG_KV_HOST_SPARSE` / `LLAMA_KV_HOST_SPARSE`): places sparse attention layers' K/V cache in `ROCm<n>_Mapped` / `CUDA<n>_Mapped` while keeping indexer KV, GDN/GDP recurrent state, Hadamard rotation matrices (`rot_k`, `rot_v`), and speculative draft KV in VRAM. Supports `qwen4exp` (QSA), `nemochonk` (MQA), and `glm5-next` (DSA).
+  - Writes quantized K/V rows via coalesced `f32`-word `store_rows_kv()` to avoid uncoalesced byte PCIe writes; excludes host-mapped sparse KV layers from `get_lendable_kv()` so `moe-cache` lends only VRAM indexer tail rows.
+  - Added `llama_kv_cache::stage_host_kv_to_vram()` (capped by `LLAMA_KV_HOST_STAGE_MAX_MB`, default `600` MiB/tensor) for multi-tile FlashAttention prefill (`n_tokens >= 64`): performs one coalesced `f32` `ggml_dup` per sparse layer into temporary VRAM instead of re-reading host K/V across every Q-tile, recovering up to **2.63×** Qwen4 prefill throughput.
+- **Intelligent Valinor Autopilot auto-enable / auto-disable (`common/valinor-autopilot.{h,cpp}`, `tests/test-valinor-autopilot.cpp`):**
+  - Auto-enables `--kv-host-sparse` on discrete AMD GPUs for `qwen4exp` and `nemochonk` when host RAM comfortably fits experts + host sparse KV + OS margin (`+2 GiB` safety buffer, never pushing experts into `PARTIAL_ARENA`/`WIN_PAGING`) AND either context exceeds `262144` on `< 32 GiB`-free GPUs (`512K–1M`) OR sparse KV would consume `≥ 1.5 GiB` and `≥ 14%` of post-dense free VRAM per card (e.g., 16 GiB RX 9070 XT at `262K` Qwen4-35B).
+  - Keeps default `262K` on 20–24 GiB GPUs, `131K` on 16 GiB GPUs, Strix Halo unified memory APUs, and dense `muse-glimmer` OFF by default; deducts estimated host sparse KV (including MQA replication under TP=2) from available host RAM before sizing `arena_margin_mib`, `LLAMA_PLE_RAM`, and `--cache-ram`. Explicit `--kv-host-sparse` / `--no-kv-host-sparse` / `LLAMA_KV_HOST_SPARSE` always wins.
+- **Verified on RX 9070 XT (16 GiB Windows ROCm 10.2) & CT121 (2× RX 7900 XT TP=2 Linux ROCm 10.2, 120 GiB RAM):**
+  - `test-valinor-autopilot`: all checks passed (including 5 new `kv_host_sparse` policy test suites).
+  - **RX 9070 XT (`Qwen4-35B-UD-Q4_K_XL` + DFlash2):** Freed `2,080 MiB` (262K), `4,160 MiB` (512K), and **`8,320 MiB`** (1M, lifting dedicated `moe-cache` **8.7×** from `1,077 → 9,397 MiB`); staged prefill reached **`3,598.6 t/s`** at 137K/262K (`+0.8%` vs VRAM OFF), **`2,825.6 t/s`** at 137K/512K (`+DFlash: 85.6 t/s` decode), and **`1,317.3 t/s`** at 137K/1M (`+DFlash: 88.0 t/s` decode). `NemoChonk-Nano-IQ2_XXS` verified 100% greedy parity up to 108K and `248,900`-token 512K needle retrieval (`796.1 t/s` pp, `78.49 t/s` tg).
+  - **CT121 2× RX 7900 XT TP=2 (`Qwen4-35B-IQ4K` & `NemoChonk-IQ3_XXS` + DFlash2):** 512K staged prefill within `1.7%–2.8%` of VRAM OFF (`7,003.6` vs `7,202.5 t/s` on Qwen4 118K; `3,102.1` vs `3,157.4 t/s` on NemoChonk 87K); 1M Qwen4 `6,449.4 t/s` pp / `112.72 t/s` tg. Verified **6-turn `569,074`-token (>512K) live conversation** with `--cache-ram 16384`: parked `569,034 tok` (`7,709.4 MiB`, `ckpts 7→2`), branched to 142K, restored `569,034/569,074 tok` in `2.33 s` (`109.04 t/s` decode, all 4 needles recalled in reverse, `100%` hit rate, zero RAM leak).
+
+---
+
 ## 2026-12-21 — Autopilot PLE Accounting, Large `--cache-ram` Auto-Eviction, & Launcher PLE Toggle
 
 - **Separate PLE (`per_layer_token_embd`) tracking in Autopilot (`common/valinor-autopilot.{h,cpp}`):**

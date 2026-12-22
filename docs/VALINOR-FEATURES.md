@@ -88,6 +88,12 @@ Allows `--parallel 1` servers to switch between long conversations without re-pr
 - `--cache-ram-headroom-mib 4096` / `--cache-ram-slots N`: Inspects `/proc/meminfo` and Linux cgroup limits before parking to prevent OOM.
 - Exposes `valinor:prompt_cache_*` counters and byte gauges on `/metrics`.
 
+### GPU-Mapped Pinned Host Sparse KV (`--kv-host-sparse`)
+Unlocks **512K–1M** contexts on 16–24 GiB GPUs without starving the GPU MoE expert cache (`moe-cache`):
+- **Single-split GPU-mapped pinned memory (`ROCm<n>_Mapped` / `CUDA<n>_Mapped`):** Allocates sparse attention layers' K/V cache (QSA on `qwen4exp`, MQA on `nemochonk`, DSA on `glm5-next`) in `hipHostMalloc(Mapped | Portable)` pinned host RAM where `dev_ptr == host_ptr`, while keeping indexer KV, GDN/GDP recurrent state, Hadamard rotation matrices, and draft KV in VRAM. All reads and coalesced `f32`-word writes remain on GPU with `splits = 1` (HIP graphs preserved) and full `--cache-ram` park/restore compatibility (verified past `569K` tokens on 2× RX 7900 XT TP=2).
+- **One-copy-per-layer VRAM prefill staging (`LLAMA_KV_HOST_STAGE_MAX_MB`, default `600` MiB/tensor):** During multi-tile FlashAttention prefill (`n_tokens >= 64`), stages the active sparse K/V window once per layer via a coalesced `f32` copy into temporary VRAM so Q-tiles read from VRAM instead of repeating PCIe reads (within `1.7%–2.8%` of full-VRAM prefill at 512K on 2× 7900 XT, and up to `2.63×` faster than unstaged PCIe reads on RX 9070 XT).
+- **Automatic control via Autopilot:** Auto-enabled on discrete GPUs when host RAM affords it and context > `262K` (on `< 32 GiB` GPUs) or sparse KV eats `≥ 1.5 GiB` & `≥ 14%` of post-dense VRAM; override anytime with `--kv-host-sparse`, `--no-kv-host-sparse`, or `LLAMA_KV_HOST_SPARSE=0|1`.
+
 ---
 
 ## 5. `IQ4_KS` Quantization

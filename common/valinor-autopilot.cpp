@@ -349,19 +349,47 @@ static std::string discover_nemochonk_vocab_path(const std::string & model_path,
 }
 
 // Estimate KV cache size per GPU (MiB) at q8_0 K / q4_0 V for Valinor models.
-static double estimate_kv_per_rank_mib(const valinor_model_snapshot & model, int32_t n_ctx, bool use_tp) {
-    // Empirically measured on CT121 at 262k ctx, ctk=q8_0, ctv=q4_0:
-    //   NemoChonk (8 MQA layers + GDN + indexer): ~1150 MiB/GPU under TP=2 (~2100 MiB single GPU)
-    //   Qwen3.8   (12 GQA full-attn + 36 GDN + indexer): ~1800 MiB/GPU under TP=2 (~3200 MiB single GPU)
+static double estimate_kv_per_rank_mib(const valinor_model_snapshot & model, int32_t n_ctx, bool use_tp, bool host_sparse = false) {
+    // Empirically measured on RX 9070 XT (1x) & CT121 2x RX 7900 XT (TP=2) at 262K/512K/1M, ctk=q8_0, ctv=q4_0:
+    //   NemoChonk (8 MQA layers, 1 KV head replicated per rank + GDN + indexer):
+    //     262K: 832 MiB sparse KV + 302 MiB indexer/GDN = 1134 MiB/GPU (both 1x and TP=2)
+    //   Qwen4-35B (10 QSA layers, 2 KV heads split in TP=2 + 30 GDN + indexer):
+    //     262K: 2080 MiB sparse KV (1040/rank TP=2) + 743 MiB indexer/GDN
+    //   Qwen3.8-125B (12 QSA layers, 2 KV heads split in TP=2 + 36 GDN + indexer):
+    //     262K: ~2496 MiB sparse KV (~1248/rank TP=2) + ~890 MiB indexer/GDN
     const double ctx_scale = std::max(0.0625, (double) n_ctx / 262144.0);
     if (model.arch == "nemochonk") {
-        return (use_tp ? 1200.0 : 2200.0) * ctx_scale;
+        if (host_sparse) {
+            return 302.0 * ctx_scale;
+        }
+        return 1134.0 * ctx_scale;
     }
     if (model.arch == "muse-glimmer") {
         // 13 full-attn + 39 SWA(2048) layers, 2 KV heads (1/rank in TP=2), head_dim=128 at q8_0/q4_0
         return (use_tp ? 768.0 : 1480.0) * ctx_scale + (use_tp ? 24.0 : 48.0);
     }
-    return (use_tp ? 1850.0 : 3300.0) * ctx_scale;
+    const bool is_qwen38 = (model.expert_count == 0 || model.expert_count >= 512);
+    const double idx_gdn_mib = is_qwen38 ? 890.0 : 743.0;
+    const double sparse_1x   = is_qwen38 ? 2496.0 : 2080.0;
+    if (host_sparse) {
+        return idx_gdn_mib * ctx_scale;
+    }
+    return (idx_gdn_mib + (use_tp ? sparse_1x * 0.5 : sparse_1x)) * ctx_scale;
+}
+
+// Estimate total host RAM (MiB) consumed by GPU-mapped sparse K/V across all ranks when --kv-host-sparse is active.
+static int64_t estimate_sparse_kv_host_mib(const valinor_model_snapshot & model, int32_t n_ctx, bool use_tp) {
+    if (model.arch == "muse-glimmer") {
+        return 0;
+    }
+    const double ctx_scale = std::max(0.0625, (double) n_ctx / 262144.0);
+    if (model.arch == "nemochonk") {
+        // MQA (1 KV head) is replicated per rank in TP=2: 832 MiB/rank at 262K
+        return (int64_t) std::llround((use_tp ? 1664.0 : 832.0) * ctx_scale);
+    }
+    // qwen4exp (QSA layers; KV heads split across ranks in TP=2 so total host bytes stay constant)
+    const bool is_qwen38 = (model.expert_count == 0 || model.expert_count >= 512);
+    return (int64_t) std::llround((is_qwen38 ? 2496.0 : 2080.0) * ctx_scale);
 }
 
 static bool arg_matches_flag(const std::string & arg, const char * flag, std::string * eq_val = nullptr) {
@@ -1145,6 +1173,19 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
                                    env_is_set("LLAMA_DFLASH_CONF") || env_is_set("LLAMA_DFLASH_FULL_WINDOW");
     ov.dflash_native_off         = env_is_set("LLAMA_DFLASH_NATIVE") && std::atoi(std::getenv("LLAMA_DFLASH_NATIVE")) == 0;
     ov.tp_vocab_split_env_explicit = env_is_set("LLAMA_TP_VOCAB_SPLIT");
+    if (flag_in_argv(argc, argv, { "--kv-host-sparse" })) {
+        ov.kv_host_sparse_explicit = true;
+        ov.kv_host_sparse_value    = true;
+    } else if (flag_in_argv(argc, argv, { "--no-kv-host-sparse" })) {
+        ov.kv_host_sparse_explicit = true;
+        ov.kv_host_sparse_value    = false;
+    } else if (env_is_set("LLAMA_ARG_KV_HOST_SPARSE")) {
+        ov.kv_host_sparse_explicit = true;
+        ov.kv_host_sparse_value    = env_truthy("LLAMA_ARG_KV_HOST_SPARSE", false);
+    } else if (env_is_set("LLAMA_KV_HOST_SPARSE")) {
+        ov.kv_host_sparse_explicit = true;
+        ov.kv_host_sparse_value    = env_truthy("LLAMA_KV_HOST_SPARSE", false);
+    }
     ov.nextgen_perf_enabled      = env_truthy("VALINOR_NEXTGEN_PERF", true);
 
     return ov;
@@ -1458,31 +1499,6 @@ valinor_plan valinor_compute_plan(
         plan.cache_reserve_mib = is_nemochonk ? 768 : 1024;
     }
 
-    if (plan.use_tp && !plan.same_gpu_tp && !is_muse_glimmer) {
-        if (ov.pct0_env_explicit) {
-            plan.tp_expert_pct0 = std::clamp(ov.pct0_env_value, 10, 90);
-            plan.pct0_from_user = true;
-        } else {
-            // Estimate free VRAM slab per card after dense weights, KV cache, scratch, reserve, and rank-0 draft.
-            const double dense_mib       = (double) model.dense_bytes / (double) VALINOR_MIB;
-            const double dense_rank_mib  = (dense_mib > 0.0 ? dense_mib : (is_nemochonk ? 4400.0 : 5200.0)) * 0.60;
-            const double kv_rank_mib     = estimate_kv_per_rank_mib(model, plan.n_ctx, true);
-            const double scratch_mib     = min_free_vram_mib >= 14336 ? 1536.0 : 1024.0;
-            double draft_rank0_mib       = 0.0;
-            if (model.draft_kind != VALINOR_DRAFT_NONE) {
-                const double df_file_mib = (double) model.draft_bytes / (double) VALINOR_MIB;
-                draft_rank0_mib = std::max(1024.0, df_file_mib + 512.0);
-            }
-
-            const double slab0 = std::max(1024.0, (double) gpu0.vram_free_mib - dense_rank_mib - kv_rank_mib - scratch_mib - (double) plan.cache_reserve_mib - draft_rank0_mib);
-            const double slab1 = std::max(1024.0, (double) gpu1.vram_free_mib - dense_rank_mib - kv_rank_mib - scratch_mib - (double) plan.cache_reserve_mib);
-            plan.tp_expert_pct0 = std::clamp((int) std::lround(100.0 * slab0 / (slab0 + slab1)), 35, 65);
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // 3. Continuous RAM-aware host tier sizing (handles any host RAM: 16..512 GB)
-    // -------------------------------------------------------------------------
     const int64_t mmproj_cpu_mib = (ov.mmproj_no_offload && model.mmproj_bytes > 0)
         ? (int64_t) (model.mmproj_bytes / VALINOR_MIB)
         : 0;
@@ -1500,7 +1516,69 @@ valinor_plan valinor_compute_plan(
         }
     }
 #endif
-    const int64_t avail_mib     = raw_avail_mib > mmproj_cpu_mib ? (raw_avail_mib - mmproj_cpu_mib) : 0;
+
+    // Intelligent sparse-KV host offload policy (--kv-host-sparse):
+    // - Explicit user --kv-host-sparse / --no-kv-host-sparse / LLAMA_KV_HOST_SPARSE always wins.
+    // - Auto-enable on discrete GPUs for sparse architectures (qwen4exp, nemochonk) when host RAM
+    //   comfortably holds experts + sparse KV + OS margin (never pushing experts into PARTIAL_ARENA/WIN_PAGING)
+    //   AND either:
+    //     (a) long context (> 262K, e.g. 512K-1M) on <= 24 GiB-free GPUs, where VRAM KV would steal 1.7-8.3 GiB/GPU, OR
+    //     (b) sparse KV would eat >= 1.5 GiB and >= 14% of post-dense free VRAM per card (e.g. 16 GiB 9070 XT @ 262K Qwen4).
+    if (!is_muse_glimmer) {
+        if (ov.kv_host_sparse_explicit) {
+            plan.kv_host_sparse           = ov.kv_host_sparse_value;
+            plan.kv_host_sparse_from_user = true;
+        } else if (!gpu0.is_unified) {
+            const int64_t cand_host_kv_mib = estimate_sparse_kv_host_mib(model, plan.n_ctx, plan.use_tp);
+            const double  vram_kv_saved    = estimate_kv_per_rank_mib(model, plan.n_ctx, plan.use_tp, false) -
+                                             estimate_kv_per_rank_mib(model, plan.n_ctx, plan.use_tp, true);
+            const double  dense_rank_mib   = (dense_mib_total > 0.0 ? dense_mib_total : (is_nemochonk ? 4400.0 : 5200.0)) *
+                                             (plan.use_tp ? 0.60 : 1.0);
+            double draft_vram_mib = 0.0;
+            if (model.draft_kind != VALINOR_DRAFT_NONE) {
+                draft_vram_mib = std::max(1024.0, (double) model.draft_bytes / (double) VALINOR_MIB + 512.0);
+            }
+            const double  post_dense_vram  = std::max(1024.0, (double) min_free_vram_mib - dense_rank_mib - draft_vram_mib);
+            const int64_t est_pct          = hw.is_windows ? 100 : 85;
+            const int64_t est_margin       = std::clamp<int64_t>(round_down_512((raw_avail_mib * est_pct) / 1000), 2048, 10240);
+            const bool    ram_can_afford   = (raw_avail_mib > 0) &&
+                                             (raw_avail_mib - mmproj_cpu_mib >= expert_mib + cand_host_kv_mib + est_margin + 2048);
+            const bool    long_ctx_vram    = (plan.n_ctx > 262144 && min_free_vram_mib < 32768);
+            const bool    tight_vram_kv    = (vram_kv_saved >= 1536.0 && vram_kv_saved >= 0.14 * post_dense_vram);
+            if (ram_can_afford && (long_ctx_vram || tight_vram_kv)) {
+                plan.kv_host_sparse = true;
+            }
+        }
+    }
+    plan.kv_host_sparse_mib = plan.kv_host_sparse ? estimate_sparse_kv_host_mib(model, plan.n_ctx, plan.use_tp) : 0;
+
+    if (plan.use_tp && !plan.same_gpu_tp && !is_muse_glimmer) {
+        if (ov.pct0_env_explicit) {
+            plan.tp_expert_pct0 = std::clamp(ov.pct0_env_value, 10, 90);
+            plan.pct0_from_user = true;
+        } else {
+            // Estimate free VRAM slab per card after dense weights, KV cache, scratch, reserve, and rank-0 draft.
+            const double dense_mib       = (double) model.dense_bytes / (double) VALINOR_MIB;
+            const double dense_rank_mib  = (dense_mib > 0.0 ? dense_mib : (is_nemochonk ? 4400.0 : 5200.0)) * 0.60;
+            const double kv_rank_mib     = estimate_kv_per_rank_mib(model, plan.n_ctx, true, plan.kv_host_sparse);
+            const double scratch_mib     = min_free_vram_mib >= 14336 ? 1536.0 : 1024.0;
+            double draft_rank0_mib       = 0.0;
+            if (model.draft_kind != VALINOR_DRAFT_NONE) {
+                const double df_file_mib = (double) model.draft_bytes / (double) VALINOR_MIB;
+                draft_rank0_mib = std::max(1024.0, df_file_mib + 512.0);
+            }
+
+            const double slab0 = std::max(1024.0, (double) gpu0.vram_free_mib - dense_rank_mib - kv_rank_mib - scratch_mib - (double) plan.cache_reserve_mib - draft_rank0_mib);
+            const double slab1 = std::max(1024.0, (double) gpu1.vram_free_mib - dense_rank_mib - kv_rank_mib - scratch_mib - (double) plan.cache_reserve_mib);
+            plan.tp_expert_pct0 = std::clamp((int) std::lround(100.0 * slab0 / (slab0 + slab1)), 35, 65);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Continuous RAM-aware host tier sizing (handles any host RAM: 16..512 GB)
+    // -------------------------------------------------------------------------
+    const int64_t reserved_host_mib = mmproj_cpu_mib + plan.kv_host_sparse_mib;
+    const int64_t avail_mib     = raw_avail_mib > reserved_host_mib ? (raw_avail_mib - reserved_host_mib) : 0;
 
     int64_t margin_mib = 4096;
     if (!hw.is_windows && ov.margin_env_explicit && ov.margin_env_value >= 0) {
@@ -2027,6 +2105,12 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
         << ", batch=" << plan.n_batch << "/" << plan.n_ubatch << (plan.batch_from_user ? " [user]" : "");
     if (plan.model.arch != "muse-glimmer") {
         oss << ", reserve=" << plan.cache_reserve_mib << " MiB" << (plan.reserve_from_user ? " [user]" : "");
+        if (plan.kv_host_sparse) {
+            oss << ", kv_host_sparse=on (~" << plan.kv_host_sparse_mib << " MiB host"
+                << (plan.kv_host_sparse_from_user ? " [user]" : " [auto]") << ")";
+        } else if (plan.kv_host_sparse_from_user) {
+            oss << ", kv_host_sparse=off [user]";
+        }
     }
     if (plan.moe_tail_skip >= 0) {
         oss << ", tail_skip=" << plan.moe_tail_skip << (plan.tail_skip_from_user ? " [user]" : "");
@@ -2062,6 +2146,7 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
         }
         oss << "  -ngl " << plan.n_gpu_layers
             << (plan.add_cpu_moe ? " -cmoe" : "")
+            << (plan.kv_host_sparse ? " --kv-host-sparse" : "")
             << " -c " << plan.n_ctx
             << " -b " << plan.n_batch
             << " -ub " << plan.n_ubatch
@@ -2202,6 +2287,9 @@ void valinor_autopilot_apply_params(
     }
     if (!ov.parallel_explicit && plan.set_parallel_1) {
         params.n_parallel = 1;
+    }
+    if (!ov.kv_host_sparse_explicit && plan.kv_host_sparse) {
+        params.kv_host_sparse = true;
     }
     if (!ov.cache_ram_explicit) {
         params.cache_ram_mib = plan.cache_ram_mib;

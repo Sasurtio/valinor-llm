@@ -6661,6 +6661,7 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         auto cparams_dft = cparams;
+        cparams_dft.kv_host_sparse = false;
         if (nat_active) {
             // Native GPU DFlash2 owns its own KV ring & compute scratch; keep ctx_dft as a tiny deferred CPU stub (0 MiB VRAM)
             cparams_dft.n_ctx           = 64;

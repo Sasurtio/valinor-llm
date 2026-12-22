@@ -39,7 +39,8 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+    const layer_filter_cb & filter_host = nullptr);
 
     ~llama_memory_hybrid() = default;
 
@@ -57,6 +58,8 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+
+    uint32_t n_layers_in_host() const override;
 
     void clear(bool data) override;
 

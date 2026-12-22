@@ -67,6 +67,10 @@ Valinor keeps dense weights and the hot MoE expert cache in VRAM, and holds cold
 - **OS/runtime safety margin (`GGML_CUDA_MOE_ARENA_MARGIN_MB`):** `clamp(floor_512(avail * 8.5%), min_m, 10240)` on Linux (`10%` on Windows), with a generalized `-1024 MiB` rescue nudge if routed experts barely miss fitting 100% in RAM (`PIN_ALL`). When routed experts still spill into Linux `PARTIAL_ARENA`, the proportional margin rises to `11%` (with a `6144 MiB` floor at ≥ 48 GiB available RAM, `+2048 MiB` under dual-GPU TP=2). Higher values keep **more** system RAM free outside the arena.
 - **PLE n-gram table (`per_layer_token_embd`, `~35.8 GiB` on Qwen3.8):** Tracked separately from routed MoE experts (`~48.6 GiB` on `IQ3_KS`, `~62 GiB` on `Agnes IQ4_XS`). Autopilot only keeps PLE in RAM when `experts + ple + 2 × margin ≤ avail` **and** any user-requested `--cache-ram` still fits alongside it; otherwise Autopilot automatically emits `LLAMA_PLE_RAM=0` so PLE stays mmap'd in the OS page cache while 100% of routed experts stay `PIN_ALL` in RAM (e.g. 96 GB hosts, or 128 GB hosts with `--cache-ram 32768`). Override explicitly with `LLAMA_PLE_RAM=1` or `LLAMA_PLE_RAM=0` (or the **PLE in RAM** toggle in `valinor-launcher.exe`).
 - **Prompt cache (`--cache-ram`):** `0` whenever `PARTIAL_ARENA` / `WIN_PAGING` is expected or post-resident headroom is `< 6 GiB`; otherwise `clamp(floor_512((headroom - 4096) * 45%), 1024, 32768)` on Linux (`40%` on Windows, capped at `8192` on Strix Halo unified memory). When a large PLE table is mmap'd on disk, auto `--cache-ram` scales more gently (`30%` Linux / `25%` Windows, capped at `12288 MiB`) to keep plenty of OS page cache warm for PLE reads.
+- **GPU-mapped pinned host sparse KV (`--kv-host-sparse`):** Automatically enabled on discrete AMD GPUs for sparse-attention architectures (`qwen4exp`, `nemochonk`) when host RAM has comfortable room (`experts + host_kv + margin + 2 GiB ≤ avail`, so it never pushes MoE experts into `PARTIAL_ARENA`/`WIN_PAGING`) **and** either:
+  1. Context exceeds `262,144` (`512K–1M+`) on cards with `< 32 GiB` free VRAM (e.g., 16–24 GiB cards, where VRAM sparse KV would consume `1.7–8.3 GiB/GPU`), **or**
+  2. Sparse KV would consume `≥ 1.5 GiB` and `≥ 14%` of post-dense free VRAM per card (e.g., 16 GiB RX 9070 XT running Qwen4-35B at `262K`).
+  Default `262K` on 20–24 GiB GPUs, `131K` on 16 GiB GPUs, Strix Halo unified memory APUs, and dense `muse-glimmer` stay **off** by default. When enabled (auto or user), Autopilot deducts the host sparse KV footprint (including MQA replication across TP=2 ranks) from `avail_ram` before sizing `arena_margin_mib`, `LLAMA_PLE_RAM`, and `--cache-ram`. Override explicitly with `--kv-host-sparse`, `--no-kv-host-sparse`, or `LLAMA_KV_HOST_SPARSE=0|1`.
 
 | Host RAM (Typical Avail) | Auto Margin (Linux / Win) | Qwen4-35B (`~31 GiB` host) | NemoChonk IQ3 (`32.9 GiB` exp) | NemoChonk MXFP4 (`45.9 GiB` exp) | Qwen3.8 IQ3 (`48.6 GiB` exp + `35.8 GiB` PLE) |
 |---|---|---|---|---|---|
@@ -122,6 +126,7 @@ Explicit CLI flag  >  Explicit environment variable  >  Valinor Autopilot  >  C+
 | Override context / batch / prompt cache | `-c 131072`, `-b 4096 -ub 4096`, `--cache-ram 0` |
 | Disable host expert arena (use OS page cache) | `GGML_CUDA_MOE_ARENA_MB=0` (or `GGML_CUDA_MOE_ARENA_MB=0 GGML_CUDA_MOE_PIN=0`) |
 | Control PLE n-gram table RAM residency | `LLAMA_PLE_RAM=0` (keep mmap'd on disk/page cache) or `LLAMA_PLE_RAM=1` (force resident in RAM) |
+| Force sparse-attention KV host offload on or off | `--kv-host-sparse` / `--no-kv-host-sparse` (or `LLAMA_KV_HOST_SPARSE=1` / `0`) |
 | Opt back into NemoChonk direct VRAM experts | `LLAMA_TP_EXPERT_VRAM=1` |
 | Disable FP16 TP allreduce | `GGML_TP_FP16=0` |
 

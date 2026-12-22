@@ -141,6 +141,8 @@ struct valinor_user_overrides {
     bool        dflash_env_explicit     = false;
     bool        dflash_native_off       = false;
     bool        tp_vocab_split_env_explicit = false;
+    bool        kv_host_sparse_explicit = false;
+    bool        kv_host_sparse_value    = false;
 
     // WP 7.1: Valinor nextgen perf profile (promoted default ON after X399 hardware sign-off; VALINOR_NEXTGEN_PERF=0 to opt out).
     bool        nextgen_perf_enabled    = true;
@@ -186,6 +188,9 @@ struct valinor_plan {
     bool        set_kv_q8_q4            = false;
     bool        set_jinja               = false;
     bool        set_parallel_1          = false;
+    bool        kv_host_sparse          = false;
+    bool        kv_host_sparse_from_user = false;
+    int64_t     kv_host_sparse_mib      = 0;
     int32_t     moe_tail_skip           = -1;
     bool        tail_skip_from_user     = false;
 

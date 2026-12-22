@@ -107,6 +107,9 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // number of sparse-attention layers whose K/V live in GPU-mapped pinned host memory (--kv-host-sparse)
+    virtual uint32_t n_layers_in_host() const { return 0; }
+
     //
     // ops
     //

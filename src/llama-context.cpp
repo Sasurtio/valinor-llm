@@ -467,6 +467,13 @@ llama_context::llama_context(
 
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
+    cparams.kv_host_sparse = params.kv_host_sparse;
+    if (!cparams.kv_host_sparse && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        const char * env_khs = getenv("LLAMA_KV_HOST_SPARSE");
+        if (env_khs != nullptr && atoi(env_khs) != 0) {
+            cparams.kv_host_sparse = true;
+        }
+    }
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -508,6 +515,9 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
     LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
+    if (cparams.kv_host_sparse) {
+        LLAMA_LOG_INFO("%s: kv_host_sparse        = true\n", __func__);
+    }
     LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
     LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
     LLAMA_LOG_INFO("%s: n_rs_seq              = %u\n",   __func__, cparams.n_rs_seq);
@@ -600,6 +610,12 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        if (cparams.kv_host_sparse && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
+                (!memory || memory->n_layers_in_host() == 0)) {
+            LLAMA_LOG_WARN("%s: kv_host_sparse requested for %s, which has no sparse attention KV layers to offload; keeping KV on device\n",
+                    __func__, llm_arch_name(model.arch));
+        }
 
         if (stage_b > 0) {
             llama_context_params pf = params_orig;
@@ -6712,6 +6728,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.kv_host_sparse              =*/ false,
         /*.defer_reserve               =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,

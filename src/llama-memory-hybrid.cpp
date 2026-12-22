@@ -29,7 +29,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+    const layer_filter_cb & filter_host) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -49,7 +50,9 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        filter_host
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -292,6 +295,10 @@ const llama_ubatch & llama_memory_hybrid_context::get_ubatch() const {
 
 void llama_memory_hybrid::get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const {
     mem_attn->get_lendable_kv(out);
+}
+
+uint32_t llama_memory_hybrid::n_layers_in_host() const {
+    return mem_attn->n_layers_in_host();
 }
 
 void llama_memory_hybrid::set_kv_lent_from(uint32_t rows) {

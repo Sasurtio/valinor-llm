@@ -11,8 +11,10 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -62,6 +64,66 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
+// buffer types of GPU-mapped pinned host KV buffers (--kv-host-sparse)
+static std::mutex g_kv_host_bufts_mutex;
+static std::unordered_set<ggml_backend_buffer_type_t> g_kv_host_bufts;
+
+static void kv_host_bufts_add(ggml_backend_buffer_type_t buft) {
+    std::lock_guard<std::mutex> lock(g_kv_host_bufts_mutex);
+    g_kv_host_bufts.insert(buft);
+}
+
+bool llama_kv_cache::tensor_in_pinned_host(const ggml_tensor * t) {
+    const ggml_tensor * base = t && t->view_src ? t->view_src : t;
+    if (base == nullptr || base->buffer == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(base->buffer);
+    std::lock_guard<std::mutex> lock(g_kv_host_bufts_mutex);
+    return g_kv_host_bufts.count(buft) > 0;
+}
+
+ggml_tensor * llama_kv_cache::stage_host_kv_to_vram(ggml_context * ctx, ggml_tensor * t) {
+    if (t == nullptr || !tensor_in_pinned_host(t) || t->ne[3] != 1) {
+        return t;
+    }
+    const size_t head_row = ggml_row_size(t->type, t->ne[0]);
+    const size_t cell_row = ggml_row_size(t->type, t->ne[0] * t->ne[1]);
+    if (cell_row % sizeof(float) != 0 || (size_t) t->nb[1] != head_row || (size_t) t->nb[2] != cell_row) {
+        return t;
+    }
+    // Cap per-tensor VRAM staging (default 600 MiB -> covers full 1M Qwen4-35B K=544 MiB & V=288 MiB)
+    static const size_t max_stage = []() -> size_t {
+        const char * e = getenv("LLAMA_KV_HOST_STAGE_MAX_MB");
+        return e ? (size_t) std::max(0, atoi(e)) * 1024ull * 1024ull : 600ull * 1024ull * 1024ull;
+    }();
+    const size_t nbytes = (size_t) t->ne[2] * cell_row;
+    if (max_stage == 0 || nbytes == 0 || nbytes > max_stage) {
+        return t;
+    }
+
+    ggml_tensor * raw_src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) (cell_row / sizeof(float)), t->ne[2]);
+    GGML_ASSERT((size_t) raw_src->nb[1] == cell_row);
+    raw_src->view_src  = t->view_src ? t->view_src : t;
+    raw_src->view_offs = t->view_src ? t->view_offs : 0;
+    raw_src->op        = GGML_OP_VIEW;
+    raw_src->src[0]    = t;
+
+    ggml_tensor * raw_dst = ggml_dup(ctx, raw_src);
+
+    ggml_tensor * out = ggml_new_tensor_4d(ctx, t->type, t->ne[0], t->ne[1], t->ne[2], 1);
+    GGML_ASSERT(out->nb[1] == t->nb[1] && out->nb[2] == t->nb[2]);
+    out->view_src  = raw_dst;
+    out->view_offs = 0;
+    out->op        = GGML_OP_VIEW;
+    out->src[0]    = raw_dst;
+    return out;
+}
+
+uint32_t llama_kv_cache::n_layers_in_host() const {
+    return (uint32_t) kv_host_layers.size();
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
         const llama_hparams & hparams,
@@ -79,7 +141,8 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
-             const char *   name_tag) :
+             const char *   name_tag,
+    const layer_filter_cb & filter_host) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -108,6 +171,28 @@ llama_kv_cache::llama_kv_cache(
         }
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+    // per-device ggml contexts for sparse-attention layers placed in GPU-mapped pinned host memory
+    std::map<ggml_backend_dev_t, ggml_context_ptr> ctx_host_map;
+
+    auto ctx_for_host_dev = [&](ggml_backend_dev_t dev) -> ggml_context * {
+        auto it = ctx_host_map.find(dev);
+        if (it == ctx_host_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_host_map.emplace(dev, ctx);
+            return ctx;
+        }
+        return it->second.get();
+    };
 
     // create a context for each buffer type
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
@@ -214,19 +299,27 @@ llama_kv_cache::llama_kv_cache(
         const char * dev_name = "CPU";
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+        ggml_backend_dev_t dev = nullptr;
+        bool in_host_mapped = false;
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+            if (filter_host && filter_host(il)) {
+                in_host_mapped = true;
+            }
         }
 
-        LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
+        LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s%s\n", __func__, il, dev_name, in_host_mapped ? " (mapped-host)" : "");
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_context * ctx = in_host_mapped ? ctx_for_host_dev(dev) : ctx_for_buft(buft);
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
+        }
+        if (in_host_mapped) {
+            kv_host_layers.insert(il);
         }
 
         const bool has_k = true;
@@ -293,6 +386,57 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
 
         ggml_backend_buffer_clear(buf, 0);
+        ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
+
+    // allocate GPU-mapped pinned host buffers for sparse-attention layers (--kv-host-sparse)
+    for (auto & [dev, ctx] : ctx_host_map) {
+        auto * fn_alloc = (ggml_backend_dev_mapped_buffer_alloc_t)
+            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_mapped_buffer_alloc");
+        if (fn_alloc == nullptr) {
+            throw std::runtime_error(format("kv_host_sparse: backend %s does not support GPU-mapped pinned host buffers",
+                    ggml_backend_dev_name(dev)));
+        }
+
+        size_t total_host = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+            if (t->view_src == nullptr) {
+                total_host += GGML_PAD(ggml_nbytes(t), 4096);
+            }
+        }
+
+        ggml_backend_buffer_t buf = fn_alloc(dev, hparams.no_alloc ? 0 : total_host);
+        if (!buf) {
+            throw std::runtime_error(format("kv_host_sparse: failed to allocate %.2f MiB of GPU-mapped pinned host memory on %s",
+                    total_host / 1024.0 / 1024.0, ggml_backend_dev_name(dev)));
+        }
+
+        kv_host_bufts_add(ggml_backend_buffer_get_type(buf));
+
+        if (hparams.no_alloc) {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                t->buffer = buf;
+            }
+        } else {
+            uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf);
+            size_t offs = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                t->buffer = buf;
+                if (t->view_src == nullptr) {
+                    t->data = base + offs;
+                    offs += GGML_PAD(ggml_nbytes(t), 4096);
+                } else {
+                    t->data = (uint8_t *) t->view_src->data + t->view_offs;
+                }
+            }
+            ggml_backend_buffer_clear(buf, 0);
+        }
+
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu sparse layers, GPU-mapped pinned host on %s)\n", __func__,
+                ggml_backend_buffer_name(buf),
+                (hparams.no_alloc ? total_host : ggml_backend_buffer_get_size(buf)) / 1024.0 / 1024.0,
+                kv_host_layers.size(), ggml_backend_dev_name(dev));
+
         ctxs_bufs.emplace_back(std::move(ctx), buf);
     }
 
@@ -398,7 +542,14 @@ llama_kv_cache::llama_kv_cache(
                 ggml_set_name(rot_v, "attn_v_rot");
             }
 
-            rot_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(rot_ctx.get(), ggml_backend_buffer_get_type(layers[0].k->buffer)));
+            auto rot_buft_for_layer = [&](const kv_layer & layer) -> ggml_backend_buffer_type_t {
+                if (kv_host_layers.count(layer.il) > 0) {
+                    return ggml_backend_dev_buffer_type(model.dev_layer(layer.il));
+                }
+                return ggml_backend_buffer_get_type(layer.k->buffer);
+            };
+
+            rot_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(rot_ctx.get(), rot_buft_for_layer(layers[0])));
             if (!rot_buf) {
                 throw std::runtime_error("failed to allocate buffer for the attention rotation matrices");
             }
@@ -410,7 +561,7 @@ llama_kv_cache::llama_kv_cache(
             }
 
             for (const auto & layer : layers) {
-                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(layer.k->buffer);
+                ggml_backend_buffer_type_t buft = rot_buft_for_layer(layer);
                 if (buft == ggml_backend_buffer_get_type(rot_buf.get()) || rot_copies.count(buft)) {
                     continue;
                 }
@@ -1425,6 +1576,10 @@ void llama_kv_cache::get_lendable_kv(std::vector<std::pair<const ggml_tensor *, 
         return;
     }
     for (const auto & layer : layers) {
+        if (kv_host_layers.count(layer.il) > 0) {
+            // GPU-mapped host KV is in host RAM, not VRAM — never lend it as VRAM cache slots
+            continue;
+        }
         for (const ggml_tensor * t : {layer.k, layer.v}) {
             if (t && t->ne[1] == (int64_t) get_size() && t->ne[2] == 1) {
                 out.emplace_back(t, (size_t) t->nb[1]);
@@ -1526,6 +1681,32 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
 }
 
+// a [ne0, ne1] f32 view of the bytes of t, whose rows are ne0 floats
+static ggml_tensor * view_as_f32(ggml_context * ctx, ggml_tensor * t, int64_t ne0, int64_t ne1) {
+    ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+    GGML_ASSERT(r->nb[1] == t->nb[1]);
+    r->view_src  = t->view_src ? t->view_src : t;
+    r->view_offs = t->view_src ? t->view_offs : 0;
+    r->op        = GGML_OP_VIEW;
+    r->src[0]    = t;
+    return r;
+}
+
+// store rows of cur into dst; when dst lives in GPU-mapped pinned host memory, quantize/convert in VRAM first
+// and write whole f32 words over PCIe instead of small per-block quantized writes
+static ggml_tensor * store_rows_kv(ggml_context * ctx, ggml_tensor * dst, ggml_tensor * cur, ggml_tensor * idxs) {
+    const size_t row = ggml_row_size(dst->type, dst->ne[0]);
+    if (!llama_kv_cache::tensor_in_pinned_host(dst) || dst->type == GGML_TYPE_F32 || row % sizeof(float) != 0 ||
+            (size_t) dst->nb[1] != row || idxs->ne[1] != 1 || ggml_nrows(cur) != idxs->ne[0]) {
+        return ggml_set_rows(ctx, dst, cur, idxs);
+    }
+
+    ggml_tensor * conv = ggml_cpy(ctx, cur, ggml_new_tensor_2d(ctx, dst->type, dst->ne[0], ggml_nrows(cur)));
+
+    return ggml_set_rows(ctx, view_as_f32(ctx, dst, row / sizeof(float), dst->ne[1]),
+                              view_as_f32(ctx, conv, row / sizeof(float), conv->ne[1]), idxs);
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
@@ -1558,7 +1739,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
-    return ggml_set_rows(ctx, k, k_cur, k_idxs);
+    return store_rows_kv(ctx, k, k_cur, k_idxs);
 }
 
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
@@ -1593,7 +1774,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
         }
 
-        return ggml_set_rows(ctx, v, v_cur, v_idxs);
+        return store_rows_kv(ctx, v, v_cur, v_idxs);
     }
 
     if (ggml_row_size(v_cur->type, n_embd_gqa) == v_cur->nb[2]) {
@@ -1669,7 +1850,10 @@ ggml_tensor * llama_kv_cache::layer_rot(ggml_tensor * rot, int32_t il) const {
     if (it == map_layer_ids.end()) {
         return rot;
     }
-    const auto rc = rot_copies.find(ggml_backend_buffer_get_type(layers[it->second].k->buffer));
+    ggml_backend_buffer_type_t buft = kv_host_layers.count(il) > 0
+            ? ggml_backend_dev_buffer_type(model.dev_layer(il))
+            : ggml_backend_buffer_get_type(layers[it->second].k->buffer);
+    const auto rc = rot_copies.find(buft);
     if (rc == rot_copies.end()) {
         return rot;
     }

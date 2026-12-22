@@ -41,12 +41,13 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `--cache-ram-park-checkpoints N` | `2` | `2` | Max context checkpoints kept per parked conversation (`-1` = keep all, `0` = drop all). |
 | `-ctxcp`, `--ctx-checkpoints N` | `32` | `8` (NemoChonk), `32` otherwise | Max context checkpoints created per active slot. |
 
-### Unified KV Cache & Multi-Sequence Concurrency
+### Unified KV Cache, Host-Mapped Sparse KV & Multi-Sequence Concurrency
 
 | Flag | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `-kvu`, `--kv-unified` | off (`on` if slots=auto) | off (`--parallel 1`) | Share a single unified KV buffer across all parallel slots. |
 | `--kv-unified-per-slot N` | unset (`0`) | unset | Per-slot context cap when using `--kv-unified`; if `-c` is unset, sizes shared KV pool to `n_parallel × N`. |
+| `--kv-host-sparse` / `--no-kv-host-sparse` | off | Auto-enabled on discrete GPUs for `qwen4exp`/`nemochonk` when RAM affords it and ctx > 262K (`< 32 GiB` GPU) or sparse KV ≥ 1.5 GiB & ≥ 14% post-dense VRAM | Keep sparse attention layers' K/V cache in GPU-mapped pinned host RAM (`ROCm<n>_Mapped` / `CUDA<n>_Mapped`), freeing 1.6–8.3 GiB/GPU for `moe-cache` while keeping single-split GPU graph decode. |
 
 ### Speculative Decoding (DFlash2 / DSpine / DSpine2 / MTP)
 
@@ -122,7 +123,9 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `GGML_CUDA_MOE_GPU_FAST` | `1` under `LLAMA_TP=1`, `0` on 1-GPU | `1` (TP=2 & NemoChonk) | Enable GPU-direct fast-path MoE execution when all active experts are cache hits. |
 | `GGML_CUDA_MOE_SHEXP_STREAM` | `0` | `5` (RDNA3 Qwen3.8/Qwen4), `0` (RDNA2 / RDNA4 / NemoChonk) | Run shared expert concurrently on a second HIP stream (`5` = lock-free HIP-event DAG overlap; `0` = off). |
 | `GGML_CUDA_MOE_TAIL_SKIP` | `7` (Qwen3.8), `0` (Qwen4) | `5` (512-expert Qwen3.8) | Env equivalent of `--moe-tail-skip`. |
-| `GGML_CUDA_MOE_CACHE_KV_LEND` | `1` | `1` | Lend unused tail of the KV cache to the GPU expert cache until context grows into it. |
+| `GGML_CUDA_MOE_CACHE_KV_LEND` | `1` | `1` | Lend unused tail of the KV cache to the GPU expert cache until context grows into it (host-mapped sparse KV layers are skipped automatically). |
+| `LLAMA_KV_HOST_SPARSE` / `LLAMA_ARG_KV_HOST_SPARSE` | `0` | Auto (`0` or `1`, see `--kv-host-sparse`) | Env equivalent of `--kv-host-sparse` (`1` = force on, `0` = force off). |
+| `LLAMA_KV_HOST_STAGE_MAX_MB` | `600` | `600` | Per-tensor VRAM cap (MiB) for one-copy-per-layer prefill staging of host-mapped sparse K/V (`0` disables staging and reads directly over PCIe). |
 | `GGML_MOE_CACHE_EXPERT_SPLIT` | `0` (forced `0` under `LLAMA_TP=1`) | `0` | Env equivalent of `--moe-cache-expert-parallel`. |
 | `GGML_MOE_CACHE_LAYER_DEVICE` | `0` | `0` | Experimental (with `LLAMA_STAGES=0`): use a second GPU purely as extra expert cache. |
 

@@ -1877,6 +1877,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.kv_host_sparse    = params.kv_host_sparse;
     cparams.defer_reserve     = params.defer_reserve;
 
     cparams.type_k = params.cache_type_k;

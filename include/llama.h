@@ -432,6 +432,7 @@ extern "C" {
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool kv_host_sparse; // keep K/V of sparse attention layers in GPU-mapped pinned host memory (indexer & recurrent state stay on GPU)
+        bool ubatch_fit_by_nkv; // scale prompt ubatch_fit compute buffer estimates by live n_kv bucket instead of full n_ctx
         bool defer_reserve; // reserve the compute graphs at the first decode instead of at creation, so that
                             // what is allocated in between (e.g. a draft context) is resident first;
                             // ignored with automatic flash attention

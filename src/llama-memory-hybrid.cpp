@@ -134,6 +134,14 @@ llama_memory_context_ptr llama_memory_hybrid::init_full() {
     return std::make_unique<llama_memory_hybrid_context>(this);
 }
 
+llama_memory_context_ptr llama_memory_hybrid::init_for_n_kv(uint32_t n_kv_cap) {
+    return std::make_unique<llama_memory_hybrid_context>(this, n_kv_cap);
+}
+
+uint32_t llama_memory_hybrid::get_n_kv_used() const {
+    return mem_attn ? mem_attn->get_n_kv_used() : 0;
+}
+
 llama_memory_context_ptr llama_memory_hybrid::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_memory_hybrid_context>(this, lctx, optimize);
 }
@@ -231,8 +239,8 @@ llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
 
-llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem) :
-    ctx_attn(mem->get_mem_attn()->init_full()),
+llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem, uint32_t n_kv_cap) :
+    ctx_attn(n_kv_cap == UINT32_MAX ? mem->get_mem_attn()->init_full() : mem->get_mem_attn()->init_for_n_kv(n_kv_cap)),
     ctx_recr(mem->get_mem_recr()->init_full()),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }

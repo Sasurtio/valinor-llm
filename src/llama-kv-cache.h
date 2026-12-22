@@ -140,12 +140,14 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+    llama_memory_context_ptr init_for_n_kv(uint32_t n_kv_cap) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
 
     uint32_t n_layers_in_host() const override;
+    uint32_t get_n_kv_used() const override;
 
     void clear(bool data) override;
 
@@ -175,6 +177,7 @@ public:
     //
 
     uint32_t get_size()     const;
+    uint32_t get_n_pad()    const { return n_pad; }
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
@@ -419,9 +422,10 @@ public:
     // used for errors
     llama_kv_cache_context(llama_memory_status status);
 
-    // used to create a full-cache context
+    // used to create a full-cache context (or capped at n_kv_cap cells for live-n_kv ubatch_fit sizing)
     llama_kv_cache_context(
-            llama_kv_cache * kv);
+            llama_kv_cache * kv,
+            uint32_t n_kv_cap = UINT32_MAX);
 
     // used to create an update context
     llama_kv_cache_context(

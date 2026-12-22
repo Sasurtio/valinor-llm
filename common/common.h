@@ -618,6 +618,9 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
     bool kv_host_sparse    = false; // keep sparse attention K/V in GPU-mapped pinned host memory
+    bool ubatch_fit_by_nkv = false; // scale prompt ubatch_fit by live n_kv bucket instead of full n_ctx
+    bool spec_skip_prefill_taps = false; // skip target layer_inp taps on non-tail prompt chunks
+    int32_t spec_prefill_evict_tokens = 0; // evict native drafter VRAM during long prompts > N tokens (0 = off)
     bool defer_reserve     = false; // see llama_context_params.defer_reserve; common_init_from_params
                                     // then leaves the warmup to common_init_result::warmup()
 
@@ -643,6 +646,8 @@ struct common_params {
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
+    bool mmproj_lazy_gpu = false;               // keep mmproj weights in RAM and borrow VRAM only during vision/audio encoding
+    int32_t mmproj_gpu_ttl_sec = 0;             // seconds to retain lazy mmproj VRAM after encoding (0 = release immediately)
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"

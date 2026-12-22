@@ -1344,8 +1344,12 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        if (moe_cache_session && ggml_moe_cache.give_back) {
-            ggml_moe_cache.give_back(moe_cache_session, moe_cache_backend, dev_ptr);
+        if (moe_cache_session) {
+            if (moe_cache_backend && ggml_moe_cache.give_back) {
+                ggml_moe_cache.give_back(moe_cache_session, moe_cache_backend, dev_ptr);
+            } else if (!moe_cache_backend && ggml_moe_cache.give_back_transient) {
+                ggml_moe_cache.give_back_transient(moe_cache_session, device, dev_ptr);
+            }
         } else if (owned) {
             CUDA_CHECK(cudaFree(dev_ptr));
         }
@@ -2031,6 +2035,24 @@ bool ggml_backend_cuda_borrowed_buffer_type_source(
     *session = ctx->session;
     *backend = ctx->backend;
     return true;
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_transient_buffer_alloc(
+        ggml_backend_t backend, void * session, size_t size) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !session || size == 0 || !ggml_moe_cache.borrow_transient) {
+        return nullptr;
+    }
+    const int device = ((ggml_backend_cuda_context *) backend->context)->device;
+    void * ptr = ggml_moe_cache.borrow_transient(session, device, size);
+    if (!ptr) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * buf_ctx =
+        new ggml_backend_cuda_buffer_context(device, ptr, /*owned =*/ false);
+    buf_ctx->moe_cache_session = session;
+    buf_ctx->moe_cache_backend = nullptr;
+    return ggml_backend_buffer_init(ggml_backend_cuda_buffer_type(device),
+            ggml_backend_cuda_buffer_interface, buf_ctx, size);
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -15199,28 +15221,38 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // found). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the card.
     // GGML_CUDA_DFLASH2_HRX=1 (test, 15 Dec.): offered under HRX too (its kernel arguments at 8 mod 16 were read wrong,
     // ROCm/hrx-system#3846, fixed upstream by #3875)
+    if (strcmp(name, "ggml_backend_cuda_transient_buffer_alloc") == 0) {
+        return (void *) ggml_backend_cuda_transient_buffer_alloc;
+    }
     static const bool df2_hrx = getenv("GGML_CUDA_DFLASH2_HRX") && atoi(getenv("GGML_CUDA_DFLASH2_HRX")) != 0;
     if (!ggml_cuda_runtime_is_hrx() || df2_hrx) {
         static const struct { const char * n; void * f; } df2[] = {
-            { "ggml_backend_cuda_dflash2_init",           (void *) ggml_backend_cuda_dflash2_init },
-            { "ggml_backend_cuda_dflash2_init_tensors",   (void *) ggml_backend_cuda_dflash2_init_tensors },
-            { "ggml_backend_cuda_dflash2_bind_tok_embd",  (void *) ggml_backend_cuda_dflash2_bind_tok_embd },
-            { "ggml_backend_cuda_dflash2_free",           (void *) ggml_backend_cuda_dflash2_free },
-            { "ggml_backend_cuda_dflash2_taps",           (void *) ggml_backend_cuda_dflash2_taps },
-            { "ggml_backend_cuda_dflash2_mask_token",     (void *) ggml_backend_cuda_dflash2_mask_token },
-            { "ggml_backend_cuda_dflash2_reset",          (void *) ggml_backend_cuda_dflash2_reset },
-            { "ggml_backend_cuda_dflash2_truncate",       (void *) ggml_backend_cuda_dflash2_truncate },
-            { "ggml_backend_cuda_dflash2_set_max_drafts", (void *) ggml_backend_cuda_dflash2_set_max_drafts },
-            { "ggml_backend_cuda_dflash2_context_host",   (void *) ggml_backend_cuda_dflash2_context_host },
-            { "ggml_backend_cuda_dflash2_ptrs_local",     (void *) ggml_backend_cuda_dflash2_ptrs_local },
-            { "ggml_backend_cuda_dflash2_context_dev",    (void *) ggml_backend_cuda_dflash2_context_dev },
-            { "ggml_backend_cuda_dflash2_draft",          (void *) ggml_backend_cuda_dflash2_draft },
-            { "ggml_backend_cuda_dflash2_read_dev_taps",  (void *) ggml_backend_cuda_dflash2_read_dev_taps },
-            { "ggml_backend_cuda_dflash2_state_size",     (void *) ggml_backend_cuda_dflash2_state_size },
-            { "ggml_backend_cuda_dflash2_get_state",      (void *) ggml_backend_cuda_dflash2_get_state },
-            { "ggml_backend_cuda_dflash2_set_state",      (void *) ggml_backend_cuda_dflash2_set_state },
-            { "ggml_backend_cuda_dflash2_debug_top",      (void *) ggml_backend_cuda_dflash2_debug_top },
-            { "ggml_backend_cuda_dflash2_debug_rows",     (void *) ggml_backend_cuda_dflash2_debug_rows },
+            { "ggml_backend_cuda_dflash2_init",            (void *) ggml_backend_cuda_dflash2_init },
+            { "ggml_backend_cuda_dflash2_init_tensors",    (void *) ggml_backend_cuda_dflash2_init_tensors },
+            { "ggml_backend_cuda_dflash2_bind_tok_embd",   (void *) ggml_backend_cuda_dflash2_bind_tok_embd },
+            { "ggml_backend_cuda_dflash2_free",            (void *) ggml_backend_cuda_dflash2_free },
+            { "ggml_backend_cuda_dflash2_taps",            (void *) ggml_backend_cuda_dflash2_taps },
+            { "ggml_backend_cuda_dflash2_mask_token",      (void *) ggml_backend_cuda_dflash2_mask_token },
+            { "ggml_backend_cuda_dflash2_reset",           (void *) ggml_backend_cuda_dflash2_reset },
+            { "ggml_backend_cuda_dflash2_truncate",        (void *) ggml_backend_cuda_dflash2_truncate },
+            { "ggml_backend_cuda_dflash2_set_max_drafts",  (void *) ggml_backend_cuda_dflash2_set_max_drafts },
+            { "ggml_backend_cuda_dflash2_context_host",    (void *) ggml_backend_cuda_dflash2_context_host },
+            { "ggml_backend_cuda_dflash2_ptrs_local",      (void *) ggml_backend_cuda_dflash2_ptrs_local },
+            { "ggml_backend_cuda_dflash2_context_dev",     (void *) ggml_backend_cuda_dflash2_context_dev },
+            { "ggml_backend_cuda_dflash2_draft",           (void *) ggml_backend_cuda_dflash2_draft },
+            { "ggml_backend_cuda_dflash2_read_dev_taps",   (void *) ggml_backend_cuda_dflash2_read_dev_taps },
+            { "ggml_backend_cuda_dflash2_state_size",      (void *) ggml_backend_cuda_dflash2_state_size },
+            { "ggml_backend_cuda_dflash2_get_state",       (void *) ggml_backend_cuda_dflash2_get_state },
+            { "ggml_backend_cuda_dflash2_set_state",       (void *) ggml_backend_cuda_dflash2_set_state },
+            { "ggml_backend_cuda_dflash2_set_init_moe_session", (void *) ggml_backend_cuda_dflash2_set_init_moe_session },
+            { "ggml_backend_cuda_dflash2_prepare_evict",   (void *) ggml_backend_cuda_dflash2_prepare_evict },
+            { "ggml_backend_cuda_dflash2_bind_moe_cache",  (void *) ggml_backend_cuda_dflash2_bind_moe_cache },
+            { "ggml_backend_cuda_dflash2_evict_vram",      (void *) ggml_backend_cuda_dflash2_evict_vram },
+            { "ggml_backend_cuda_dflash2_restore_vram",    (void *) ggml_backend_cuda_dflash2_restore_vram },
+            { "ggml_backend_cuda_dflash2_is_evicted",      (void *) ggml_backend_cuda_dflash2_is_evicted },
+            { "ggml_backend_cuda_dflash2_evictable_bytes", (void *) ggml_backend_cuda_dflash2_evictable_bytes },
+            { "ggml_backend_cuda_dflash2_debug_top",       (void *) ggml_backend_cuda_dflash2_debug_top },
+            { "ggml_backend_cuda_dflash2_debug_rows",      (void *) ggml_backend_cuda_dflash2_debug_rows },
             { "ggml_backend_cuda_dspine2_init_gguf",      (void *) ggml_backend_cuda_dspine2_init_gguf },
             { "ggml_backend_cuda_dspine2_free",           (void *) ggml_backend_cuda_dspine2_free },
             { "ggml_backend_cuda_dspine2_taps",           (void *) ggml_backend_cuda_dspine2_taps },

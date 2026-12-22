@@ -124,6 +124,14 @@ uint32_t llama_kv_cache::n_layers_in_host() const {
     return (uint32_t) kv_host_layers.size();
 }
 
+uint32_t llama_kv_cache::get_n_kv_used() const {
+    uint32_t res = 0;
+    for (const auto & cells : v_cells) {
+        res = std::max(res, cells.used_max_p1());
+    }
+    return res;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
         const llama_hparams & hparams,
@@ -977,6 +985,10 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
 
 llama_memory_context_ptr llama_kv_cache::init_full() {
     return std::make_unique<llama_kv_cache_context>(this);
+}
+
+llama_memory_context_ptr llama_kv_cache::init_for_n_kv(uint32_t n_kv_cap) {
+    return std::make_unique<llama_kv_cache_context>(this, n_kv_cap);
 }
 
 llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
@@ -3213,8 +3225,15 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_context::llama_kv_cache_context(
-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+        llama_kv_cache * kv, uint32_t n_kv_cap) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+    const uint32_t kv_sz = kv->get_size();
+    if (n_kv_cap >= kv_sz) {
+        n_kv = kv_sz;
+    } else {
+        const uint32_t pad = std::max<uint32_t>(1, kv->get_n_pad());
+        const uint32_t aligned = ((n_kv_cap + pad - 1) / pad) * pad;
+        n_kv = std::min(kv_sz, std::max(pad, aligned));
+    }
 
     const uint32_t n_stream = kv->get_n_stream();
 

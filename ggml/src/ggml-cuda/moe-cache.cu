@@ -9026,6 +9026,106 @@ static void moe_cache_give_back(void * opaque, void * backend, void * ptr) {
     MOE_CACHE_LOG("[moe-cache] CUDA%d give back: unknown pointer\n", device->physical);
 }
 
+static moe_cache_device * moe_cache_device_for_logical(moe_cache_session & session, int logical) {
+    for (auto & device_ptr : session.devices) {
+        if (device_ptr->logical == logical) {
+            return device_ptr.get();
+        }
+    }
+    return nullptr;
+}
+
+static void * moe_cache_borrow_transient(void * opaque, int logical, size_t bytes) {
+    moe_cache_session * session = (moe_cache_session *)opaque;
+    if (!session || !bytes) {
+        return nullptr;
+    }
+    moe_cache_device * device = moe_cache_device_for_logical(*session, logical);
+    if (!device) {
+        return nullptr;
+    }
+    std::unique_lock<std::mutex> lock(session->mu);
+    if (device->dead.load() || !device->budget_ready) {
+        return nullptr;
+    }
+    static const bool stop_on_borrow = !(getenv("GGML_CUDA_MOE_REWARM_STOP_ON_BORROW") && atoi(getenv("GGML_CUDA_MOE_REWARM_STOP_ON_BORROW")) == 0);
+    if (stop_on_borrow) {
+        moe_cache_rewarm_stop_locked(*device);
+    }
+    if (device->band_slab) {
+        const size_t size = (bytes + 4095) & ~(size_t)4095;
+        const size_t a = moe_cache_band_find(*device, size);
+        if (a == SIZE_MAX) {
+            size_t left = 0, largest = 0;
+            moe_cache_band_room(*device, left, largest);
+            MOE_CACHE_LOG("[moe-cache] CUDA%d transient borrow: no room for %zu MiB (%zu MiB free, largest gap %zu MiB)\n",
+                    device->physical, bytes >> 20, left >> 20, largest >> 20);
+            return nullptr;
+        }
+        session->idle_cv.wait(lock, [&] {
+            return device->queue.empty() && !device->inflight;
+        });
+        if (device->dead.load()) {
+            return nullptr;
+        }
+        for (auto & pool_ptr : device->pools) {
+            for (const moe_cache_slot & slot : pool_ptr->slots) {
+                if (pool_ptr->band_slots && slot.readers > 0) {
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d transient borrow refused: expert still being read\n", device->physical);
+                    return nullptr;
+                }
+            }
+        }
+        ggml_cuda_set_device(device->logical);
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::pair<moe_cache_pool *, std::vector<int>>> moved;
+        moe_cache_band_take(*device, a, a + size, moved);
+        const cudaError_t error = cudaStreamSynchronize(moe_cache_zone_stream);
+        if (error != cudaSuccess) {
+            moe_cache_cuda_ok(*device, error, "transient borrow evacuation", true);
+        }
+        device->band_loans.insert(
+                std::upper_bound(device->band_loans.begin(), device->band_loans.end(), std::make_pair(a, a + size)),
+                std::make_pair(a, a + size));
+        device->zone_lends++;
+        device->zone_lend_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        MOE_CACHE_LOG("[moe-cache] CUDA%d transient borrow: %zu MiB at %zu MiB of the slab, %.2f ms\n",
+                device->physical, bytes >> 20, a >> 20, device->zone_lend_ms);
+        return device->band_slab + a;
+    }
+    return nullptr;
+}
+
+static void moe_cache_give_back_transient(void * opaque, int logical, void * ptr) {
+    moe_cache_session * session = (moe_cache_session *)opaque;
+    if (!session || !ptr) {
+        return;
+    }
+    moe_cache_device * device = moe_cache_device_for_logical(*session, logical);
+    if (!device) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(session->mu);
+    if (device->band_slab && (char *)ptr >= device->band_slab && (char *)ptr < device->band_slab + moe_cache_band_total(*device)) {
+        const size_t a = (size_t)((char *)ptr - device->band_slab);
+        for (size_t i = 0; i < device->band_loans.size(); i++) {
+            if (device->band_loans[i].first != a) {
+                continue;
+            }
+            const size_t b = device->band_loans[i].second;
+            device->band_loans.erase(device->band_loans.begin() + i);
+            moe_cache_band_release(*device, a, b);
+            device->zone_restores++;
+            if ((b - a) >= (64u << 20)) {
+                device->rewarm_armed = true;
+            }
+            MOE_CACHE_LOG("[moe-cache] CUDA%d transient give back: %zu MiB at %zu MiB\n",
+                    device->physical, (b - a) >> 20, a >> 20);
+            return;
+        }
+    }
+}
+
 // Give every lent zone of the device of 'backend' back to the cache.
 static void moe_cache_restore(void * opaque, void * backend) {
     moe_cache_session * session = (moe_cache_session *)opaque;
@@ -19146,6 +19246,8 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.ring_zone = moe_cache_ring_zone;
     ggml_moe_cache.borrow = moe_cache_borrow;
     ggml_moe_cache.give_back = moe_cache_give_back;
+    ggml_moe_cache.borrow_transient = moe_cache_borrow_transient;
+    ggml_moe_cache.give_back_transient = moe_cache_give_back_transient;
     ggml_moe_cache.compute_buffer_type = moe_cache_compute_buffer_type;
     ggml_moe_cache.plan_borrows = moe_cache_plan_borrows;
     ggml_moe_cache.borrows = moe_cache_borrows;

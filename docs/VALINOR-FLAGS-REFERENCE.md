@@ -1,11 +1,11 @@
 # Valinor Flags & Environment Variables Reference
 
-Complete reference of Valinor CLI flags and environment variables, their built-in C++ defaults, what **Valinor Autopilot** sets automatically on Linux, and what each setting does.
+Complete reference of Valinor CLI flags and environment variables, their built-in C++ defaults, what **Valinor Autopilot** sets automatically on Linux & Windows AMD GPUs, and what each setting does.
 
 > **Override precedence:**
 > `Explicit CLI flag` > `Explicit environment variable` > `Valinor Autopilot` > `C++ built-in default`
 >
-> Run `./build/bin/llama-server --valinor-auto-dry-run -m <model.gguf> [-md <draft.gguf>]` on Linux to see the exact resolved values for your hardware without loading the model.
+> Run `./build/bin/llama-server --valinor-auto-dry-run -m <model.gguf> [-md <draft.gguf>] [-mm <mmproj.gguf>]` (Linux or Windows) to see the exact resolved values for your hardware without loading the model.
 
 ---
 
@@ -15,7 +15,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 
 | Flag | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
-| `--valinor-auto on\|off` | `on` | `on` (Linux AMD GPUs) | Enable or disable Valinor Autopilot. |
+| `--valinor-auto on\|off` | `on` | `on` (Linux & Windows AMD GPUs) | Enable or disable Valinor Autopilot. |
 | `--no-valinor-auto` | off | — | Shorthand for `--valinor-auto off`. |
 | `--valinor-auto-dry-run` | off | — | Print detected GPUs, RAM tier, and resolved settings (~20 ms), then exit without loading the model. |
 
@@ -48,6 +48,9 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `-kvu`, `--kv-unified` | off (`on` if slots=auto) | off (`--parallel 1`) | Share a single unified KV buffer across all parallel slots. |
 | `--kv-unified-per-slot N` | unset (`0`) | unset | Per-slot context cap when using `--kv-unified`; if `-c` is unset, sizes shared KV pool to `n_parallel × N`. |
 | `--kv-host-sparse` / `--no-kv-host-sparse` | off | Auto-enabled on discrete GPUs for `qwen4exp`/`nemochonk` when RAM affords it and ctx > 262K (`< 32 GiB` GPU) or sparse KV ≥ 1.5 GiB & ≥ 14% post-dense VRAM | Keep sparse attention layers' K/V cache in GPU-mapped pinned host RAM (`ROCm<n>_Mapped` / `CUDA<n>_Mapped`), freeing 1.6–8.3 GiB/GPU for `moe-cache` while keeping single-split GPU graph decode. |
+| `--ubatch-fit-nkv` / `--no-ubatch-fit-nkv` | off | Auto-enabled on MoE models (`qwen4exp`, `nemochonk`) | Scale prompt `ubatch_fit` compute-buffer estimates by live occupied `n_kv` bucket (`16K..480K/512K/1M`) instead of full `-c`, unlocking up to 3.4× faster prefill on 512K–1M servers. |
+| `--mmproj-lazy-gpu` / `--no-mmproj-lazy-gpu` | off | Auto-enabled on discrete-GPU MoE models when RAM fits `experts + mmproj + margin + 2 GiB` | Keep multimodal projector (`--mmproj`) weights in pinned host RAM (`0 MiB` idle VRAM), staging into a transient `moe-cache` VRAM borrow on demand during image/audio encoding (`~18–140 ms` across 861–1,742 MiB projectors) and releasing afterward. |
+| `--mmproj-gpu-ttl SEC` | `0` | `0` (immediate release) | Seconds to retain lazy-loaded `--mmproj` weights in VRAM after encoding before releasing back to `moe-cache` (`0` = release immediately). |
 
 ### Speculative Decoding (DFlash2 / DSpine / DSpine2 / MTP)
 
@@ -61,6 +64,8 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `--spec-draft-p-min P` | `0.75` | `0.0` (DFlash2 / DSpine2 / NemoChonk MTP) | Minimum draft probability threshold for greedy speculative decoding. |
 | `-ubd`, `--ubatch-size-draft N` | `512` | `256` (Qwen DFlash2 & MTP) | Physical micro-batch size for the draft model. |
 | `-ctkd` / `-ctvd TYPE` | `f16` | `q8_0` / `q8_0` (Qwen DFlash2 & MTP) | KV cache data type for draft model K / V. |
+| `--spec-skip-prefill-taps` / `--no-spec-skip-prefill-taps` | off | Auto-enabled on single-slot native DFlash2/DSpine MoE models when `--spec-prefill-evict > 0` or `ctx ≥ 65536` | Skip target `layer_inp` tap emission and extraction on non-tail prompt chunks, saving ~49 MiB fixed compute buffer during long prefill. |
+| `--spec-prefill-evict N` | `0` (off) | `16384` on single-slot native DFlash2/DSpine discrete-GPU MoE (`< 22 GiB` free VRAM, or `< 32 GiB` at `≥ 512K` ctx) when `!PARTIAL_ARENA` & `headroom ≥ shadow + 2 GiB` | Keep native GPU DFlash2/DSpine weights in a pinned host shadow and borrow VRAM from `moe-cache` only outside long prompts (`> N` remaining tokens), reclaiming `~580–1,123 MiB` of hot prefill/expert VRAM with `~11–58 ms` restore. |
 
 ---
 
@@ -126,6 +131,9 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `GGML_CUDA_MOE_CACHE_KV_LEND` | `1` | `1` | Lend unused tail of the KV cache to the GPU expert cache until context grows into it (host-mapped sparse KV layers are skipped automatically). |
 | `LLAMA_KV_HOST_SPARSE` / `LLAMA_ARG_KV_HOST_SPARSE` | `0` | Auto (`0` or `1`, see `--kv-host-sparse`) | Env equivalent of `--kv-host-sparse` (`1` = force on, `0` = force off). |
 | `LLAMA_KV_HOST_STAGE_MAX_MB` | `600` | `600` | Per-tensor VRAM cap (MiB) for one-copy-per-layer prefill staging of host-mapped sparse K/V (`0` disables staging and reads directly over PCIe). |
+| `LLAMA_UBATCH_FIT_BY_NKV` / `LLAMA_ARG_UBATCH_FIT_NKV` | `0` | `1` on MoE models (`qwen4exp`, `nemochonk`) | Env equivalent of `--ubatch-fit-nkv` (`1` = force on, `0` = force off). |
+| `LLAMA_MMPROJ_LAZY_GPU` / `LLAMA_ARG_MMPROJ_LAZY_GPU` | `0` | Auto (`1` on discrete-GPU MoE when RAM affords it) | Env equivalent of `--mmproj-lazy-gpu` (`1` = force on, `0` = force off). |
+| `LLAMA_MMPROJ_GPU_TTL` / `LLAMA_ARG_MMPROJ_GPU_TTL` | `0` | `0` | Env equivalent of `--mmproj-gpu-ttl` (seconds to keep lazy `mmproj` weights in VRAM after encoding). |
 | `GGML_MOE_CACHE_EXPERT_SPLIT` | `0` (forced `0` under `LLAMA_TP=1`) | `0` | Env equivalent of `--moe-cache-expert-parallel`. |
 | `GGML_MOE_CACHE_LAYER_DEVICE` | `0` | `0` | Experimental (with `LLAMA_STAGES=0`): use a second GPU purely as extra expert cache. |
 
@@ -141,6 +149,8 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `LLAMA_DFLASH_FULL_WINDOW` | `0` | `4096` (NemoChonk DFlash2) | Full-attention KV ring window size for NemoChonk DFlash2. |
 | `LLAMA_DFLASH_CAL_FILE` | unset | unset | Optional calibration table file for sampled DFlash2 draft-length tuning. |
 | `LLAMA_DFLASH_FP16_RING` | `1` | `1` | Store DFlash2 KV ring in FP16 (halves ring VRAM & bandwidth). |
+| `LLAMA_DFLASH_SKIP_TAPS` / `LLAMA_ARG_SPEC_SKIP_PREFILL_TAPS` | `0` | Auto (`1` on single-slot native DFlash2/DSpine MoE when eviction is on or `ctx ≥ 65536`) | Env equivalent of `--spec-skip-prefill-taps`. |
+| `LLAMA_DFLASH_PREFILL_EVICT_TOKENS` / `LLAMA_ARG_SPEC_PREFILL_EVICT` | `0` | Auto (`16384` on discrete-GPU MoE with `< 22 GiB` free VRAM or `≥ 512K` ctx when RAM affords it) | Env equivalent of `--spec-prefill-evict N` (`0` = off). |
 | `LLAMA_DSPINE_NATIVE` | `1` | `1` | Use native RDNA3 GPU DSpine engine for NemoChonk DSpine drafters (`0` forces fallback). |
 | `LLAMA_DSPINE_WINDOW` | `0` | unset | Override sliding window size for DSpine drafter. |
 | `LLAMA_DSPINE2_HEAD_Q4` | `0` | `0` | Quantize DSpine2 draft LM head to `Q4_0` to save VRAM. |

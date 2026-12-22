@@ -752,11 +752,23 @@ static void compute_safe_defaults_from_hw(LauncherApp & app, bool overwrite_fiel
     valinor_model_snapshot msnap;
     if (!app.cfg.model_path.empty()) {
         msnap = valinor_probe_model(app.cfg.model_path, app.cfg.draft_path);
+        if (!app.cfg.mmproj_path.empty()) {
+            msnap.mmproj_path = app.cfg.mmproj_path;
+            std::error_code ec;
+            if (fs::is_regular_file(app.cfg.mmproj_path, ec)) {
+                msnap.mmproj_bytes = (uint64_t) fs::file_size(app.cfg.mmproj_path, ec);
+            }
+        }
     }
 
     valinor_user_overrides ov;
-    ov.model_path = app.cfg.model_path;
-    ov.draft_path = app.cfg.draft_path;
+    ov.model_path  = app.cfg.model_path;
+    ov.draft_path  = app.cfg.draft_path;
+    ov.mmproj_path = app.cfg.mmproj_path;
+    if (!overwrite_fields && app.cfg.n_ctx > 0) {
+        ov.ctx_explicit = true;
+        ov.ctx_value    = app.cfg.n_ctx;
+    }
     if (!overwrite_fields && app.cfg.cache_ram >= 0) {
         ov.cache_ram_explicit = true;
         ov.cache_ram_value    = app.cfg.cache_ram;
@@ -841,6 +853,15 @@ static std::string format_plan_strip(const LauncherApp & app) {
         }
         if (p.model.draft_kind != VALINOR_DRAFT_NONE) {
             oss << "  |  draft=" << valinor_draft_kind_name(p.model.draft_kind);
+        }
+        if (p.kv_host_sparse) {
+            oss << "  |  kv-host";
+        }
+        if (p.spec_prefill_evict_tokens > 0) {
+            oss << "  |  spec-evict";
+        }
+        if (p.mmproj_lazy_gpu) {
+            oss << "  |  mmproj=lazy";
         }
         if (!p.warnings.empty()) {
             oss << "  |  WARN: " << p.warnings[0];
@@ -2149,7 +2170,7 @@ static void create_controls(LauncherApp & app, HWND hwnd) {
 
     app.lbl_ctx       = make_ctrl(hwnd, hi, L"STATIC", L"Context (-c):", SS_LEFT, 0, 0, app.font_ui);
     app.cmb_ctx       = make_ctrl(hwnd, hi, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, IDC_CMB_CTX, app.font_ui);
-    add_combo_items(app.cmb_ctx, { L"16384", L"32768", L"65536", L"131072", L"262144" });
+    add_combo_items(app.cmb_ctx, { L"16384", L"32768", L"65536", L"131072", L"262144", L"524288", L"1048576" });
 
     app.lbl_ngl       = make_ctrl(hwnd, hi, L"STATIC", L"GPU Layers:", SS_LEFT, 0, 0, app.font_ui);
     app.edit_ngl      = make_ctrl(hwnd, hi, L"EDIT", L"99", ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, IDC_EDIT_NGL, app.font_ui);
@@ -2655,6 +2676,25 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
 
+            if (id == IDC_CMB_CTX && (code == CBN_SELCHANGE || code == CBN_KILLFOCUS) && !app.updating_ui) {
+                pull_ui_to_config(app);
+                if (code == CBN_SELCHANGE) {
+                    const LRESULT sel = SendMessageW(app.cmb_ctx, CB_GETCURSEL, 0, 0);
+                    if (sel != CB_ERR) {
+                        wchar_t wbuf[64] = {};
+                        if (SendMessageW(app.cmb_ctx, CB_GETLBTEXT, (WPARAM) sel, (LPARAM) wbuf) != CB_ERR) {
+                            const int v = (int) std::wcstol(wbuf, nullptr, 10);
+                            if (v > 0) {
+                                app.cfg.n_ctx = v;
+                            }
+                        }
+                    }
+                }
+                compute_safe_defaults_from_hw(app, false);
+                push_config_to_ui(app);
+                return 0;
+            }
+
             if (id == IDC_CMB_CACHE_RAM && (code == CBN_SELCHANGE || code == CBN_KILLFOCUS) && !app.updating_ui) {
                 pull_ui_to_config(app);
                 if (code == CBN_SELCHANGE) {
@@ -2796,6 +2836,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (id == IDC_BTN_BROWSE_MMPRJ && code == BN_CLICKED) {
                 pull_ui_to_config(app);
                 if (browse_file(hwnd, L"Select Vision Projector GGUF (--mmproj)", GGUF_FILTER, app.cfg.mmproj_path)) {
+                    compute_safe_defaults_from_hw(app, false);
                     push_config_to_ui(app);
                     save_settings(app);
                 }
@@ -2804,6 +2845,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (id == IDC_BTN_CLEAR_MMPRJ && code == BN_CLICKED) {
                 pull_ui_to_config(app);
                 app.cfg.mmproj_path.clear();
+                compute_safe_defaults_from_hw(app, false);
                 push_config_to_ui(app);
                 return 0;
             }

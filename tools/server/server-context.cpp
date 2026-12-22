@@ -879,6 +879,22 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    struct mtmd_lazy_batch_guard {
+        mtmd_context * mctx;
+        bool           active = false;
+        mtmd_lazy_batch_guard(mtmd_context * m, llama_context * c) : mctx(m) {
+            if (mctx && mtmd_is_lazy_gpu(mctx)) {
+                llama_release_borrowed_compute(c);
+                active = mtmd_gpu_acquire(mctx);
+            }
+        }
+        ~mtmd_lazy_batch_guard() {
+            if (active && mctx) {
+                mtmd_gpu_release(mctx, false);
+            }
+        }
+    } lazy_guard(mctx, slot.ctx_tgt);
+
     res = mtmd_batch_encode(mbatch.get());
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
@@ -1324,7 +1340,17 @@ private:
         std::string & mmproj_path = params_base.mmproj.path;
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
+            bool mmproj_lazy = params_base.mmproj_lazy_gpu;
+            if (const char * ev = getenv("LLAMA_MMPROJ_LAZY_GPU"); ev && ev[0]) {
+                mmproj_lazy = atoi(ev) != 0;
+            }
+            int32_t mmproj_ttl = params_base.mmproj_gpu_ttl_sec;
+            if (const char * ev = getenv("LLAMA_MMPROJ_GPU_TTL"); ev && ev[0]) {
+                mmproj_ttl = std::max(0, atoi(ev));
+            }
             mparams.use_gpu          = params_base.mmproj_use_gpu;
+            mparams.lazy_gpu         = mmproj_lazy && mparams.use_gpu;
+            mparams.gpu_ttl_sec      = mmproj_ttl;
             mparams.device           = params_base.mmproj_device;
             mparams.print_timings    = false;
             mparams.n_threads        = params_base.cpuparams.n_threads;
@@ -1514,9 +1540,11 @@ private:
             SRV_INF("%s", "MoE expert cache shared with the draft context\n");
         }
 
-        // deferred target reserve (if not done by sharing above): the warmup's reserve sizes the MoE cache
+        // deferred target reserve (if not done by sharing above): sizes the MoE cache before mmproj/dflash2 bind
         if ((has_spec || has_mmproj) && params_base.warmup) {
             llama_init->warmup(params_base);
+        } else if (has_spec || has_mmproj) {
+            llama_reserve_pending(ctx_tgt);
         }
 
         // borrow transient vision/audio compute buffers from the target's MoE cache pool when active
@@ -1617,6 +1645,9 @@ private:
         }
 
         if (spec) {
+            if (common_speculative_bind_moe_cache(spec.get(), ctx_tgt)) {
+                SRV_INF("%s", "native GPU drafter bound to target MoE expert cache (prefill VRAM eviction ready)\n");
+            }
             SRV_TRC("%s", "speculative decoding context initialized\n");
         } else {
             spec_init.reset();
@@ -4528,8 +4559,28 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    if (mctx && mtmd_is_lazy_gpu(mctx)) {
+                        mtmd_gpu_poll_ttl(mctx);
+                    }
+
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                        struct mtmd_lazy_scope {
+                            mtmd_context  * mctx;
+                            llama_context * ctx_tgt;
+                            bool            active = false;
+                            mtmd_lazy_scope(mtmd_context * m, llama_context * c) : mctx(m), ctx_tgt(c) {
+                                if (mctx && mtmd_is_lazy_gpu(mctx)) {
+                                    llama_release_borrowed_compute(ctx_tgt);
+                                    active = mtmd_gpu_acquire(mctx);
+                                }
+                            }
+                            ~mtmd_lazy_scope() {
+                                if (active) {
+                                    mtmd_gpu_release(mctx, false);
+                                }
+                            }
+                        } lazy_scope(mctx, ctx_tgt);
                         if (!add_prompt_mixed(slot)) {
                             return;
                         }
@@ -4614,6 +4665,44 @@ private:
                     // the ubatch llama will cut this prompt in (ubatch_fit: less than n_ubatch when the cache cannot lend a
                     // full one): cut at n_ubatch, a batch went in two ubatches, the second short (8 GiB of VRAM, a 250k
                     // prompt at -ub 4096: 4033 tokens a batch, 2816 + 1217, 122 ubatches instead of 89)
+                    // Phase 2A/2B (optional): prepare skip-taps & evict native GPU drafter weights from moe-cache
+                    // BEFORE ubatch_fit queries compute room so chunk 1 measures the exact reduced compute curve.
+                    if (spec && batch.size() == 0) {
+                        int n_slots_busy = 0;
+                        for (const auto & s : slots) {
+                            if (s.is_processing()) {
+                                ++n_slots_busy;
+                            }
+                        }
+                        const int32_t rem_prompt = std::max(0, (int32_t) slot.task->n_tokens() - (int32_t) slot.prompt.n_tokens());
+                        const int32_t tail_win   = common_speculative_tail_window(spec.get());
+
+                        bool skip_taps_opt = params_base.spec_skip_prefill_taps;
+                        if (const char * ev = getenv("LLAMA_DFLASH_SKIP_TAPS"); ev && ev[0]) {
+                            skip_taps_opt = atoi(ev) != 0;
+                        }
+                        static const bool skip_nontail_ok_pre = !(getenv("LLAMA_DFLASH_SKIP_NONTAIL") && atoi(getenv("LLAMA_DFLASH_SKIP_NONTAIL")) == 0) &&
+                                                                !getenv("LLAMA_DFLASH_CAPTURE");
+                        if (skip_taps_opt && skip_nontail_ok_pre && n_slots_busy == 1 && tail_win > 0 && rem_prompt > tail_win + 16) {
+                            common_speculative_set_taps_enabled(spec.get(), false);
+                        }
+
+                        if (!common_speculative_is_vram_evicted(spec.get())) {
+                            int32_t evict_th = params_base.spec_prefill_evict_tokens;
+                            if (const char * ev = getenv("LLAMA_DFLASH_PREFILL_EVICT_TOKENS"); ev && ev[0]) {
+                                evict_th = std::max(0, atoi(ev));
+                            }
+                            if (evict_th > 0) {
+                                const int32_t min_evict = std::max(evict_th, 2 * tail_win);
+                                if (n_slots_busy == 1 && rem_prompt > min_evict) {
+                                    if (common_speculative_evict_vram(spec.get())) {
+                                        SLT_INF(slot, "evicted drafter VRAM to moe-cache for long prompt (%d remaining tokens > %d)\n",
+                                                rem_prompt, min_evict);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     const int32_t n_ubatch_cut = (int32_t) llama_n_ubatch_fit(ctx_tgt, (uint32_t) std::max(0, slot.task->n_tokens() - slot.prompt.n_tokens()));
                     if (slot.n_ckpt_tail < 0) {
                         static const bool ckpt_equal = !getenv("LLAMA_SERVER_CKPT_EQUAL") || atoi(getenv("LLAMA_SERVER_CKPT_EQUAL")) != 0;
@@ -4928,9 +5017,10 @@ private:
         // ubatch when processing a pure single-slot prompt batch so non-tail ubatches skip redundant draft prefill.
         if (spec) {
             int32_t rem_after = 0;
+            bool single_prompt = false;
             if (!has_output && batch.view.size() > 0 && batch.tokens[off].is_prompt) {
                 const int32_t sid = batch.tokens[off].id_slot;
-                bool single_prompt = (sid >= 0 && sid < (int32_t) slots.size() && slots[sid].task != nullptr);
+                single_prompt = (sid >= 0 && sid < (int32_t) slots.size() && slots[sid].task != nullptr);
                 for (int i = off; single_prompt && i < off + batch.view.size(); ++i) {
                     if (!batch.tokens[i].is_prompt || batch.tokens[i].id_slot != sid) {
                         single_prompt = false;
@@ -4945,6 +5035,25 @@ private:
                 }
             }
             common_speculative_set_prompt_rem(spec.get(), rem_after);
+
+            // Phase 2A (optional): skip target layer_inp tap emission & D2H extraction on non-tail prompt chunks
+            bool skip_taps_opt = params_base.spec_skip_prefill_taps;
+            if (const char * ev = getenv("LLAMA_DFLASH_SKIP_TAPS"); ev && ev[0]) {
+                skip_taps_opt = atoi(ev) != 0;
+            }
+            static const bool skip_nontail_ok = !(getenv("LLAMA_DFLASH_SKIP_NONTAIL") && atoi(getenv("LLAMA_DFLASH_SKIP_NONTAIL")) == 0) &&
+                                                !getenv("LLAMA_DFLASH_CAPTURE");
+            const int32_t tail_win = common_speculative_tail_window(spec.get());
+            const bool skip_this_chunk = skip_nontail_ok && single_prompt && tail_win > 0 &&
+                                         rem_after >= tail_win && batch.view.size() > 16;
+
+            // Phase 2B: restore evicted drafter VRAM right before the tail window (or any non-skippable batch)
+            if (common_speculative_is_vram_evicted(spec.get()) && !skip_this_chunk) {
+                if (!common_speculative_restore_vram(spec.get())) {
+                    SRV_ERR("%s", "failed to restore evicted drafter VRAM\n");
+                }
+            }
+            common_speculative_set_taps_enabled(spec.get(), !(skip_taps_opt && skip_this_chunk));
         }
 
         int ret = 0;

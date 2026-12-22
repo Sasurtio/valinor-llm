@@ -243,6 +243,11 @@ struct ggml_moe_cache_api {
     // returns it. Called between graphs, never concurrently with plan/dispatch.
     void * (*borrow)(void * session, void * backend, size_t bytes);
     void (*give_back)(void * session, void * backend, void * ptr);
+    // Transient weight/slab borrowing by logical device index (e.g. DFlash2 prefill eviction, lazy mmproj):
+    // borrows from the device's banded slab (or pool) without registering a sticky borrower_want holdback,
+    // so give_back_transient immediately restores 100% of the bytes to lend_room() and ubatch_fit().
+    void * (*borrow_transient)(void * session, int device, size_t bytes);
+    void   (*give_back_transient)(void * session, int device, void * ptr);
     // true if 'buf' holds memory borrowed from a cache, false if it was allocated outside it (a borrowed buffer type's
     // fallback when no pool could spare the bytes)
     bool (*lent)(ggml_backend_buffer_t buf);

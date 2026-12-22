@@ -100,6 +100,12 @@ struct llama_memory_i {
     // simulate full cache, used for allocating worst-case compute buffers
     virtual llama_memory_context_ptr init_full() = 0;
 
+    // simulate cache utilization up to n_kv_cap cells (used for live-n_kv ubatch_fit compute buffer sizing)
+    virtual llama_memory_context_ptr init_for_n_kv(uint32_t n_kv_cap) {
+        (void) n_kv_cap;
+        return init_full();
+    }
+
     // prepare for any pending memory updates, such as shifts, copies, etc.
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;
@@ -109,6 +115,9 @@ struct llama_memory_i {
 
     // number of sparse-attention layers whose K/V live in GPU-mapped pinned host memory (--kv-host-sparse)
     virtual uint32_t n_layers_in_host() const { return 0; }
+
+    // current highest used KV cell index + 1 across active streams (0 when empty or unsupported)
+    virtual uint32_t get_n_kv_used() const { return 0; }
 
     //
     // ops

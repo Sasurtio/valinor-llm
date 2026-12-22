@@ -101,6 +101,7 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool kv_host_sparse;
+    bool ubatch_fit_by_nkv = false;
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
 
@@ -113,6 +114,8 @@ struct llama_cparams {
     // when true, wide-residual architectures (NemoChonk) emit pre-attn_norm sum_2d (DSpine post_wres_read)
     // instead of post-attn_norm readout (DFlash2 block_readout)
     bool embeddings_layer_inp_pre_norm = false;
+    // when true, suppress emitting/extracting layer_inp tap tensors for the current graph (e.g. non-tail prefill chunks)
+    bool embeddings_layer_inp_skip = false;
     // keep res->t_embd (final mixer output before lm_head) resident on GPU for DSpine2
     bool keep_embd_dev = false;
 

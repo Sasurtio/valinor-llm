@@ -71,6 +71,12 @@ Valinor keeps dense weights and the hot MoE expert cache in VRAM, and holds cold
   1. Context exceeds `262,144` (`512K–1M+`) on cards with `< 32 GiB` free VRAM (e.g., 16–24 GiB cards, where VRAM sparse KV would consume `1.7–8.3 GiB/GPU`), **or**
   2. Sparse KV would consume `≥ 1.5 GiB` and `≥ 14%` of post-dense free VRAM per card (e.g., 16 GiB RX 9070 XT running Qwen4-35B at `262K`).
   Default `262K` on 20–24 GiB GPUs, `131K` on 16 GiB GPUs, Strix Halo unified memory APUs, and dense `muse-glimmer` stay **off** by default. When enabled (auto or user), Autopilot deducts the host sparse KV footprint (including MQA replication across TP=2 ranks) from `avail_ram` before sizing `arena_margin_mib`, `LLAMA_PLE_RAM`, and `--cache-ram`. Override explicitly with `--kv-host-sparse`, `--no-kv-host-sparse`, or `LLAMA_KV_HOST_SPARSE=0|1`.
+- **Dynamic Prefill VRAM Reclamation (`--ubatch-fit-nkv`, `--spec-skip-prefill-taps`, `--spec-prefill-evict`, `--mmproj-lazy-gpu`):** Every path defaults to `off`/`0` in C++ and is independently controllable via CLI or env var; Autopilot applies hardware- and RAM-safe defaults on MoE models (`qwen4exp`, `nemochonk`):
+  - **`--ubatch-fit-nkv`:** Auto-enabled on MoE models (zero RAM cost, instant no-op when full-ctx `n_ubatch` already fits, up to `3.4×` faster prefill on `512K–1M` contexts by bucketing on live `n_kv` including Qwen4's `480 Ki` `qsa_tiles` cap).
+  - **`--mmproj-lazy-gpu`:** Auto-enabled on discrete-GPU MoE models (Linux & Windows) when `--mmproj` is supplied (without `--no-mmproj-offload`) and host RAM comfortably holds `experts + mmproj + margin + 2 GiB`. Keeps projector weights in host RAM (`0 MiB` idle VRAM; `+1.25 GiB` on Qwen4 / up to `+3.9 GiB` combined with `--spec-prefill-evict` on NemoChonk Pixtral 9070 XT and `+2.7–2.8 GiB` rank-0 `moe-cache` on 2× 7900 XT TP=2; `+5.8%–54.5%` decode depending on VRAM pressure) and stages into `moe-cache` on demand in `~18–140 ms`. Deducts `mmproj` from available host RAM before sizing `--kv-host-sparse` and `--cache-ram`.
+  - **`--spec-prefill-evict 16384`:** Auto-enabled on single-slot (`--parallel 1`) native GPU DFlash2/DSpine discrete-GPU MoE hosts (Linux & Windows) when free VRAM `< 22 GiB` (8–20 GiB cards) or (`ctx ≥ 512K` and free VRAM `< 32 GiB`), **only** when `!PARTIAL_ARENA` and post-resident headroom `≥ draft_shadow + 2 GiB`. Reclaims `~580–1,123 MiB` of `moe-cache` VRAM during long prefill (`+51%–68%` faster 137K prefill on 16 GiB RX 9070 XT, `+859–1,282 MiB` on 2× 7900 XT Agnes) with `~11–58 ms` restore before decode.
+  - **`--spec-skip-prefill-taps`:** Auto-enabled on single-slot native DFlash2/DSpine MoE hosts whenever `--spec-prefill-evict > 0` or `ctx ≥ 65536` (`-49 MiB` fixed compute buffer on non-tail chunks).
+  - Strix Halo unified APUs, dense `muse-glimmer`, tight-RAM `PARTIAL_ARENA` hosts (Phases 2B/3), and `--parallel > 1` / `LLAMA_DFLASH_NATIVE=0` (Phases 2A/2B) leave the corresponding features off automatically.
 
 | Host RAM (Typical Avail) | Auto Margin (Linux / Win) | Qwen4-35B (`~31 GiB` host) | NemoChonk IQ3 (`32.9 GiB` exp) | NemoChonk MXFP4 (`45.9 GiB` exp) | Qwen3.8 IQ3 (`48.6 GiB` exp + `35.8 GiB` PLE) |
 |---|---|---|---|---|---|
@@ -127,6 +133,10 @@ Explicit CLI flag  >  Explicit environment variable  >  Valinor Autopilot  >  C+
 | Disable host expert arena (use OS page cache) | `GGML_CUDA_MOE_ARENA_MB=0` (or `GGML_CUDA_MOE_ARENA_MB=0 GGML_CUDA_MOE_PIN=0`) |
 | Control PLE n-gram table RAM residency | `LLAMA_PLE_RAM=0` (keep mmap'd on disk/page cache) or `LLAMA_PLE_RAM=1` (force resident in RAM) |
 | Force sparse-attention KV host offload on or off | `--kv-host-sparse` / `--no-kv-host-sparse` (or `LLAMA_KV_HOST_SPARSE=1` / `0`) |
+| Control live `n_kv` bucket `ubatch_fit` | `--ubatch-fit-nkv` / `--no-ubatch-fit-nkv` (or `LLAMA_UBATCH_FIT_BY_NKV=1` / `0`) |
+| Control non-tail speculative tap skipping | `--spec-skip-prefill-taps` / `--no-spec-skip-prefill-taps` (or `LLAMA_DFLASH_SKIP_TAPS=1` / `0`) |
+| Control native DFlash2/DSpine prefill VRAM eviction | `--spec-prefill-evict N` (`0` = off; or `LLAMA_DFLASH_PREFILL_EVICT_TOKENS=N`) |
+| Control RAM-resident lazy-GPU `--mmproj` | `--mmproj-lazy-gpu` / `--no-mmproj-lazy-gpu`, `--mmproj-gpu-ttl SEC` (or `LLAMA_MMPROJ_LAZY_GPU=1` / `0`) |
 | Opt back into NemoChonk direct VRAM experts | `LLAMA_TP_EXPERT_VRAM=1` |
 | Disable FP16 TP allreduce | `GGML_TP_FP16=0` |
 

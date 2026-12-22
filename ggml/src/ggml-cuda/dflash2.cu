@@ -19,6 +19,7 @@
 #pragma clang diagnostic ignored "-Wunused-value"   // (the copies and frees whose status, as in Strata, is not checked)
 #endif
 #include "dflash2.cuh"
+#include "../ggml-backend-moe-cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -177,7 +178,17 @@ struct Df2RingStateHdr {
 static constexpr uint32_t kDf2RingStateMagic   = 0x52324644u; // "DF2R"
 static constexpr uint32_t kDf2RingStateVersion = 2u;
 
+static thread_local void * g_df2_init_moe_session = nullptr;
+
+static inline size_t df2_align256(size_t v) {
+    return (v + 255u) & ~(size_t) 255u;
+}
+
 } // namespace
+
+void ggml_backend_cuda_dflash2_set_init_moe_session(void * moe_session) {
+    g_df2_init_moe_session = moe_session;
+}
 
 struct ggml_cuda_dflash2 {
     static constexpr int kMaxRows     = 16;
@@ -198,6 +209,7 @@ struct ggml_cuda_dflash2 {
     cudaStream_t cs = nullptr;
     std::vector<Tensor> tensors;
     uint8_t * blob = nullptr;
+    size_t    blob_bytes = 0;
     uint64_t vram = 0;
     bool q4 = false;
     bool f16_ring = false;
@@ -219,7 +231,24 @@ struct ggml_cuda_dflash2 {
 
     // the head: the draft vocabulary's rows of the LM head, padded to a multiple of 16 and tiled for df2_gemm
     uint8_t * dhead = nullptr;
+    size_t    dhead_bytes = 0;
     bool      dhead_q4 = false;
+
+    // Dynamic prefill VRAM reclamation (Phase 2B): single borrowed slab [blob | dhead | KV rings] + host shadow
+    bool      evict_mode          = false;
+    bool      evicted             = false;
+    bool      evict_slab_borrowed = false;
+    bool      blob_transient      = false;
+    bool      dhead_transient     = false;
+    void    * moe_session         = nullptr;
+    uint8_t * evict_slab          = nullptr;
+    uint8_t * last_evict_slab     = nullptr;
+    size_t    evict_off_dhead     = 0;
+    size_t    evict_off_rings     = 0;
+    size_t    evict_slab_bytes    = 0;
+    uint8_t * host_shadow         = nullptr;
+    size_t    host_shadow_bytes   = 0;
+    bool      host_shadow_pinned  = false;
     int64_t   n_dvocab = 0;
     int64_t   n_dvocab_pad = 0;
     int32_t * dvocab = nullptr; // null => identity 0..n_dvocab-1
@@ -343,12 +372,45 @@ struct ggml_cuda_dflash2 {
             }
         }
         auto fr = [](void * p) { if (p) { cudaFree(p); } };
-        fr(blob); fr(dhead); fr(dvocab); fr(d_mask_embd); fr(d_meta); fr(rt_ctx); fr(rope_inv); fr(xqp); fr(xdp); fr(xqc); fr(xdc); fr(xqp2); fr(xdp2); fr(fcnt);
-        for (int l = 0; l < 8; ++l) {
-            fr(kring[l]);   fr(vring[l]);
-            fr(kring16[l]); fr(vring16[l]);
-            fr(tag[l]);
+        if (evict_mode) {
+            if (blob && blob_transient && moe_session && ggml_moe_cache.give_back_transient) {
+                ggml_moe_cache.give_back_transient(moe_session, device, blob);
+                blob = nullptr;
+                blob_transient = false;
+            }
+            if (dhead && dhead_transient && moe_session && ggml_moe_cache.give_back_transient) {
+                ggml_moe_cache.give_back_transient(moe_session, device, dhead);
+                dhead = nullptr;
+                dhead_transient = false;
+            }
+            if (evict_slab) {
+                if (evict_slab_borrowed && moe_session && ggml_moe_cache.give_back_transient) {
+                    ggml_moe_cache.give_back_transient(moe_session, device, evict_slab);
+                } else {
+                    cudaFree(evict_slab);
+                }
+                evict_slab = nullptr;
+            }
+            if (host_shadow) {
+                if (host_shadow_pinned) {
+                    cudaFreeHost(host_shadow);
+                } else {
+                    std::free(host_shadow);
+                }
+                host_shadow = nullptr;
+            }
+            for (int l = 0; l < 8; ++l) {
+                fr(tag[l]);
+            }
+        } else {
+            fr(blob); fr(dhead);
+            for (int l = 0; l < 8; ++l) {
+                fr(kring[l]);   fr(vring[l]);
+                fr(kring16[l]); fr(vring16[l]);
+                fr(tag[l]);
+            }
         }
+        fr(dvocab); fr(d_mask_embd); fr(d_meta); fr(rt_ctx); fr(rope_inv); fr(xqp); fr(xdp); fr(xqc); fr(xdc); fr(xqp2); fr(xdp2); fr(fcnt);
         fr(fcy); fr(kc); fr(vc); fr(h); fr(xn); fr(dyn); fr(q); fr(qn); fr(k); fr(v); fr(kblk); fr(o); fr(gate); fr(up); fr(mlp);
         fr(sk_blk_slab); fr(sk_ctx_slab);
         fr(part); fr(fn); fr(logits); fr(topval); fr(hsel); fr(pair_scratch); fr(toptok); fr(topscratch); fr(landing); fr(ctx_taps); fr(ctx_pos); fr(dbg);
@@ -438,7 +500,20 @@ struct ggml_cuda_dflash2 {
         if (!check_geometry(err)) {
             return false;
         }
-        if (cudaMalloc((void **) &blob, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM"; return false; }
+        void * init_ms = g_df2_init_moe_session;
+        const bool use_mc = init_ms != nullptr && ggml_moe_cache.borrow_transient && ggml_moe_cache.give_back_transient;
+        if (use_mc) {
+            blob = static_cast<uint8_t *>(ggml_moe_cache.borrow_transient(init_ms, device, (size_t) total));
+            if (blob) {
+                moe_session    = init_ms;
+                blob_transient = true;
+                evict_mode     = true;
+            }
+        }
+        if (!blob) {
+            if (cudaMalloc((void **) &blob, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM"; return false; }
+        }
+        blob_bytes = (size_t) total;
         vram += total;
         uint64_t max_bytes = 0;
         for (const auto & t : tensors) {
@@ -446,8 +521,20 @@ struct ggml_cuda_dflash2 {
         }
         std::vector<uint8_t> stage(max_bytes);
         uint8_t * tmp = nullptr;
-        if (cudaMalloc((void **) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
-        struct TmpFree { uint8_t * p; ~TmpFree() { cudaFree(p); } } tmp_free{ tmp };
+        bool tmp_transient = false;
+        if (evict_mode && moe_session) {
+            tmp = static_cast<uint8_t *>(ggml_moe_cache.borrow_transient(moe_session, device, (size_t) max_bytes));
+            tmp_transient = (tmp != nullptr);
+        }
+        if (!tmp && cudaMalloc((void **) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
+        struct TmpFree {
+            uint8_t * p; bool trans; void * ms; int dev;
+            ~TmpFree() {
+                if (!p) return;
+                if (trans && ms && ggml_moe_cache.give_back_transient) { ggml_moe_cache.give_back_transient(ms, dev, p); }
+                else { cudaFree(p); }
+            }
+        } tmp_free{ tmp, tmp_transient, moe_session, device };
         for (const auto & t : tensors) {
 #ifdef _WIN32
             _fseeki64(f, (__int64) (data_off + t.off), SEEK_SET);
@@ -533,17 +620,42 @@ struct ggml_cuda_dflash2 {
         if (!check_geometry(err)) {
             return false;
         }
-        if (cudaMalloc((void **) &blob, total) != cudaSuccess) {
-            err = "dflash2: weights do not fit in VRAM";
-            return false;
+        void * init_ms = g_df2_init_moe_session;
+        const bool use_mc = init_ms != nullptr && ggml_moe_cache.borrow_transient && ggml_moe_cache.give_back_transient;
+        if (use_mc) {
+            blob = static_cast<uint8_t *>(ggml_moe_cache.borrow_transient(init_ms, device, (size_t) total));
+            if (blob) {
+                moe_session    = init_ms;
+                blob_transient = true;
+                evict_mode     = true;
+            }
         }
+        if (!blob) {
+            if (cudaMalloc((void **) &blob, total) != cudaSuccess) {
+                err = "dflash2: weights do not fit in VRAM";
+                return false;
+            }
+        }
+        blob_bytes = (size_t) total;
         vram += total;
         uint8_t * tmp = nullptr;
-        if (cudaMalloc((void **) &tmp, max_bytes) != cudaSuccess) {
+        bool tmp_transient = false;
+        if (evict_mode && moe_session) {
+            tmp = static_cast<uint8_t *>(ggml_moe_cache.borrow_transient(moe_session, device, (size_t) max_bytes));
+            tmp_transient = (tmp != nullptr);
+        }
+        if (!tmp && cudaMalloc((void **) &tmp, max_bytes) != cudaSuccess) {
             err = "dflash2: upload scratch";
             return false;
         }
-        struct TmpFree { uint8_t * p; ~TmpFree() { cudaFree(p); } } tmp_free{ tmp };
+        struct TmpFree {
+            uint8_t * p; bool trans; void * ms; int dev;
+            ~TmpFree() {
+                if (!p) return;
+                if (trans && ms && ggml_moe_cache.give_back_transient) { ggml_moe_cache.give_back_transient(ms, dev, p); }
+                else { cudaFree(p); }
+            }
+        } tmp_free{ tmp, tmp_transient, moe_session, device };
         for (int i = 0; i < n_descs; ++i) {
             const Tensor & t = tensors[(size_t) i];
             const bool is_cb = t.name.find("_codebook") != std::string::npos || t.name.find("dspine_") != std::string::npos;
@@ -654,10 +766,12 @@ struct ggml_cuda_dflash2 {
         }
         for (int l = 0; ok && l < L; ++l) {
             const size_t rl = (size_t) layer_ring[l];
-            if (f16_ring || bf16_ring) {
-                ok = dev(&kring16[l], rl * NKV * HD) && dev(&vring16[l], rl * NKV * HD);
-            } else {
-                ok = dev(&kring[l], rl * NKV * HD) && dev(&vring[l], rl * NKV * HD);
+            if (!evict_mode) {
+                if (f16_ring || bf16_ring) {
+                    ok = dev(&kring16[l], rl * NKV * HD) && dev(&vring16[l], rl * NKV * HD);
+                } else {
+                    ok = dev(&kring[l], rl * NKV * HD) && dev(&vring[l], rl * NKV * HD);
+                }
             }
             if (ok) {
                 ok = dev(&tag[l], rl);
@@ -698,15 +812,75 @@ struct ggml_cuda_dflash2 {
         for (int l = 0; l < L; ++l) {
             const size_t rl = (size_t) layer_ring[l];
             cudaMemset(tag[l], 0xff, rl * 8);
-            if (f16_ring || bf16_ring) {
-                cudaMemset(kring16[l], 0, rl * NKV * HD * 2);
-                cudaMemset(vring16[l], 0, rl * NKV * HD * 2);
-            } else {
-                cudaMemset(kring[l], 0, rl * NKV * HD * 4);
-                cudaMemset(vring[l], 0, rl * NKV * HD * 4);
+            if (!evict_mode) {
+                if (f16_ring || bf16_ring) {
+                    cudaMemset(kring16[l], 0, rl * NKV * HD * 2);
+                    cudaMemset(vring16[l], 0, rl * NKV * HD * 2);
+                } else {
+                    cudaMemset(kring[l], 0, rl * NKV * HD * 4);
+                    cudaMemset(vring[l], 0, rl * NKV * HD * 4);
+                }
             }
         }
         return cudaDeviceSynchronize() == cudaSuccess;
+    }
+
+    // Shadow transiently-borrowed tiled [blob | dhead] to pinned host RAM and release them back to moe-cache
+    bool finalize_transient_shadow(std::string & err) {
+        const size_t off_dhead = df2_align256(blob_bytes);
+        const size_t off_rings = off_dhead + df2_align256(dhead_bytes);
+        const size_t elem_b = (f16_ring || bf16_ring) ? 2u : 4u;
+        size_t rings_total = 0;
+        for (int l = 0; l < L; ++l) {
+            const size_t one = df2_align256((size_t) layer_ring[l] * (size_t) NKV * (size_t) HD * elem_b);
+            rings_total += 2u * one;
+        }
+        const size_t shadow_bytes = off_rings;
+        const size_t slab_bytes   = off_rings + rings_total;
+
+        uint8_t * shadow = nullptr;
+        bool pinned = false;
+        if (cudaHostAlloc((void **) &shadow, shadow_bytes, cudaHostAllocPortable) == cudaSuccess) {
+            pinned = true;
+        } else {
+            (void) cudaGetLastError();
+            shadow = (uint8_t *) std::malloc(shadow_bytes);
+            if (!shadow) {
+                err = "dflash2: failed to allocate host shadow for transient weights";
+                return false;
+            }
+        }
+        if (cudaMemcpy(shadow, blob, blob_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(shadow + off_dhead, dhead, dhead_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            if (pinned) { cudaFreeHost(shadow); } else { std::free(shadow); }
+            err = "dflash2: D2H shadow copy of tiled weights failed";
+            return false;
+        }
+        if (dhead && dhead_transient) {
+            ggml_moe_cache.give_back_transient(moe_session, device, dhead);
+            dhead = nullptr;
+            dhead_transient = false;
+        }
+        if (blob && blob_transient) {
+            ggml_moe_cache.give_back_transient(moe_session, device, blob);
+            blob = nullptr;
+            blob_transient = false;
+        }
+        host_shadow         = shadow;
+        host_shadow_bytes   = shadow_bytes;
+        host_shadow_pinned  = pinned;
+        evict_off_dhead     = off_dhead;
+        evict_off_rings     = off_rings;
+        evict_slab_bytes    = slab_bytes;
+        evict_mode          = true;
+        evicted             = true;
+        evict_slab          = nullptr;
+        evict_slab_borrowed = false;
+        vram               += rings_total;
+        std::fprintf(stderr, "dflash2: built %.1f MiB tiled shadow in %s host RAM via moe-cache (0 MiB static weight VRAM, %.1f MiB evictable slab)\n",
+                shadow_bytes / 1048576.0, pinned ? "pinned" : "pageable", slab_bytes / 1048576.0);
+        return true;
     }
 
     // Legacy bind: gather Q8_0 rows from device head_w using vocab ids, padding to multiple of 16
@@ -717,11 +891,32 @@ struct ggml_cuda_dflash2 {
         n_dvocab     = n;
         n_dvocab_pad = (n + 15) & ~15ll;
         dhead_q4     = false;
+        const size_t head_bytes = (size_t) n_dvocab_pad * (size_t) row_bytes;
         uint8_t * rows = nullptr;
-        if (cudaMalloc((void **) &dvocab, (size_t) n * 4) != cudaSuccess ||
-            cudaMalloc((void **) &rows, (size_t) n_dvocab_pad * (size_t) row_bytes) != cudaSuccess ||
-            cudaMalloc((void **) &dhead, (size_t) n_dvocab_pad * (size_t) row_bytes) != cudaSuccess) {
-            if (rows) { cudaFree(rows); }
+        bool rows_transient = false;
+        if (cudaMalloc((void **) &dvocab, (size_t) n * 4) != cudaSuccess) {
+            err = "dflash2: the draft head does not fit";
+            return false;
+        }
+        if (evict_mode && moe_session && ggml_moe_cache.borrow_transient && ggml_moe_cache.give_back_transient) {
+            rows = static_cast<uint8_t *>(ggml_moe_cache.borrow_transient(moe_session, device, head_bytes));
+            rows_transient = (rows != nullptr);
+            dhead = static_cast<uint8_t *>(ggml_moe_cache.borrow_transient(moe_session, device, head_bytes));
+            dhead_transient = (dhead != nullptr);
+        }
+        if (!rows && cudaMalloc((void **) &rows, head_bytes) != cudaSuccess) {
+            err = "dflash2: the draft head does not fit";
+            return false;
+        }
+        struct RowsFree {
+            uint8_t * p; bool trans; void * ms; int dev;
+            ~RowsFree() {
+                if (!p) return;
+                if (trans && ms && ggml_moe_cache.give_back_transient) { ggml_moe_cache.give_back_transient(ms, dev, p); }
+                else { cudaFree(p); }
+            }
+        } rows_free{ rows, rows_transient, moe_session, device };
+        if (!dhead && cudaMalloc((void **) &dhead, head_bytes) != cudaSuccess) {
             err = "dflash2: the draft head does not fit";
             return false;
         }
@@ -733,11 +928,16 @@ struct ggml_cuda_dflash2 {
         df2_q8_tile(rows, dhead, dhead + (uint64_t) n_dvocab_pad * (uint64_t) N, N, n_dvocab_pad * N / 32, nullptr);
         cudaMemcpy(d_mask_embd, mask_embd, (size_t) N * 4, cudaMemcpyHostToDevice);
         const bool ok = cudaDeviceSynchronize() == cudaSuccess;
-        cudaFree(rows);
         if (!ok) { err = "dflash2: the draft head's gather failed"; return false; }
-        vram += (uint64_t) n_dvocab_pad * (uint64_t) row_bytes + (uint64_t) n * 4;
+        dhead_bytes = (size_t) n_dvocab_pad * (size_t) row_bytes;
+        vram += (uint64_t) dhead_bytes + (uint64_t) n * 4;
         if (cudaMalloc((void **) &logits, (size_t) max_drafts * (size_t) n_dvocab_pad * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
         vram += (uint64_t) max_drafts * (uint64_t) n_dvocab_pad * 4;
+        if (evict_mode && blob_transient && dhead_transient) {
+            if (!finalize_transient_shadow(err)) {
+                return false;
+            }
+        }
         bound = true;
         return true;
     }
@@ -758,7 +958,9 @@ struct ggml_cuda_dflash2 {
         n_dvocab     = n;
         n_dvocab_pad = (n + 15) & ~15ll;
 
+        const size_t head_bytes = (size_t) n_dvocab_pad * (size_t) row_bytes;
         uint8_t * rows = nullptr;
+        bool rows_transient = false;
         if (ids != nullptr) {
             if (cudaMalloc((void **) &dvocab, (size_t) n * 4) != cudaSuccess) {
                 err = "dflash2: draft vocab map alloc failed";
@@ -767,9 +969,25 @@ struct ggml_cuda_dflash2 {
             cudaMemcpy(dvocab, ids, (size_t) n * 4, cudaMemcpyHostToDevice);
             vram += (uint64_t) n * 4;
         }
-        if (cudaMalloc((void **) &rows, (size_t) n_dvocab_pad * (size_t) row_bytes) != cudaSuccess ||
-            cudaMalloc((void **) &dhead, (size_t) n_dvocab_pad * (size_t) row_bytes) != cudaSuccess) {
-            if (rows) { cudaFree(rows); }
+        if (evict_mode && moe_session && ggml_moe_cache.borrow_transient && ggml_moe_cache.give_back_transient) {
+            rows = static_cast<uint8_t *>(ggml_moe_cache.borrow_transient(moe_session, device, head_bytes));
+            rows_transient = (rows != nullptr);
+            dhead = static_cast<uint8_t *>(ggml_moe_cache.borrow_transient(moe_session, device, head_bytes));
+            dhead_transient = (dhead != nullptr);
+        }
+        if (!rows && cudaMalloc((void **) &rows, head_bytes) != cudaSuccess) {
+            err = "dflash2: draft head does not fit in VRAM";
+            return false;
+        }
+        struct RowsFree {
+            uint8_t * p; bool trans; void * ms; int dev;
+            ~RowsFree() {
+                if (!p) return;
+                if (trans && ms && ggml_moe_cache.give_back_transient) { ggml_moe_cache.give_back_transient(ms, dev, p); }
+                else { cudaFree(p); }
+            }
+        } rows_free{ rows, rows_transient, moe_session, device };
+        if (!dhead && cudaMalloc((void **) &dhead, head_bytes) != cudaSuccess) {
             err = "dflash2: draft head does not fit in VRAM";
             return false;
         }
@@ -784,17 +1002,22 @@ struct ggml_cuda_dflash2 {
         }
         cudaMemcpy(d_mask_embd, mask_embd, (size_t) N * 4, cudaMemcpyHostToDevice);
         const bool ok = cudaDeviceSynchronize() == cudaSuccess;
-        cudaFree(rows);
         if (!ok) {
             err = "dflash2: draft head tiling failed";
             return false;
         }
-        vram += (uint64_t) n_dvocab_pad * (uint64_t) row_bytes;
+        dhead_bytes = head_bytes;
+        vram += (uint64_t) dhead_bytes;
         if (cudaMalloc((void **) &logits, (size_t) max_drafts * (size_t) n_dvocab_pad * 4) != cudaSuccess) {
             err = "dflash2: draft logits do not fit in VRAM";
             return false;
         }
         vram += (uint64_t) max_drafts * (size_t) n_dvocab_pad * 4;
+        if (evict_mode && blob_transient && dhead_transient) {
+            if (!finalize_transient_shadow(err)) {
+                return false;
+            }
+        }
         bound = true;
         return true;
     }
@@ -1524,6 +1747,9 @@ bool ggml_backend_cuda_dflash2_context_host(ggml_cuda_dflash2 * d, const float *
     if (n <= 0) {
         return true;
     }
+    if (d->evicted && !ggml_backend_cuda_dflash2_restore_vram(d)) {
+        return false;
+    }
     df2_device_guard dg(d->device);
     const size_t tap_n = d->taps.size() * (size_t) d->N;
     std::string err;
@@ -1591,6 +1817,9 @@ bool ggml_backend_cuda_dflash2_context_dev(ggml_cuda_dflash2 * d, const float * 
     if (n <= 0) {
         return true;
     }
+    if (d->evicted && !ggml_backend_cuda_dflash2_restore_vram(d)) {
+        return false;
+    }
     if (!layers || n_layers != (int) d->taps.size() || !ggml_backend_cuda_dflash2_ptrs_local(d, layers, n_layers)) {
         return false;
     }
@@ -1650,6 +1879,9 @@ bool ggml_backend_cuda_dflash2_read_dev_taps(ggml_cuda_dflash2 * d, const float 
 bool ggml_backend_cuda_dflash2_draft(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, const float * taps_host,
                                      int n_new, int64_t pos0, int32_t anchor, const float * anchor_embd, int32_t * drafts, float * probs) {
     if (!d->bound || n_new < 0 || n_new > d->B) {
+        return false;
+    }
+    if (d->evicted && !ggml_backend_cuda_dflash2_restore_vram(d)) {
         return false;
     }
     df2_device_guard dg(d->device);
@@ -1834,6 +2066,10 @@ size_t ggml_backend_cuda_dflash2_state_size(const ggml_cuda_dflash2 * d, int64_t
     if (!d) {
         return 0;
     }
+    if (d->evicted) {
+        // Mid-prompt while evicted: ring holds no tail positions yet; serialize an empty header without waking VRAM.
+        return sizeof(Df2RingStateHdr);
+    }
     const size_t elem_b = (d->f16_ring || d->bf16_ring) ? 2u : 4u;
     const size_t row_kv = (size_t) d->NKV * (size_t) d->HD * elem_b * 2u;
     size_t total = sizeof(Df2RingStateHdr);
@@ -1850,11 +2086,23 @@ size_t ggml_backend_cuda_dflash2_get_state(ggml_cuda_dflash2 * d, int64_t ring_h
     if (!d || !dst || dst_cap < need) {
         return 0;
     }
-    df2_device_guard dg(d->device);
-    cudaStreamSynchronize(d->cs);
-
     const int32_t elem_b = (d->f16_ring || d->bf16_ring) ? 2 : 4;
     const int32_t rfmt   = d->f16_ring ? 1 : (d->bf16_ring ? 2 : 0);
+    if (d->evicted) {
+        Df2RingStateHdr hdr = {};
+        hdr.magic      = kDf2RingStateMagic;
+        hdr.version    = kDf2RingStateVersion;
+        hdr.L          = d->L;
+        hdr.NKV        = d->NKV;
+        hdr.HD         = d->HD;
+        hdr.elem_bytes = elem_b;
+        hdr.ring_fmt   = rfmt;
+        hdr.ring_hi    = 0;
+        std::memcpy(dst, &hdr, sizeof(hdr));
+        return sizeof(hdr);
+    }
+    df2_device_guard dg(d->device);
+    cudaStreamSynchronize(d->cs);
 
     Df2RingStateHdr hdr = {};
     hdr.magic      = kDf2RingStateMagic;
@@ -1938,13 +2186,27 @@ bool ggml_backend_cuda_dflash2_set_state(ggml_cuda_dflash2 * d, const void * src
     const size_t row_b  = (size_t) d->HD * (size_t) cur_elem_b;
     const size_t row_kv = (size_t) d->NKV * row_b * 2u;
     size_t expect = sizeof(hdr);
+    bool all_empty = true;
     for (int l = 0; l < d->L; ++l) {
         if (hdr.layer_span[l] < 0 || hdr.layer_span[l] > d->layer_window[l] || hdr.layer_pos_lo[l] < 0) {
             return false;
         }
+        if (hdr.layer_span[l] > 0) {
+            all_empty = false;
+        }
         expect += (size_t) hdr.layer_span[l] + (size_t) hdr.layer_span[l] * row_kv;
     }
     if (src_len != expect) {
+        return false;
+    }
+    if (d->evicted && all_empty) {
+        ++d->epoch;
+        if (out_ring_hi) {
+            *out_ring_hi = 0;
+        }
+        return true;
+    }
+    if (d->evicted && !ggml_backend_cuda_dflash2_restore_vram(d)) {
         return false;
     }
 
@@ -2019,4 +2281,183 @@ bool ggml_backend_cuda_dflash2_debug_rows(ggml_cuda_dflash2 * d, int stage, floa
     cudaSetDevice(d->device);
     cudaMemcpy(out, d->dbg + (size_t) stage * (size_t) d->B * d->N, (size_t) d->B * d->N * 4, cudaMemcpyDeviceToHost);
     return true;
+}
+
+static void df2_assign_evict_slab_ptrs(ggml_cuda_dflash2 * d, uint8_t * base) {
+    d->blob  = base;
+    d->dhead = base + d->evict_off_dhead;
+    size_t off = d->evict_off_rings;
+    const size_t elem_b = (d->f16_ring || d->bf16_ring) ? 2u : 4u;
+    for (int l = 0; l < d->L; ++l) {
+        const size_t one = df2_align256((size_t) d->layer_ring[l] * (size_t) d->NKV * (size_t) d->HD * elem_b);
+        if (d->f16_ring || d->bf16_ring) {
+            d->kring16[l] = reinterpret_cast<uint16_t *>(base + off); off += one;
+            d->vring16[l] = reinterpret_cast<uint16_t *>(base + off); off += one;
+            d->kring[l] = nullptr;
+            d->vring[l] = nullptr;
+        } else {
+            d->kring[l] = reinterpret_cast<float *>(base + off); off += one;
+            d->vring[l] = reinterpret_cast<float *>(base + off); off += one;
+            d->kring16[l] = nullptr;
+            d->vring16[l] = nullptr;
+        }
+    }
+}
+
+bool ggml_backend_cuda_dflash2_prepare_evict(ggml_cuda_dflash2 * d) {
+    if (!d || !d->bound || !d->blob || !d->dhead || d->blob_bytes == 0 || d->dhead_bytes == 0) {
+        return false;
+    }
+    if (d->evict_mode) {
+        return true;
+    }
+    df2_device_guard dg(d->device);
+    if (d->cs) {
+        cudaStreamSynchronize(d->cs);
+    }
+    const size_t off_dhead = df2_align256(d->blob_bytes);
+    const size_t off_rings = off_dhead + df2_align256(d->dhead_bytes);
+    const size_t elem_b = (d->f16_ring || d->bf16_ring) ? 2u : 4u;
+    size_t rings_total = 0;
+    for (int l = 0; l < d->L; ++l) {
+        const size_t one = df2_align256((size_t) d->layer_ring[l] * (size_t) d->NKV * (size_t) d->HD * elem_b);
+        rings_total += 2u * one;
+    }
+    const size_t shadow_bytes = off_rings;
+    const size_t slab_bytes   = off_rings + rings_total;
+
+    uint8_t * shadow = nullptr;
+    bool pinned = false;
+    if (cudaHostAlloc((void **) &shadow, shadow_bytes, cudaHostAllocPortable) == cudaSuccess) {
+        pinned = true;
+    } else {
+        (void) cudaGetLastError();
+        shadow = (uint8_t *) std::malloc(shadow_bytes);
+        if (!shadow) {
+            return false;
+        }
+    }
+    if (cudaMemcpy(shadow, d->blob, d->blob_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(shadow + off_dhead, d->dhead, d->dhead_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+        if (pinned) { cudaFreeHost(shadow); } else { std::free(shadow); }
+        return false;
+    }
+
+    // Release initial cudaMalloc allocations BEFORE moe-cache sizes its slab so moe-cache gets the full VRAM.
+    d->invalidate_graphs();
+    cudaFree(d->blob);  d->blob  = nullptr;
+    cudaFree(d->dhead); d->dhead = nullptr;
+    for (int l = 0; l < d->L; ++l) {
+        if (d->kring[l])   { cudaFree(d->kring[l]);   d->kring[l]   = nullptr; }
+        if (d->vring[l])   { cudaFree(d->vring[l]);   d->vring[l]   = nullptr; }
+        if (d->kring16[l]) { cudaFree(d->kring16[l]); d->kring16[l] = nullptr; }
+        if (d->vring16[l]) { cudaFree(d->vring16[l]); d->vring16[l] = nullptr; }
+    }
+    d->host_shadow         = shadow;
+    d->host_shadow_bytes   = shadow_bytes;
+    d->host_shadow_pinned  = pinned;
+    d->evict_off_dhead     = off_dhead;
+    d->evict_off_rings     = off_rings;
+    d->evict_slab_bytes    = slab_bytes;
+    d->evict_mode          = true;
+    d->evicted             = true;
+    d->evict_slab          = nullptr;
+    d->evict_slab_borrowed = false;
+    std::fprintf(stderr, "dflash2: shadowed %.1f MiB tiled weights in %s host RAM (%.1f MiB VRAM released to moe-cache)\n",
+            shadow_bytes / 1048576.0, pinned ? "pinned" : "pageable", slab_bytes / 1048576.0);
+    return true;
+}
+
+bool ggml_backend_cuda_dflash2_bind_moe_cache(ggml_cuda_dflash2 * d, void * moe_session) {
+    if (!d) {
+        return false;
+    }
+    d->moe_session = moe_session;
+    if (d->evict_mode && d->evicted) {
+        return ggml_backend_cuda_dflash2_restore_vram(d);
+    }
+    return true;
+}
+
+bool ggml_backend_cuda_dflash2_evict_vram(ggml_cuda_dflash2 * d) {
+    if (!d || !d->evict_mode || d->evicted || !d->evict_slab) {
+        return false;
+    }
+    if (!d->evict_slab_borrowed || !d->moe_session || !ggml_moe_cache.give_back_transient) {
+        return false;
+    }
+    df2_device_guard dg(d->device);
+    if (d->cs) {
+        cudaStreamSynchronize(d->cs);
+    }
+    ggml_moe_cache.give_back_transient(d->moe_session, d->device, d->evict_slab);
+    d->evict_slab          = nullptr;
+    d->evict_slab_borrowed = false;
+    d->blob                = nullptr;
+    d->dhead               = nullptr;
+    for (int l = 0; l < d->L; ++l) {
+        d->kring[l]   = nullptr; d->vring[l]   = nullptr;
+        d->kring16[l] = nullptr; d->vring16[l] = nullptr;
+    }
+    d->evicted = true;
+    return true;
+}
+
+bool ggml_backend_cuda_dflash2_restore_vram(ggml_cuda_dflash2 * d) {
+    if (!d || !d->evict_mode) {
+        return true;
+    }
+    if (!d->evicted && d->evict_slab) {
+        return true;
+    }
+    if (!d->host_shadow || d->evict_slab_bytes == 0) {
+        return false;
+    }
+    df2_device_guard dg(d->device);
+    const auto t0 = std::chrono::steady_clock::now();
+    void * ptr = nullptr;
+    bool borrowed = false;
+    if (d->moe_session && ggml_moe_cache.borrow_transient) {
+        ptr = ggml_moe_cache.borrow_transient(d->moe_session, d->device, d->evict_slab_bytes);
+        if (ptr) {
+            borrowed = true;
+        }
+    }
+    if (!ptr) {
+        if (cudaMalloc(&ptr, d->evict_slab_bytes) != cudaSuccess) {
+            std::fprintf(stderr, "dflash2: failed to restore %.1f MiB VRAM slab\n", d->evict_slab_bytes / 1048576.0);
+            return false;
+        }
+    }
+    d->evict_slab          = static_cast<uint8_t *>(ptr);
+    d->evict_slab_borrowed = borrowed;
+    df2_assign_evict_slab_ptrs(d, d->evict_slab);
+    if (d->evict_slab != d->last_evict_slab) {
+        d->invalidate_graphs();
+        d->last_evict_slab = d->evict_slab;
+    }
+    if (cudaMemcpyAsync(d->evict_slab, d->host_shadow, d->host_shadow_bytes, cudaMemcpyHostToDevice, d->cs) != cudaSuccess) {
+        return false;
+    }
+    ++d->epoch;
+    for (int l = 0; l < d->L; ++l) {
+        cudaMemsetAsync(d->tag[l], 0xff, (size_t) d->layer_ring[l] * sizeof(int64_t), d->cs);
+    }
+    if (cudaStreamSynchronize(d->cs) != cudaSuccess) {
+        return false;
+    }
+    d->evicted = false;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "dflash2: restored %.1f MiB VRAM (%s) in %.1f ms\n",
+            d->evict_slab_bytes / 1048576.0, borrowed ? "moe-cache borrower" : "cudaMalloc fallback", ms);
+    return true;
+}
+
+bool ggml_backend_cuda_dflash2_is_evicted(const ggml_cuda_dflash2 * d) {
+    return d && d->evicted;
+}
+
+size_t ggml_backend_cuda_dflash2_evictable_bytes(const ggml_cuda_dflash2 * d) {
+    return d ? d->evict_slab_bytes : 0;
 }

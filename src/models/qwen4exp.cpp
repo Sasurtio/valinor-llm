@@ -717,7 +717,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         // half-layer (the peak of a prompt's compute buffer once the PLE layer's is lower); its two readers, the norm of
         // the first mix and the first combine, read their source by its strides. LLAMA_HC_INIT_VIEW=0: the copies
         static const bool init_view = !getenv("LLAMA_HC_INIT_VIEW") || atoi(getenv("LLAMA_HC_INIT_VIEW")) != 0;
-        const bool layer_inp0 = (size_t) il0 < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il0];
+        const bool layer_inp0 = !cparams.embeddings_layer_inp_skip && (size_t) il0 < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il0];
         if (init_view && n_tokens > 256 && cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post && !layer_inp0 &&
                 !hparams.is_ple(il0) && inpL->type == GGML_TYPE_F32 && ggml_is_matrix(inpL) && ggml_is_contiguous(inpL)) {
             res_hc = ggml_view_bcast_3d(ctx0, inpL, hc);
@@ -752,7 +752,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                        : tap_env && strcmp(tap_env, "mean") == 0 ? false
                        : model.type == LLM_TYPE_35B_A3B;
     for (int il = il0; il < il1; ++il) {
-        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        const bool tap = !cparams.embeddings_layer_inp_skip && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         if (tap && !tap_mix) {
             // with a tail (a DFlash draft over a sliding window), the ubatch's last rows only: the others are neither
             // computed nor kept (5 layers x 2560 floats a token: 1.6 GiB at -ub 32768, alive to the graph's end)
@@ -849,7 +849,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     }
 
     // "layer n_layer's input": the last layer's output, before the final mixer (a DFlash tap on the final state)
-    if (stage_last && (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+    if (stage_last && !cparams.embeddings_layer_inp_skip && (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
         res->t_layer_inp[n_layer] = hc_stream_mean(ctx0, res_hc);
         cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
         ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);

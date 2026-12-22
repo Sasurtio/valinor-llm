@@ -149,6 +149,10 @@ LLAMA_API bool llama_share_moe_cache(struct llama_context * ctx, struct llama_co
 // destroy their scheduler before ctx is freed.
 LLAMA_API void * llama_get_moe_cache_session(struct llama_context * ctx);
 
+// Synchronize and release any compute buffers currently borrowed from ctx's MoE expert cache
+// (making the slab room immediately available to transient borrowers such as DFlash2 or lazy mmproj).
+LLAMA_API void llama_release_borrowed_compute(struct llama_context * ctx);
+
 // Select which appended NextN block the DECODER_MTP graph runs (offset past
 // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
 // chain multiple trained NextN heads. Default 0 (first head).
@@ -237,6 +241,8 @@ LLAMA_API void    llama_set_embeddings_layer_inp_tail(struct llama_context * ctx
 LLAMA_API void    llama_set_embeddings_layer_inp_dev_only(struct llama_context * ctx, bool dev_only);
 // emit pre-attn_norm wide-residual readout (DSpine post_wres_read) instead of post-attn_norm (DFlash2)
 LLAMA_API void    llama_set_embeddings_layer_inp_pre_norm(struct llama_context * ctx, bool pre_norm);
+// temporarily skip emitting & extracting layer_inp taps on non-tail prompt chunks without triggering sched_reserve
+LLAMA_API void    llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool skip);
 // the batch row of the host layer-input buffers' row 0 (0 without a tail)
 LLAMA_API int32_t llama_get_embeddings_layer_inp_first(struct llama_context * ctx);
 // the next decode of ctx (a DFlash draft's batch of target features) reads them on the device from tgt's last decode:

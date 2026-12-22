@@ -2454,6 +2454,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_HOST_SPARSE"));
     add_opt(common_arg(
+        {"--ubatch-fit-nkv"},
+        {"--no-ubatch-fit-nkv"},
+        string_format("scale prompt ubatch_fit compute-buffer estimates by live n_kv bucket instead of full n_ctx (default: %s)", params.ubatch_fit_by_nkv ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.ubatch_fit_by_nkv = value;
+        }
+    ).set_env("LLAMA_ARG_UBATCH_FIT_NKV"));
+    add_opt(common_arg(
+        {"--spec-skip-prefill-taps"},
+        {"--no-spec-skip-prefill-taps"},
+        string_format("skip target layer-input taps on non-tail prompt chunks when speculative decoding is active (default: %s)", params.spec_skip_prefill_taps ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.spec_skip_prefill_taps = value;
+        }
+    ).set_env("LLAMA_ARG_SPEC_SKIP_PREFILL_TAPS"));
+    add_opt(common_arg(
+        {"--spec-prefill-evict"}, "N",
+        string_format("evict native GPU drafter weights from VRAM (via moe-cache borrower) during long prompts with > N remaining tokens (0 = off, default: %d)", params.spec_prefill_evict_tokens),
+        [](common_params & params, int value) {
+            params.spec_prefill_evict_tokens = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_SPEC_PREFILL_EVICT"));
+    add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
         string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),
@@ -2640,6 +2663,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj_use_gpu = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
+    add_opt(common_arg(
+        {"--mmproj-lazy-gpu"},
+        {"--no-mmproj-lazy-gpu"},
+        string_format("keep multimodal projector weights in host RAM and borrow VRAM on demand during vision/audio encoding (default: %s)", params.mmproj_lazy_gpu ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_lazy_gpu = value;
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_LAZY_GPU"));
+    add_opt(common_arg(
+        {"--mmproj-gpu-ttl"}, "SEC",
+        string_format("seconds to retain lazy-loaded mmproj weights in VRAM after encoding before releasing (0 = immediate, default: %d)", params.mmproj_gpu_ttl_sec),
+        [](common_params & params, int value) {
+            params.mmproj_gpu_ttl_sec = std::max(0, value);
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_GPU_TTL"));
     add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",

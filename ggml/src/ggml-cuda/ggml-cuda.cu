@@ -6869,6 +6869,19 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
 
+        // Allow disjoint buffers or exact in-place (src0->data == dst->data); reject partial overlap
+        // because ggml-alloc frees scale->src[0] after scale while scale2 is allocated two nodes later.
+        const ggml_tensor * src0 = scale->src[0];
+        if (src0->data && scale2->data && src0->data != scale2->data) {
+            const uintptr_t a0 = (uintptr_t) src0->data;
+            const uintptr_t a1 = a0 + (src0->buffer ? ggml_backend_buft_get_alloc_size(src0->buffer->buft, src0) : ggml_nbytes(src0));
+            const uintptr_t b0 = (uintptr_t) scale2->data;
+            const uintptr_t b1 = b0 + (scale2->buffer ? ggml_backend_buft_get_alloc_size(scale2->buffer->buft, scale2) : ggml_nbytes(scale2));
+            if (a0 < b1 && b0 < a1) {
+                return false;
+            }
+        }
+
         return true;
     }
 
@@ -6905,7 +6918,22 @@ static bool ggml_cuda_match_softcap_relu_sqr(const ggml_cgraph * cgraph, int i) 
     const int nodes[5] = { i, i + 1, i + 2, i + 3, i + 4 };
     const enum ggml_op ops[5] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
     const int out = i + 4;
-    return ggml_can_fuse_subgraph_ext(cgraph, nodes, 5, ops, &out, 1);
+    if (!ggml_can_fuse_subgraph_ext(cgraph, nodes, 5, ops, &out, 1)) {
+        return false;
+    }
+    // Allow disjoint buffers or exact in-place (src0->data == sqr->data); reject partial overlap
+    // because ggml-alloc frees s1->src[0] after s1 while sqr is allocated four nodes later.
+    const ggml_tensor * src0 = s1->src[0];
+    if (src0->data && sqr->data && src0->data != sqr->data) {
+        const uintptr_t a0 = (uintptr_t) src0->data;
+        const uintptr_t a1 = a0 + (src0->buffer ? ggml_backend_buft_get_alloc_size(src0->buffer->buft, src0) : ggml_nbytes(src0));
+        const uintptr_t b0 = (uintptr_t) sqr->data;
+        const uintptr_t b1 = b0 + (sqr->buffer ? ggml_backend_buft_get_alloc_size(sqr->buffer->buft, sqr) : ggml_nbytes(sqr));
+        if (a0 < b1 && b0 < a1) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool ggml_cuda_match_wres_read_rms_norm(const ggml_cgraph * cgraph, int i, bool check_data) {
@@ -10359,6 +10387,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (ggml_cuda_match_softcap_relu_sqr(cgraph, i)) {
         ggml_tensor * sq_out = cgraph->nodes[i + 4];
+        if (sq_out->flags & GGML_TENSOR_FLAG_ELIDED) {
+            ggml_cuda_elided_rescue(cuda_ctx, cgraph, i + 4);
+        }
         void * q8_dst = (sq_out->ne[0] % MATRIX_ROW_PADDING == 0 && (ggml_nelements(sq_out) & 31) == 0 &&
                          ((uintptr_t) node->src[0]->data & 15) == 0 && ((uintptr_t) sq_out->data & 15) == 0)
                         ? ggml_cuda_q8_1_produce(*cuda_ctx, cgraph, i + 4) : nullptr;
@@ -10367,7 +10398,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
-        ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
+        ggml_tensor * sc_out = cgraph->nodes[i + 2];
+        if (sc_out->flags & GGML_TENSOR_FLAG_ELIDED) {
+            ggml_cuda_elided_rescue(cuda_ctx, cgraph, i + 2);
+        }
+        ggml_cuda_op_softcap(*cuda_ctx, sc_out, node);
         return 2;
     }
 

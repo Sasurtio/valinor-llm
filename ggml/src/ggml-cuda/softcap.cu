@@ -38,7 +38,8 @@ void ggml_cuda_op_softcap(ggml_backend_cuda_context & ctx, ggml_tensor * dst, gg
 
 static __device__ __forceinline__ float softcap_relu_sqr_val(const float v, const float s1, const float s2) {
     if (s1 > 0.0f && s2 > 0.0f) {
-        if (v <= 0.0f) {
+        // Match op_relu (fmaxf(x, 0.0f)): clamp NaN as well as v <= 0.0f to 0.0f.
+        if (!(v > 0.0f)) {
             return 0.0f;
         }
         const float t = tanhf(s1 * v) * s2;
@@ -48,7 +49,7 @@ static __device__ __forceinline__ float softcap_relu_sqr_val(const float v, cons
     return t > 0.0f ? t * t : 0.0f;
 }
 
-static __global__ void softcap_relu_sqr_f32(const float * __restrict__ x, float * __restrict__ dst,
+static __global__ void softcap_relu_sqr_f32(const float * x, float * dst,
         const float s1, const float s2, const int64_t k) {
     ggml_cuda_pdl_lc();
     const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
@@ -60,7 +61,7 @@ static __global__ void softcap_relu_sqr_f32(const float * __restrict__ x, float 
 }
 
 template <bool HAS_Q8>
-static __global__ void softcap_relu_sqr_f32_vec4(const float4 * __restrict__ x, float4 * __restrict__ dst,
+static __global__ void softcap_relu_sqr_f32_vec4(const float4 * x, float4 * dst,
         block_q8_1 * __restrict__ dst_q8_1, const float s1, const float s2, const int64_t k4) {
     ggml_cuda_pdl_lc();
     const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;

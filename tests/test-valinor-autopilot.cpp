@@ -1082,7 +1082,7 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "LLAMA_NEMOCHONK_GDP_REPLAY") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN") == "7");
         CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP") == "6");
-        CHECK(find_env(plan, "LLAMA_DFLASH_CONF") == "0.15");
+        CHECK(find_env(plan, "LLAMA_DFLASH_CONF") == "0.20");
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
         CHECK(find_env(plan, "GGML_TP_DECODE_P2P").empty());
         // Pending/manual opt-in flags must stay off in default VALINOR_NEXTGEN_PERF profile
@@ -1499,11 +1499,11 @@ static void test_ple_ram_accounting_and_cache_ram_eviction() {
 }
 
 static void test_kv_host_sparse_autopilot_policy() {
-    // 1) CT121-class Linux 2x RX 7900 XT (20+20 GiB) + 120 GiB avail RAM + Qwen4-35B:
-    //    - Default 262K: OFF (plenty of VRAM; zero latency overhead at default ctx)
-    //    - 512K / 1M: auto ON, deducts host KV (~4.1 / ~8.1 GiB) from RAM headroom before sizing cache_ram
-    //    - Explicit --no-kv-host-sparse at 512K: stays OFF [user]
-    //    - Explicit --kv-host-sparse at 262K: turns ON [user]
+    // 1) CT121-class Linux 2x RX 7900 XT (20+20 GiB high-VRAM dual-GPU) + 120 GiB avail RAM + Qwen4-35B:
+    //    - Default 262K & 512K: OFF (high-VRAM dual-GPU keeps sparse KV in VRAM for +15-18% decode & full host RAM)
+    //    - 1M: auto ON (4.16 GiB/GPU >= 22% post-dense VRAM), deducts host KV (~8.1 GiB) before sizing cache_ram
+    //    - Explicit --no-kv-host-sparse at 1M: stays OFF [user]
+    //    - Explicit --kv-host-sparse at 512K & 262K: turns ON [user]
     {
         valinor_hw_snapshot hw;
         hw.probed        = true;
@@ -1526,43 +1526,56 @@ static void test_kv_host_sparse_autopilot_policy() {
         ov_512.ctx_value    = 524288;
         const auto p_512 = valinor_compute_plan(hw, m_q4, ov_512);
         CHECK(p_512.active);
-        CHECK(p_512.kv_host_sparse);
+        CHECK(!p_512.kv_host_sparse);
         CHECK(!p_512.kv_host_sparse_from_user);
-        CHECK(p_512.kv_host_sparse_mib >= 4000 && p_512.kv_host_sparse_mib <= 4300);
-        const std::string s512 = valinor_format_plan_summary(p_512, true);
-        CHECK(s512.find("kv_host_sparse=on") != std::string::npos);
-        CHECK(s512.find("[auto]") != std::string::npos);
-        CHECK(s512.find("--kv-host-sparse") != std::string::npos);
+        CHECK(p_512.kv_host_sparse_mib == 0);
 
-        common_params params;
-        params.tensor_buft_overrides.assign(4, { nullptr, nullptr });
-        valinor_autopilot_apply_params(p_512, params, ov_512);
-        CHECK(params.kv_host_sparse);
+        common_params params_512;
+        params_512.tensor_buft_overrides.assign(4, { nullptr, nullptr });
+        valinor_autopilot_apply_params(p_512, params_512, ov_512);
+        CHECK(!params_512.kv_host_sparse);
 
         valinor_user_overrides ov_1m;
         ov_1m.ctx_explicit = true;
         ov_1m.ctx_value    = 1048576;
         const auto p_1m = valinor_compute_plan(hw, m_q4, ov_1m);
         CHECK(p_1m.kv_host_sparse);
+        CHECK(!p_1m.kv_host_sparse_from_user);
         CHECK(p_1m.kv_host_sparse_mib >= 8000 && p_1m.kv_host_sparse_mib <= 8600);
         CHECK(p_1m.cache_ram_mib <= p_512.cache_ram_mib);
+        const std::string s1m = valinor_format_plan_summary(p_1m, true);
+        CHECK(s1m.find("kv_host_sparse=on") != std::string::npos);
+        CHECK(s1m.find("[auto]") != std::string::npos);
+        CHECK(s1m.find("--kv-host-sparse") != std::string::npos);
 
-        // Explicit --no-kv-host-sparse at 512K overrides auto-ON
-        valinor_user_overrides ov_512_off = ov_512;
-        ov_512_off.kv_host_sparse_explicit = true;
-        ov_512_off.kv_host_sparse_value    = false;
-        const auto p_512_off = valinor_compute_plan(hw, m_q4, ov_512_off);
-        CHECK(!p_512_off.kv_host_sparse);
-        CHECK(p_512_off.kv_host_sparse_from_user);
-        CHECK(p_512_off.kv_host_sparse_mib == 0);
-        CHECK(valinor_format_plan_summary(p_512_off, false).find("kv_host_sparse=off [user]") != std::string::npos);
+        common_params params_1m;
+        params_1m.tensor_buft_overrides.assign(4, { nullptr, nullptr });
+        valinor_autopilot_apply_params(p_1m, params_1m, ov_1m);
+        CHECK(params_1m.kv_host_sparse);
+
+        // Explicit --no-kv-host-sparse at 1M overrides auto-ON
+        valinor_user_overrides ov_1m_off = ov_1m;
+        ov_1m_off.kv_host_sparse_explicit = true;
+        ov_1m_off.kv_host_sparse_value    = false;
+        const auto p_1m_off = valinor_compute_plan(hw, m_q4, ov_1m_off);
+        CHECK(!p_1m_off.kv_host_sparse);
+        CHECK(p_1m_off.kv_host_sparse_from_user);
+        CHECK(p_1m_off.kv_host_sparse_mib == 0);
+        CHECK(valinor_format_plan_summary(p_1m_off, false).find("kv_host_sparse=off [user]") != std::string::npos);
 
         common_params params_off;
         params_off.tensor_buft_overrides.assign(4, { nullptr, nullptr });
-        valinor_autopilot_apply_params(p_512_off, params_off, ov_512_off);
+        valinor_autopilot_apply_params(p_1m_off, params_off, ov_1m_off);
         CHECK(!params_off.kv_host_sparse);
 
-        // Explicit --kv-host-sparse at 262K overrides auto-OFF
+        // Explicit --kv-host-sparse at 512K & 262K overrides auto-OFF
+        valinor_user_overrides ov_512_on = ov_512;
+        ov_512_on.kv_host_sparse_explicit = true;
+        ov_512_on.kv_host_sparse_value    = true;
+        const auto p_512_on = valinor_compute_plan(hw, m_q4, ov_512_on);
+        CHECK(p_512_on.kv_host_sparse && p_512_on.kv_host_sparse_from_user);
+        CHECK(p_512_on.kv_host_sparse_mib >= 4000 && p_512_on.kv_host_sparse_mib <= 4300);
+
         valinor_user_overrides ov_262_on;
         ov_262_on.kv_host_sparse_explicit = true;
         ov_262_on.kv_host_sparse_value    = true;
@@ -1653,22 +1666,53 @@ static void test_kv_host_sparse_autopilot_policy() {
         CHECK(!p_muse.kv_host_sparse);
     }
 
-    // 5) 2x 7900 XT + NemoChonk IQ3_XXS @ 512K (120 GiB RAM) -> auto ON (~3328 MiB host across 2 MQA ranks, saves ~1664 MiB/GPU)
+    // 5) High-VRAM dual-GPU (2x 7900 XT 20+20G & 2x 7900 XTX 24+24G) vs single-GPU 20G & dual-GPU 16+16G @ 512K/1M:
     {
-        valinor_hw_snapshot hw;
-        hw.probed        = true;
-        hw.ram_total_mib = 128 * 1024;
-        hw.ram_avail_mib = 120 * 1024;
-        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
-        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+        valinor_hw_snapshot hw_2xt;
+        hw_2xt.probed        = true;
+        hw_2xt.ram_total_mib = 128 * 1024;
+        hw_2xt.ram_avail_mib = 120 * 1024;
+        hw_2xt.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw_2xt.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
         valinor_user_overrides ov_512;
         ov_512.ctx_explicit = true;
         ov_512.ctx_value    = 524288;
-        const auto p_nemo_tp = valinor_compute_plan(hw, make_nemochonk(32928, 4433, VALINOR_DRAFT_DFLASH2, 794), ov_512);
-        CHECK(p_nemo_tp.active);
-        CHECK(p_nemo_tp.use_tp);
-        CHECK(p_nemo_tp.kv_host_sparse);
-        CHECK(p_nemo_tp.kv_host_sparse_mib >= 3200 && p_nemo_tp.kv_host_sparse_mib <= 3500);
+        valinor_user_overrides ov_1m;
+        ov_1m.ctx_explicit = true;
+        ov_1m.ctx_value    = 1048576;
+
+        // 2x 7900 XT + NemoChonk MXFP4 @ 512K: stays OFF (VRAM KV: 2309 MiB/GPU, +17% decode, frees 3.3 GiB RAM)
+        const auto p_nemo_tp = valinor_compute_plan(hw_2xt, make_nemochonk(45864, 5120, VALINOR_DRAFT_DFLASH2, 794), ov_512);
+        CHECK(p_nemo_tp.active && p_nemo_tp.use_tp);
+        CHECK(!p_nemo_tp.kv_host_sparse);
+        CHECK(p_nemo_tp.kv_host_sparse_mib == 0);
+
+        // 2x 7900 XT + Qwen3.8-125B @ 512K: OFF; @ 1M: auto ON (4.99 GiB/GPU = 32% post-dense VRAM)
+        const auto m_q38 = make_qwen38(49000, 5120, VALINOR_DRAFT_DFLASH2, 1100);
+        const auto p_q38_512 = valinor_compute_plan(hw_2xt, m_q38, ov_512);
+        CHECK(p_q38_512.active && !p_q38_512.kv_host_sparse);
+        const auto p_q38_1m = valinor_compute_plan(hw_2xt, m_q38, ov_1m);
+        CHECK(p_q38_1m.active && p_q38_1m.kv_host_sparse);
+
+        // 2x 7900 XTX (24+24G) + Qwen4-35B @ 1M: stays OFF (4.16 GiB/GPU = 19% < 22% post-dense VRAM)
+        valinor_hw_snapshot hw_2xtx = hw_2xt;
+        hw_2xtx.gpus[0] = make_gpu(0, 0, 110000, 24560, 256);
+        hw_2xtx.gpus[1] = make_gpu(1, 1, 110000, 24560, 256);
+        const auto p_xtx_1m = valinor_compute_plan(hw_2xtx, make_qwen4_35b(32500, 2350, VALINOR_DRAFT_DFLASH2, 750), ov_1m);
+        CHECK(p_xtx_1m.active && !p_xtx_1m.kv_host_sparse);
+
+        // 1x 7900 XT (single-GPU) + NemoChonk @ 512K: still auto ON
+        valinor_hw_snapshot hw_1xt = hw_2xt;
+        hw_1xt.gpus.resize(1);
+        const auto p_1xt_512 = valinor_compute_plan(hw_1xt, make_nemochonk(32928, 4433, VALINOR_DRAFT_DFLASH2, 794), ov_512);
+        CHECK(p_1xt_512.active && !p_1xt_512.use_tp && p_1xt_512.kv_host_sparse);
+
+        // 2x RX 9070 XT (16+16G, min_free < 18 GiB) + Qwen4-35B @ 512K: still auto ON
+        valinor_hw_snapshot hw_2x16 = hw_2xt;
+        hw_2x16.gpus[0] = make_gpu(0, 0, 120001, 16304, 512);
+        hw_2x16.gpus[1] = make_gpu(1, 1, 120001, 16304, 512);
+        const auto p_2x16_512 = valinor_compute_plan(hw_2x16, make_qwen4_35b(32500, 2350, VALINOR_DRAFT_DFLASH2, 750), ov_512);
+        CHECK(p_2x16_512.active && p_2x16_512.use_tp && p_2x16_512.kv_host_sparse);
     }
 }
 

@@ -1656,10 +1656,13 @@ valinor_plan valinor_compute_plan(
 
     // Intelligent sparse-KV host offload policy (--kv-host-sparse):
     // - Explicit user --kv-host-sparse / --no-kv-host-sparse / LLAMA_KV_HOST_SPARSE always wins.
-    // - Auto-enable on discrete GPUs for sparse architectures (qwen4exp, nemochonk) when host RAM
-    //   comfortably holds experts + sparse KV + OS margin (never pushing experts into PARTIAL_ARENA/WIN_PAGING)
-    //   AND either:
-    //     (a) long context (> 262K, e.g. 512K-1M) on <= 24 GiB-free GPUs, where VRAM KV would steal 1.7-8.3 GiB/GPU, OR
+    // - High-VRAM dual-GPU TP setups (>= 2x 20 GiB class, min_free >= 18 GiB/card => 40+ GiB combined VRAM)
+    //   keep sparse KV in VRAM (--no-kv-host-sparse) by default through 512K+ context (+15-18% decode vs PCIe
+    //   host sparse KV, freeing 3.3-4.2 GiB host RAM while keeping ~97.7%+ MoE cache hit rate), only auto-enabling
+    //   host sparse KV under extreme footprints (>= 3.5 GiB AND >= 22% of post-dense VRAM per card, e.g. 1M Qwen4/3.8).
+    // - On single-GPU or <= 16 GiB/card setups, auto-enable when host RAM comfortably holds experts + sparse KV +
+    //   OS margin (never pushing experts into PARTIAL_ARENA/WIN_PAGING) AND either:
+    //     (a) long context (> 262K, e.g. 512K-1M) on < 32 GiB-free cards, OR
     //     (b) sparse KV would eat >= 1.5 GiB and >= 14% of post-dense free VRAM per card (e.g. 16 GiB 9070 XT @ 262K Qwen4).
     if (!is_muse_glimmer && !is_nemotron_h) {
         if (ov.kv_host_sparse_explicit) {
@@ -1675,13 +1678,16 @@ valinor_plan valinor_compute_plan(
             if (model.draft_kind != VALINOR_DRAFT_NONE) {
                 draft_vram_mib = std::max(1024.0, (double) model.draft_bytes / (double) VALINOR_MIB + 512.0);
             }
-            const double  post_dense_vram  = std::max(1024.0, (double) min_free_vram_mib - dense_rank_mib - draft_vram_mib);
-            const int64_t est_pct          = hw.is_windows ? 100 : 85;
-            const int64_t est_margin       = std::clamp<int64_t>(round_down_512((raw_avail_mib * est_pct) / 1000), 2048, 10240);
-            const bool    ram_can_afford   = (raw_avail_mib > 0) &&
-                                             (raw_avail_mib - mmproj_cpu_mib >= expert_mib + cand_host_kv_mib + est_margin + 2048);
-            const bool    long_ctx_vram    = (plan.n_ctx > 262144 && min_free_vram_mib < 32768);
-            const bool    tight_vram_kv    = (vram_kv_saved >= 1536.0 && vram_kv_saved >= 0.14 * post_dense_vram);
+            const double  post_dense_vram    = std::max(1024.0, (double) min_free_vram_mib - dense_rank_mib - draft_vram_mib);
+            const int64_t est_pct            = hw.is_windows ? 100 : 85;
+            const int64_t est_margin         = std::clamp<int64_t>(round_down_512((raw_avail_mib * est_pct) / 1000), 2048, 10240);
+            const bool    ram_can_afford     = (raw_avail_mib > 0) &&
+                                               (raw_avail_mib - mmproj_cpu_mib >= expert_mib + cand_host_kv_mib + est_margin + 2048);
+            const bool    high_vram_dual_gpu = (plan.use_tp && !plan.same_gpu_tp && min_free_vram_mib >= 18432);
+            const bool    long_ctx_vram      = (!high_vram_dual_gpu && plan.n_ctx > 262144 && min_free_vram_mib < 32768);
+            const bool    tight_vram_kv      = high_vram_dual_gpu
+                ? (vram_kv_saved >= 3584.0 && vram_kv_saved >= 0.22 * post_dense_vram)
+                : (vram_kv_saved >= 1536.0 && vram_kv_saved >= 0.14 * post_dense_vram);
             if (ram_can_afford && (long_ctx_vram || tight_vram_kv)) {
                 plan.kv_host_sparse = true;
             }
@@ -2199,7 +2205,7 @@ valinor_plan valinor_compute_plan(
         }
         if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_HEAD_Q4", "1");
-            add_env("LLAMA_DFLASH_CONF", ov.nextgen_perf_enabled ? "0.15" : "0.20");
+            add_env("LLAMA_DFLASH_CONF", "0.20");
             add_env("LLAMA_DFLASH_FULL_WINDOW", "4096");
         } else if (model.draft_kind == VALINOR_DRAFT_MTP) {
             add_env("LLAMA_MTP_WINDOW", "4096");

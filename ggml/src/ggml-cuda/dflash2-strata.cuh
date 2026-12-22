@@ -390,7 +390,9 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch);
 void df2_select_fmt(const float* hp, const float* unary, const int32_t* tok, const void* pred_cb, const void* succ_cb, int rank, int rows,
-                    const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, Df2CbFmt cb_fmt, float* pair_scratch, int top_k = kDf2TopK);
+                    const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, Df2CbFmt cb_fmt, float* pair_scratch, int top_k = kDf2TopK,
+                    const int32_t* temp_bits = nullptr, const uint32_t* seed = nullptr, const int32_t* want_q = nullptr,
+                    int32_t* out_q_tok = nullptr, float* out_q_prob = nullptr);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows

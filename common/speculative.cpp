@@ -21,6 +21,7 @@
 #include <iomanip>
 #include <map>
 #include <cinttypes>
+#include <random>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -1433,6 +1434,12 @@ struct df2_c_draft_req {
     int32_t       max_drafts;
     int32_t     * drafts;
     float       * probs;
+    float         temp;
+    uint32_t      seed;
+    int32_t       q_stride;
+    int32_t     * q_tok;
+    float       * q_prob;
+    int32_t     * out_top_k;
 };
 
 struct df2_c_tensor_desc {
@@ -2755,10 +2762,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             bool    ring_stale    = false; // true if ctx commits were skipped while conc_cap == 0
             std::vector<float> stat_p;
             suffix_lookup lookup;
+            std::mt19937 rng;
+            uint32_t     rng_seed = 0;
+            bool         rng_init = false;
         };
         std::vector<slot_state_t> slots;
         std::vector<float>        stat_p;  // used by ggml draft_ref stats
     } nat;
+
+    struct ref_rng_state_t {
+        std::mt19937 rng;
+        uint32_t     seed = 0;
+        bool         init = false;
+    };
+    std::vector<ref_rng_state_t> ref_rngs;
 
     // Phase 1.2: Concurrency-aware adaptive n_max(S).
     // Preserves full n_max when S <= 1 (zero single-stream regression). Under concurrency (S >= 2),
@@ -3360,15 +3377,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return lookup_chain > 0 ? 6 : 0;
         }();
 
+        // Lossless speculative rejection sampling (LLAMA_DFLASH_REJECT=0 disables; default 1):
+        // when target uses temp > 0, sample each draft token from DFlash2's top-K softmax(sc / temp)
+        // and export result_q so server-context uses lossless rejection sampling instead of greedy exact-match.
+        const bool reject_on = []() {
+            const char * v = getenv("LLAMA_DFLASH_REJECT");
+            return !v || atoi(v) != 0;
+        }();
+        const float temp_scale = []() {
+            const char * v = getenv("LLAMA_DFLASH_TEMP_SCALE");
+            return (v && v[0]) ? std::max(0.05f, (float) atof(v)) : 0.7f;
+        }();
+
         struct slot_draft_job {
-            int     sid          = 0;
-            int     n_new        = 0;
-            int64_t ctx_pos0     = 0;
-            int64_t apos         = 0;
-            int     n_cap        = 0;
-            int32_t anchor_match = -1;
-            int32_t drafts[16]   = {};
-            float   probs[16]    = {};
+            int     sid             = 0;
+            int     n_new           = 0;
+            int64_t ctx_pos0        = 0;
+            int64_t apos            = 0;
+            int     n_cap           = 0;
+            int32_t anchor_match    = -1;
+            bool    want_q          = false;
+            int32_t q_top_k         = 0;
+            int32_t drafts[16]      = {};
+            float   probs[16]       = {};
+            int32_t q_tok[16 * 32]  = {};
+            float   q_prob[16 * 32] = {};
         };
 
         std::vector<slot_draft_job> jobs;
@@ -3431,8 +3464,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 adapt.begin(sid);
                             }
                             sl.stat_p.clear();
+                            const bool push_copy_q = reject_on && !dp.fixed && dp.result_q != nullptr && dp.temp > 0.0f;
                             for (int c = 0; c < n_copy; ++c) {
-                                result.push_back(hist[(size_t) anchor_match + 1 + (size_t) c]);
+                                const llama_token ctok = hist[(size_t) anchor_match + 1 + (size_t) c];
+                                result.push_back(ctok);
+                                if (push_copy_q) {
+                                    dp.result_q->push_back({ { ctok, 0.0f, 1.0f } });
+                                }
                                 sl.stat_p.push_back(lookup_prior);
                                 if (adapt_on && !dp.fixed) {
                                     adapt.push_chained(sid, lookup_prior);
@@ -3479,6 +3517,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 anchor_embd_ptr = dst_e;
             }
 
+            const bool want_q_i = reject_on && !dp.fixed && dp.result_q != nullptr && dp.temp > 0.0f && nat.draft_batch != nullptr;
+            uint32_t round_seed = 0;
+            if (want_q_i) {
+                if (!sl.rng_init || sl.rng_seed != dp.seed) {
+                    uint32_t s = dp.seed;
+                    if (s == LLAMA_DEFAULT_SEED) {
+                        s = (uint32_t) std::random_device{}();
+                    }
+                    sl.rng.seed(s ^ (0x9e3779b9u * (uint32_t) (sid + 1)));
+                    sl.rng_seed = dp.seed;
+                    sl.rng_init = true;
+                }
+                round_seed = sl.rng();
+            }
+
             slot_draft_job job;
             job.sid          = sid;
             job.n_new        = n_new;
@@ -3486,6 +3539,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             job.apos         = apos;
             job.n_cap        = n_cap_i;
             job.anchor_match = anchor_match;
+            job.want_q       = want_q_i;
             jobs.push_back(job);
 
             df2_c_draft_req req = {};
@@ -3498,6 +3552,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             req.anchor       = dp.id_last;
             req.anchor_embd  = anchor_embd_ptr;
             req.max_drafts   = n_cap_i;
+            if (want_q_i) {
+                req.temp     = dp.temp * temp_scale;
+                req.seed     = round_seed;
+                req.q_stride = 32;
+            }
             if (req.use_dev_taps) {
                 any_dev_taps = true;
             }
@@ -3508,6 +3567,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         for (size_t i = 0; i < jobs.size(); ++i) {
             reqs[i].drafts = jobs[i].drafts;
             reqs[i].probs  = jobs[i].probs;
+            if (jobs[i].want_q) {
+                reqs[i].q_tok     = jobs[i].q_tok;
+                reqs[i].q_prob    = jobs[i].q_prob;
+                reqs[i].out_top_k = &jobs[i].q_top_k;
+            }
         }
 
         bool ok = false;
@@ -3574,6 +3638,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             double conf_chain = 1.0;
             const double conf_j = fixed ? 0.0 : std::max(conf_dyn, spec_conf_at(job.apos));
             bool suffix_agrees = !fixed && job.anchor_match >= 0;
+            const bool use_q = job.want_q && job.q_top_k > 0 && dp.result_q != nullptr;
             for (int j = 0; j < job.n_cap && j < max_blk_drafts; ++j) {
                 float p_use = job.probs[j];
                 if (suffix_agrees) {
@@ -3596,6 +3661,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 result.push_back(job.drafts[j]);
                 sl.stat_p.push_back(p_use);
+                if (use_q) {
+                    std::vector<llama_token_data> q_row;
+                    q_row.reserve((size_t) job.q_top_k);
+                    const int32_t * qt = job.q_tok  + (size_t) j * 32;
+                    const float   * qp = job.q_prob + (size_t) j * 32;
+                    bool found_draft = false;
+                    for (int k = 0; k < job.q_top_k; ++k) {
+                        if (qp[k] > 0.0f) {
+                            q_row.push_back({ qt[k], 0.0f, qp[k] });
+                            if (qt[k] == job.drafts[j]) {
+                                found_draft = true;
+                            }
+                        }
+                    }
+                    if (!found_draft) {
+                        q_row.push_back({ job.drafts[j], 0.0f, 1.0f });
+                    }
+                    dp.result_q->push_back(std::move(q_row));
+                }
             }
 
             // Extend DFlash2 draft via suffix-lookup chaining up to job.n_cap when the tail matches history
@@ -3622,7 +3706,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         if (idx >= hn) {
                             break;
                         }
-                        result.push_back(hist[idx]);
+                        const llama_token ctok = hist[idx];
+                        result.push_back(ctok);
+                        if (use_q) {
+                            dp.result_q->push_back({ { ctok, 0.0f, 1.0f } });
+                        }
                         sl.stat_p.push_back(lookup_prior);
                         if (adapt_on) {
                             adapt.push_chained(sid, lookup_prior);
@@ -3638,6 +3726,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             if (result.size() < (size_t) this->params.n_min) {
                 result.clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
             if (adapt_on && !fixed && result.empty()) {
                 adapt.no_draft(sid);
@@ -3658,6 +3749,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     auto * res = dparams[(size_t) sid].result;
                     if (res && res->size() > min_len) {
                         res->resize(min_len);
+                        if (dparams[(size_t) sid].result_q && dparams[(size_t) sid].result_q->size() > min_len) {
+                            dparams[(size_t) sid].result_q->resize(min_len);
+                        }
                         if (adapt_on && min_len < adapt.st[(size_t) sid].ch.size()) {
                             adapt.st[(size_t) sid].ch.resize(min_len);
                         }
@@ -3888,6 +3982,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+        if ((size_t) seq_id < nat.slots.size()) {
+            nat.slots[(size_t) seq_id].rng_init = false;
+        }
+        if ((size_t) seq_id < ref_rngs.size()) {
+            ref_rngs[(size_t) seq_id].init = false;
         }
         if (citron_on) {   // Citron makes its AdaptiveWindow anew for each generation
             const double cut = cw.cutoff;
@@ -4215,20 +4315,49 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (adapt_on && !fixed) {
                     adapt.begin(seq_id);
                 }
+                const bool reject_on = []() {
+                    const char * v = getenv("LLAMA_DFLASH_REJECT");
+                    return !v || atoi(v) != 0;
+                }();
+                const float temp_scale = []() {
+                    const char * v = getenv("LLAMA_DFLASH_TEMP_SCALE");
+                    return (v && v[0]) ? std::max(0.05f, (float) atof(v)) : 0.7f;
+                }();
+                const bool use_q = reject_on && !fixed && dp.result_q != nullptr && dp.temp > 0.0f;
+                if (use_q) {
+                    if (ref_rngs.size() < (size_t) n_seq) {
+                        ref_rngs.resize(n_seq);
+                    }
+                    auto & rs = ref_rngs[(size_t) seq_id];
+                    if (!rs.init || rs.seed != dp.seed) {
+                        uint32_t s = dp.seed;
+                        if (s == LLAMA_DEFAULT_SEED) {
+                            s = (uint32_t) std::random_device{}();
+                        }
+                        rs.rng.seed(s ^ (0x9e3779b9u * (uint32_t) (seq_id + 1)));
+                        rs.seed = dp.seed;
+                        rs.init = true;
+                    }
+                }
+                const float inv_t = use_q ? (1.0f / std::max(1e-5f, dp.temp * temp_scale)) : 1.0f;
                 const bool want_p = !fixed && (citron_on || getenv("LLAMA_DFLASH_STATS") != nullptr);
                 nat.stat_p.clear();
                 int32_t predecessor = 0;
+                std::vector<float> q_w;
+                if (use_q) {
+                    q_w.resize((size_t) selector_top_k);
+                }
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                     const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
 
-                    predecessor = (int32_t) std::distance(scores,
+                    const int32_t best_j = (int32_t) std::distance(scores,
                             std::max_element(scores, scores + selector_top_k));
                     if (!fixed && (params.p_min > 0.0f || adapt_on || want_p)) {
                         // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                         float sum = 0.0f;
                         for (int32_t k = 0; k < selector_top_k; ++k) {
-                            sum += std::exp(scores[k] - scores[predecessor]);
+                            sum += std::exp(scores[k] - scores[best_j]);
                         }
                         if (1.0f / sum < params.p_min) {
                             break;
@@ -4238,11 +4367,55 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         }
                         nat.stat_p.push_back(1.0f / sum);   // LLAMA_DFLASH_STATS (the ggml drafter too)
                     }
-                    result.push_back((llama_token) row[predecessor]);
+                    if (use_q) {
+                        const float bv = scores[best_j];
+                        float z_t = 0.0f;
+                        if (std::isfinite(bv)) {
+                            for (int32_t k = 0; k < selector_top_k; ++k) {
+                                q_w[(size_t) k] = std::exp((scores[k] - bv) * inv_t);
+                                z_t += q_w[(size_t) k];
+                            }
+                        } else {
+                            for (int32_t k = 0; k < selector_top_k; ++k) {
+                                q_w[(size_t) k] = (k == best_j) ? 1.0f : 0.0f;
+                            }
+                            z_t = 1.0f;
+                        }
+                        const float inv_zt = 1.0f / z_t;
+                        std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+                        const float u = uni(ref_rngs[(size_t) seq_id].rng);
+                        int32_t sj = best_j;
+                        bool picked = false;
+                        float cdf = 0.0f;
+                        std::vector<llama_token_data> q_row;
+                        q_row.reserve((size_t) selector_top_k);
+                        for (int32_t k = 0; k < selector_top_k; ++k) {
+                            const float qk = q_w[(size_t) k] * inv_zt;
+                            if (qk > 0.0f) {
+                                q_row.push_back({ (llama_token) row[k], 0.0f, qk });
+                                if (!picked) {
+                                    cdf += qk;
+                                    if (u < cdf) {
+                                        sj = k;
+                                        picked = true;
+                                    }
+                                }
+                            }
+                        }
+                        predecessor = sj;
+                        result.push_back((llama_token) row[sj]);
+                        dp.result_q->push_back(std::move(q_row));
+                    } else {
+                        predecessor = best_j;
+                        result.push_back((llama_token) row[best_j]);
+                    }
                 }
                 if (citron_on && !fixed) {
                     result.resize(cw.choose(nat.stat_p));
                     nat.stat_p.resize(result.size());
+                    if (dp.result_q && dp.result_q->size() > result.size()) {
+                        dp.result_q->resize(result.size());
+                    }
                     cw.pending0 = result.empty();
                 }
 
@@ -4251,9 +4424,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 static const int keep_k = getenv("LLAMA_DFLASH_KEEP") ? atoi(getenv("LLAMA_DFLASH_KEEP")) : 0;
                 if (keep_k > 0 && result.size() > (size_t) keep_k) {
                     result.resize(keep_k);
+                    if (dp.result_q && dp.result_q->size() > (size_t) keep_k) {
+                        dp.result_q->resize(keep_k);
+                    }
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
+                    if (dp.result_q) {
+                        dp.result_q->clear();
+                    }
                 }
                 if (adapt_on && !fixed && result.empty()) {
                     adapt.no_draft(seq_id);
@@ -4336,6 +4515,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                         if (i_block_beg[seq_id] >= 0 && dparams[seq_id].result && dparams[seq_id].result->size() > min_len) {
                             dparams[seq_id].result->resize(min_len);
+                            if (dparams[seq_id].result_q && dparams[seq_id].result_q->size() > min_len) {
+                                dparams[seq_id].result_q->resize(min_len);
+                            }
                             if (adapt_on && min_len < adapt.st[seq_id].ch.size()) {
                                 adapt.st[seq_id].ch.resize(min_len);
                             }
@@ -4437,7 +4619,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
-        if (!nat.d || seq_id < 0 || seq_id >= nat.n_slots || (!nat.set_state_slot && (seq_id != 0 || !nat.set_state)) || data.size() < sizeof(df2_spec_state_hdr)) {
+        if (!nat.d || seq_id < 0 || seq_id >= nat.n_slots) {
+            return;
+        }
+        if (data.empty()) {
+            // Caller restored a KV checkpoint without a companion DFlash2 ring snapshot:
+            // bump the slot's ring epoch and clear pending taps so stale K/V from an earlier request cannot leak.
+            nat_reset_slot((int) seq_id);
+            auto & sl        = nat.slots[(size_t) seq_id];
+            sl.ring_hi       = 0;
+            sl.pend_pos0     = -1;
+            sl.pend_n        = 0;
+            sl.pend_dev      = false;
+            sl.pend_dev_row0 = 0;
+            sl.pend_host.clear();
+            sl.ring_stale    = false;
+            return;
+        }
+        if ((!nat.set_state_slot && (seq_id != 0 || !nat.set_state)) || data.size() < sizeof(df2_spec_state_hdr)) {
             return;
         }
         df2_spec_state_hdr hdr;
@@ -4470,6 +4669,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         sl.pend_n        = hdr.pend_n;
         sl.pend_dev      = false;
         sl.pend_dev_row0 = 0;
+        sl.ring_stale    = false;
         sl.pend_host.resize((size_t) hdr.pend_n * (size_t) n_embd_enc);
         if (pend_bytes > 0) {
             std::memcpy(sl.pend_host.data(), p, pend_bytes);

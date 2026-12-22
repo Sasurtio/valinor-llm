@@ -6,6 +6,9 @@
 #include "common.cuh"
 #include "ggml-cuda.h"
 
+// Max token rows supported by the direct HIP BAR1 P2P decode exchange & captured TP HIP graphs.
+static constexpr int GGML_CUDA_TP_P2P_DEC_MAX_TOK = 64;
+
 void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // Pass 3C: fused P2P decode AllReduce + RMS_NORM + MUL(norm_w) (+ optional q8_1_out) for small hidden widths (e.g., 768)

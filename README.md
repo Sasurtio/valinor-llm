@@ -4,9 +4,9 @@
 
 It adds native **2-GPU Tensor Parallel (`LLAMA_TP=1`)**, **automatic hardware & model configuration (Autopilot)**, **NemoChonk-Nano-95B** support, **native GPU DFlash2 / DSpine / DSpine2** speculative decoding, **RAM conversation caching**, and **`IQ4_KS`** quantization — while keeping the standard `llama-server` binary and API unchanged.
 
-<p align="center"><img src="media/valinor-overview-card.png" alt="Valinor on 7900 XT — BetterBench Weighted Decode &amp; 32k Prefill Overview (1× vs 2× GPU TP)" width="100%"></p>
+<p align="center"><img src="media/valinor-overview-card.png" alt="Valinor on 7900 XT — BetterBench Weighted Decode, 32k Prefill &amp; Max Concurrent Decode Overview (1× vs 2× GPU TP)" width="100%"></p>
 
-*Per-model category breakdown cards, full BetterBench tables, long-context benchmarks, and 24-task evals live in [docs/VALINOR-BENCHMARKS.md](docs/VALINOR-BENCHMARKS.md).*
+*Per-model category breakdown cards, full BetterBench tables, multi-stream concurrency benchmarks, long-context tables, and 24-task evals live in [docs/VALINOR-BENCHMARKS.md](docs/VALINOR-BENCHMARKS.md).*
 
 ---
 
@@ -113,6 +113,7 @@ Valinor is tuned for four model families (other models still run via standard `l
 - **Full 2-GPU Tensor Parallel (`LLAMA_TP=1`):** Slices attention, GDN/GDP, shared experts, and the LM head across both GPUs from standard GGUF files, with disjoint per-GPU expert caches (~2× cached experts) and zero extra host RAM.
 - **Valinor Autopilot:** Zero-config Linux & Windows AMD GPU, VRAM, RAM, and GGUF auto-detection for 1× and 2× GPUs.
 - **Host-Mapped Sparse KV & Dynamic Prefill VRAM Reclamation:** Keeps sparse-attention K/V in zero-split GPU-mapped host RAM (`--kv-host-sparse`), scales prompt micro-batching by live `n_kv` bucket (`--ubatch-fit-nkv`), and lazily borrows `moe-cache` VRAM for native DFlash2/DSpine (`--spec-prefill-evict`) and vision projectors (`--mmproj-lazy-gpu`) — unlocking 512K–1M contexts on 16–20 GiB GPUs.
+- **Multi-Stream Concurrency (`--parallel N`):** Native multi-slot GPU DFlash2/DSpine (up to 32 slots, adaptive draft cap), inline `Q8_0`/`Q4_0` WMMA FlashAttention, multi-sequence `qsa_decode`/`gdn_replay`, preemptive decode-deadline scheduling (`--decode-deadline-ms 200` auto-enabled for `--parallel > 1`), non-destructive prompt cache, and live prefix forking — scaling up to **`324.8 t/s`** (`Qwen4-35B` `S=4`), **`313.3 t/s`** (`Muse-Glimmer` `S=8`), **`262.2 t/s`** (`NemoChonk` `S=4`), and **`193.8 t/s`** (`Agnes 125B` `S=4`) with zero single-stream regression.
 - **Native RDNA3 GPU DFlash2 / DSpine / DSpine2:** Loads standard DFlash2/DSpine GGUFs directly onto the GPU with Wave32 kernels for 1–2 ms draft steps, alongside stock MTP.
 - **Faster sampled generation (`vtopk`):** Exact GPU vocab-split top-k cuts sampler latency by 86% and speeds up OpenAI-API sampled generation (`top_p`, `min_p`, penalties) by +20–30%.
 - **RAM conversation caching (`--cache-ram`):** Parks inactive conversations (KV + recurrent + draft state) in bounded host RAM so switching chats does not re-prefill from scratch.

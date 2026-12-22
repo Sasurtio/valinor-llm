@@ -52,6 +52,21 @@ struct ggml_cuda_dflash2_cfg {
     int32_t  window_full;    // context ring window for full-attention layers (0 => window)
     int32_t  is_dspine;      // 1 => DSpine code bridge + serial lattice refinement (no conv, causal)
     int32_t  dspine_code;    // code bridge dimension (e.g. 768)
+    int32_t  n_slots;        // number of independent KV ring slots (<= 1 => legacy single-slot)
+};
+
+struct ggml_cuda_dflash2_draft_req {
+    int32_t       slot;          // [0, n_slots)
+    int32_t       n_new;         // [0, B] newly committed rows for this slot
+    int64_t       row0;          // starting row offset inside dev_layers (when use_dev_taps != 0)
+    const float * taps_host;     // host taps [n_new][n_taps * N] (when use_dev_taps == 0 && n_new > 0)
+    int32_t       use_dev_taps;  // 1 => gather from dev_layers[t] + row0
+    int64_t       pos0;          // position of first new row (anchor position = pos0 + n_new)
+    int32_t       anchor;        // anchor token id
+    const float * anchor_embd;   // fallback host anchor embedding [N] if tok_embd not on GPU
+    int32_t       max_drafts;    // per-request draft cap (<= 0 => d->ndraft)
+    int32_t     * drafts;        // output [max_drafts]
+    float       * probs;         // output [max_drafts]
 };
 
 struct ggml_cuda_dflash2_tensor_desc {
@@ -75,17 +90,25 @@ void    ggml_backend_cuda_dflash2_free(ggml_cuda_dflash2 * d);
 int     ggml_backend_cuda_dflash2_taps(const ggml_cuda_dflash2 * d, int32_t * layers, int max);
 int32_t ggml_backend_cuda_dflash2_mask_token(const ggml_cuda_dflash2 * d);
 void    ggml_backend_cuda_dflash2_reset(ggml_cuda_dflash2 * d);
+void    ggml_backend_cuda_dflash2_reset_slot(ggml_cuda_dflash2 * d, int slot);
 void    ggml_backend_cuda_dflash2_truncate(ggml_cuda_dflash2 * d, int64_t pos_from);
+void    ggml_backend_cuda_dflash2_truncate_slot(ggml_cuda_dflash2 * d, int slot, int64_t pos_from);
 void    ggml_backend_cuda_dflash2_set_max_drafts(ggml_cuda_dflash2 * d, int n);
 bool    ggml_backend_cuda_dflash2_context_host(ggml_cuda_dflash2 * d, const float * taps_host, int64_t n, int64_t pos0);
+bool    ggml_backend_cuda_dflash2_context_host_slot(ggml_cuda_dflash2 * d, int slot, const float * taps_host, int64_t n, int64_t pos0);
 bool    ggml_backend_cuda_dflash2_ptrs_local(const ggml_cuda_dflash2 * d, const float * const * layers, int n_layers);
 bool    ggml_backend_cuda_dflash2_context_dev(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, int64_t n, int64_t pos0);
+bool    ggml_backend_cuda_dflash2_context_dev_slot(ggml_cuda_dflash2 * d, int slot, const float * const * layers, int n_layers, int64_t row0, int64_t n, int64_t pos0);
 bool    ggml_backend_cuda_dflash2_draft(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, const float * taps_host,
                                         int n_new, int64_t pos0, int32_t anchor, const float * anchor_embd, int32_t * drafts, float * probs);
+bool    ggml_backend_cuda_dflash2_draft_batch(ggml_cuda_dflash2 * d, const ggml_cuda_dflash2_draft_req * reqs, int n_reqs,
+                                              const float * const * dev_layers, int n_layers);
 bool    ggml_backend_cuda_dflash2_read_dev_taps(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, int n_rows, float * out_host);
 size_t  ggml_backend_cuda_dflash2_state_size(const ggml_cuda_dflash2 * d, int64_t ring_hi);
 size_t  ggml_backend_cuda_dflash2_get_state(ggml_cuda_dflash2 * d, int64_t ring_hi, void * dst, size_t dst_cap);
+size_t  ggml_backend_cuda_dflash2_get_state_slot(ggml_cuda_dflash2 * d, int slot, int64_t ring_hi, void * dst, size_t dst_cap);
 bool    ggml_backend_cuda_dflash2_set_state(ggml_cuda_dflash2 * d, const void * src, size_t src_len, int64_t * out_ring_hi);
+bool    ggml_backend_cuda_dflash2_set_state_slot(ggml_cuda_dflash2 * d, int slot, const void * src, size_t src_len, int64_t * out_ring_hi);
 // Dynamic prefill VRAM reclamation (Phase 2B): shadow tiled weights in host RAM, release initial cudaMalloc so
 // moe-cache sizes its slab with full VRAM, then borrow/give_back [blob | dhead | rings] on demand.
 void    ggml_backend_cuda_dflash2_set_init_moe_session(void * moe_session);

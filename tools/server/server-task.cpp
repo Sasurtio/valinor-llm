@@ -2182,7 +2182,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_TRC(" - found better prompt with lcp = %d, f_keep = %.3f, f_sim = %.3f\n", lcp_best, f_keep_best, f_sim_best);
 
         {
-            auto & data = it_best->data.main;
+            const auto & data = it_best->data.main;
 
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
@@ -2191,13 +2191,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                 return false;
             }
-
-            data.clear();
-            data.shrink_to_fit();
         }
 
         {
-            auto & data = it_best->data.drft;
+            const auto & data = it_best->data.drft;
 
             if (!data.empty()) {
                 GGML_ASSERT(ctx_dft);
@@ -2209,22 +2206,21 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                     return false;
                 }
-
-                data.clear();
-                data.shrink_to_fit();
             }
         }
 
         if (out_spec) {
-            *out_spec = std::move(it_best->data.spec);
+            *out_spec = it_best->data.spec;
         }
 
-        prompt = std::move(it_best->prompt);
+        prompt = it_best->prompt.clone();
 
-        states.erase(it_best);
+        // Non-destructive LRU promotion: keep the parked prefix intact so concurrent sibling slots
+        // sharing the same system/document prefix all get cache hits instead of only the first slot.
+        states.splice(states.end(), states, it_best);
         n_restores++;
 
-        SRV_INF("prompt cache: restored %zu tok (lcp %d/%zu, %.1f MiB, %.1f ms; %zu parked remaining)\n",
+        SRV_INF("prompt cache: restored %zu tok (lcp %d/%zu, %.1f MiB, %.1f ms; %zu parked retained)\n",
                 restored_toks, lcp_best, tokens_new.size(), restored_bytes / (1024.0 * 1024.0),
                 (ggml_time_us() - t0) / 1000.0, states.size());
     }

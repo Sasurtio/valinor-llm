@@ -45,12 +45,13 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 
 | Flag | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
-| `-kvu`, `--kv-unified` | off (`on` if slots=auto) | off (`--parallel 1`) | Share a single unified KV buffer across all parallel slots. |
+| `-kvu`, `--kv-unified` | off (`on` if slots=auto) | off (`--parallel 1`); auto-`on` when `--parallel > 1` | Share a single unified KV buffer across all parallel slots (keeps sparse `pos_mode` active on hybrid MoE models). |
+| `--decode-deadline-ms N` | `0` (off) | `0` (`--parallel 1`); `200` when `--parallel > 1` | Target max decoder inter-step gap (ms) during concurrent prefill: interleaves pure decode bursts with shortest-remaining-first bounded prefill turns (`0` disables; env `LLAMA_ARG_DECODE_DEADLINE_MS` / `LLAMA_DECODE_DEADLINE_MS`). |
 | `--kv-unified-per-slot N` | unset (`0`) | unset | Per-slot context cap when using `--kv-unified`; if `-c` is unset, sizes shared KV pool to `n_parallel × N`. |
 | `--kv-host-sparse` / `--no-kv-host-sparse` | off | Auto-enabled on discrete GPUs for `qwen4exp`/`nemochonk` when RAM affords it and ctx > 262K (`< 32 GiB` GPU) or sparse KV ≥ 1.5 GiB & ≥ 14% post-dense VRAM | Keep sparse attention layers' K/V cache in GPU-mapped pinned host RAM (`ROCm<n>_Mapped` / `CUDA<n>_Mapped`), freeing 1.6–8.3 GiB/GPU for `moe-cache` while keeping single-split GPU graph decode. |
 | `--ubatch-fit-nkv` / `--no-ubatch-fit-nkv` | off | Auto-enabled on MoE models (`qwen4exp`, `nemochonk`) | Scale prompt `ubatch_fit` compute-buffer estimates by live occupied `n_kv` bucket (`16K..480K/512K/1M`) instead of full `-c`, unlocking up to 3.4× faster prefill on 512K–1M servers. |
 | `--mmproj-lazy-gpu` / `--no-mmproj-lazy-gpu` | off | Auto-enabled on discrete-GPU MoE models when RAM fits `experts + mmproj + margin + 2 GiB` | Keep multimodal projector (`--mmproj`) weights in pinned host RAM (`0 MiB` idle VRAM), staging into a transient `moe-cache` VRAM borrow on demand during image/audio encoding (`~18–140 ms` across 861–1,742 MiB projectors) and releasing afterward. |
-| `--mmproj-gpu-ttl SEC` | `0` | `0` (immediate release) | Seconds to retain lazy-loaded `--mmproj` weights in VRAM after encoding before releasing back to `moe-cache` (`0` = release immediately). |
+| `--mmproj-gpu-ttl SEC` | `0` | `0` (`10` on multi-slot dense `muse-glimmer` with `--mmproj-lazy-gpu`) | Seconds to retain lazy-loaded `--mmproj` weights in VRAM after encoding before releasing back to `moe-cache` (`0` = release immediately; polled each `pre_decode` tick). |
 
 ### Speculative Decoding (DFlash2 / DSpine / DSpine2 / MTP)
 
@@ -102,7 +103,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `GGML_TP_DECODE_Q8` | `0` | `0` | Opt-in Q8-quantized partials during decode TP exchanges. |
 | `GGML_TP_FUSE_K1` | `1` | `1` | Fuse `TP_ADD_PEER` allreduce directly into the Hyper-Connection K1/K2 kernel. |
 | `GGML_TP_PREFILL_SDMA` | `1` | `1` | Use SDMA copy path for large prefill TP exchanges. |
-| `GGML_TP_SDMA_MIN_TOK` | `1024` | `1024` | Minimum token count in a batch to use the SDMA prefill exchange path. |
+| `GGML_TP_SDMA_MIN_TOK` | `1024` | `64` (dense `muse-glimmer`), `1024` (MoE) | Minimum token count in a batch to use the SDMA prefill exchange path. |
 | `GGML_TP_PREFILL_PIPE` | `1` | `1` | Pipeline prefill TP exchanges across chunks. |
 | `GGML_TP_PREFILL_FULLDUP` | `1` | `1` | Use full-duplex peer exchange during prefill. |
 | `GGML_TP_SPIN_1BLK` | `1` | `1` | Use single-block spin kernel for low-latency decode TP barrier. |
@@ -141,7 +142,9 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
-| `LLAMA_DFLASH_NATIVE` | `1` | `1` | Use Valinor's native RDNA3 GPU DFlash2 engine (`0` forces ggml fallback). |
+| `LLAMA_DFLASH_NATIVE` | `1` | `1` | Use Valinor's native RDNA3/RDNA4 GPU DFlash2 engine (supports up to 32 concurrent slots; `0` forces ggml fallback). |
+| `LLAMA_SPEC_CONC_NMAX` | auto (`3,3,0,0` dense; `7,5,3,2` MoE) | auto | Comma-separated 4-tuple of max draft tokens per active slot bucket (`S=2`, `S=3..4`, `S=5..6`, `S≥7`); `0` cleanly bypasses drafting with zero per-step overhead. |
+| `LLAMA_DECODE_DEADLINE_MS` | `0` | `200` when `--parallel > 1`, `0` otherwise | Runtime override for `--decode-deadline-ms` (`0` disables preemptive chunking). |
 | `LLAMA_DFLASH_NT` | `0` | `1` (Qwen DFlash2) | Use non-temporal loads (`HIP_NT`) in RDNA3 `Q8_0` DFlash2 GEMMs. |
 | `LLAMA_DFLASH_HEAD_Q4` | `0` | `1` (NemoChonk DFlash2) | Quantize the DFlash2 draft LM head to `Q4_0` on load to save VRAM. |
 | `LLAMA_DFLASH_WEIGHT_Q4` | `0` | `0` | Quantize DFlash2 draft block weights to `Q4_0` on load to save VRAM. |
@@ -162,6 +165,9 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `GGML_CUDA_RDNA_HEAD` | `1` | `1` | Enable RDNA3 Wave32 LM-head GEMV kernel optimization. |
+| `LLAMA_FA_INLINE_KV` | `1` | `1` | Enable inline `Q8_0`/`Q4_0` and `Q8_0`/`Q8_0` KV dequantization inside the WMMA FlashAttention kernel (`0` forces legacy fallback). |
+| `LLAMA_KV_PAD` | auto (`256` on dense `muse-glimmer` multi-slot) | auto | Coarse `n_kv` padding quantum to maximize HIP Graph reuse across concurrent decode streams. |
+| `GGML_CUDA_MMVQ_MAX_BATCH` | `8` | `8` | Maximum batch-M token count routed to MMVQ before switching to MMQ/WMMA GEMM. |
 | `GGML_CUDA_QWEN4_HC_DP4A` | `0` | `1` (RDNA3 `qwen4exp`) | Use DP4A quantized Hyper-Connection kernels on RDNA3. |
 | `GGML_CUDA_QWEN4_HC_REPACK` | `0` | `3` (RDNA3 `qwen4exp`) | In-place weight repacking mode for Qwen3.8/Qwen4 Hyper-Connection kernels. |
 | `GGML_CUDA_MMQ_J_MAX` | `128` | `64` (RDNA3 `qwen4exp`) | Maximum MMQ tile J-dimension on RDNA3 (`8`–`128`). |

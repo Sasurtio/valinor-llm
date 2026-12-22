@@ -11633,18 +11633,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_tensor * stash = dst->src[6];
     const bool replay = stash != nullptr;
     const int32_t * ctl = replay ? (const int32_t *) dst->src[7]->data : nullptr;
-    const int64_t n_prefix  = replay ? ctl[0] : 0;
-    const int64_t read_half = replay ? ctl[1] : 0;
-    const bool    defer     = replay && ctl[2] != 0;
     GGML_ASSERT(!replay || (K == 1 && R == 1 && S_k == S_v));
     const int64_t st_row = replay ? stash->ne[0] : 0;
     const int64_t st_w   = replay ? stash->ne[1] / 2 : 0;
-    GGML_ASSERT(!defer || n_tokens <= st_w);
     const int64_t st_off_v = nek0 * nek1;
     const int64_t st_off_g = st_off_v + S_v * H;
     const int64_t st_off_b = st_off_g + neg0 * H;
-    const float * st_rd = replay ? (const float *) stash->data + read_half * st_w * st_row : nullptr;
-    float *       st_wr = replay ? (float *) stash->data + (1 - read_half) * st_w * st_row : nullptr;
 
     const int64_t max_sv     = std::max(S_k, S_v);
     const int64_t state_head = S_k * S_v;
@@ -11694,6 +11688,15 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // state layout [S_k, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * state_head;
         memcpy(s_out, s_in, state_head * sizeof(float));
+
+        const int64_t n_prefix   = replay ? ctl[4 * iv3 + 0] : 0;
+        const int64_t read_half  = replay ? ctl[4 * iv3 + 1] : 0;
+        const bool    defer      = replay && ctl[4 * iv3 + 2] != 0;
+        const int64_t stash_slot = replay ? ctl[4 * iv3 + 3] : 0;
+        GGML_ASSERT(!defer || n_tokens <= st_w);
+        float *       st_base = replay ? (float *) stash->data + stash_slot * (2 * st_w * st_row) : nullptr;
+        const float * st_rd   = replay ? st_base + read_half * st_w * st_row : nullptr;
+        float *       st_wr   = replay ? st_base + (1 - read_half) * st_w * st_row : nullptr;
 
         // the kept tokens of the previous window, then (deferred) the state to commit
         for (int64_t t = 0; t < n_prefix; ++t) {
@@ -13162,10 +13165,14 @@ void ggml_compute_forward_qsa_decode(const ggml_compute_params * params, ggml_te
         const int32_t tr = tr_data[t];
         pools.clear();
         for (int64_t p = 0; p < n_real; ++p) {
-            if (pool_base + (p + 1)*kpool - 1 > tr) {
+            const int32_t rep = mem[p*kpool + kpool - 1];
+            if (mt[0] == -2) {
+                if (rep < 0 || rep >= n_cells || !ggml_pos_seq_visible(cp[rep], tp)) {
+                    continue;
+                }
+            } else if (pool_base + (p + 1)*kpool - 1 > tr) {
                 continue;
             }
-            const int32_t rep = mem[p*kpool + kpool - 1];
             const char * kr = (const char *) idx_k->data + (int64_t) rep*idx_k->nb[1];
             if (idx_to_f) {
                 idx_to_f(kr, krow.data(), idx_dim);

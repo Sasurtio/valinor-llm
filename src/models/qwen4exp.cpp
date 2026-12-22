@@ -15,7 +15,7 @@
 // them (ggml-cuda's host rows): no CPU split, one GPU graph, and the PLE reads (~48 random rows of a 36 GiB table, ~0.2 ms)
 // off the critical path. The same values (the CPU get_rows dequantizes the same rows with the same function).
 // LLAMA_HOST_EMBD=0: both get_rows at the start of the graph.
-static constexpr int64_t QWEN4EXP_HOST_EMBD_MAX_TOKENS = 8;
+static constexpr int64_t QWEN4EXP_HOST_EMBD_MAX_TOKENS = 32;
 
 static void qwen4exp_gather_rows(const ggml_tensor * table, const int32_t * idx, int64_t n, std::vector<float> & buf,
                                  ggml_tensor * dst) {
@@ -1195,7 +1195,9 @@ public:
 
         res &= fixed == (params.cparams.flash_attn && mctx->kpool_fixed(params.ubatch));
         if (fixed) {
-            // every size is the cache's, the live counts are read on the device (layout_meta)
+            // every size is the cache's, the live counts are read on the device (layout_meta);
+            // single-seq device layout vs multi-seq host tables produce different graph nodes
+            res &= layout_on_device == (pos_mode && mctx->kpool_layout_on_device(params.ubatch));
             res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
             res &= tok_pos->ne[0]   == params.ubatch.n_tokens;
             res &= tok_pos_rank != nullptr && tok_pos_rank->ne[0] == params.ubatch.n_tokens;
@@ -1249,6 +1251,7 @@ public:
     bool cache_safe = true;
     // sized for the whole cache, independent of the context length (llama_memory_hybrid_idx_context::kpool_fixed)
     bool fixed = false;
+    bool layout_on_device = false;
     // k_idxs and the blocks to re-pool only (build_inp_kpool)
     bool store_only = false;
 };
@@ -1283,6 +1286,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // 8192-token ubatches, filled on the host) and the pool mask are then neither built nor uploaded
     inp->pos_mode = mctx_hyb->kpool_pos_mode(ubatch);
     const bool layout_on_device = inp->pos_mode && mctx_hyb->kpool_layout_on_device(ubatch);
+    inp->layout_on_device = layout_on_device;
     if (inp->pos_mode) {
         // the cells' positions: read from their copy on the device when one sequence fills the cache (layout_on_device)
         // or when cell_pos_dev packs the 8-bit sequence mask (unified multi-seq, 2..8 slots); uploaded otherwise
@@ -1324,6 +1328,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         if (inp->pos_mode) {
             inp->pool_end = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
             ggml_set_input(inp->pool_end);
+        }
+        if (fixed) {
+            inp->layout_meta = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4);
+            ggml_set_input(inp->layout_meta);
         }
     }
 

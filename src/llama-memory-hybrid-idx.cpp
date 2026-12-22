@@ -999,8 +999,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         ggml_tensor * pool_end_t, ggml_tensor * cell_pos_t, ggml_tensor * tok_pos_t, ggml_tensor * tok_rank_t,
         ggml_tensor * layout_meta, bool store_only, ggml_tensor * tok_pos_rank_t) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
-    // the pool tables built on the device (kpool_layout_on_device): only their metadata is filled here
-    const bool on_device = layout_meta != nullptr;
+    // the pool tables built on the device (kpool_layout_on_device): only their metadata is filled here;
+    // in multi-seq fixed mode (fixed_host), tables are filled on the host alongside layout_meta
+    const bool on_device  = layout_meta != nullptr && !store_only && !ggml_backend_buffer_is_host(pool_idxs->buffer);
+    const bool fixed_host = layout_meta != nullptr && !on_device;
     // store_only: a graph that only writes the keys (pooled ones included) has no selection, hence no tables, masks or
     // tail; only the blocks to re-pool are filled
     const bool no_tables = on_device || store_only;
@@ -1241,6 +1243,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         meta[2] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
         meta[3] = sentinel;
     } else {
+        if (fixed_host) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(layout_meta->buffer) && ggml_nelements(layout_meta) == 4);
+            int32_t * meta = (int32_t *) layout_meta->data;
+            meta[0] = -2; // host-filled multi-seq pool tables: qsa_decode checks cell_pos[rep] via ggml_pos_seq_visible
+            meta[1] = (int32_t) n_pool_real;
+            meta[2] = (int32_t) dummy_cell;
+            meta[3] = sentinel;
+        }
         for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
             pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
             for (uint32_t k = 0; k < kpool; ++k) {
@@ -1429,9 +1439,46 @@ bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) c
     // reads max(live, k) columns, the dead ones score -inf and are masked), which is the same attention
     static const bool fixed_short = !getenv("LLAMA_QSA_FIXED_SHORT") || atoi(getenv("LLAMA_QSA_FIXED_SHORT")) != 0;
     const uint32_t kpool = mem->get_kpool();
-    if (!enabled || ubatch.n_tokens > LLAMA_GRAPH_SMALL_MAX_TOKENS || get_cell_pos_dev() == nullptr ||
-        kpool == 0 || !kpool_layout_on_device(ubatch)) {
+    if (!enabled || ubatch.n_tokens == 0 || ubatch.n_tokens > std::min<uint32_t>(32u, LLAMA_GRAPH_SMALL_MAX_TOKENS) ||
+        get_cell_pos_dev() == nullptr || kpool == 0) {
         return false;
+    }
+    const bool dev_lay = kpool_layout_on_device(ubatch);
+    const bool multi_fixed = !dev_lay && kpool_pos_mode(ubatch) && mem->cell_pos_has_seq() &&
+                             kpool_cur().cache_safe && kpool_cur().n_pool_real < get_n_kpool_fixed();
+    if (!dev_lay && !multi_fixed) {
+        return false;
+    }
+    // multi_fixed (meta[0] == -2) determines pool visibility from cell_pos[rep] <= tok_pos; require strictly
+    // increasing positions within each sequence's ubatch tokens (no M-RoPE duplicate positions in the batch)
+    if (multi_fixed && mem->get_kpool_by_order() && ubatch.n_tokens > 1) {
+        const auto & lay = mem->kpool_layout_get();
+        for (uint32_t s_idx = 0; s_idx < ubatch.n_seqs_unq; ++s_idx) {
+            const llama_seq_id sid = ubatch.seq_id_unq[s_idx];
+            if (sid < 0 || sid >= LLAMA_MAX_SEQ) {
+                return false;
+            }
+            const auto & sq = lay.seqs[sid];
+            uint32_t cnt = 0;
+            llama_pos prev_p = -1;
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (ubatch.n_seq_id[i] == 1 && ubatch.seq_id[i][0] == sid) {
+                    if (cnt > 0 && ubatch.pos[i] <= prev_p) {
+                        return false;
+                    }
+                    prev_p = ubatch.pos[i];
+                    ++cnt;
+                }
+            }
+            if (cnt > 1 && sq.cells.size() >= cnt) {
+                const size_t tail_start = sq.cells.size() - cnt;
+                for (size_t r = tail_start; r + 1 < sq.cells.size(); ++r) {
+                    if (sq.cells[r].first >= sq.cells[r + 1].first) {
+                        return false;
+                    }
+                }
+            }
+        }
     }
     if (kpool_cur().n_pool_real > mem->get_indexer_top_k() / kpool) {
         return true;
@@ -1442,7 +1489,7 @@ bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) c
     // under the top-k threshold the non-fixed graph uses plain causal attention (cell_pos <= tok_pos):
     // when several cells of this ubatch share a position (M-RoPE images), a query must also see the later
     // cells at that position, which pool_end <= tok_rank + backward tail would exclude
-    if (mem->get_kpool_by_order() && ubatch.n_tokens > 1) {
+    if (dev_lay && mem->get_kpool_by_order() && ubatch.n_tokens > 1) {
         const auto & sq = mem->kpool_layout_get().seqs[ubatch.seq_id[0][0]];
         const size_t tail_start = sq.cells.size() - ubatch.n_tokens;
         for (size_t r = tail_start; r + 1 < sq.cells.size(); ++r) {

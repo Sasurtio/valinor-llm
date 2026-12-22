@@ -368,6 +368,10 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     if (!ggml_is_quantized(type)) {
         return false;
     }
+    GGML_DEV_ENV_INT(mmvq_max_env, "GGML_CUDA_MMVQ_MAX_BATCH", 0);
+    if (mmvq_max_env > 0) {
+        return ne11 <= std::min(mmvq_max_env, MMVQ_MAX_BATCH_SIZE);
+    }
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
@@ -546,6 +550,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q6_K:
                 case GGML_TYPE_IQ4_NL:
                 case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_NVFP4:
                     return 8;
                 default:
                     return 1;

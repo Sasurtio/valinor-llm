@@ -466,7 +466,6 @@ template<int stride_tile, int nwarps, int nbatch_fa, bool use_cp_async_f16, bool
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const int qcol0 = 0) {
-    static_assert(qtype == FATTN_KV_F16 || use_sparse, "quantized K/V only in the sparse gather");
     constexpr bool use_cp_async = use_cp_async_f16 && qtype == FATTN_KV_F16;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
@@ -549,11 +548,20 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
 
                     const half2 * src;
                     if constexpr (qtype != FATTN_KV_F16) {
-                        const int32_t index = indices[k_VKQ_0 + i];
-                        half2 tmp[4];
-                        flash_attn_ext_dequant_chunk<qtype>((const char *) KV + int64_t(index ^ (index >> 31))*stride_KV*(int64_t) sizeof(half2),
-                            qcol0 + k*2*h2_per_chunk, tmp);
-                        ggml_cuda_memcpy_1<16>(swizzle<stride_tile>(tile_KV, i*stride_tile + k*h2_per_chunk, i), tmp);
+                        if constexpr (use_sparse) {
+                            const int32_t index = indices[k_VKQ_0 + i];
+                            half2 tmp[4];
+                            flash_attn_ext_dequant_chunk<qtype>((const char *) KV + int64_t(index ^ (index >> 31))*stride_KV*(int64_t) sizeof(half2),
+                                qcol0 + k*2*h2_per_chunk, tmp);
+                            ggml_cuda_memcpy_1<16>(swizzle<stride_tile>(tile_KV, i*stride_tile + k*h2_per_chunk, i), tmp);
+                        } else if (!oob_check || i < i_sup) {
+                            half2 tmp[4];
+                            flash_attn_ext_dequant_chunk<qtype>((const char *) KV + int64_t(k_VKQ_0 + i)*stride_KV*(int64_t) sizeof(half2),
+                                qcol0 + k*2*h2_per_chunk, tmp);
+                            ggml_cuda_memcpy_1<16>(swizzle<stride_tile>(tile_KV, i*stride_tile + k*h2_per_chunk, i), tmp);
+                        } else {
+                            ggml_cuda_memcpy_1<16>(swizzle<stride_tile>(tile_KV, i*stride_tile + k*h2_per_chunk, i), zero);
+                        }
                         continue;
                     } else if constexpr (use_sparse) {
                         // no check: padded slots (complemented index) load a valid row, masked to -inf
@@ -577,12 +585,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
 }
 
 // mask_pos: the mask of a sparse gather is a tile mask (ggml_qsa_select_tiles), read at the list position
+// Returns whether this thread observed any non-(-inf) mask entry for a real query row (always true for cp_async / sparse).
 template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse, bool mask_pos = false>
-static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+static __device__ __forceinline__ bool flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
         const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    bool any_valid = false;
     if constexpr (use_cp_async) {
         static_assert(nbatch_fa <= 8*warp_size && nbatch_fa % 8 == 0, "bad nbatch_fa");
         static_assert(!oob_check, "OOB check incompatible with cp_async");
@@ -606,6 +616,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 
             cp_async_cg_16<preload>(tile_mask_32 + j_sram*(nbatch_fa*sizeof(half) + 16) + i*sizeof(half), mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + i);
         }
+        any_valid = true;
     } else if constexpr (oob_check || use_sparse) {
 #pragma unroll
         for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
@@ -616,6 +627,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
                 break;
             }
 
+            const bool j_real = (j0 + j_sram) < int(ne01.z);
 #pragma unroll
             for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
                 const int i = i0 + threadIdx.x;
@@ -623,8 +635,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
                 if constexpr (use_sparse) {
                     const int32_t index = indices[k_VKQ_0 + i];
                     tile_mask[j_sram*(nbatch_fa + 8) + i] = index >= 0 ? mask_h[int64_t(j_vram)*stride_mask + (mask_pos ? k_VKQ_0 + i : index)] : half(-INFINITY);
+                    any_valid = true;
                 } else {
-                    tile_mask[j_sram*(nbatch_fa + 8) + i] = i < i_sup ? mask_h[int64_t(j_vram)*stride_mask + k_VKQ_0 + i] : half(0.0f);
+                    const half m = i < i_sup ? mask_h[int64_t(j_vram)*stride_mask + k_VKQ_0 + i] : half(0.0f);
+                    tile_mask[j_sram*(nbatch_fa + 8) + i] = m;
+                    if (j_real && i < i_sup) {
+                        uint16_t bits;
+                        memcpy(&bits, &m, sizeof(bits));
+                        if (bits != 0xFC00u) {
+                            any_valid = true;
+                        }
+                    }
                 }
             }
         }
@@ -642,7 +663,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 
             const int i = threadIdx.x % (warp_size/cols_per_warp);
 
-            ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + 2*i, mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + 2*i);
+            uint32_t m2;
+            ggml_cuda_memcpy_1<sizeof(half2)>(&m2, mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + 2*i);
+            ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + 2*i, &m2);
+            if ((j0 + j_sram) < int(ne01.z) && m2 != 0xFC00FC00u) {
+                any_valid = true;
+            }
         }
     } else {
 #pragma unroll
@@ -654,14 +680,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
                 break;
             }
 
+            const bool j_real = (j0 + j_sram) < int(ne01.z);
 #pragma unroll
             for (int i0 = 0; i0 < nbatch_fa; i0 += 2*warp_size) {
                 const int i = i0 + 2*threadIdx.x;
 
-                ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + i, mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + i);
+                uint32_t m2;
+                ggml_cuda_memcpy_1<sizeof(half2)>(&m2, mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + i);
+                ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + i, &m2);
+                if (j_real && m2 != 0xFC00FC00u) {
+                    any_valid = true;
+                }
             }
         }
     }
+    return any_valid;
 }
 
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
@@ -733,8 +766,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         // the sparse mask values are gathered per element, always load them synchronously
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
         if (ncols2 > 1 || mask_h) {
-            flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, (kv_q & 2) != 0>
+            const bool any_valid = flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, (kv_q & 2) != 0>
                 (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices);
+            // Skip entire K+KQ+softmax+V+VKQ tile when every visible mask entry in this tile is -inf
+            // (sliding-window layers, cross-sequence isolation under multi-slot, and padded n_kv tails).
+            if constexpr (nstages == 0 && !use_sparse) {
+                if (mask_h && !__syncthreads_or(any_valid)) {
+                    return;
+                }
+            }
         }
     }
 
@@ -2136,6 +2176,8 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 // the q8_0 / q4_0 K/V of a large batch gathered without an f16 copy: the (256, 256, 16, 4) tile, always sparse then
 // (ggml_cuda_flash_attn_ext_get_alloc_size leaves the copy out: both must agree)
 bool ggml_cuda_flash_attn_ext_mma_f16_kv_quant_sparse(const int cc, const ggml_tensor * dst);
+// dense inline Q8_0 K + Q4_0/Q8_0 V on AMD WMMA (DKQ=DV=128) without global F16 K/V dequantization
+bool ggml_cuda_flash_attn_ext_mma_f16_kv_quant_dense(const int cc, const ggml_tensor * dst);
 
 template <int DKQ, int DV, int ncols1, int ncols2>
 void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2256,12 +2298,36 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #endif // !defined(GGML_USE_MUSA)
         {
             constexpr bool use_sparse_kernel = false;
-            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
+            if constexpr (DKQ == 128 && DV == 128 && !V_is_K_view && ncols2 >= 2 && ncols >= 16) {
+                if (ggml_cuda_flash_attn_ext_mma_f16_kv_quant_dense(cc, dst)) {
+                    const bool v_q8 = dst->src[2]->type == GGML_TYPE_Q8_0;
+                    fattn_kernel = v_q8 ? flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, use_sparse_kernel, 5>
+                                        : flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, use_sparse_kernel, 1>;
+                    kv_quant = true;
 
-            static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-            if (!shared_memory_limit_raised[id]) {
-                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-                shared_memory_limit_raised[id] = true;
+                    static bool shared_memory_limit_raised_q[GGML_CUDA_MAX_DEVICES][2] = {};
+                    const int qv = v_q8 ? 1 : 0;
+                    if (!shared_memory_limit_raised_q[id][qv]) {
+                        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+                        shared_memory_limit_raised_q[id][qv] = true;
+                    }
+                } else {
+                    fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
+
+                    static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
+                    if (!shared_memory_limit_raised[id]) {
+                        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+                        shared_memory_limit_raised[id] = true;
+                    }
+                }
+            } else {
+                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
+
+                static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
+                if (!shared_memory_limit_raised[id]) {
+                    CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+                    shared_memory_limit_raised[id] = true;
+                }
             }
         }
     } else {

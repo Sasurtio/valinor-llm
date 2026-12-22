@@ -109,21 +109,23 @@ public:
     std::vector<mem_cell> cells;
 
     // deferred commit of the gated delta net states (ggml_gated_delta_net_set_replay), instead of the n_rs_seq
-    // snapshot planes of S (each the size of S): one sequence, a speculative decoder's windows of at most
-    // gdn_w = n_rs_seq + 1 tokens keep their inputs (st_l), and the next graph replays the replay_n kept ones (those
-    // a rollback left) from half replay_half. R and P keep their planes (small). LLAMA_GDN_REPLAY=0 turns it off
+    // snapshot planes of S (each the size of S): up to 32 sequences, a speculative decoder's windows of at most
+    // gdn_w = n_rs_seq + 1 tokens keep their inputs per seq (st_l [row, 2*gdn_w, n_seq_max]), and the next graph
+    // replays the replay_n[s] kept ones (those a rollback left) from half replay_half[s]. R and P keep their planes
+    // (small). LLAMA_GDN_REPLAY=0 turns it off
     bool     gdn_replay  = false;
     uint32_t gdn_w       = 0;
-    uint32_t replay_n    = 0;
-    uint32_t replay_half = 0;
+    std::vector<uint32_t> replay_n;
+    std::vector<uint32_t> replay_half;
 
-    // the control of the next graph's replay (n_prefix, read_half, defer), and the state it leaves (once per graph)
-    void gdn_ctl_take(int32_t * ctl, uint32_t n_seq_tokens);
+    // the control of the next graph's replay (4 ints per seq in ubatch: n_prefix, read_half, defer, stash_slot),
+    // and the state it leaves (once per graph)
+    void gdn_ctl_take(int32_t * ctl, const llama_ubatch & ubatch);
 
-    // the commit of the replay_n kept tokens made apart, as soon as they are known (after a speculative step's
-    // seq_rm, else before the next graph): one kernel on a stream of its own (ggml_backend_cuda_gdn_commit), the next
-    // graph waits for it; then nothing is left to replay. GGML_CUDA_GDN_COMMIT_ASYNC=0: the next graph replays
-    void gdn_commit_now();
+    // the commit of the replay_n[s] kept tokens made apart, as soon as they are known (after a speculative step's
+    // seq_rm, else before the next graph's find_slot): one kernel on a stream of its own (ggml_backend_cuda_gdn_commit),
+    // the next graph waits for it; then nothing is left to replay. GGML_CUDA_GDN_COMMIT_ASYNC=0: the next graph replays
+    void gdn_commit_now(llama_seq_id target_seq = -1);
     // the host waits for that commit before touching the states
     void gdn_commit_wait() const;
     bool get_dspine2_layer(int32_t il, llama_seq_id seq_id, const ggml_tensor * & s_out, int32_t & cell_row_out);
@@ -135,7 +137,7 @@ public:
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
-    std::vector<ggml_tensor *> st_l; // the replay stash, F32 [row, 2*gdn_w] (gdn_replay)
+    std::vector<ggml_tensor *> st_l; // the replay stash, F32 [row, 2*gdn_w, n_seq_max] (gdn_replay)
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
 
@@ -158,10 +160,10 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
-    bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+    bool state_read_data(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };
@@ -210,7 +212,7 @@ public:
     ggml_tensor * get_st_l(int32_t il) const;
     // the S rows have no rollback planes then: the cell itself
     int32_t       s_copy_s(int i) const;
-    void          gdn_ctl_take(int32_t * ctl, uint32_t n_seq_tokens) const;
+    void          gdn_ctl_take(int32_t * ctl, const llama_ubatch & ubatch) const;
 
     int32_t s_copy(int i) const;
 

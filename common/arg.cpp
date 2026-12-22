@@ -2477,6 +2477,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SPEC_PREFILL_EVICT"));
     add_opt(common_arg(
+        {"--decode-deadline-ms"}, "N",
+        string_format("target max decoder inter-token gap in ms during concurrent prompt prefills by bounding prefill chunks and prioritizing shortest prompts (0 = off, default: %d)", params.decode_deadline_ms),
+        [](common_params & params, int value) {
+            params.decode_deadline_ms = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_DECODE_DEADLINE_MS"));
+    add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
         string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),

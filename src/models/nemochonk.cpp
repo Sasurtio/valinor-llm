@@ -342,6 +342,18 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
+
+    // TP rank 1: rank 0 owns the head and logits unless vocab-split is active (rank 1 computes the upper half).
+    {
+        const int64_t n_raw_vocab = model.d2t ? model.d2t->ne[0] : (int64_t) model.vocab.n_tokens();
+        const bool tp_rank1_vsplit = llama_tp_get_rank() == 1 && n_outputs > 0 &&
+            model.output != nullptr && model.output->ne[1] * 2 == n_raw_vocab;
+        if (llama_tp_get_rank() == 1 && !tp_rank1_vsplit) {
+            ggml_build_forward_expand(gf, x);
+            return;
+        }
+    }
+
     if (model.output) {
         res->t_logits = build_lora_mm(model.output, x);
         if (model.d2t && res->t_logits->op == GGML_OP_MUL_MAT) {

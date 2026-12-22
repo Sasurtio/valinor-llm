@@ -160,15 +160,18 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
     const int64_t off_g  = off_v + (int64_t) S_v * H;
     const int64_t off_b  = off_g + (KDA ? (int64_t) S_v : 1) * H;
     if constexpr (replay) {
-        const int     n_prefix  = rp.mode == 2 ? 0 : rp.ctl ? rp.ctl[0] : rp.imm[0];
-        const int     read_half = rp.ctl ? rp.ctl[1] : rp.imm[1];
-        defer = rp.ctl ? rp.ctl[2] != 0 : true;
+        const int *   ctl_s      = rp.ctl ? (rp.ctl + 4 * sequence) : nullptr;
+        const int     n_prefix   = rp.mode == 2 ? 0 : (ctl_s ? ctl_s[0] : rp.imm[0]);
+        const int     read_half  = ctl_s ? ctl_s[1] : rp.imm[1];
+        defer                    = ctl_s ? (ctl_s[2] != 0) : true;
+        const int     stash_slot = ctl_s ? ctl_s[3] : 0;
         // nothing to commit and the state already in place
         if (rp.mode == 1 && n_prefix == 0 && curr_state - col * S_v == state) {
             return;
         }
-        const float * st_rd = rp.stash + (int64_t) read_half * rp.w * rp.row;
-        st_wr = rp.stash + (int64_t) (1 - read_half) * rp.w * rp.row;
+        float *       st_base = rp.stash + (int64_t) stash_slot * (2 * rp.w * rp.row);
+        const float * st_rd   = st_base + (int64_t) read_half * rp.w * rp.row;
+        st_wr                 = st_base + (int64_t) (1 - read_half) * rp.w * rp.row;
         for (int t = 0; t < n_prefix; t++) {
             const float * row    = st_rd + t * rp.row;
             const float * k_t    = row + iq1 * S_v;

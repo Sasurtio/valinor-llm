@@ -1246,6 +1246,28 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
         ov.spec_prefill_evict_explicit = true;
         ov.spec_prefill_evict_value    = std::max(0, std::atoi(std::getenv("LLAMA_DFLASH_PREFILL_EVICT_TOKENS")));
     }
+    std::string deadline_str;
+    if (flag_in_argv(argc, argv, { "--decode-deadline-ms" }, &deadline_str)) {
+        ov.decode_deadline_ms_explicit = true;
+        ov.decode_deadline_ms_value    = std::max(0, std::atoi(deadline_str.c_str()));
+    } else if (env_is_set("LLAMA_ARG_DECODE_DEADLINE_MS")) {
+        ov.decode_deadline_ms_explicit = true;
+        ov.decode_deadline_ms_value    = std::max(0, std::atoi(std::getenv("LLAMA_ARG_DECODE_DEADLINE_MS")));
+    } else if (env_is_set("LLAMA_DECODE_DEADLINE_MS")) {
+        ov.decode_deadline_ms_explicit = true;
+        ov.decode_deadline_ms_value    = std::max(0, std::atoi(std::getenv("LLAMA_DECODE_DEADLINE_MS")));
+    }
+    std::string mmproj_ttl_str;
+    if (flag_in_argv(argc, argv, { "--mmproj-gpu-ttl" }, &mmproj_ttl_str)) {
+        ov.mmproj_gpu_ttl_explicit = true;
+        ov.mmproj_gpu_ttl_value    = std::max(0, std::atoi(mmproj_ttl_str.c_str()));
+    } else if (env_is_set("LLAMA_ARG_MMPROJ_GPU_TTL")) {
+        ov.mmproj_gpu_ttl_explicit = true;
+        ov.mmproj_gpu_ttl_value    = std::max(0, std::atoi(std::getenv("LLAMA_ARG_MMPROJ_GPU_TTL")));
+    } else if (env_is_set("LLAMA_MMPROJ_GPU_TTL")) {
+        ov.mmproj_gpu_ttl_explicit = true;
+        ov.mmproj_gpu_ttl_value    = std::max(0, std::atoi(std::getenv("LLAMA_MMPROJ_GPU_TTL")));
+    }
     ov.nextgen_perf_enabled      = env_truthy("VALINOR_NEXTGEN_PERF", true);
 
     return ov;
@@ -1487,7 +1509,12 @@ valinor_plan valinor_compute_plan(
                 }
             }
             // 2.8B DFlash2 drafter + 202k head: ~4.4 GiB in Q8_0, ~3.7 GiB w/ Q4 head, ~2.4 GiB w/ Q4 weights+head
-            draft_vram_mib = muse_draft_weight_q4 ? 2450.0 : (muse_draft_head_q4 ? 3700.0 : 4400.0);
+            // Plus multi-slot native DFlash2 per-slot FP16 KV rings (~18 MiB/extra slot) & batch scratch (~32 MiB)
+            const int eff_par = (ov.parallel_explicit && ov.parallel_value > 1) ? ov.parallel_value : 1;
+            const double extra_slots_mib = (eff_par > 1 && eff_par <= 32 && !ov.dflash_native_off)
+                ? (18.0 * (double) (eff_par - 1) + 32.0)
+                : 0.0;
+            draft_vram_mib = (muse_draft_weight_q4 ? 2450.0 : (muse_draft_head_q4 ? 3700.0 : 4400.0)) + extra_slots_mib;
         }
 
         if (!plan.use_tp && dense_mib_total > 0.0 && dense_mib_total + 1536.0 > (double) gpu0.vram_free_mib) {
@@ -1648,7 +1675,13 @@ valinor_plan valinor_compute_plan(
             double draft_rank0_mib       = 0.0;
             if (model.draft_kind != VALINOR_DRAFT_NONE) {
                 const double df_file_mib = (double) model.draft_bytes / (double) VALINOR_MIB;
-                draft_rank0_mib = std::max(1024.0, df_file_mib + 512.0);
+                const int eff_par = (ov.parallel_explicit && ov.parallel_value > 1) ? ov.parallel_value : 1;
+                const double extra_slots_mib = (eff_par > 1 && eff_par <= 32 && !ov.dflash_native_off)
+                    ? (24.0 * (double) (eff_par - 1) + 32.0)
+                    : 0.0;
+                // Multi-slot gdn_replay stash (~12 MiB/extra slot per rank, vs ~480 MiB/slot rollback planes saved)
+                const double gdn_stash_mib = (eff_par > 1 && eff_par <= 32) ? (12.0 * (double) (eff_par - 1)) : 0.0;
+                draft_rank0_mib = std::max(1024.0, df_file_mib + 512.0) + extra_slots_mib + gdn_stash_mib;
             }
 
             const double slab0 = std::max(1024.0, (double) gpu0.vram_free_mib - dense_rank_mib - kv_rank_mib - scratch_mib - (double) plan.cache_reserve_mib - draft_rank0_mib);
@@ -1864,6 +1897,23 @@ valinor_plan valinor_compute_plan(
         plan.kv_unified_from_user = true;
     }
 
+    // Concurrency decode-deadline scheduling: auto-enable 200 ms target max decoder gap when --parallel > 1
+    // (never enabled on --parallel 1 so single-stream prefill & decode behavior is 100% unchanged).
+    if (ov.decode_deadline_ms_explicit) {
+        plan.decode_deadline_ms        = ov.decode_deadline_ms_value;
+        plan.decode_deadline_from_user = true;
+    } else if (ov.parallel_explicit && ov.parallel_value > 1) {
+        plan.decode_deadline_ms = 200;
+    }
+
+    // Multi-slot vision TTL: retain lazy-loaded mmproj weights briefly across concurrent bursts on dense Muse.
+    if (ov.mmproj_gpu_ttl_explicit) {
+        plan.mmproj_gpu_ttl_sec       = ov.mmproj_gpu_ttl_value;
+        plan.mmproj_gpu_ttl_from_user = true;
+    } else if (is_muse_glimmer && plan.mmproj_lazy_gpu && ov.parallel_explicit && ov.parallel_value > 1) {
+        plan.mmproj_gpu_ttl_sec = 10;
+    }
+
     if (is_muse_glimmer) {
         plan.add_cpu_moe = false;
         if (!plan.same_gpu_tp && muse_avail_kv_mib >= 3072.0) {
@@ -2056,12 +2106,11 @@ valinor_plan valinor_compute_plan(
         if (!is_muse_glimmer && !ov.pct0_env_explicit) {
             add_env("GGML_TP_EXPERT_PCT0", std::to_string(plan.tp_expert_pct0));
         }
-        // Native GPU DFlash2 is single-slot (n_seq_max == 1); when ggml DFlash runs under TP=2
-        // (multi-slot --parallel > 1 or LLAMA_DFLASH_NATIVE=0) without a cut draft vocab, disable
-        // vocab-split so the ggml DFlash decoder can share the full target output projection.
+        // Native GPU DFlash2 supports up to 32 slots; only fall back to disabling vocab-split when
+        // ggml DFlash is forced (LLAMA_DFLASH_NATIVE=0 or --parallel > 32) without a cut draft vocab.
         const bool is_dflash_draft = (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE);
         const bool ggml_dflash_fallback = is_dflash_draft &&
-                                          ((ov.parallel_explicit && ov.parallel_value > 1) || ov.dflash_native_off);
+                                          (ov.dflash_native_off || (ov.parallel_explicit && ov.parallel_value > 32));
         if (ggml_dflash_fallback && !ov.tp_vocab_split_env_explicit && !ov.spec_vocab_explicit && plan.spec_vocab_path.empty()) {
             add_env("LLAMA_TP_VOCAB_SPLIT", "0");
         }
@@ -2154,6 +2203,11 @@ valinor_plan valinor_compute_plan(
                     // BAR1 P2P writes on PCIe 3.0 root complexes (+22-25% fill latency); keep host-RAM fused K1 there.
                     // On NemoChonk, Qwen4-35B (all-resident / 99%+ hit), and dense Muse-Glimmer, direct P2P wins cleanly.
                     add_env("GGML_TP_DECODE_P2P", "1");
+                }
+                if (is_muse_glimmer) {
+                    // Dense Muse-Glimmer has no hosted MoE worker so ROCr SDMA-ring ABBA cannot occur; close the
+                    // n_tokens = 65..1024 host-bounce dead zone for chunked prefills and concurrent mixed batches.
+                    add_env("GGML_TP_SDMA_MIN_TOK", "64");
                 }
             }
         }
@@ -2308,6 +2362,12 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
     if (plan.moe_tail_skip >= 0) {
         oss << ", tail_skip=" << plan.moe_tail_skip << (plan.tail_skip_from_user ? " [user]" : "");
     }
+    if (plan.decode_deadline_ms > 0) {
+        oss << ", decode_deadline=" << plan.decode_deadline_ms << "ms"
+            << (plan.decode_deadline_from_user ? " [user]" : " [auto]");
+    } else if (plan.decode_deadline_from_user) {
+        oss << ", decode_deadline=off [user]";
+    }
     oss << "\n";
 
     for (const auto & w : plan.warnings) {
@@ -2345,6 +2405,12 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
             << (plan.mmproj_lazy_gpu ? " --mmproj-lazy-gpu" : "");
         if (plan.spec_prefill_evict_tokens > 0) {
             oss << " --spec-prefill-evict " << plan.spec_prefill_evict_tokens;
+        }
+        if (plan.decode_deadline_ms > 0) {
+            oss << " --decode-deadline-ms " << plan.decode_deadline_ms;
+        }
+        if (plan.mmproj_gpu_ttl_sec > 0) {
+            oss << " --mmproj-gpu-ttl " << plan.mmproj_gpu_ttl_sec;
         }
         oss << " -c " << plan.n_ctx
             << " -b " << plan.n_batch
@@ -2503,8 +2569,14 @@ void valinor_autopilot_apply_params(
     if (!ov.spec_prefill_evict_explicit && plan.spec_prefill_evict_tokens > 0) {
         params.spec_prefill_evict_tokens = plan.spec_prefill_evict_tokens;
     }
+    if (!ov.decode_deadline_ms_explicit && plan.decode_deadline_ms > 0) {
+        params.decode_deadline_ms = plan.decode_deadline_ms;
+    }
     if (!ov.mmproj_lazy_gpu_explicit && plan.mmproj_lazy_gpu) {
         params.mmproj_lazy_gpu = true;
+    }
+    if (!ov.mmproj_gpu_ttl_explicit && plan.mmproj_gpu_ttl_sec > 0) {
+        params.mmproj_gpu_ttl_sec = plan.mmproj_gpu_ttl_sec;
     }
     if (!ov.cache_ram_explicit) {
         params.cache_ram_mib = plan.cache_ram_mib;

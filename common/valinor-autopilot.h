@@ -153,6 +153,10 @@ struct valinor_user_overrides {
     bool        spec_skip_prefill_taps_value    = false;
     bool        spec_prefill_evict_explicit     = false;
     int32_t     spec_prefill_evict_value        = 0;
+    bool        decode_deadline_ms_explicit     = false;
+    int32_t     decode_deadline_ms_value        = 0;
+    bool        mmproj_gpu_ttl_explicit         = false;
+    int32_t     mmproj_gpu_ttl_value            = 0;
 
     // WP 7.1: Valinor nextgen perf profile (promoted default ON after X399 hardware sign-off; VALINOR_NEXTGEN_PERF=0 to opt out).
     bool        nextgen_perf_enabled    = true;
@@ -211,6 +215,10 @@ struct valinor_plan {
     bool        spec_skip_prefill_taps_from_user = false;
     int32_t     spec_prefill_evict_tokens = 0;
     bool        spec_prefill_evict_from_user = false;
+    int32_t     decode_deadline_ms      = 0;
+    bool        decode_deadline_from_user = false;
+    int32_t     mmproj_gpu_ttl_sec      = 0;
+    bool        mmproj_gpu_ttl_from_user = false;
     int32_t     moe_tail_skip           = -1;
     bool        tail_skip_from_user     = false;
 

@@ -108,7 +108,7 @@ bool ggml_cuda_moe_cache_mmv_ungated_up_down(
 // kernels): [0] the chunk count, [1 + c] chunk c's row count (1 to MOE_GROUP_COLS), [1 + MOE_GROUP_MAX_ROWS +
 // MOE_GROUP_COLS * c + k] its rows, increasing. A chunk is up to MOE_GROUP_COLS rows of one entry (the tokens routed to
 // one expert), in order of their first row.
-#define MOE_GROUP_MAX_ROWS 128
+#define MOE_GROUP_MAX_ROWS 256
 #define MOE_GROUP_COLS     4
 #define MOE_GROUP_WORDS    (1 + MOE_GROUP_MAX_ROWS + MOE_GROUP_COLS * MOE_GROUP_MAX_ROWS)
 // after the chunk list of a plan (8-byte aligned, in 32-bit words from its start): each chunk's entries {up, gate, down}

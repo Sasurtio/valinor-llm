@@ -5727,7 +5727,7 @@ struct test_gated_delta_net_replay : public test_case {
         ggml_set_name(beta,  "beta");
         const int64_t row = head_size * head_count + head_size * H + g_ne0 * H + H;
         ggml_tensor * stash = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row, 2 * W);
-        ggml_tensor * ctl   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+        ggml_tensor * ctl   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
         ggml_set_name(stash, "stash");
         ggml_set_name(ctl,   "ctl");
         q = ggml_l2_norm(ctx, q, 1e-6f);
@@ -5741,7 +5741,7 @@ struct test_gated_delta_net_replay : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
             if (strcmp(t->name, "ctl") == 0) {
-                const int32_t c[3] = { n_prefix, read_half, defer ? 1 : 0 };
+                const int32_t c[4] = { n_prefix, read_half, defer ? 1 : 0, 0 };
                 ggml_backend_tensor_set(t, c, 0, sizeof(c));
             } else if (strcmp(t->name, "state_ids") == 0) {
                 const int32_t r = 2;

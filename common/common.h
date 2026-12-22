@@ -621,6 +621,7 @@ struct common_params {
     bool ubatch_fit_by_nkv = false; // scale prompt ubatch_fit by live n_kv bucket instead of full n_ctx
     bool spec_skip_prefill_taps = false; // skip target layer_inp taps on non-tail prompt chunks
     int32_t spec_prefill_evict_tokens = 0; // evict native drafter VRAM during long prompts > N tokens (0 = off)
+    int32_t decode_deadline_ms = 0;        // chunk/interleave prefill to keep active decoders under N ms gap (0 = off)
     bool defer_reserve     = false; // see llama_context_params.defer_reserve; common_init_from_params
                                     // then leaves the warmup to common_init_result::warmup()
 

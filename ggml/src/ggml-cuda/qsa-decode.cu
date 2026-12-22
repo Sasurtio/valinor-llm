@@ -44,6 +44,23 @@ struct qsa_dec_args {
     float * score; int32_t * top; int32_t * rows; int32_t * cnt; int32_t * kv_max; half * mask; half * k16; half * v16;
 };
 
+// Pool visibility: in multi-seq host-table mode (meta[0] == -2), check packed (seq_mask, pos) of the pool's last member
+// against tok_pos[t]; otherwise (single-seq device layout) compare pool_base + (p+1)*kpool - 1 against tok_rank[t].
+static __device__ __forceinline__ bool qsa_dec_pool_vis(const qsa_dec_args & a, const int p, const int n_real, const int t) {
+    if (p < 0 || p >= n_real) {
+        return false;
+    }
+    if (a.meta[0] == -2) {
+        const int32_t rep = a.members[(size_t) p * a.kpool + a.kpool - 1];
+        if (rep < 0 || rep >= a.n_cells) {
+            return false;
+        }
+        return ggml_pos_seq_visible(a.cell_pos[rep], a.tok_pos[t]);
+    }
+    const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
+    return pool_base + (p + 1) * a.kpool - 1 <= a.tok_rank[t];
+}
+
 // 1. a warp per pool (its key read once, the dimensions over the lanes), the query's indexer heads in shared memory. With no
 // more live pools than n_top every visible one is chosen: 0 for them, no product
 static constexpr int QSA_DEC_SCORE_WARPS = 8;
@@ -69,9 +86,8 @@ static __global__ void k_qsa_dec_score(const qsa_dec_args a) {
     if (p >= max(n_real, a.n_top) || p >= a.n_pool) {
         return;
     }
-    const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
     float * dst = a.score + (size_t) t*a.n_pool;
-    if (p >= n_real || pool_base + (p + 1)*a.kpool - 1 > a.tok_rank[t]) {
+    if (!qsa_dec_pool_vis(a, p, n_real, t)) {
         if (lane == 0) {
             dst[p] = -INFINITY;
         }
@@ -149,9 +165,8 @@ static __global__ void k_qsa_dec_score_q8(const qsa_dec_args a) {
             kv[2*j + 1] = d * (float) (int8_t) (w >> 8);
         }
     }
-    const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
     for (int t = 0; t < a.n_t; ++t) {
-        const bool vis = live && pool_base + (p + 1)*a.kpool - 1 <= a.tok_rank[t];
+        const bool vis = live && qsa_dec_pool_vis(a, p, n_real, t);
         float sc = 0.0f;
         if (vis && !all) {
             for (int h = 0; h < a.n_idx_h; ++h) {
@@ -204,15 +219,13 @@ static __global__ void __launch_bounds__(256) k_qsa_dec_score_q8_rows(const qsa_
             }
         }
     }
-    const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
-    const int32_t rank = a.tok_rank[row];
     float * dst = a.score + (size_t) row*a.n_pool;
     for (int first = 16*blockIdx.x; first < n_cols; first += 16*gridDim.x) {
         const int p = first + cl;
-        const bool vis = p < n_real && pool_base + (p + 1)*a.kpool - 1 <= rank;
+        const bool vis = qsa_dec_pool_vis(a, p, n_real, row);
         float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (vis && !all) {
-            const int32_t cell = identity && a.meta[0] < 0 ? p*a.kpool + a.kpool - 1 : a.members[(size_t) p*a.kpool + a.kpool - 1];
+            const int32_t cell = identity && a.meta[0] == -1 ? p*a.kpool + a.kpool - 1 : a.members[(size_t) p*a.kpool + a.kpool - 1];
             const block_q8_0 * b = (const block_q8_0 *) (a.idx_k + (size_t) cell*a.s_idx_k);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -260,8 +273,7 @@ static __device__ __forceinline__ int32_t qsa_dec_cell(const qsa_dec_args & a, c
     int32_t c;
     if (j < n_pooled) {
         const int p = a.top[(size_t) t*a.n_top + j / a.kpool];
-        const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
-        if (p < 0 || p >= n_real || pool_base + (p + 1)*a.kpool - 1 > a.tok_rank[t]) {
+        if (!qsa_dec_pool_vis(a, p, n_real, t)) {
             return -1;
         }
         c = a.members[(size_t) p*a.kpool + j % a.kpool];
@@ -407,11 +419,10 @@ static __device__ __forceinline__ int32_t qsa_dec_cell_direct(const qsa_dec_args
     int32_t c;
     if (j < n_p) {
         const int p = a.top[(size_t) t*a.n_top + j / a.kpool];
-        const int32_t pool_base = a.meta[0] < 0 ? 0 : a.meta[0];
-        if (p < 0 || p >= n_real || pool_base + (p + 1)*a.kpool - 1 > a.tok_rank[t]) {
+        if (!qsa_dec_pool_vis(a, p, n_real, t)) {
             return -1;
         }
-        if (identity && a.meta[0] < 0) {
+        if (identity && a.meta[0] == -1) {
             // by order (meta[0] = -1): k_qsa_pool_layout's members are the identity (member i of the live pools is cell
             // i), and a pool ending at or before the query's rank holds cells of lower rank, at or before its position
             return p*a.kpool + j % a.kpool;
@@ -427,7 +438,7 @@ static __device__ __forceinline__ int32_t qsa_dec_cell_direct(const qsa_dec_args
         return -1;
     }
     const int32_t pc = a.cell_pos[c];
-    return pc >= 0 && pc <= a.tok_pos[t] ? c : -1;
+    return ggml_pos_seq_visible(pc, a.tok_pos[t]) ? c : -1;
 }
 
 template <bool identity>

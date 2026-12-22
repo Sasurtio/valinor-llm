@@ -6,6 +6,43 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-22 — Multi-Stream Concurrency Architecture & Dense/MoE Scaling (Phases 0–4)
+
+- **Phase 0 — Graph Cache, `vtopk`, & Batch-Shape Scaling (`src/llama-context.{h,cpp}`, `ggml/src/ggml-cuda/{common.cuh,ggml-cuda.cu,tp-vtopk.cu}`, `common/sampling.cpp`):**
+  - Expanded HIP Graph capture & small-graph envelope for multi-stream batches: `LLAMA_GRAPH_SMALL_MAX_TOKENS` `16 → 64`, `GGML_CUDA_GRAPHS_MAX` `64 → 128`, `LLAMA_GRAPH_SMALL_MAX_SHAPES` `64`, `GGML_CUDA_VTOPK_MAX_ROWS` `16 → 64`, and upgraded `seq_id_unq` shape fingerprinting to a 64-bit hash to prevent multi-slot collisions.
+  - Enabled single-GPU `vtopk` (eliminating 202k–248k-float D2H logit copies on single-GPU multi-slot sampling), lazy `vtopk.row_map` allocation, and `is_synced` fast-path skip for unchanged `vtopk` buffers.
+- **Phase 1 — Multi-Slot Native GPU DFlash2 / DSpine & Adaptive Concurrency Cap (`ggml/src/ggml-cuda/dflash2.{cuh,cu}`, `common/speculative.cpp`, `common/valinor-autopilot.cpp`):**
+  - Extended native RDNA3/RDNA4 GPU DFlash2 and DSpine drafters from 1 slot to up to **32 concurrent slots** with per-slot FP16 KV rings, per-slot host-mirror anchor rings (`slot_state_t::ring_stale` lazy resync), and batched multi-slot draft execution — keeping `LLAMA_TP_VOCAB_SPLIT=1` active up to `--parallel 32`.
+  - Added adaptive concurrency draft-length curve `LLAMA_SPEC_CONC_NMAX` (default `(3,3,0,0)` on dense `muse-glimmer` across `S=2, 3–4, 5–6, 7+`, auto-bypassing draft cleanly at `S ≥ 5` with zero per-step overhead so `S=8` matches the raw dense ceiling).
+- **Phase 2 — Inline `Q8_0`/`Q4_0` Dense FlashAttention, Mask Tile-Skip, Coarse KV Padding, & Dense TP Scaling (`ggml/src/ggml-cuda/{fattn-mma-f16.cuh,fattn.cu,mmvq.cu,tp-add-peer.{cuh,cu}}`, `src/llama-kv-cache.cpp`, `src/models/{muse-glimmer,nemochonk,qwen4exp}.cpp`, `common/valinor-autopilot.cpp`):**
+  - Added native inline `Q8_0`/`Q4_0` and `Q8_0`/`Q8_0` KV dequantization directly inside the RDNA3/RDNA4 WMMA FlashAttention kernel (`LLAMA_FA_INLINE_KV`, default `1`), eliminating fallback to slow scalar FA paths on quantized KV (`4059/4059` `FLASH_ATTN_EXT` backend ops verified).
+  - Added `-inf` attention mask tile-skip in `fattn-mma-f16.cuh`, coarse `n_kv` padding (`LLAMA_KV_PAD`) for dense `muse-glimmer` to prevent HIP Graph thrashing across concurrent streams, and configurable `GGML_CUDA_MMVQ_MAX_BATCH` (kept default `8` after live RDNA3 A-B-A testing).
+  - Raised TP=2 P2P decode ring capacity `32 → 64` tokens (`tp-add-peer.cu`) and set `GGML_TP_SDMA_MIN_TOK=64` in Autopilot for dense `muse-glimmer` (closing the `65..1024`-token host-bounce dead zone).
+- **Phase 3 — Hybrid/MoE Multi-Sequence Correctness & Fusion Scaling (`src/llama-memory-hybrid-idx.cpp`, `src/llama-memory-recurrent.{h,cpp}`, `src/llama-graph.{h,cpp}`, `src/models/qwen4exp.cpp`, `ggml/src/ggml.c`, `ggml/src/ggml-cpu/ops.cpp`, `ggml/src/ggml-cuda/{qsa-decode.cu,gdn-body.cuh,gated_delta_net.cu,qwen4-hc.cu,tp-add-peer.cu,mmvq.cuh,moe-cache.cu,ggml-cuda.cu}`, `tests/test-backend-ops.cpp`):**
+  - Fixed multi-sequence `kpool_fixed` / `qsa_decode` visibility (`qsa_dec_pool_vis` for `meta[0] == -2`, identity check for `meta[0] == -1`, `ggml_pos_seq_visible` in `qsa_dec_cell_direct`), resolving multi-slot hangs on `qwen4exp` (`Qwen4-35B` and `Agnes 125B`).
+  - Extended recurrent Gated Delta Net speculative replay (`gdn_replay`) from single-seq to up to **32 concurrent sequences** with per-slot deferred stash slots (`ctl` expanded to `4 × n_seqs`), passing `test-pos-seq-concurrency` (7/7 architectures) and `test-backend-ops` (`112/112` `GATED_DELTA_NET`, `23/23` `QSA_DECODE`).
+  - Raised MoE/HC/TP multi-token fusion caps (`QWEN4EXP_HOST_EMBD_MAX_TOKENS 8→32`, `QWEN4_HC_MAX_TOKENS 8→16` with 32 KiB smem guard, TP Pass 3C/3D `≤ 32`, `MOE_GROUP_MAX_ROWS` & `MOE_GPU_FAST_MAX_ROWS 128→256`, `moe_small_pass_max 16→64`, `MOE_SHEXP_ROWS 32`, proportional `partial_hit_eff`).
+- **Phase 4 — Preemptive Decode-Deadline Scheduler, Non-Destructive Prompt Cache, & Live Prefix Forking (`common/{common.h,arg.cpp,valinor-autopilot.{h,cpp}}`, `tools/server/{server-task.cpp,server-context.cpp}`, `tests/test-valinor-autopilot.cpp`):**
+  - Added `--decode-deadline-ms N` (`LLAMA_ARG_DECODE_DEADLINE_MS` / `LLAMA_DECODE_DEADLINE_MS`, C++ default `0`, Autopilot auto-enables `200` ms ONLY when `--parallel > 1`): interleaves fixed-shape pure decode bursts (`2–4` steps / `~80 ms`) with shortest-remaining-first bounded prefill turns sized dynamically from a live prefill-rate EMA, preventing long prompts from stalling active decoders or short requests while preserving zero-overhead behavior on `--parallel 1`.
+  - Made `server_prompt_cache::load()` non-destructive (LRU-promoted shared read instead of pop-on-hit) and added live cross-slot prefix forking (zero-copy `copy_prompt_to` on pure-KV models with cold shared-prefix leader coalescing, unshared state clone from idle siblings on hybrid/recurrent models).
+  - Polled `mtmd_gpu_poll_ttl(mctx)` on every `pre_decode()` tick and auto-set `--mmproj-gpu-ttl 10` on multi-slot dense `muse-glimmer` with `--mmproj-lazy-gpu`.
+- **Phase 5 — Benchmark Harness & Verified CT121 Results (`scripts/bench-concurrency.py`, 2× RX 7900 XT TP=2, Linux ROCm 10.2, 120 GiB RAM):**
+  - **Muse-Glimmer-1.5-30B `UD-Q4_K_XL` (`--parallel 8`, DFlash2):**
+    - `ctx=0`: `S=1: 24.8 → 113.5–134.8 t/s`, `S=2: 30.7 → 158.5 t/s` ovlp, `S=4: 34.4 → 195.7 t/s` ovlp (**5.7×**), `S=8: 84.4 → 298.2 t/s` span / **`313.3 t/s`** ovlp (**3.7×**, **100.2%** of no-draft `312.7 t/s`, `GapP99 42.7 ms`).
+    - `mixed` (2 decoders + 17.4k prompt + 256-tok short burst): `decoder_gap_p99` **`2,464 → 245 ms` (−90%)**, `short_ttft` **`8,658 → 666 ms` (13.0× faster)**, `decoder_tg_med` **`11.2 → 28.7–41.1 t/s` (2.6–3.7×)**.
+    - `shared-prefix` (`S=4`, 6,544-tok system prompt): **1/4 → 4/4 cache hits**, TTFT **`5.6–13.5 s → 0.88–1.07 s` (12–15× faster)**.
+  - **Hybrid/MoE multi-slot scaling (`--parallel 4` + DFlash2, `ctx=0` / `ctx=4096`):**
+    - `Qwen4-35B IQ4K`: `S=1: 144.3 / 161.0` → **`S=4: 303.4 / 324.8 t/s`** ovlp (`2.10× / 2.02×`, previously hung at `S=2`).
+    - `NemoChonk MXFP4_MOE`: `S=1: 86.1 / 99.7` → **`S=4: 262.3 / 184.2 t/s`** ovlp (`3.05× / 1.85×`).
+    - `Agnes 125B IQ4_XS`: `S=1: 85.6 / 116.5` → **`S=4: 191.4 / 193.8 t/s`** (`2.22× / 1.66×`, 0 errors).
+  - **Zero-regression single-stream BetterBench `--quick` sweep (4/4 model families, zero-flag Autopilot, 2× TP):**
+    - `Muse-Glimmer UD-Q4_K_XL`: **`125.0 t/s`** vs `121.6` (**+2.8%**), p99 `45.7 ms`, prefill `1,359 / 1,417 / 1,436 / 1,442 t/s`.
+    - `Qwen4-35B IQ4K`: **`286.7 t/s`** vs `282.4–284.5` (**+0.8–1.5%**), p99 `14.5 ms`, `100.0%` hit, prefill `4,965 / 6,024 / 6,628 / 6,933 t/s`.
+    - `NemoChonk MXFP4_MOE`: **`185.3 t/s`** vs `183.9–185.3` (**+0.0–0.8%**), p99 `16.5 ms`, prefill `2,644 / 3,574 / 4,311 / 4,461 t/s` (**+9.9%** @ 32k).
+    - `Agnes 125B IQ4_XS`: **`153.1 t/s`** vs `147.4–152.1` (**+0.7–3.9%**), p99 `40.8 ms`, `92.1%` hit, prefill `861 / 2,044 / 2,986 / 3,842 t/s`.
+
+---
+
 ## 2026-12-22 — Dynamic Prefill VRAM Reclamation (Phases 1, 2A, 2B & 3) + Autopilot Integration
 
 - **Shared transient `moe-cache` VRAM borrower (`ggml/src/ggml-backend-moe-cache.h`, `ggml/src/ggml-cuda/moe-cache.cu`, `ggml/src/ggml-cuda/ggml-cuda.cu`):**

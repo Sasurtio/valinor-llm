@@ -281,8 +281,8 @@ void ggml_backend_cuda_tp_reset(void) {
         for (int r = 0; r < 2; ++r) {
             if (g_tp_p2p_devs[r] >= 0) {
                 ggml_cuda_set_device(g_tp_p2p_devs[r]);
-                if (g_tp_p2p_dec_seq[r])  { (void) cudaMemset(g_tp_p2p_dec_seq[r],  0, 32 * sizeof(uint32_t)); }
-                if (g_tp_p2p_dec_mine[r]) { (void) cudaMemset(g_tp_p2p_dec_mine[r], 0, 32 * sizeof(uint32_t)); }
+                if (g_tp_p2p_dec_seq[r])  { (void) cudaMemset(g_tp_p2p_dec_seq[r],  0, GGML_CUDA_TP_P2P_DEC_MAX_TOK * sizeof(uint32_t)); }
+                if (g_tp_p2p_dec_mine[r]) { (void) cudaMemset(g_tp_p2p_dec_mine[r], 0, GGML_CUDA_TP_P2P_DEC_MAX_TOK * sizeof(uint32_t)); }
             }
         }
         ggml_cuda_set_device(prev_dev);
@@ -340,8 +340,8 @@ static bool tp_p2p_decode_ensure(int dev_idx) {
         ggml_cuda_set_device(dev_idx);
         return false;
     }
-    const size_t pay_bytes = (size_t) (2 * 32 * g_tp_n_embd) * sizeof(float);
-    const size_t seq_bytes = 32 * sizeof(uint32_t);
+    const size_t pay_bytes = (size_t) (2 * GGML_CUDA_TP_P2P_DEC_MAX_TOK * g_tp_n_embd) * sizeof(float);
+    const size_t seq_bytes = GGML_CUDA_TP_P2P_DEC_MAX_TOK * sizeof(uint32_t);
     const int devs[2] = {d0, d1};
     for (int r = 0; r < 2; ++r) {
         ggml_cuda_set_device(devs[r]);
@@ -1283,7 +1283,7 @@ static __global__ void tp_exchange_spin_1blk_p2p_kernel(
                 const int row    = j / n8_row;
                 const int col    = j - row * n8_row;
                 const int parity = (int) (s_mine[row] & 1u);
-                half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + row) * n_embd;
+                half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + row) * n_embd;
                 const float4 a = ((const float4 *) self)[j * 2 + 0];
                 const float4 b = ((const float4 *) self)[j * 2 + 1];
                 reg_a[k] = a;
@@ -1310,7 +1310,7 @@ static __global__ void tp_exchange_spin_1blk_p2p_kernel(
                 const int row    = j / n4_row;
                 const int col    = j - row * n4_row;
                 const int parity = (int) (s_mine[row] & 1u);
-                float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + row) * n_embd;
+                float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + row) * n_embd;
                 const float4 a = ((const float4 *) self)[j];
                 reg_a[k] = a;
                 ((float4 *) peer_pay_row)[col] = a;
@@ -1382,7 +1382,7 @@ static __global__ void tp_exchange_spin_1blk_p2p_kernel(
                     const int row    = j / n8_row;
                     const int col    = j - row * n8_row;
                     const int parity = (int) (s_mine[row] & 1u);
-                    const half * local_pay_row = (const half *) my_recv_pay + ((size_t) parity * 32 + row) * n_embd;
+                    const half * local_pay_row = (const half *) my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + row) * n_embd;
                     const tp_u32x4 v = __builtin_nontemporal_load(((const tp_u32x4 *) local_pay_row) + col);
                     uint4 pack = {v[0], v[1], v[2], v[3]};
                     half2 h0, h1, h2, h3;
@@ -1413,7 +1413,7 @@ static __global__ void tp_exchange_spin_1blk_p2p_kernel(
                     const int row    = j / n4_row;
                     const int col    = j - row * n4_row;
                     const int parity = (int) (s_mine[row] & 1u);
-                    const float * local_pay_row = (const float *) my_recv_pay + ((size_t) parity * 32 + row) * n_embd;
+                    const float * local_pay_row = (const float *) my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + row) * n_embd;
                     const tp_f32x4 p = __builtin_nontemporal_load(((const tp_f32x4 *) local_pay_row) + col);
                     a.x += p[0]; a.y += p[1]; a.z += p[2]; a.w += p[3];
                 }
@@ -1483,7 +1483,7 @@ tp_exchange_p2p_rms_norm_mul_q8_kernel(
     // Phase 1: Push row r of self -> peer_recv_pay over PCIe BAR1
     if constexpr (use_fp16) {
         const int n8_row = n_embd >> 3;
-        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + r) * n_embd;
+        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + r) * n_embd;
         for (int col = tid; col < n8_row; col += 256) {
             const float4 a = ((const float4 *) self_row)[col * 2 + 0];
             const float4 b = ((const float4 *) self_row)[col * 2 + 1];
@@ -1500,7 +1500,7 @@ tp_exchange_p2p_rms_norm_mul_q8_kernel(
         }
     } else {
         const int n4_row = n_embd >> 2;
-        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + r) * n_embd;
+        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + r) * n_embd;
         for (int col = tid; col < n4_row; col += 256) {
             ((float4 *) peer_pay_row)[col] = ((const float4 *) self_row)[col];
         }
@@ -1559,7 +1559,7 @@ tp_exchange_p2p_rms_norm_mul_q8_kernel(
     float v[K_BLKS];
     float sq = 0.0f;
     if constexpr (use_fp16) {
-        const half * local_pay_row = (const half *) my_recv_pay + ((size_t) parity * 32 + r) * n_embd;
+        const half * local_pay_row = (const half *) my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + r) * n_embd;
 #pragma unroll
         for (int k = 0; k < K_BLKS; ++k) {
             const int col = (warp + k * 8) * 32 + lane;
@@ -1571,7 +1571,7 @@ tp_exchange_p2p_rms_norm_mul_q8_kernel(
             sq = fmaf(val, val, sq);
         }
     } else {
-        const float * local_pay_row = (const float *) my_recv_pay + ((size_t) parity * 32 + r) * n_embd;
+        const float * local_pay_row = (const float *) my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + r) * n_embd;
 #pragma unroll
         for (int k = 0; k < K_BLKS; ++k) {
             const int col = (warp + k * 8) * 32 + lane;
@@ -1715,7 +1715,7 @@ tp_exchange_p2p_wres_write_read_s3_vec4_kernel(
     // Phase 1: Push row t of self -> peer_recv_pay over PCIe BAR1 (100% parallel across all T blocks)
     if constexpr (use_fp16) {
         const int n8_row = D >> 3;
-        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + t) * D;
+        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * D;
         for (int col = tid; col < n8_row; col += BLOCK_SIZE) {
             const float4 a = self_4[col * 2 + 0];
             const float4 b = self_4[col * 2 + 1];
@@ -1731,7 +1731,7 @@ tp_exchange_p2p_wres_write_read_s3_vec4_kernel(
             ((uint4 *) peer_pay_row)[col] = pack;
         }
     } else {
-        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + t) * D;
+        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * D;
         for (int col = tid; col < D4; col += BLOCK_SIZE) {
             ((float4 *) peer_pay_row)[col] = self_4[col];
         }
@@ -1798,8 +1798,8 @@ tp_exchange_p2p_wres_write_read_s3_vec4_kernel(
     float4 *       out0_4  = (float4 *)       (dst0        + (int64_t) t * D);
     float4 *       out1_4  = DUAL ? (float4 *) (dst1       + (int64_t) t * D) : nullptr;
     const void * local_pay_row = use_fp16
-        ? (const void *) ((const half *)  my_recv_pay + ((size_t) parity * 32 + t) * D)
-        : (const void *) ((const float *) my_recv_pay + ((size_t) parity * 32 + t) * D);
+        ? (const void *) ((const half *)  my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * D)
+        : (const void *) ((const float *) my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * D);
     typedef uint32_t tp_u32x2 __attribute__((ext_vector_type(2)));
 
     float sum_sq0 = 0.0f;
@@ -1972,7 +1972,7 @@ tp_exchange_spin_multiblk_p2p_kernel(
 
     if constexpr (use_fp16) {
         const int n8_row = n_embd >> 3;
-        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + t) * n_embd;
+        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * n_embd;
         for (int col = tid; col < n8_row; col += BLOCK_SIZE) {
             const float4 a = self_4[col * 2 + 0];
             const float4 b = self_4[col * 2 + 1];
@@ -1989,7 +1989,7 @@ tp_exchange_spin_multiblk_p2p_kernel(
         }
     } else {
         const int n4_row = n_embd >> 2;
-        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + t) * n_embd;
+        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * n_embd;
         for (int col = tid; col < n4_row; col += BLOCK_SIZE) {
             ((float4 *) peer_pay_row)[col] = self_4[col];
         }
@@ -2035,7 +2035,7 @@ tp_exchange_spin_multiblk_p2p_kernel(
     const int ok = s_ok;
     if constexpr (use_fp16) {
         const int n8_row = n_embd >> 3;
-        const half * local_pay_row = (const half *) my_recv_pay + ((size_t) parity * 32 + t) * n_embd;
+        const half * local_pay_row = (const half *) my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * n_embd;
         for (int col = tid; col < n8_row; col += BLOCK_SIZE) {
             float4 a = self_4[col * 2 + 0];
             float4 b = self_4[col * 2 + 1];
@@ -2058,7 +2058,7 @@ tp_exchange_spin_multiblk_p2p_kernel(
         }
     } else {
         const int n4_row = n_embd >> 2;
-        const float * local_pay_row = (const float *) my_recv_pay + ((size_t) parity * 32 + t) * n_embd;
+        const float * local_pay_row = (const float *) my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * n_embd;
         for (int col = tid; col < n4_row; col += BLOCK_SIZE) {
             float4 a = self_4[col];
             if (ok) {
@@ -2123,7 +2123,7 @@ tp_exchange_p2p_post_add_pre_norm_q8_kernel(
     // Phase 1: Push row t to peer VRAM over PCIe BAR1
     if constexpr (use_fp16) {
         const int n8_row = D >> 3;
-        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * 32 + t) * D;
+        half * peer_pay_row = (half *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * D;
         for (int col = tid; col < n8_row; col += BLOCK_SIZE) {
             const float4 a = self_4[col * 2 + 0];
             const float4 b = self_4[col * 2 + 1];
@@ -2139,7 +2139,7 @@ tp_exchange_p2p_post_add_pre_norm_q8_kernel(
             ((uint4 *) peer_pay_row)[col] = pack;
         }
     } else {
-        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * 32 + t) * D;
+        float * peer_pay_row = (float *) peer_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * D;
         for (int col = tid; col < D4; col += BLOCK_SIZE) {
             ((float4 *) peer_pay_row)[col] = self_4[col];
         }
@@ -2186,8 +2186,8 @@ tp_exchange_p2p_post_add_pre_norm_q8_kernel(
     // Phase 3: Compute u = self + peer in registers & accumulate post-RMSNorm sum_sq1
     const int ok = s_ok;
     const void * local_pay_row = use_fp16
-        ? (const void *) ((const half *)  my_recv_pay + ((size_t) parity * 32 + t) * D)
-        : (const void *) ((const float *) my_recv_pay + ((size_t) parity * 32 + t) * D);
+        ? (const void *) ((const half *)  my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * D)
+        : (const void *) ((const float *) my_recv_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * D);
     typedef uint32_t tp_u32x2 __attribute__((ext_vector_type(2)));
 
     float4 u[MAX_J];
@@ -2573,7 +2573,7 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     GGML_DEV_ENV_BOOL(p2p_dec_env, "GGML_TP_DECODE_P2P", false);
     static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
     if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) || (self_idx != 0 && self_idx != 1) ||
-            n_embd <= 0 || n_embd > g_tp_n_embd || n_tokens < 1 || n_tokens > 32 || n_tokens > g_tp_n_max ||
+            n_embd <= 0 || n_embd > g_tp_n_embd || n_tokens < 1 || n_tokens > GGML_CUDA_TP_P2P_DEC_MAX_TOK || n_tokens > g_tp_n_max ||
             !fp16_all || dec_q8 || !one_blk || g_tp_pay == nullptr) {
         return false;
     }
@@ -2640,7 +2640,7 @@ bool ggml_cuda_tp_p2p_rms_norm_mul_can_run(ggml_backend_cuda_context & ctx, cons
     const ggml_tensor * self = tp_node->src[0];
     const int n_embd   = (int) self->ne[0];
     const int n_tokens = (int) ggml_nrows(self);
-    if (n_tokens < 1 || n_tokens > 8 || n_tokens > (int) g_tp_n_max ||
+    if (n_tokens < 1 || n_tokens > 32 || n_tokens > (int) g_tp_n_max ||
             n_embd < 256 || n_embd > 1024 || n_embd % 256 != 0 || n_embd > g_tp_p2p_dec_embd) {
         return false;
     }
@@ -2718,7 +2718,7 @@ bool ggml_cuda_tp_p2p_wres_can_run(ggml_backend_cuda_context & ctx, const ggml_t
     const int n_embd   = (int) self->ne[0];
     const int n_tokens = (int) ggml_nrows(self);
     if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) ||
-            n_tokens < 1 || n_tokens > 8 || n_tokens > (int) g_tp_n_max ||
+            n_tokens < 1 || n_tokens > 32 || n_tokens > (int) g_tp_n_max ||
             n_embd < 32 || (n_embd % 8) != 0 || n_embd > 3 * 4 * 256 || n_embd > g_tp_p2p_dec_embd) {
         return false;
     }
@@ -2828,7 +2828,7 @@ bool ggml_cuda_tp_p2p_post_add_pre_norm_can_run(ggml_backend_cuda_context & ctx,
     const int n_embd   = (int) self->ne[0];
     const int n_tokens = (int) ggml_nrows(self);
     if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) ||
-            n_tokens < 1 || n_tokens > 32 || n_tokens > (int) g_tp_n_max ||
+            n_tokens < 1 || n_tokens > GGML_CUDA_TP_P2P_DEC_MAX_TOK || n_tokens > (int) g_tp_n_max ||
             n_embd < 32 || (n_embd % 8) != 0 || n_embd > 8192 || n_embd > g_tp_p2p_dec_embd) {
         return false;
     }
@@ -2923,7 +2923,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     static const bool fp16_all   = !getenv("GGML_TP_FP16") || atoi(getenv("GGML_TP_FP16")) != 0;
     static const bool fp16_pre   = !getenv("GGML_TP_PREFILL_FP16") || atoi(getenv("GGML_TP_PREFILL_FP16")) != 0;
-    const bool use_fp16          = fp16_all || (fp16_pre && n_tokens > 32);
+    const bool use_fp16          = fp16_all || (fp16_pre && n_tokens > GGML_CUDA_TP_P2P_DEC_MAX_TOK);
     static const bool force_spin = getenv("GGML_TP_FORCE_SPIN") && atoi(getenv("GGML_TP_FORCE_SPIN")) != 0;
     const bool time_on           = tp_time_enabled();
     const uint64_t timeout_ms    = tp_timeout_ms();
@@ -2965,7 +2965,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 #endif
     // When P2P decode is active, BOTH captured and eager n_tokens<=32 passes MUST use the P2P kernel so a
     // rank that invalidated its graph and re-runs eagerly stays 100% lockstep with a peer replaying a graph.
-    if ((is_capturing || force_spin || p2p_dec_active) && !tp_same_gpu_mode() && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max) {
+    if ((is_capturing || force_spin || p2p_dec_active) && !tp_same_gpu_mode() && n_tokens <= GGML_CUDA_TP_P2P_DEC_MAX_TOK && n_tokens <= (int) g_tp_n_max) {
         static const bool one_blk = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
         // GGML_TP_SPIN_CAP_MS (diagnostic): the cap of a GPU-side wait (15 s), raised to keep a hang in place for a debugger
         static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
@@ -3111,7 +3111,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // guarantees zero ROCr SDMA-ring ABBA deadlock with moe_cache_worker's H2D fill stream while
     // keeping both ranks 100% lockstep on the exact same exchange path.
     static const bool sdma_on      = !getenv("GGML_TP_PREFILL_SDMA") || atoi(getenv("GGML_TP_PREFILL_SDMA")) != 0;
-    static const int  sdma_min_tok = getenv("GGML_TP_SDMA_MIN_TOK") ? atoi(getenv("GGML_TP_SDMA_MIN_TOK")) : 1024;
+    GGML_DEV_ENV_INT(sdma_min_tok, "GGML_TP_SDMA_MIN_TOK", 1024);
     static const bool q8_pre       = !getenv("GGML_TP_PREFILL_Q8") || atoi(getenv("GGML_TP_PREFILL_Q8")) != 0;
     static const bool pipe_pre     = !getenv("GGML_TP_PREFILL_PIPE") || atoi(getenv("GGML_TP_PREFILL_PIPE")) != 0;
     if (sdma_on && !tp_same_gpu_mode() && n_tokens > sdma_min_tok && !is_capturing) {
@@ -3449,7 +3449,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         static const bool dec_q8 = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
         static const bool one_blk = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
         const int max_chunks_q8 = (n_tokens * n_embd / 8 + 1023) / 1024;
-        if (dec_q8 && one_blk && n_tokens <= 32 && n_tokens <= (int) g_tp_n_max && n_embd % 256 == 0 &&
+        if (dec_q8 && one_blk && n_tokens <= GGML_CUDA_TP_P2P_DEC_MAX_TOK && n_tokens <= (int) g_tp_n_max && n_embd % 256 == 0 &&
                 max_chunks_q8 >= 1 && max_chunks_q8 <= 5 && pay == g_tp_pay) {
             auto launch_ph = [&]<int MC, int PH>(int ok_in) {
                 tp_exchange_spin_1blk_q8_kernel<false, MC, PH><<<1, 1024, 0, ctx.stream()>>>(

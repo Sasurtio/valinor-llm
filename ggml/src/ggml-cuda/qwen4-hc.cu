@@ -26,7 +26,7 @@
 #include <mutex>
 #include <unordered_map>
 
-static constexpr int QWEN4_HC_MAX_TOKENS = 8;
+static constexpr int QWEN4_HC_MAX_TOKENS = 16;
 
 // GGML_CUDA_QWEN4_HC_DP4A: 0 = original F16/F32 path, 1 = DP4A K2 + K3 (default), 2 = DP4A K2 only
 static int qwen4_hc_dp4a_mode() {
@@ -1176,7 +1176,7 @@ static __device__ __forceinline__ void qwen4_hc_tp_stage(const ggml_cuda_tp_xarg
     const bool     act    = j < q / 8;
     const float  * srow   = x.self + (size_t) t * n_embd + e0;
     half         * my_row = x.use_p2p
-        ? ((half *) x.p2p_peer_pay + ((size_t) parity * 32 + t) * n_embd + e0)
+        ? ((half *) x.p2p_peer_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * n_embd + e0)
         : ((half *) x.pay + ((size_t) (x.self_idx * 2 + parity) * x.n_max + t) * n_embd + e0);
     float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), b = a;
     if (act) {
@@ -1251,7 +1251,7 @@ static __device__ __forceinline__ void qwen4_hc_tp_stage(const ggml_cuda_tp_xarg
     if (act) {
         if (s_ok) {
             const half * peer_row = x.use_p2p
-                ? ((const half *) x.p2p_my_pay + ((size_t) parity * 32 + t) * n_embd + e0)
+                ? ((const half *) x.p2p_my_pay + ((size_t) parity * GGML_CUDA_TP_P2P_DEC_MAX_TOK + t) * n_embd + e0)
                 : ((const half *) x.pay + ((size_t) ((1 - x.self_idx) * 2 + parity) * x.n_max + t) * n_embd + e0);
 #if defined(GGML_USE_HIP)
             typedef uint32_t q4_u32x4 __attribute__((ext_vector_type(4)));
@@ -1927,7 +1927,7 @@ bool ggml_cuda_mul_mat_q8_0_f32_supported(const ggml_tensor * src0, const ggml_t
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src1->ne[1] >= 1 && src1->ne[1] <= QWEN4_HC_MAX_TOKENS && src0->ne[0] % QK8_0 == 0 &&
-        src0->ne[0] <= QWEN4_HC_MM_MAX_N;
+        src0->ne[0] <= QWEN4_HC_MM_MAX_N && (size_t) src1->ne[1] * (size_t) src0->ne[0] * sizeof(float) <= 32768u;
 }
 
 void ggml_cuda_mul_mat_q8_0_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {

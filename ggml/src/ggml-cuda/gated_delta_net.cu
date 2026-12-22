@@ -149,15 +149,18 @@ static __device__ __forceinline__ void gated_delta_net_householder_body(
     const int64_t off_g = off_v + (int64_t) S_v * H * R;
     const int64_t off_b = off_g + H;
     if constexpr (replay) {
-        const auto & rp = a.rp;
-        const int n_prefix  = rp.mode == 2 ? 0 : rp.ctl ? rp.ctl[0] : rp.imm[0];
-        const int read_half = rp.ctl ? rp.ctl[1] : rp.imm[1];
-        defer = rp.ctl ? rp.ctl[2] != 0 : true;
+        const auto & rp         = a.rp;
+        const int *  ctl_s      = rp.ctl ? (rp.ctl + 4 * sequence) : nullptr;
+        const int    n_prefix   = rp.mode == 2 ? 0 : (ctl_s ? ctl_s[0] : rp.imm[0]);
+        const int    read_half  = ctl_s ? ctl_s[1] : rp.imm[1];
+        defer                   = ctl_s ? (ctl_s[2] != 0) : true;
+        const int    stash_slot = ctl_s ? ctl_s[3] : 0;
         if (rp.mode == 1 && n_prefix == 0 && curr_state - col * S_k == state) {
             return;
         }
-        const float * st_rd = rp.stash + (int64_t) read_half * rp.w * rp.row;
-        st_wr = rp.stash + (int64_t) (1 - read_half) * rp.w * rp.row;
+        float *       st_base = rp.stash + (int64_t) stash_slot * (2 * rp.w * rp.row);
+        const float * st_rd   = st_base + (int64_t) read_half * rp.w * rp.row;
+        st_wr                 = st_base + (int64_t) (1 - read_half) * rp.w * rp.row;
         for (int t = 0; t < n_prefix; ++t) {
             const float * row   = st_rd + t * rp.row;
             const float   g_val = expf(row[off_g + h_idx]);
@@ -366,7 +369,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         const ggml_tensor * stash = dst->src[6];
         gdn_replay_args hh_rp = { nullptr, nullptr, 0, 0, H * r_hh, 0, { 0, 0 } };
         if (stash != nullptr) {
-            GGML_ASSERT(!keep_rs && n_seqs == 1);
+            GGML_ASSERT(!keep_rs);
             hh_rp.stash = (float *) stash->data;
             hh_rp.ctl   = (const int *) dst->src[7]->data;
             hh_rp.row   = stash->ne[0];
@@ -375,15 +378,15 @@ static void ggml_cuda_op_gated_delta_net_impl(
             if (mode == 1) {
                 gdp_hh_args ca = {};
                 ca.curr_state = s_d; ca.state = state_d;
-                ca.H = H; ca.n_tokens = 0; ca.n_seqs = 1;
+                ca.H = H; ca.n_tokens = 0; ca.n_seqs = n_seqs;
                 ca.scale = 1.0f / sqrtf((float) S_k);
                 ca.state_slot_stride = state_slot_stride; ca.K = 1;
                 ca.state_ids = state_ids; ca.state_row_stride = state_row_stride;
                 ca.rp = hh_rp; ca.st_slc = hh_st_slc;
                 const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
                 int num_warps = 4;
-                while (num_warps > 1 && H * (S_v / (gdn_cols_per_warp * num_warps)) < nsm) { num_warps /= 2; }
-                dim3 grid_dims(H, 1, (S_v + gdn_cols_per_warp * num_warps - 1) / (gdn_cols_per_warp * num_warps));
+                while (num_warps > 1 && H * n_seqs * (S_v / (gdn_cols_per_warp * num_warps)) < nsm) { num_warps /= 2; }
+                dim3 grid_dims(H, n_seqs, (S_v + gdn_cols_per_warp * num_warps - 1) / (gdn_cols_per_warp * num_warps));
                 dim3 block_dims(32, num_warps, 1);
                 const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, ctx.stream());
                 ggml_cuda_mk_direct(ctx.mk, ctx.stream());
@@ -603,7 +606,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     gdn_replay_args rp = { nullptr, nullptr, 0, 0, neqk1 };
     if (const ggml_tensor * stash = dst->src[6]) {
-        GGML_ASSERT(!keep_rs && n_seqs == 1);
+        GGML_ASSERT(!keep_rs);
         rp.stash = (float *) stash->data;
         rp.ctl   = (const int *) dst->src[7]->data;
         rp.row   = stash->ne[0];
@@ -612,7 +615,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         // on the committed state, read where the commit wrote it
         rp.mode  = mode;
         if (mode != 0) {
-            GGML_ASSERT(cache != nullptr && !wmma && !kda && n_seqs == 1);
+            GGML_ASSERT(cache != nullptr && !wmma && !kda);
         }
         if (mode == 1) {
             launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
@@ -1035,11 +1038,13 @@ k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
     const int64_t off_g = off_v + (int64_t) DV * H * R;
     const int64_t off_b = off_g + H;
     if constexpr (REPLAY) {
-        const int n_prefix  = a.replay_mode == 2 ? 0 : (a.ctl ? a.ctl[0] : 0);
-        const int read_half = a.ctl ? a.ctl[1] : 0;
-        defer               = a.ctl ? (a.ctl[2] != 0) : true;
-        const float * st_rd = a.stash + (int64_t) read_half * a.stash_w * a.stash_row;
-        st_wr               = a.stash + (int64_t) (1 - read_half) * a.stash_w * a.stash_row;
+        const int n_prefix   = a.replay_mode == 2 ? 0 : (a.ctl ? a.ctl[0] : 0);
+        const int read_half  = a.ctl ? a.ctl[1] : 0;
+        defer                = a.ctl ? (a.ctl[2] != 0) : true;
+        const int stash_slot = a.ctl ? a.ctl[3] : 0;
+        float *       st_base = a.stash + (int64_t) stash_slot * (2 * a.stash_w * a.stash_row);
+        const float * st_rd   = st_base + (int64_t) read_half * a.stash_w * a.stash_row;
+        st_wr                 = st_base + (int64_t) (1 - read_half) * a.stash_w * a.stash_row;
 
         for (int pt = 0; pt < n_prefix; ++pt) {
             const float * row   = st_rd + (int64_t) pt * a.stash_row;

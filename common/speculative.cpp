@@ -1050,6 +1050,9 @@ struct draft_len_rule {
         int64_t t_prev = 0;
     };
     bool warmed = false;
+    int64_t last_cpu_sample_us = 0;
+    double  last_e_cpu = 0.0;
+    double  last_l_cpu = 0.0;
     std::vector<state> st;
 
     // qwen4: the target is Qwen4-35B-A3B (qwen4exp), whose calibration is the default; otherwise the 24 Nov. one
@@ -1181,9 +1184,21 @@ struct draft_len_rule {
         const double dt = a.t_prev > 0 ? (t_now - a.t_prev) / 1000.0 : 0.0;
         uint64_t cr = 0, cev = 0, cl = 0;
         const bool has_cpu = llama_moe_cpu_counts(&cr, &cev, &cl);
-        const double e_cpu = has_cpu ? (double) (cev - ce0) : 0.0;
-        const double l = has_cpu ? (double) (cl - cl0) : 0.0;
-        ce0 = cev; cl0 = cl;
+        double e_cpu = 0.0;
+        double l     = 0.0;
+        if (has_cpu) {
+            // Multiple concurrent slots call accept() back-to-back in the same step (within ~100 us);
+            // sample the global process MoE CPU delta once per step so slots 1..N don't read 0.
+            if (last_cpu_sample_us == 0 || (t_now - last_cpu_sample_us) > 500) {
+                last_e_cpu = (double) (cev - ce0);
+                last_l_cpu = (double) (cl  - cl0);
+                ce0 = cev;
+                cl0 = cl;
+                last_cpu_sample_us = t_now;
+            }
+            e_cpu = last_e_cpu;
+            l     = last_l_cpu;
+        }
         double w_tok = 0.0, w_ms = 0.0, w_l = 0.0, w_k = 0.0;
         if (dt > 0.0) {
             const int    kk   = std::min(k, KMAX);
@@ -1403,6 +1418,21 @@ struct df2_c_cfg {
     int32_t  window_full;
     int32_t  is_dspine;
     int32_t  dspine_code;
+    int32_t  n_slots;
+};
+
+struct df2_c_draft_req {
+    int32_t       slot;
+    int32_t       n_new;
+    int64_t       row0;
+    const float * taps_host;
+    int32_t       use_dev_taps;
+    int64_t       pos0;
+    int32_t       anchor;
+    const float * anchor_embd;
+    int32_t       max_drafts;
+    int32_t     * drafts;
+    float       * probs;
 };
 
 struct df2_c_tensor_desc {
@@ -1720,7 +1750,7 @@ static bool df2_read_dspine_codebook_tensor(const ggml_tensor * t, std::vector<u
 // Build native GPU DFlash2 directly from a loaded DFlash2 GGUF llama_model (supports Q8_0, Q4_0, Q4_K_M, BF16, etc.,
 // spliced FR65k, --spec-draft-vocab, full 248k vocab, and LLAMA_TP_VOCAB_SPLIT=1).
 static void * df2_native_create_from_model(const llama_model * model_tgt, const llama_model * model_dft,
-                                           const std::vector<int32_t> & cli_vocab, bool & out_gpu_embd) {
+                                           const std::vector<int32_t> & cli_vocab, bool & out_gpu_embd, int32_t n_slots = 1) {
     out_gpu_embd = false;
     typedef void * (*init_t)(const df2_c_cfg *, const df2_c_tensor_desc *, int, const void *, int32_t,
                              const int32_t *, int64_t, const float *, char *, size_t);
@@ -1861,6 +1891,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     cfg.window_full    = window_full;
     cfg.is_dspine      = is_dspine ? 1 : 0;
     cfg.dspine_code    = ds_code;
+    cfg.n_slots        = std::max(1, n_slots);
     for (uint32_t i = 0; i < n_taps; ++i) {
         cfg.taps[i] = tap_ids[i];
     }
@@ -2190,6 +2221,7 @@ static std::string g_df2_pre_src;
 // Phase 2B deferred init: build native GPU DFlash2 inside target moe-cache after moe-cache sizes itself
 // so WDDM/ROCr never sees a startup cudaMalloc high-water mark from [blob | dhead | tmp | rows].
 static bool                 g_df2_defer_evict = false;
+static int32_t              g_df2_defer_n_slots = 1;
 static std::vector<int32_t> g_df2_defer_vocab;
 static std::string          g_df2_defer_pack;
 static std::string          g_df2_defer_src;
@@ -2603,16 +2635,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         void * d = nullptr;
         void (*free_)(void *) = nullptr;
         void (*reset)(void *) = nullptr;
+        void (*reset_slot)(void *, int) = nullptr;
         void (*truncate)(void *, int64_t) = nullptr;
+        void (*truncate_slot)(void *, int, int64_t) = nullptr;
         void (*set_max)(void *, int) = nullptr;
         bool (*ctx_host)(void *, const float *, int64_t, int64_t) = nullptr;
+        bool (*ctx_host_slot)(void *, int, const float *, int64_t, int64_t) = nullptr;
         bool (*ptrs_local)(const void *, const float * const *, int) = nullptr;
         bool (*ctx_dev)(void *, const float * const *, int, int64_t, int64_t, int64_t) = nullptr;
+        bool (*ctx_dev_slot)(void *, int, const float * const *, int, int64_t, int64_t, int64_t) = nullptr;
         bool (*draft)(void *, const float * const *, int, int64_t, const float *, int, int64_t, int32_t, const float *, int32_t *, float *) = nullptr;
+        bool (*draft_batch)(void *, const df2_c_draft_req *, int, const float * const *, int) = nullptr;
         bool (*read_dev_taps)(void *, const float * const *, int, int64_t, int, float *) = nullptr;
         size_t (*state_size)(const void *, int64_t) = nullptr;
         size_t (*get_state)(void *, int64_t, void *, size_t) = nullptr;
+        size_t (*get_state_slot)(void *, int, int64_t, void *, size_t) = nullptr;
         bool (*set_state)(void *, const void *, size_t, int64_t *) = nullptr;
+        bool (*set_state_slot)(void *, int, const void *, size_t, int64_t *) = nullptr;
         bool (*bind_moe_cache)(void *, void *) = nullptr;
         bool (*evict_vram)(void *) = nullptr;
         bool (*restore_vram)(void *) = nullptr;
@@ -2621,18 +2660,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const ggml_tensor * tok_embd = nullptr;
         bool   gpu_embd = false;
         float  embd_scale = 0.0f;
+        int    n_slots = 1;
+        bool   target_is_dense = false;
+        bool   target_heavy_moe = false;
+        bool   target_is_hybrid = false;
         std::vector<uint8_t> row;
         std::vector<float>   embd;
-        int64_t pend_pos0     = -1;    // committed rows not in the ring yet: positions pend_pos0 ..., pend_n of them
-        int     pend_n        = 0;
-        bool    pend_dev      = false; // in the target's last decode, on its device (else pend_host)
-        int64_t pend_dev_row0 = 0;     // starting row offset inside target's layer_inp_dev buffers
-        std::vector<float> pend_host;
-        std::vector<float> taps_buf;
-        int64_t ring_hi   = 0;     // one past the highest position committed into the ring
+        std::vector<float>   taps_buf;
         // LLAMA_DFLASH_STATS=<file>: a line a verified window: its drafts' count, how many were accepted, their probabilities
         FILE * stat_f = nullptr;
-        std::vector<float> stat_p;
         // Phase C3.1 (Carnelian --lookup-chain + ef42c2fd): O(1) incremental 4-gram suffix lookup
         struct suffix_lookup {
             static constexpr uint32_t TAB_BITS = 16;
@@ -2708,8 +2744,71 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 return -1;
             }
-        } lookup;
+        };
+        struct slot_state_t {
+            int64_t pend_pos0     = -1;    // committed rows not in the ring yet: positions pend_pos0 ..., pend_n of them
+            int     pend_n        = 0;
+            bool    pend_dev      = false; // in the target's last decode, on its device (else pend_host)
+            int64_t pend_dev_row0 = 0;     // starting row offset inside target's layer_inp_dev buffers
+            std::vector<float> pend_host;
+            int64_t ring_hi       = 0;     // one past the highest position committed into the ring
+            bool    ring_stale    = false; // true if ctx commits were skipped while conc_cap == 0
+            std::vector<float> stat_p;
+            suffix_lookup lookup;
+        };
+        std::vector<slot_state_t> slots;
+        std::vector<float>        stat_p;  // used by ggml draft_ref stats
     } nat;
+
+    // Phase 1.2: Concurrency-aware adaptive n_max(S).
+    // Preserves full n_max when S <= 1 (zero single-stream regression). Under concurrency (S >= 2),
+    // tapers speculative length to match GPU batch arithmetic intensity & draft LM-head tiling.
+    // Overrideable live via /dev/reconfigure:
+    //   LLAMA_SPEC_CONC_CAP=0           -> disable concurrency cap (always full n_max)
+    //   LLAMA_SPEC_CONC_NMAX=N          -> force cap N for all S >= 2 (0 disables drafting at S >= 2)
+    //   LLAMA_SPEC_CONC_NMAX=a,b,c,d    -> custom caps for S=2, S=3..4, S=5..8, S>=9
+    int nat_conc_n_max(int n_active, int base_n_max) const {
+        if (n_active <= 1) {
+            return base_n_max;
+        }
+        if (const char * cap_env = getenv("LLAMA_SPEC_CONC_CAP"); cap_env && cap_env[0] && atoi(cap_env) == 0) {
+            return base_n_max;
+        }
+        if (const char * ov = getenv("LLAMA_SPEC_CONC_NMAX"); ov && ov[0]) {
+            int c[4] = { -1, -1, -1, -1 };
+            const int n_parsed = sscanf(ov, "%d,%d,%d,%d", &c[0], &c[1], &c[2], &c[3]);
+            if (n_parsed == 1 && c[0] >= 0) {
+                return std::min(base_n_max, c[0]);
+            }
+            if (n_parsed >= 2) {
+                const int idx = (n_active == 2) ? 0 : (n_active <= 4 ? 1 : (n_active <= 8 ? 2 : 3));
+                const int v   = c[std::min(idx, n_parsed - 1)];
+                if (v >= 0) {
+                    return std::min(base_n_max, v);
+                }
+            }
+        }
+        int cap = base_n_max;
+        if (nat.target_is_dense) {
+            // Dense Muse-Glimmer:
+            //   S=2 -> cap=3 (M=2*4=8 stays inside MMVQ + 1-block P2P: +22-41% vs M=12)
+            //   S=3..4 -> cap=3 (M<=16 fits one MMQ J=16 tile & one 4-slot DFlash2 batch)
+            //   S>=5 -> cap=0 (zero-overhead pure batching beats drafting + 2x draft microbatches)
+            if (n_active == 2)      { cap = 3; }
+            else if (n_active <= 4) { cap = 3; }
+            else                    { cap = 0; }
+        } else if (nat.target_heavy_moe) {
+            // Heavy-spilling MoE (e.g. 125B 512-expert Agnes): draft tokens amplify CPU/PCIe expert misses rapidly
+            cap = (n_active == 2) ? 2 : 0;
+        } else {
+            // Near-all-resident MoE (Qwen4-35B, NemoChonk-95B)
+            if (n_active == 2)      { cap = 4; }
+            else if (n_active <= 4) { cap = 2; }
+            else if (n_active <= 6) { cap = 1; }
+            else                    { cap = 0; }
+        }
+        return std::min(base_n_max, cap);
+    }
 
     // a token's row of the target's embedding table, as floats
     bool nat_embd(llama_token t, float * out) {
@@ -2745,24 +2844,46 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void nat_init(const char * pack, const llama_model * model_tgt, const llama_model * model_dft) {
-        nat.free_         = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_free");
-        nat.reset         = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_reset");
-        nat.truncate      = (void (*)(void *, int64_t)) df2_proc("ggml_backend_cuda_dflash2_truncate");
-        nat.set_max       = (void (*)(void *, int)) df2_proc("ggml_backend_cuda_dflash2_set_max_drafts");
-        nat.ctx_host      = (bool (*)(void *, const float *, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_host");
-        nat.ptrs_local    = (bool (*)(const void *, const float * const *, int)) df2_proc("ggml_backend_cuda_dflash2_ptrs_local");
-        nat.ctx_dev       = (bool (*)(void *, const float * const *, int, int64_t, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_dev");
-        nat.draft         = (decltype(nat.draft)) df2_proc("ggml_backend_cuda_dflash2_draft");
-        nat.read_dev_taps = (bool (*)(void *, const float * const *, int, int64_t, int, float *)) df2_proc("ggml_backend_cuda_dflash2_read_dev_taps");
+        nat.free_           = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_free");
+        nat.reset           = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_reset");
+        nat.reset_slot      = (void (*)(void *, int)) df2_proc("ggml_backend_cuda_dflash2_reset_slot");
+        nat.truncate        = (void (*)(void *, int64_t)) df2_proc("ggml_backend_cuda_dflash2_truncate");
+        nat.truncate_slot   = (void (*)(void *, int, int64_t)) df2_proc("ggml_backend_cuda_dflash2_truncate_slot");
+        nat.set_max         = (void (*)(void *, int)) df2_proc("ggml_backend_cuda_dflash2_set_max_drafts");
+        nat.ctx_host        = (bool (*)(void *, const float *, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_host");
+        nat.ctx_host_slot   = (bool (*)(void *, int, const float *, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_host_slot");
+        nat.ptrs_local      = (bool (*)(const void *, const float * const *, int)) df2_proc("ggml_backend_cuda_dflash2_ptrs_local");
+        nat.ctx_dev         = (bool (*)(void *, const float * const *, int, int64_t, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_dev");
+        nat.ctx_dev_slot    = (bool (*)(void *, int, const float * const *, int, int64_t, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_dev_slot");
+        nat.draft           = (decltype(nat.draft)) df2_proc("ggml_backend_cuda_dflash2_draft");
+        nat.draft_batch     = (decltype(nat.draft_batch)) df2_proc("ggml_backend_cuda_dflash2_draft_batch");
+        nat.read_dev_taps   = (bool (*)(void *, const float * const *, int, int64_t, int, float *)) df2_proc("ggml_backend_cuda_dflash2_read_dev_taps");
         nat.state_size      = (size_t (*)(const void *, int64_t)) df2_proc("ggml_backend_cuda_dflash2_state_size");
         nat.get_state       = (size_t (*)(void *, int64_t, void *, size_t)) df2_proc("ggml_backend_cuda_dflash2_get_state");
+        nat.get_state_slot  = (size_t (*)(void *, int, int64_t, void *, size_t)) df2_proc("ggml_backend_cuda_dflash2_get_state_slot");
         nat.set_state       = (bool (*)(void *, const void *, size_t, int64_t *)) df2_proc("ggml_backend_cuda_dflash2_set_state");
+        nat.set_state_slot  = (bool (*)(void *, int, const void *, size_t, int64_t *)) df2_proc("ggml_backend_cuda_dflash2_set_state_slot");
         nat.bind_moe_cache  = (bool (*)(void *, void *)) df2_proc("ggml_backend_cuda_dflash2_bind_moe_cache");
         nat.evict_vram      = (bool (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_evict_vram");
         nat.restore_vram    = (bool (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_restore_vram");
         nat.is_evicted      = (bool (*)(const void *)) df2_proc("ggml_backend_cuda_dflash2_is_evicted");
         nat.evictable_bytes = (size_t (*)(const void *)) df2_proc("ggml_backend_cuda_dflash2_evictable_bytes");
-        nat.tok_embd      = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
+        nat.tok_embd        = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
+        nat.n_slots         = std::max<int>(1, (int) this->n_seq);
+        nat.slots.assign((size_t) nat.n_slots, native_t::slot_state_t{});
+        {
+            char arch[64] = {};
+            if (model_tgt && llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0) {
+                nat.target_is_dense = (strcmp(arch, "muse-glimmer") == 0);
+                if (strcmp(arch, "qwen4exp") == 0) {
+                    char ebuf[32] = {};
+                    if (llama_model_meta_val_str(model_tgt, "qwen4exp.expert_count", ebuf, sizeof(ebuf)) > 0 && atoi(ebuf) >= 512) {
+                        nat.target_heavy_moe = true;
+                    }
+                }
+            }
+            nat.target_is_hybrid = model_tgt && (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt));
+        }
         {
             char sbuf[32] = {};
             if (llama_model_meta_val_str(model_dft, "dflash.embedding_scale", sbuf, sizeof(sbuf)) >= 0) {
@@ -2783,8 +2904,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         } else if (g_df2_defer_evict) {
             const std::vector<int32_t> defer_vocab = std::move(g_df2_defer_vocab);
             const std::string          defer_pack  = std::move(g_df2_defer_pack);
+            const int32_t              defer_slots = g_df2_defer_n_slots;
             src_label                              = std::move(g_df2_defer_src);
-            g_df2_defer_evict = false;
+            g_df2_defer_evict   = false;
+            g_df2_defer_n_slots = 1;
             g_df2_defer_vocab.clear();
             g_df2_defer_pack.clear();
             g_df2_defer_src.clear();
@@ -2800,27 +2923,27 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 ~InitMsReset() { if (fn) { fn(nullptr); } }
             } init_ms_reset { set_init_ms };
 
-            if (!defer_pack.empty() && !llama_model_is_dspine(model_dft)) {
+            if (!defer_pack.empty() && defer_slots <= 1 && !llama_model_is_dspine(model_dft)) {
                 nat.d = df2_native_create(defer_pack.c_str(), model_tgt, model_dft, nat.gpu_embd);
             } else {
-                nat.d = df2_native_create_from_model(model_tgt, model_dft, defer_vocab, nat.gpu_embd);
+                nat.d = df2_native_create_from_model(model_tgt, model_dft, defer_vocab, nat.gpu_embd, defer_slots);
             }
             // If target had no moe-cache (e.g. dense model), nat.d initialized with normal cudaMalloc.
-        } else if (pack && !llama_model_is_dspine(model_dft)) {
+        } else if (pack && nat.n_slots <= 1 && !llama_model_is_dspine(model_dft)) {
             nat.d = df2_native_create(pack, model_tgt, model_dft, nat.gpu_embd);
             src_label = pack;
         } else if (llama_model_is_dspine(model_dft) ? df2_dspine_native_env_on() : df2_native_env_on()) {
-            nat.d = df2_native_create_from_model(model_tgt, model_dft, {}, nat.gpu_embd);
+            nat.d = df2_native_create_from_model(model_tgt, model_dft, {}, nat.gpu_embd, nat.n_slots);
             src_label = "GGUF";
         }
         if (!nat.d) {
             return;
         }
         nat.set_max(nat.d, this->params.n_max);
-        LOG_INF("%s: - native GPU %s drafter (%s, %s anchor lookup), up to %d drafts\n",
+        LOG_INF("%s: - native GPU %s drafter (%s, %s anchor lookup, %d slots), up to %d drafts\n",
                 __func__, llama_model_is_dspine(model_dft) ? "DSpine" : "DFlash2",
                 src_label.empty() ? "GGUF" : src_label.c_str(),
-                nat.gpu_embd ? "GPU" : "host", this->params.n_max);
+                nat.gpu_embd ? "GPU" : "host", nat.n_slots, this->params.n_max);
     }
 
     int32_t nat_tail_window  = 0;
@@ -2828,6 +2951,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool    taps_enabled     = true;
 
     void set_prompt_rem(int32_t rem_after_batch) override {
+        // Called right before llama_process(ctx_tgt): flush any unconsumed device-resident pending
+        // verification taps across all slots before the upcoming target decode overwrites layer_inp_dev.
+        if (nat.d) {
+            for (int s = 0; s < (int) nat.slots.size(); ++s) {
+                if (nat.slots[(size_t) s].pend_n > 0 && nat.slots[(size_t) s].pend_dev) {
+                    nat_commit_pending_now(s);
+                }
+            }
+        }
         prompt_rem_after = rem_after_batch > 0 ? rem_after_batch : 0;
     }
 
@@ -2857,11 +2989,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (!nat.d || !nat.evict_vram) {
             return false;
         }
+        if (this->params.ctx_tgt) {
+            llama_synchronize(this->params.ctx_tgt);
+        }
         if (nat.evict_vram(nat.d)) {
-            nat.pend_n        = 0;
-            nat.pend_pos0     = -1;
-            nat.pend_dev      = false;
-            nat.pend_dev_row0 = 0;
+            for (auto & sl : nat.slots) {
+                sl.pend_n        = 0;
+                sl.pend_pos0     = -1;
+                sl.pend_dev      = false;
+                sl.pend_dev_row0 = 0;
+            }
             return true;
         }
         return false;
@@ -2884,6 +3021,47 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         return nat.d && nat.is_evicted && nat.is_evicted(nat.d);
     }
 
+    void nat_reset_slot(int slot) {
+        if (nat.reset_slot) {
+            nat.reset_slot(nat.d, slot);
+        } else if (slot == 0 && nat.reset) {
+            nat.reset(nat.d);
+        }
+    }
+
+    void nat_truncate_slot(int slot, int64_t pos_from) {
+        // Drain ctx_tgt (including hosted MoE blocks) before synchronizing d->cs on HIP/CUDA.
+        if (this->params.ctx_tgt) {
+            llama_synchronize(this->params.ctx_tgt);
+        }
+        if (nat.truncate_slot) {
+            nat.truncate_slot(nat.d, slot, pos_from);
+        } else if (slot == 0 && nat.truncate) {
+            nat.truncate(nat.d, pos_from);
+        } else {
+            nat_reset_slot(slot);
+        }
+    }
+
+    bool nat_ctx_host_slot(int slot, const float * data, int64_t n_rows, int64_t pos0) {
+        // On non-final prompt chunks (has_output == false), ctx_tgt may still have an async captured graph
+        // waiting on this thread to serve hosted MoE blocks; sync ctx_tgt before pageable hipMemcpyAsync on d->cs.
+        if (this->params.ctx_tgt) {
+            llama_synchronize(this->params.ctx_tgt);
+        }
+        if (nat.ctx_host_slot) {
+            return nat.ctx_host_slot(nat.d, slot, data, n_rows, pos0);
+        }
+        return slot == 0 && nat.ctx_host && nat.ctx_host(nat.d, data, n_rows, pos0);
+    }
+
+    bool nat_ctx_dev_slot(int slot, const float * const * layers, int n_layers, int64_t row0, int64_t n_rows, int64_t pos0) {
+        if (nat.ctx_dev_slot) {
+            return nat.ctx_dev_slot(nat.d, slot, layers, n_layers, row0, n_rows, pos0);
+        }
+        return slot == 0 && nat.ctx_dev && nat.ctx_dev(nat.d, layers, n_layers, row0, n_rows, pos0);
+    }
+
     bool nat_process(const common_batch & b) {
         const int32_t rem_after = prompt_rem_after;
         prompt_rem_after = 0;
@@ -2892,52 +3070,42 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (n <= 0 || !b.has_token()) {
             return true;
         }
-        const llama_pos p0 = b.tokens[0].pos[0];
-        if (p0 < nat.ring_hi) {
-            // New request (p0 == 0) resets the epoch; partial rewind truncates only positions >= p0 so [0, p0) stays warm
-            if (p0 <= 0 || !nat.truncate) {
-                nat.reset(nat.d);
-                nat.ring_hi = 0;
-            } else {
-                nat.truncate(nat.d, p0);
-                nat.ring_hi = p0;
+
+        // Group batch rows by seq_id and verify per-seq contiguity
+        std::vector<int32_t> seq_beg(nat.n_slots, -1);
+        std::vector<int32_t> seq_end(nat.n_slots, -1);
+        std::vector<int32_t> seq_cnt(nat.n_slots, 0);
+        int n_seqs_in_batch = 0;
+        for (int32_t k = 0; k < n; ++k) {
+            const llama_seq_id sid = b.tokens[k].seq_id;
+            if (sid < 0 || sid >= nat.n_slots) {
+                continue;
             }
-            nat.pend_n = 0;
-            nat.pend_pos0 = -1;
-            nat.pend_dev = false;
-            nat.pend_dev_row0 = 0;
+            if (seq_beg[sid] < 0) {
+                seq_beg[sid] = k;
+                ++n_seqs_in_batch;
+            }
+            seq_end[sid] = k;
+            ++seq_cnt[sid];
         }
-        // Sliding-window prefill optimization (opt-out via LLAMA_DFLASH_SKIP_NONTAIL=0):
-        // when >= nat_tail_window prompt tokens remain AFTER this ubatch, every row in this ubatch would be
-        // completely evicted from DFlash2's fixed-size KV ring before generation starts -> skip context_dev cleanly!
-        static const bool skip_nontail = !(getenv("LLAMA_DFLASH_SKIP_NONTAIL") && atoi(getenv("LLAMA_DFLASH_SKIP_NONTAIL")) == 0) &&
-                                         !getenv("LLAMA_DFLASH_CAPTURE");
-        if (skip_nontail && nat_tail_window > 0 && rem_after >= nat_tail_window && n > block_size) {
-            nat.pend_n = 0;
-            nat.pend_dev = false;
-            nat.pend_dev_row0 = 0;
-            nat.ring_hi = std::max<int64_t>(nat.ring_hi, (int64_t) b.tokens[n - 1].pos[0] + 1);
+        if (n_seqs_in_batch == 0) {
             return true;
         }
-        // rows still held on the host (e.g. a prompt's last row or restored pending rows, no round since): into the ring first
-        if (nat.pend_n > 0 && !nat.pend_dev && nat.pend_pos0 + nat.pend_n <= p0) {
-            nat.ctx_host(nat.d, nat.pend_host.data(), nat.pend_n, nat.pend_pos0);
-            nat.ring_hi = std::max<int64_t>(nat.ring_hi, nat.pend_pos0 + nat.pend_n);
+
+        // Any slot still holding stale pend_dev from a previous target decode cannot reuse overwritten layer_inp_dev
+        for (int s = 0; s < nat.n_slots; ++s) {
+            auto & sl = nat.slots[(size_t) s];
+            if (sl.pend_n > 0 && sl.pend_dev) {
+                sl.pend_n        = 0;
+                sl.pend_pos0     = -1;
+                sl.pend_dev      = false;
+                sl.pend_dev_row0 = 0;
+            }
         }
-        nat.pend_n = 0;
-        nat.pend_dev = false;
-        nat.pend_dev_row0 = 0;
 
         const int32_t row_first = llama_get_embeddings_layer_inp_first(ctx_tgt);
         int64_t dev_row0 = 0, dev_rows = 0;
         static const bool host_only = getenv("LLAMA_DFLASH_NAT_HOST") && atoi(getenv("LLAMA_DFLASH_NAT_HOST")) != 0;
-        if (host_only && n <= block_size) {
-            nat_gather_host(0, n, row_first, nat.pend_host);
-            nat.pend_pos0 = p0;
-            nat.pend_n    = n;
-            nat.pend_dev  = false;
-            return true;
-        }
         const float * dev_layers[8] = {};
         bool have_dev = !host_only && !df2_no_taps() && target_layer_ids_n > 0 && target_layer_ids_n <= 8;
         if (have_dev) {
@@ -2965,75 +3133,215 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 llama_set_embeddings_layer_inp_dev_only(ctx_tgt, true);
             }
         }
-        if (n <= block_size) {
-            if (have_dev && dev_row0 == 0 && dev_rows == n) {
-                // a verification: its accepted rows are committed inside the next round's fused graph
-                nat.pend_pos0     = p0;
-                nat.pend_n        = n;
-                nat.pend_dev      = true;
-                nat.pend_dev_row0 = 0;
-                return true;
+
+        static const bool skip_nontail = !(getenv("LLAMA_DFLASH_SKIP_NONTAIL") && atoi(getenv("LLAMA_DFLASH_SKIP_NONTAIL")) == 0) &&
+                                         !getenv("LLAMA_DFLASH_CAPTURE");
+
+        for (int sid = 0; sid < nat.n_slots; ++sid) {
+            if (seq_beg[sid] < 0) {
+                continue;
             }
-            nat_gather_host(0, n, row_first, nat.pend_host);
-            nat.pend_pos0     = p0;
-            nat.pend_n        = n;
-            nat.pend_dev      = false;
-            nat.pend_dev_row0 = 0;
-            return true;
-        }
-        // DIAGNOSTIC / TRAINING DATA LLAMA_DFLASH_CAPTURE=<file>
-        static const char * cap_path = getenv("LLAMA_DFLASH_CAPTURE");
-        if (cap_path && n > block_size) {
-            static FILE * cf = fopen(cap_path, "ab");
-            const int32_t a0 = std::max<int32_t>(0, row_first);
-            const int32_t m  = n - a0;
-            std::vector<float> rows;
-            nat_gather_host(a0, n, row_first, rows);
-            std::vector<ggml_fp16_t> h(rows.size());
-            ggml_fp32_to_fp16_row(rows.data(), h.data(), (int64_t) rows.size());
-            std::vector<int32_t> toks(m);
-            for (int32_t i = 0; i < m; ++i) {
-                toks[i] = b.tokens[a0 + i].id;
-            }
-            const int32_t hdr[2] = { m, (int32_t) b.tokens[a0].pos[0] };
-            fwrite(hdr, sizeof(int32_t), 2, cf);
-            fwrite(toks.data(), sizeof(int32_t), m, cf);
-            fwrite(h.data(), sizeof(ggml_fp16_t), h.size(), cf);
-            fflush(cf);
-        }
-        // Prompt prefill (all tokens are committed): ingest only the surviving sliding-window tail directly into the ring.
-        int32_t a = df2_no_taps() ? n : std::max<int32_t>(0, row_first);
-        if (skip_nontail && nat_tail_window > 0 && rem_after > 0 && rem_after < nat_tail_window) {
-            const int32_t keep = nat_tail_window - rem_after;
-            if (keep < n) {
-                a = std::max<int32_t>(a, n - keep);
-            }
-        }
-        if (a < n) {
-            if (have_dev && nat.ctx_dev && dev_row0 <= a && dev_row0 + dev_rows >= n) {
-                nat.ctx_dev(nat.d, dev_layers, (int) target_layer_ids_n, a - dev_row0, n - a, b.tokens[a].pos[0]);
-            } else {
-                static const bool tm = getenv("LLAMA_DFLASH_NAT_TIMING") && atoi(getenv("LLAMA_DFLASH_NAT_TIMING")) != 0;
-                const int64_t t0 = ggml_time_us();
-                nat_gather_host(a, n, row_first, nat.taps_buf);
-                if (tm) {
-                    LOG_INF("dflash2 timing: gather %d rows: %.1f ms\n", n - a, (ggml_time_us() - t0) / 1e3);
+            const int32_t r_beg  = seq_beg[sid];
+            const int32_t r_end  = seq_end[sid];
+            const int32_t seq_n  = r_end - r_beg + 1;
+            const bool is_contig = (seq_cnt[sid] == seq_n);
+            auto & sl            = nat.slots[(size_t) sid];
+            const llama_pos p0   = b.tokens[r_beg].pos[0];
+
+            if (p0 < sl.ring_hi) {
+                // New request (p0 == 0) resets the slot epoch; partial rewind truncates positions >= p0 so [0, p0) stays warm
+                if (p0 <= 0) {
+                    nat_reset_slot(sid);
+                    sl.ring_hi    = 0;
+                    sl.ring_stale = false;
+                } else {
+                    nat_truncate_slot(sid, p0);
+                    sl.ring_hi = p0;
                 }
-                nat.ctx_host(nat.d, nat.taps_buf.data(), n - a, b.tokens[a].pos[0]);
+                sl.pend_n        = 0;
+                sl.pend_pos0     = -1;
+                sl.pend_dev      = false;
+                sl.pend_dev_row0 = 0;
             }
+
+            // Sliding-window prefill optimization (single-prompt chunk where >= tail_window tokens remain after this batch)
+            if (skip_nontail && n_seqs_in_batch == 1 && nat_tail_window > 0 && rem_after >= nat_tail_window && seq_n > block_size) {
+                sl.pend_n        = 0;
+                sl.pend_dev      = false;
+                sl.pend_dev_row0 = 0;
+                sl.ring_hi       = std::max<int64_t>(sl.ring_hi, (int64_t) b.tokens[r_end].pos[0] + 1);
+                continue;
+            }
+
+            // Flush any previously held host pending rows for this slot before ingesting newer positions
+            if (sl.pend_n > 0 && !sl.pend_dev && sl.pend_pos0 + sl.pend_n <= p0) {
+                nat_ctx_host_slot(sid, sl.pend_host.data(), sl.pend_n, sl.pend_pos0);
+                sl.ring_hi = std::max<int64_t>(sl.ring_hi, sl.pend_pos0 + sl.pend_n);
+            }
+            sl.pend_n        = 0;
+            sl.pend_dev      = false;
+            sl.pend_dev_row0 = 0;
+
+            if (is_contig && seq_n <= block_size) {
+                if (!host_only && have_dev && dev_row0 <= r_beg && dev_row0 + dev_rows >= r_end + 1) {
+                    // Verification rows stay on GPU and commit inside the next draft_batch round
+                    sl.pend_pos0     = p0;
+                    sl.pend_n        = seq_n;
+                    sl.pend_dev      = true;
+                    sl.pend_dev_row0 = (int64_t) r_beg - dev_row0;
+                    continue;
+                }
+                const int32_t a = std::max<int32_t>(r_beg, row_first);
+                if (a <= r_end) {
+                    nat_gather_host(a, r_end + 1, row_first, sl.pend_host);
+                    sl.pend_pos0     = b.tokens[a].pos[0];
+                    sl.pend_n        = r_end + 1 - a;
+                    sl.pend_dev      = false;
+                    sl.pend_dev_row0 = 0;
+                } else {
+                    sl.ring_hi = std::max<int64_t>(sl.ring_hi, (int64_t) b.tokens[r_end].pos[0] + 1);
+                }
+                continue;
+            }
+
+            if (!is_contig) {
+                // Rare interleaved batch: gather this slot's rows individually from host buffers
+                const size_t tn = (size_t) target_layer_ids_n * n_embd_tgt;
+                nat.taps_buf.clear();
+                int64_t run_pos0 = -1;
+                int32_t run_n    = 0;
+                for (int32_t k = r_beg; k <= r_end; ++k) {
+                    if (b.tokens[k].seq_id != sid || k < row_first) {
+                        continue;
+                    }
+                    const int64_t pk = b.tokens[k].pos[0];
+                    if (run_n > 0 && pk != run_pos0 + run_n) {
+                        nat_ctx_host_slot(sid, nat.taps_buf.data(), run_n, run_pos0);
+                        sl.ring_hi = std::max<int64_t>(sl.ring_hi, run_pos0 + run_n);
+                        nat.taps_buf.clear();
+                        run_n = 0;
+                    }
+                    if (run_n == 0) {
+                        run_pos0 = pk;
+                    }
+                    const size_t base = nat.taps_buf.size();
+                    nat.taps_buf.resize(base + tn);
+                    for (uint32_t l = 0; l < target_layer_ids_n; ++l) {
+                        const float * layer = df2_no_taps() ? nullptr : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[l]);
+                        float * dst = nat.taps_buf.data() + base + (size_t) l * n_embd_tgt;
+                        if (!layer) {
+                            std::memset(dst, 0, (size_t) n_embd_tgt * sizeof(float));
+                        } else {
+                            std::memcpy(dst, layer + (size_t) (k - row_first) * n_embd_tgt, (size_t) n_embd_tgt * sizeof(float));
+                        }
+                    }
+                    ++run_n;
+                }
+                if (run_n > 0) {
+                    nat_ctx_host_slot(sid, nat.taps_buf.data(), run_n, run_pos0);
+                    sl.ring_hi = std::max<int64_t>(sl.ring_hi, run_pos0 + run_n);
+                }
+                continue;
+            }
+
+            // DIAGNOSTIC / TRAINING DATA LLAMA_DFLASH_CAPTURE=<file> (single-slot capture)
+            static const char * cap_path = getenv("LLAMA_DFLASH_CAPTURE");
+            if (cap_path && n_seqs_in_batch == 1 && seq_n > block_size) {
+                static FILE * cf = fopen(cap_path, "ab");
+                const int32_t a0 = std::max<int32_t>(r_beg, row_first);
+                const int32_t m  = (r_end + 1) - a0;
+                if (m > 0) {
+                    std::vector<float> rows;
+                    nat_gather_host(a0, r_end + 1, row_first, rows);
+                    std::vector<ggml_fp16_t> h(rows.size());
+                    ggml_fp32_to_fp16_row(rows.data(), h.data(), (int64_t) rows.size());
+                    std::vector<int32_t> toks(m);
+                    for (int32_t i = 0; i < m; ++i) {
+                        toks[i] = b.tokens[a0 + i].id;
+                    }
+                    const int32_t hdr[2] = { m, (int32_t) b.tokens[a0].pos[0] };
+                    fwrite(hdr, sizeof(int32_t), 2, cf);
+                    fwrite(toks.data(), sizeof(int32_t), m, cf);
+                    fwrite(h.data(), sizeof(ggml_fp16_t), h.size(), cf);
+                    fflush(cf);
+                }
+            }
+
+            // Prompt prefill (all tokens are committed): ingest only the surviving sliding-window tail directly into the slot's ring.
+            int32_t a = df2_no_taps() ? (r_end + 1) : std::max<int32_t>(r_beg, row_first);
+            if (skip_nontail && n_seqs_in_batch == 1 && nat_tail_window > 0 && rem_after > 0 && rem_after < nat_tail_window) {
+                const int32_t keep = nat_tail_window - rem_after;
+                if (keep < seq_n) {
+                    a = std::max<int32_t>(a, (r_end + 1) - keep);
+                }
+            }
+            if (a <= r_end) {
+                const int32_t n_ingest = (r_end + 1) - a;
+                if (have_dev && dev_row0 <= a && dev_row0 + dev_rows >= r_end + 1) {
+                    nat_ctx_dev_slot(sid, dev_layers, (int) target_layer_ids_n, (int64_t) a - dev_row0, n_ingest, b.tokens[a].pos[0]);
+                } else {
+                    static const bool tm = getenv("LLAMA_DFLASH_NAT_TIMING") && atoi(getenv("LLAMA_DFLASH_NAT_TIMING")) != 0;
+                    const int64_t t0 = ggml_time_us();
+                    nat_gather_host(a, r_end + 1, row_first, nat.taps_buf);
+                    if (tm) {
+                        LOG_INF("dflash2 timing: gather %d rows (slot %d): %.1f ms\n", n_ingest, sid, (ggml_time_us() - t0) / 1e3);
+                    }
+                    nat_ctx_host_slot(sid, nat.taps_buf.data(), n_ingest, b.tokens[a].pos[0]);
+                }
+            }
+            sl.ring_hi = std::max<int64_t>(sl.ring_hi, (int64_t) b.tokens[r_end].pos[0] + 1);
         }
-        nat.ring_hi = std::max<int64_t>(nat.ring_hi, (int64_t) b.tokens[n - 1].pos[0] + 1);
         return true;
     }
 
     void nat_draft(common_speculative_draft_params_vec & dparams) {
         auto * ctx_tgt = this->params.ctx_tgt;
-        auto & dp = dparams[0];
-        if (!dp.drafting) {
+
+        // Collect all active drafting slots
+        std::vector<int> active_slots;
+        active_slots.reserve((size_t) nat.n_slots);
+        for (int sid = 0; sid < nat.n_slots && sid < (int) dparams.size(); ++sid) {
+            if (dparams[(size_t) sid].drafting) {
+                active_slots.push_back(sid);
+            }
+        }
+        if (active_slots.empty()) {
+            // Still commit any lingering pend_dev before next target decode
+            for (int sid = 0; sid < nat.n_slots; ++sid) {
+                if (nat.slots[(size_t) sid].pend_n > 0 && nat.slots[(size_t) sid].pend_dev) {
+                    nat_commit_pending_now(sid);
+                }
+            }
             return;
         }
-        auto & result = *dp.result;
-        const int64_t apos = dp.pos0;
+
+        const int n_active = (int) active_slots.size();
+        const int conc_cap = nat_conc_n_max(n_active, this->params.n_max);
+
+        // Phase 1.2: when concurrency cap drops to 0, skip BOTH neural drafting AND per-slot KV ring
+        // commits (which otherwise burn ~0.6 ms/slot = 4.8 ms at S=8). Mark skipped slots stale so they
+        // reset cleanly if concurrency later drops back into the drafting regime.
+        if (conc_cap <= 0) {
+            for (int sid = 0; sid < nat.n_slots; ++sid) {
+                auto & sl = nat.slots[(size_t) sid];
+                if (sl.pend_n > 0) {
+                    if (sl.pend_pos0 >= 0) {
+                        sl.ring_hi = std::max<int64_t>(sl.ring_hi, sl.pend_pos0 + sl.pend_n);
+                    }
+                    sl.pend_n        = 0;
+                    sl.pend_pos0     = -1;
+                    sl.pend_dev      = false;
+                    sl.pend_dev_row0 = 0;
+                    sl.ring_stale    = true;
+                }
+            }
+            for (int sid : active_slots) {
+                if (adapt_on && !dparams[(size_t) sid].fixed) {
+                    adapt.no_draft(sid);
+                }
+            }
+            return;
+        }
 
         // Phase C3.1 / Pass 3C: read lookup_chain / copy_skip dynamically (supports /dev/reconfigure).
         const int lookup_chain = []() {
@@ -3049,204 +3357,316 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (v) {
                 return std::max(0, atoi(v));
             }
-            return lookup_chain > 0 ? 6 : 0;   // default 6-gram exact suffix triggers fast-path copy-skip
+            return lookup_chain > 0 ? 6 : 0;
         }();
 
-        int32_t anchor_match = -1;
-        if (lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4) {
-            const auto & hist = *dp.prompt;
-            nat.lookup.sync(hist);
-            const size_t hn = hist.size();
-            anchor_match = nat.lookup.find(hist, hist[hn - 3], hist[hn - 2], hist[hn - 1], dp.id_last);
-            static bool logged_lc = false;
-            if (!logged_lc) {
-                logged_lc = true;
-                fprintf(stderr, "[dflash2] C3.1 suffix-lookup chaining active (chain=%d, prior=%.2f, copy_skip=%d, LLAMA_DFLASH_LOOKUP_CHAIN=0 to disable)\n",
-                        lookup_chain, (double) lookup_prior, copy_skip_min);
-            }
-            // Fast-path copy-skip: when an exact >= copy_skip_min-gram matches history with >= 3 continuation
-            // tokens, commit any pending DFlash2 KV rows (0.18 ms) and skip the full 2.0 ms neural draft pass.
-            if (copy_skip_min >= 4 && anchor_match >= copy_skip_min - 1 && hn >= (size_t) (copy_skip_min - 1) &&
-                    nat.lookup.copy_cooldown == 0 && (size_t) (anchor_match + 1 + 3) <= hn) {
-                bool long_match = true;
-                for (int back = 4; back < copy_skip_min; ++back) {
-                    if (hist[(size_t) anchor_match - (size_t) back] != hist[hn - (size_t) back]) {
-                        long_match = false;
-                        break;
-                    }
-                }
-                if (long_match) {
-                    const int n_avail = (int) (hn - (size_t) (anchor_match + 1));
-                    const int n_copy  = std::min({ lookup_chain, this->params.n_max, n_avail });
-                    if (n_copy >= std::max(3, this->params.n_min)) {
-                        if (nat.pend_n > 0 && nat.pend_pos0 >= 0) {
-                            const int n_commit = (int) (apos - nat.pend_pos0);
-                            if (n_commit > 0 && n_commit <= nat.pend_n) {
-                                nat.pend_n = n_commit;
-                                nat_commit_pending_now();
-                            } else {
-                                nat.pend_n = 0;
-                                nat.pend_pos0 = -1;
-                                nat.pend_dev = false;
-                                nat.pend_dev_row0 = 0;
-                            }
-                        }
-                        if (adapt_on) {
-                            adapt.begin(0);
-                        }
-                        nat.stat_p.clear();
-                        for (int c = 0; c < n_copy; ++c) {
-                            result.push_back(hist[(size_t) anchor_match + 1 + (size_t) c]);
-                            nat.stat_p.push_back(lookup_prior);
-                            if (adapt_on) {
-                                adapt.push_chained(0, lookup_prior);
-                            }
-                        }
-                        nat.lookup.last_was_copy = true;
-                        nat.lookup.n_copy_skips++;
-                        nat.lookup.n_copy_toks += (uint64_t) n_copy;
-                        return;
-                    }
-                }
-            }
-        }
-        nat.lookup.last_was_copy = false;
-        int n_new = 0;
-        int64_t ctx_pos0 = apos;
-        if (nat.pend_n > 0 && nat.pend_pos0 >= 0) {
-            n_new = (int) (apos - nat.pend_pos0);
-            ctx_pos0 = nat.pend_pos0;
-            if (n_new < 0 || n_new > block_size || n_new > nat.pend_n) {
-                if (adapt_on) {
-                    adapt.no_draft(0);
-                }
-                return;
-            }
-        } else if (apos != nat.ring_hi) {
-            // No pending rows and anchor isn't right after ring_hi: allow block-only draft if ring has history
-            if (nat.ring_hi <= 0) {
-                if (adapt_on) {
-                    adapt.no_draft(0);
-                }
-                return;
-            }
-        }
+        struct slot_draft_job {
+            int     sid          = 0;
+            int     n_new        = 0;
+            int64_t ctx_pos0     = 0;
+            int64_t apos         = 0;
+            int     n_cap        = 0;
+            int32_t anchor_match = -1;
+            int32_t drafts[16]   = {};
+            float   probs[16]    = {};
+        };
 
-        const float * anchor_embd_ptr = nullptr;
+        std::vector<slot_draft_job> jobs;
+        jobs.reserve(active_slots.size());
+        std::vector<df2_c_draft_req> reqs;
+        reqs.reserve(active_slots.size());
+        std::vector<float> host_embds;
         if (!nat.gpu_embd) {
-            nat.embd.resize(n_embd_tgt);
-            if (!nat_embd(dp.id_last, nat.embd.data())) {
-                return;
-            }
-            anchor_embd_ptr = nat.embd.data();
+            host_embds.resize(active_slots.size() * (size_t) n_embd_tgt);
         }
 
-        int32_t drafts[16] = {};
-        float   probs[16]  = {};
-        bool ok = false;
-        if (n_new == 0) {
-            ok = nat.draft(nat.d, nullptr, 0, 0, nullptr, 0, apos, dp.id_last, anchor_embd_ptr, drafts, probs);
-        } else if (nat.pend_dev) {
-            const float * layers[8] = {};
-            for (uint32_t k = 0; k < target_layer_ids_n && k < 8; ++k) {
-                layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], nullptr, nullptr);
+        bool any_dev_taps = false;
+        for (size_t idx = 0; idx < active_slots.size(); ++idx) {
+            const int sid = active_slots[idx];
+            auto & dp     = dparams[(size_t) sid];
+            auto & sl     = nat.slots[(size_t) sid];
+            auto & result = *dp.result;
+            const int64_t apos = dp.pos0;
+            const int n_cap_i  = dp.fixed ? std::min(this->params.n_max, dp.n_max > 0 ? dp.n_max : this->params.n_max)
+                                          : std::min(conc_cap, dp.n_max > 0 ? dp.n_max : conc_cap);
+
+            int32_t anchor_match = -1;
+            if (lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4) {
+                const auto & hist = *dp.prompt;
+                sl.lookup.sync(hist);
+                const size_t hn = hist.size();
+                anchor_match = sl.lookup.find(hist, hist[hn - 3], hist[hn - 2], hist[hn - 1], dp.id_last);
+                static bool logged_lc = false;
+                if (!logged_lc) {
+                    logged_lc = true;
+                    fprintf(stderr, "[dflash2] C3.1 suffix-lookup chaining active (chain=%d, prior=%.2f, copy_skip=%d, LLAMA_DFLASH_LOOKUP_CHAIN=0 to disable)\n",
+                            lookup_chain, (double) lookup_prior, copy_skip_min);
+                }
+                if (copy_skip_min >= 4 && anchor_match >= copy_skip_min - 1 && hn >= (size_t) (copy_skip_min - 1) &&
+                        sl.lookup.copy_cooldown == 0 && (size_t) (anchor_match + 1 + 3) <= hn) {
+                    bool long_match = true;
+                    for (int back = 4; back < copy_skip_min; ++back) {
+                        if (hist[(size_t) anchor_match - (size_t) back] != hist[hn - (size_t) back]) {
+                            long_match = false;
+                            break;
+                        }
+                    }
+                    if (long_match) {
+                        const int n_avail = (int) (hn - (size_t) (anchor_match + 1));
+                        const int n_copy  = std::min({ lookup_chain, n_cap_i, n_avail });
+                        if (n_copy >= std::max(3, this->params.n_min)) {
+                            if (sl.pend_n > 0 && sl.pend_pos0 >= 0) {
+                                const int n_commit = (int) (apos - sl.pend_pos0);
+                                if (n_commit > 0 && n_commit <= sl.pend_n) {
+                                    sl.pend_n = n_commit;
+                                    nat_commit_pending_now(sid);
+                                } else {
+                                    sl.pend_n = 0;
+                                    sl.pend_pos0 = -1;
+                                    sl.pend_dev = false;
+                                    sl.pend_dev_row0 = 0;
+                                }
+                            }
+                            if (adapt_on && !dp.fixed) {
+                                adapt.begin(sid);
+                            }
+                            sl.stat_p.clear();
+                            for (int c = 0; c < n_copy; ++c) {
+                                result.push_back(hist[(size_t) anchor_match + 1 + (size_t) c]);
+                                sl.stat_p.push_back(lookup_prior);
+                                if (adapt_on && !dp.fixed) {
+                                    adapt.push_chained(sid, lookup_prior);
+                                }
+                            }
+                            sl.lookup.last_was_copy = true;
+                            sl.lookup.n_copy_skips++;
+                            sl.lookup.n_copy_toks += (uint64_t) n_copy;
+                            continue;
+                        }
+                    }
+                }
             }
-            ok = nat.draft(nat.d, layers, (int) target_layer_ids_n, nat.pend_dev_row0, nullptr, n_new, ctx_pos0, dp.id_last, anchor_embd_ptr, drafts, probs);
-        } else {
-            ok = nat.draft(nat.d, nullptr, 0, 0, nat.pend_host.data(), n_new, ctx_pos0, dp.id_last, anchor_embd_ptr, drafts, probs);
+            sl.lookup.last_was_copy = false;
+            if (sl.ring_stale) {
+                nat_reset_slot(sid);
+                sl.ring_stale = false;
+            }
+
+            int n_new = 0;
+            int64_t ctx_pos0 = apos;
+            if (sl.pend_n > 0 && sl.pend_pos0 >= 0) {
+                n_new    = (int) (apos - sl.pend_pos0);
+                ctx_pos0 = sl.pend_pos0;
+                if (n_new < 0 || n_new > block_size || n_new > sl.pend_n) {
+                    if (adapt_on && !dp.fixed) {
+                        adapt.no_draft(sid);
+                    }
+                    continue;
+                }
+            } else if (apos != sl.ring_hi && sl.ring_hi <= 0) {
+                if (adapt_on && !dp.fixed) {
+                    adapt.no_draft(sid);
+                }
+                continue;
+            }
+
+            const float * anchor_embd_ptr = nullptr;
+            if (!nat.gpu_embd) {
+                float * dst_e = host_embds.data() + idx * (size_t) n_embd_tgt;
+                if (!nat_embd(dp.id_last, dst_e)) {
+                    continue;
+                }
+                anchor_embd_ptr = dst_e;
+            }
+
+            slot_draft_job job;
+            job.sid          = sid;
+            job.n_new        = n_new;
+            job.ctx_pos0     = ctx_pos0;
+            job.apos         = apos;
+            job.n_cap        = n_cap_i;
+            job.anchor_match = anchor_match;
+            jobs.push_back(job);
+
+            df2_c_draft_req req = {};
+            req.slot         = sid;
+            req.n_new        = n_new;
+            req.row0         = (n_new > 0 && sl.pend_dev) ? sl.pend_dev_row0 : 0;
+            req.taps_host    = (n_new > 0 && !sl.pend_dev) ? sl.pend_host.data() : nullptr;
+            req.use_dev_taps = (n_new > 0 && sl.pend_dev) ? 1 : 0;
+            req.pos0         = ctx_pos0;
+            req.anchor       = dp.id_last;
+            req.anchor_embd  = anchor_embd_ptr;
+            req.max_drafts   = n_cap_i;
+            if (req.use_dev_taps) {
+                any_dev_taps = true;
+            }
+            reqs.push_back(req);
         }
-        if (ok && n_new > 0) {
-            nat.ring_hi = std::max<int64_t>(nat.ring_hi, ctx_pos0 + n_new);   // committed into the ring by the round
+
+        // Bind output pointers after jobs vector is finalized
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            reqs[i].drafts = jobs[i].drafts;
+            reqs[i].probs  = jobs[i].probs;
         }
-        nat.pend_n        = 0;
-        nat.pend_pos0     = -1;
-        nat.pend_dev      = false;
-        nat.pend_dev_row0 = 0;
-        if (!ok) {
+
+        bool ok = false;
+        if (!reqs.empty()) {
+            const float * layers[8] = {};
+            if (any_dev_taps) {
+                for (uint32_t k = 0; k < target_layer_ids_n && k < 8; ++k) {
+                    layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], nullptr, nullptr);
+                }
+            }
+            if (nat.draft_batch) {
+                ok = nat.draft_batch(nat.d, reqs.data(), (int) reqs.size(), any_dev_taps ? layers : nullptr,
+                                     any_dev_taps ? (int) target_layer_ids_n : 0);
+            } else if (reqs.size() == 1 && reqs[0].slot == 0) {
+                const auto & r = reqs[0];
+                ok = nat.draft(nat.d, r.use_dev_taps ? layers : nullptr, r.use_dev_taps ? (int) target_layer_ids_n : 0,
+                               r.row0, r.taps_host, r.n_new, r.pos0, r.anchor, r.anchor_embd, r.drafts, r.probs);
+            }
+            for (const auto & job : jobs) {
+                auto & sl = nat.slots[(size_t) job.sid];
+                if (ok && job.n_new > 0) {
+                    sl.ring_hi = std::max<int64_t>(sl.ring_hi, job.ctx_pos0 + job.n_new);
+                }
+                sl.pend_n        = 0;
+                sl.pend_pos0     = -1;
+                sl.pend_dev      = false;
+                sl.pend_dev_row0 = 0;
+            }
+        }
+
+        // Flush any remaining pend_dev on non-drafting slots before returning to next target decode
+        for (int sid = 0; sid < nat.n_slots; ++sid) {
+            if (nat.slots[(size_t) sid].pend_n > 0 && nat.slots[(size_t) sid].pend_dev) {
+                nat_commit_pending_now(sid);
+            }
+        }
+
+        if (!ok || jobs.empty()) {
             return;
         }
-        if (adapt_on) {
-            adapt.begin(0);
-        }
-        nat.stat_p.clear();
 
-        double conf_chain = 1.0;
         const double conf_dyn = [&]() {
             const char * cf = getenv("LLAMA_DFLASH_CONF");
             return cf ? atof(cf) : conf;
         }();
-        const double conf_j = std::max(conf_dyn, spec_conf_at(apos));
-        bool suffix_agrees = anchor_match >= 0;
         const int max_blk_drafts = std::min(15, std::max(1, block_size - 1));
-        for (int j = 0; j < this->params.n_max && j < max_blk_drafts; ++j) {
-            float p_use = probs[j];
-            if (suffix_agrees) {
+        if (fixed_last.size() < (size_t) n_seq) {
+            fixed_last.resize(n_seq, 0);
+        }
+
+        for (const auto & job : jobs) {
+            const int sid = job.sid;
+            auto & dp     = dparams[(size_t) sid];
+            auto & sl     = nat.slots[(size_t) sid];
+            auto & result = *dp.result;
+            const bool fixed = dp.fixed;
+            fixed_last[(size_t) sid] = fixed;
+
+            if (adapt_on && !fixed) {
+                adapt.begin(sid);
+            }
+            sl.stat_p.clear();
+
+            double conf_chain = 1.0;
+            const double conf_j = fixed ? 0.0 : std::max(conf_dyn, spec_conf_at(job.apos));
+            bool suffix_agrees = !fixed && job.anchor_match >= 0;
+            for (int j = 0; j < job.n_cap && j < max_blk_drafts; ++j) {
+                float p_use = job.probs[j];
+                if (suffix_agrees) {
+                    const auto & hist = *dp.prompt;
+                    const size_t pred_idx = (size_t) job.anchor_match + 1 + (size_t) j;
+                    if (pred_idx < hist.size() && hist[pred_idx] == job.drafts[j]) {
+                        if (p_use < lookup_prior) {
+                            p_use = lookup_prior;
+                            sl.lookup.n_boost++;
+                        }
+                    } else {
+                        suffix_agrees = false;
+                    }
+                }
+                if (!fixed && conf_j > 0.0 && (conf_chain *= p_use) < conf_j) {
+                    break;
+                }
+                if (adapt_on && !fixed && !adapt.keep(sid, j, p_use)) {
+                    break;
+                }
+                result.push_back(job.drafts[j]);
+                sl.stat_p.push_back(p_use);
+            }
+
+            // Extend DFlash2 draft via suffix-lookup chaining up to job.n_cap when the tail matches history
+            if (!fixed && lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4 && (int) result.size() < job.n_cap) {
                 const auto & hist = *dp.prompt;
-                const size_t pred_idx = (size_t) anchor_match + 1 + (size_t) j;
-                if (pred_idx < hist.size() && hist[pred_idx] == drafts[j]) {
-                    if (p_use < lookup_prior) {
-                        p_use = lookup_prior;
-                        nat.lookup.n_boost++;
+                const size_t hn   = hist.size();
+                const size_t rlen = result.size();
+                auto tok_at = [&](size_t offset_from_end) -> llama_token {
+                    if (offset_from_end < rlen) {
+                        return result[rlen - 1 - offset_from_end];
                     }
-                } else {
-                    suffix_agrees = false;
+                    const size_t rem = offset_from_end - rlen;
+                    if (rem == 0) {
+                        return dp.id_last;
+                    }
+                    return hist[hn - rem];
+                };
+                const int32_t m = sl.lookup.find(hist, tok_at(3), tok_at(2), tok_at(1), tok_at(0));
+                if (m >= 0) {
+                    const int room = std::min(lookup_chain, job.n_cap - (int) rlen);
+                    int added = 0;
+                    for (int c = 0; c < room; ++c) {
+                        const size_t idx = (size_t) m + 1 + (size_t) c;
+                        if (idx >= hn) {
+                            break;
+                        }
+                        result.push_back(hist[idx]);
+                        sl.stat_p.push_back(lookup_prior);
+                        if (adapt_on) {
+                            adapt.push_chained(sid, lookup_prior);
+                        }
+                        added++;
+                    }
+                    if (added > 0) {
+                        sl.lookup.n_chain_calls++;
+                        sl.lookup.n_chain_toks += (uint64_t) added;
+                    }
                 }
             }
-            if (conf_j > 0.0 && (conf_chain *= p_use) < conf_j) {
-                break;
-            }
-            if (adapt_on && !adapt.keep(0, j, p_use)) {
-                break;
-            }
-            result.push_back(drafts[j]);
-            nat.stat_p.push_back(p_use);
-        }
 
-        // Extend DFlash2 draft via suffix-lookup chaining up to this->params.n_max when the tail matches history
-        if (lookup_chain > 0 && dp.prompt && dp.prompt->size() >= 4 && (int) result.size() < this->params.n_max) {
-            const auto & hist = *dp.prompt;
-            const size_t hn = hist.size();
-            const size_t rlen = result.size();
-            // Last 4 tokens of [hist..., id_last, result...]
-            auto tok_at = [&](size_t offset_from_end) -> llama_token {
-                // offset_from_end = 0 is the very last token, 1 is second-to-last, etc.
-                if (offset_from_end < rlen) {
-                    return result[rlen - 1 - offset_from_end];
-                }
-                const size_t rem = offset_from_end - rlen;
-                if (rem == 0) {
-                    return dp.id_last;
-                }
-                return hist[hn - rem];
-            };
-            const int32_t m = nat.lookup.find(hist, tok_at(3), tok_at(2), tok_at(1), tok_at(0));
-            if (m >= 0) {
-                const int room = std::min(lookup_chain, this->params.n_max - (int) rlen);
-                int added = 0;
-                for (int c = 0; c < room; ++c) {
-                    const size_t idx = (size_t) m + 1 + (size_t) c;
-                    if (idx >= hn) {
-                        break;
-                    }
-                    result.push_back(hist[idx]);
-                    nat.stat_p.push_back(lookup_prior);
-                    if (adapt_on) {
-                        adapt.push_chained(0, lookup_prior);
-                    }
-                    added++;
-                }
-                if (added > 0) {
-                    nat.lookup.n_chain_calls++;
-                    nat.lookup.n_chain_toks += (uint64_t) added;
-                }
+            if (result.size() < (size_t) this->params.n_min) {
+                result.clear();
+            }
+            if (adapt_on && !fixed && result.empty()) {
+                adapt.no_draft(sid);
             }
         }
 
-        if (result.size() < (size_t) this->params.n_min) {
-            result.clear();
-        }
-        if (adapt_on && result.empty()) {
-            adapt.no_draft(0);
+        // On recurrent/hybrid targets, keep concurrent draft lengths synchronized across active slots so
+        // llama_batch_allocr does not split verification into separate unequal-length ubatches.
+        if (n_active > 1 && nat.target_is_hybrid) {
+            size_t min_len = SIZE_MAX;
+            for (int sid : active_slots) {
+                if (dparams[(size_t) sid].result) {
+                    min_len = std::min(min_len, dparams[(size_t) sid].result->size());
+                }
+            }
+            if (min_len < SIZE_MAX) {
+                for (int sid : active_slots) {
+                    auto * res = dparams[(size_t) sid].result;
+                    if (res && res->size() > min_len) {
+                        res->resize(min_len);
+                        if (adapt_on && min_len < adapt.st[(size_t) sid].ch.size()) {
+                            adapt.st[(size_t) sid].ch.resize(min_len);
+                        }
+                        if (min_len < nat.slots[(size_t) sid].stat_p.size()) {
+                            nat.slots[(size_t) sid].stat_p.resize(min_len);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3417,8 +3837,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
 
-        if (is_dflash2 && n_seq == 1) {
-            const char * pack = df2_pack_env();
+        if (is_dflash2 && n_seq <= 32) {
+            const char * pack = (n_seq == 1) ? df2_pack_env() : nullptr;
             const bool allow_nat = llama_model_is_dspine(model_dft) ? df2_dspine_native_env_on() : (pack || df2_native_env_on());
             if (g_df2_pre || g_df2_defer_evict || allow_nat) {
                 nat_init(pack, model_tgt, model_dft);
@@ -3898,6 +4318,32 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 result.clear();
             }
         }
+
+        // On recurrent/hybrid targets, keep concurrent draft lengths synchronized across active slots so
+        // llama_batch_allocr does not split verification into separate unequal-length ubatches.
+        if (n_seq > 1 && this->params.ctx_tgt) {
+            const llama_model * mt = llama_get_model(this->params.ctx_tgt);
+            if (mt && (llama_model_is_recurrent(mt) || llama_model_is_hybrid(mt))) {
+                size_t min_len = SIZE_MAX;
+                int n_active = 0;
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_block_beg[seq_id] >= 0 && dparams[seq_id].result) {
+                        min_len = std::min(min_len, dparams[seq_id].result->size());
+                        ++n_active;
+                    }
+                }
+                if (n_active > 1 && min_len < SIZE_MAX) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (i_block_beg[seq_id] >= 0 && dparams[seq_id].result && dparams[seq_id].result->size() > min_len) {
+                            dparams[seq_id].result->resize(min_len);
+                            if (adapt_on && min_len < adapt.st[seq_id].ch.size()) {
+                                adapt.st[seq_id].ch.resize(min_len);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     static constexpr uint32_t DF2_STATE_MAGIC   = 0x44463253u; // "DF2S"
@@ -3913,17 +4359,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     };
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
-        if (!nat.d || seq_id != 0 || !nat.state_size || !nat.get_state) {
+        if (!nat.d || seq_id < 0 || seq_id >= nat.n_slots || !nat.state_size || (!nat.get_state_slot && (seq_id != 0 || !nat.get_state))) {
             return false;
         }
-        int     pend_n    = nat.pend_n;
-        int64_t pend_pos0 = nat.pend_pos0;
+        const auto & sl   = nat.slots[(size_t) seq_id];
+        int     pend_n    = sl.pend_n;
+        int64_t pend_pos0 = sl.pend_pos0;
         std::vector<float> pend_rows;
         if (pend_n > 0 && pend_n <= block_size && pend_pos0 >= 0) {
             const size_t need_floats = (size_t) pend_n * (size_t) n_embd_enc;
-            if (!nat.pend_dev) {
-                if (nat.pend_host.size() >= need_floats) {
-                    pend_rows.assign(nat.pend_host.begin(), nat.pend_host.begin() + need_floats);
+            if (!sl.pend_dev) {
+                if (sl.pend_host.size() >= need_floats) {
+                    pend_rows.assign(sl.pend_host.begin(), sl.pend_host.begin() + need_floats);
                 } else {
                     pend_n = 0;
                 }
@@ -3934,14 +4381,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     int64_t r0 = 0, nr = 0;
                     layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], &r0, &nr);
-                    if (!layers[k] || nat.pend_dev_row0 + pend_n > nr) {
+                    if (!layers[k] || sl.pend_dev_row0 + pend_n > nr) {
                         ok_dev = false;
                         break;
                     }
                 }
                 if (ok_dev) {
                     pend_rows.resize(need_floats);
-                    if (!nat.read_dev_taps(nat.d, layers, (int) target_layer_ids_n, nat.pend_dev_row0, pend_n, pend_rows.data())) {
+                    if (!nat.read_dev_taps(nat.d, layers, (int) target_layer_ids_n, sl.pend_dev_row0, pend_n, pend_rows.data())) {
                         pend_rows.clear();
                         pend_n = 0;
                     }
@@ -3955,7 +4402,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             pend_n = 0;
         }
 
-        const size_t ring_bytes = nat.state_size(nat.d, nat.ring_hi);
+        const size_t ring_bytes = nat.state_size(nat.d, sl.ring_hi);
         const size_t pend_bytes = pend_rows.size() * sizeof(float);
         data.resize(sizeof(df2_spec_state_hdr) + pend_bytes + ring_bytes);
         df2_spec_state_hdr hdr = {
@@ -3964,7 +4411,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             n_embd_enc,
             pend_n,
             pend_n > 0 ? pend_pos0 : -1,
-            nat.ring_hi,
+            sl.ring_hi,
             (uint64_t) ring_bytes,
         };
         uint8_t * p = data.data();
@@ -3975,7 +4422,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             p += pend_bytes;
         }
         if (ring_bytes > 0) {
-            const size_t written = nat.get_state(nat.d, nat.ring_hi, p, ring_bytes);
+            if (this->params.ctx_tgt) {
+                llama_synchronize(this->params.ctx_tgt);
+            }
+            const size_t written = nat.get_state_slot
+                ? nat.get_state_slot(nat.d, (int) seq_id, sl.ring_hi, p, ring_bytes)
+                : nat.get_state(nat.d, sl.ring_hi, p, ring_bytes);
             if (written != ring_bytes) {
                 data.clear();
                 return false;
@@ -3985,7 +4437,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
-        if (!nat.d || seq_id != 0 || !nat.set_state || data.size() < sizeof(df2_spec_state_hdr)) {
+        if (!nat.d || seq_id < 0 || seq_id >= nat.n_slots || (!nat.set_state_slot && (seq_id != 0 || !nat.set_state)) || data.size() < sizeof(df2_spec_state_hdr)) {
             return;
         }
         df2_spec_state_hdr hdr;
@@ -4001,53 +4453,65 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const uint8_t * p = data.data() + sizeof(df2_spec_state_hdr);
         const uint8_t * p_ring = p + pend_bytes;
         int64_t restored_hi = 0;
-        if (hdr.ring_bytes > 0 && !nat.set_state(nat.d, p_ring, (size_t) hdr.ring_bytes, &restored_hi)) {
-            return;
+        if (hdr.ring_bytes > 0) {
+            if (this->params.ctx_tgt) {
+                llama_synchronize(this->params.ctx_tgt);
+            }
+            const bool ok_set = nat.set_state_slot
+                ? nat.set_state_slot(nat.d, (int) seq_id, p_ring, (size_t) hdr.ring_bytes, &restored_hi)
+                : nat.set_state(nat.d, p_ring, (size_t) hdr.ring_bytes, &restored_hi);
+            if (!ok_set) {
+                return;
+            }
         }
-        nat.ring_hi       = hdr.ring_hi;
-        nat.pend_pos0     = hdr.pend_n > 0 ? hdr.pend_pos0 : -1;
-        nat.pend_n        = hdr.pend_n;
-        nat.pend_dev      = false;
-        nat.pend_dev_row0 = 0;
-        nat.pend_host.resize((size_t) hdr.pend_n * (size_t) n_embd_enc);
+        auto & sl        = nat.slots[(size_t) seq_id];
+        sl.ring_hi       = hdr.ring_hi;
+        sl.pend_pos0     = hdr.pend_n > 0 ? hdr.pend_pos0 : -1;
+        sl.pend_n        = hdr.pend_n;
+        sl.pend_dev      = false;
+        sl.pend_dev_row0 = 0;
+        sl.pend_host.resize((size_t) hdr.pend_n * (size_t) n_embd_enc);
         if (pend_bytes > 0) {
-            std::memcpy(nat.pend_host.data(), p, pend_bytes);
+            std::memcpy(sl.pend_host.data(), p, pend_bytes);
         }
     }
 
-    void nat_commit_pending_now() {
-        if (!nat.d || nat.pend_n <= 0 || nat.pend_pos0 < 0) {
+    void nat_commit_pending_now(llama_seq_id seq_id) {
+        if (!nat.d || seq_id < 0 || seq_id >= nat.n_slots) {
             return;
         }
-        if (nat.pend_dev) {
-            if (nat.ctx_dev) {
-                auto * ctx_tgt = this->params.ctx_tgt;
-                const float * layers[8] = {};
-                bool ok = target_layer_ids_n > 0 && target_layer_ids_n <= 8;
-                for (uint32_t k = 0; k < target_layer_ids_n && ok; ++k) {
-                    layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], nullptr, nullptr);
-                    if (!layers[k]) {
-                        ok = false;
-                    }
-                }
-                if (ok) {
-                    nat.ctx_dev(nat.d, layers, (int) target_layer_ids_n, nat.pend_dev_row0, nat.pend_n, nat.pend_pos0);
-                    nat.ring_hi = std::max<int64_t>(nat.ring_hi, nat.pend_pos0 + nat.pend_n);
+        auto & sl = nat.slots[(size_t) seq_id];
+        if (sl.pend_n <= 0 || sl.pend_pos0 < 0) {
+            return;
+        }
+        if (sl.pend_dev) {
+            auto * ctx_tgt = this->params.ctx_tgt;
+            const float * layers[8] = {};
+            bool ok = target_layer_ids_n > 0 && target_layer_ids_n <= 8;
+            for (uint32_t k = 0; k < target_layer_ids_n && ok; ++k) {
+                int64_t r0 = 0, nr = 0;
+                layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], &r0, &nr);
+                if (!layers[k] || sl.pend_dev_row0 + sl.pend_n > nr) {
+                    ok = false;
                 }
             }
-        } else if (!nat.pend_host.empty()) {
-            nat.ctx_host(nat.d, nat.pend_host.data(), nat.pend_n, nat.pend_pos0);
-            nat.ring_hi = std::max<int64_t>(nat.ring_hi, nat.pend_pos0 + nat.pend_n);
+            if (ok) {
+                nat_ctx_dev_slot(seq_id, layers, (int) target_layer_ids_n, sl.pend_dev_row0, sl.pend_n, sl.pend_pos0);
+                sl.ring_hi = std::max<int64_t>(sl.ring_hi, sl.pend_pos0 + sl.pend_n);
+            }
+        } else if (!sl.pend_host.empty()) {
+            nat_ctx_host_slot(seq_id, sl.pend_host.data(), sl.pend_n, sl.pend_pos0);
+            sl.ring_hi = std::max<int64_t>(sl.ring_hi, sl.pend_pos0 + sl.pend_n);
         }
-        nat.pend_n        = 0;
-        nat.pend_pos0     = -1;
-        nat.pend_dev      = false;
-        nat.pend_dev_row0 = 0;
+        sl.pend_n        = 0;
+        sl.pend_pos0     = -1;
+        sl.pend_dev      = false;
+        sl.pend_dev_row0 = 0;
     }
 
     void on_draft_skipped(llama_seq_id seq_id) override {
-        if (seq_id == 0 && nat.d && nat.pend_n > 0) {
-            nat_commit_pending_now();
+        if (nat.d && seq_id >= 0 && seq_id < nat.n_slots && nat.slots[(size_t) seq_id].pend_n > 0) {
+            nat_commit_pending_now(seq_id);
         }
     }
 
@@ -4055,7 +4519,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // a fixed draft (the server's warm-up): no statistics, the length rules learn nothing from it
         if (!is_other && seq_id >= 0 && (size_t) seq_id < fixed_last.size() && fixed_last[seq_id]) {
             fixed_last[seq_id] = 0;
-            nat.stat_p.clear();
+            if (nat.d && seq_id < nat.n_slots) {
+                nat.slots[(size_t) seq_id].stat_p.clear();
+            } else {
+                nat.stat_p.clear();
+            }
             if (citron_on) {
                 cw.t_start  = 0;
                 cw.pending0 = false;
@@ -4065,23 +4533,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             return;
         }
-        if (nat.d) {
+        if (nat.d && seq_id >= 0 && seq_id < nat.n_slots) {
+            auto & sl = nat.slots[(size_t) seq_id];
             if (!is_other) {
-                if (nat.lookup.last_was_copy) {
-                    nat.lookup.last_was_copy = false;
+                if (sl.lookup.last_was_copy) {
+                    sl.lookup.last_was_copy = false;
                     if (n_accepted < 2) {
-                        nat.lookup.copy_cooldown = 8;
+                        sl.lookup.copy_cooldown = 8;
                     }
-                } else if (nat.lookup.copy_cooldown > 0) {
-                    nat.lookup.copy_cooldown--;
+                } else if (sl.lookup.copy_cooldown > 0) {
+                    sl.lookup.copy_cooldown--;
                 }
             }
-            if (nat.pend_n > 0) {
-                nat.pend_n = std::min(nat.pend_n, (int) n_accepted + 1);
-                if (is_other && seq_id == 0) {
+            if (sl.pend_n > 0) {
+                sl.pend_n = std::min(sl.pend_n, (int) n_accepted + 1);
+                if (is_other) {
                     // WP 2.1: commit accepted verification tap rows immediately when preempted by another
                     // drafter (e.g. ngram-adaptive) so the next target decode never overwrites t_layer_inp.
-                    nat_commit_pending_now();
+                    nat_commit_pending_now(seq_id);
                 }
             }
             if (!is_other) {
@@ -4089,15 +4558,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (sf && !nat.stat_f) {
                     nat.stat_f = fopen(sf, "a");
                 }
-                if (nat.stat_f && !nat.stat_p.empty()) {
-                    fprintf(nat.stat_f, "%zu %u", nat.stat_p.size(), (unsigned) n_accepted);
-                    for (float q : nat.stat_p) {
+                if (nat.stat_f && !sl.stat_p.empty()) {
+                    fprintf(nat.stat_f, "%zu %u", sl.stat_p.size(), (unsigned) n_accepted);
+                    for (float q : sl.stat_p) {
                         fprintf(nat.stat_f, " %.4f", q);
                     }
                     fprintf(nat.stat_f, "\n");
                     fflush(nat.stat_f);
                 }
-                nat.stat_p.clear();
+                sl.stat_p.clear();
             }
         }
         if (citron_on) {
@@ -6686,6 +7155,11 @@ common_speculative_init_result::common_speculative_init_result(
                                             params.speculative.types.end(),
                                             COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2) != params.speculative.types.end();
         if (spec_dspine2) {
+            if (cparams.n_seq_max > 1) {
+                LOG_WRN("%s: native DSpine2 drafter currently supports single-slot (--parallel 1) only; skipping for --parallel %u\n",
+                        __func__, cparams.n_seq_max);
+                return;
+            }
             g_ds2_pre = ds2_native_create_gguf(model_path, model_tgt);
             g_ds2_pre_src = model_path;
             pimpl->native_engine = (g_ds2_pre != nullptr);
@@ -6724,8 +7198,8 @@ common_speculative_init_result::common_speculative_init_result(
         // For DFlash2 with native GPU drafter (not in LLAMA_DFLASH_CMP side-by-side mode), load the draft GGUF on CPU
         // first so we avoid duplicating 450-1200 MiB of weights/KV/compute buffers on GPU alongside dflash2.cu.
         const bool df2_cmp        = getenv("LLAMA_DFLASH_CMP") && atoi(getenv("LLAMA_DFLASH_CMP")) != 0;
-        const char * df2_pack     = df2_pack_env();
-        const bool want_df2_nat   = spec_dflash && cparams.n_seq_max == 1 && !g_df2_pre &&
+        const char * df2_pack     = (cparams.n_seq_max == 1) ? df2_pack_env() : nullptr;
+        const bool want_df2_nat   = spec_dflash && cparams.n_seq_max >= 1 && cparams.n_seq_max <= 32 && !g_df2_pre &&
                                     (df2_pack != nullptr || df2_native_env_on() || df2_dspine_native_env_on());
         bool nat_active           = false;
 
@@ -6748,17 +7222,18 @@ common_speculative_init_result::common_speculative_init_result(
                 if (evict_th_init > 0 && df2_native_can_create(model_tgt, model_dft)) {
                     // Phase 2B: defer GPU init until after ctx_tgt sizes moe-cache so zero startup VRAM is
                     // committed in PAL/ROCr allocator caches outside moe-cache.
-                    g_df2_defer_evict = true;
-                    g_df2_defer_vocab = cli_vocab;
-                    g_df2_defer_pack  = (df2_pack && !is_ds) ? df2_pack : "";
-                    g_df2_defer_src   = !g_df2_defer_pack.empty() ? g_df2_defer_pack : model_path;
-                    nat_active        = true;
+                    g_df2_defer_evict   = true;
+                    g_df2_defer_n_slots = (int32_t) cparams.n_seq_max;
+                    g_df2_defer_vocab   = cli_vocab;
+                    g_df2_defer_pack    = (df2_pack && !is_ds) ? df2_pack : "";
+                    g_df2_defer_src     = !g_df2_defer_pack.empty() ? g_df2_defer_pack : model_path;
+                    nat_active          = true;
                 } else {
                     if (df2_pack && !is_ds) {
                         g_df2_pre     = df2_native_create(df2_pack, model_tgt, model_dft, g_df2_pre_gpu_embd);
                         g_df2_pre_src = df2_pack;
                     } else {
-                        g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd);
+                        g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd, (int32_t) cparams.n_seq_max);
                         g_df2_pre_src = model_path;
                     }
                     nat_active = (g_df2_pre != nullptr);
@@ -6806,7 +7281,7 @@ common_speculative_init_result::common_speculative_init_result(
                     g_df2_pre     = df2_native_create(df2_pack, model_tgt, model_dft, g_df2_pre_gpu_embd);
                     g_df2_pre_src = df2_pack;
                 } else {
-                    g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd);
+                    g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd, (int32_t) cparams.n_seq_max);
                     g_df2_pre_src = model_path;
                 }
             }

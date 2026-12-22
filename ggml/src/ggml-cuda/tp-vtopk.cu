@@ -454,6 +454,7 @@ struct vtk_dev_state {
     bool                  reserved = false;
     bool                  failed   = false;
     int64_t               ncols    = 0;      // the row length the copy buffer holds
+    int32_t               max_rows = 0;      // max rows the copy/summary buffers hold
     float               * copy     = nullptr;
     ggml_cuda_vtopk_row * d_out     = nullptr;
     ggml_cuda_vtopk_row * h_out     = nullptr;
@@ -490,26 +491,34 @@ static ggml_backend_cuda_context * vtk_ctx(ggml_backend_t backend) {
     return (ggml_backend_cuda_context *) backend->context;
 }
 
-bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t backend, int64_t ncols) {
+bool ggml_backend_cuda_vtopk_reserve_rows(ggml_backend_t backend, int64_t ncols, int32_t max_rows) {
     ggml_backend_cuda_context * ctx = vtk_ctx(backend);
     if (!ctx || ncols <= 0 || ncols > INT_MAX) {
         return false;
+    }
+    if (max_rows <= 0) {
+        max_rows = 16;
+    }
+    if (max_rows > GGML_CUDA_VTOPK_MAX_ROWS) {
+        max_rows = GGML_CUDA_VTOPK_MAX_ROWS;
     }
     std::lock_guard<std::mutex> lk(g_vtk_mu);
     vtk_dev_state & st = g_vtk[ctx->device];
     if (st.failed) {
         return false;
     }
-    if (st.reserved && st.ncols >= ncols) {
+    if (st.reserved && st.ncols >= ncols && st.max_rows >= max_rows) {
         return true;
     }
+    const int64_t alloc_ncols = std::max(st.ncols, ncols);
+    const int32_t alloc_rows  = std::max(st.max_rows, max_rows);
     vtk_device_guard dg(ctx->device);
-    const size_t n_copy = (size_t) GGML_CUDA_VTOPK_MAX_ROWS * (size_t) ncols;
+    const size_t n_copy = (size_t) alloc_rows * (size_t) alloc_ncols;
     float * copy = nullptr;
     ggml_cuda_vtopk_row * d_out     = nullptr;
     ggml_cuda_vtopk_row * h_out     = nullptr;
     ggml_cuda_vtopk_row * h_out_dev = nullptr;
-    const size_t out_bytes = GGML_CUDA_VTOPK_MAX_ROWS * sizeof(ggml_cuda_vtopk_row);
+    const size_t out_bytes = (size_t) alloc_rows * sizeof(ggml_cuda_vtopk_row);
 #if defined(GGML_USE_HIP)
     const bool host_ok =
         hipHostMalloc((void **) &h_out, out_bytes, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocCoherent) == hipSuccess &&
@@ -524,9 +533,11 @@ bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t backend, int64_t ncols) {
         if (copy)  { (void) cudaFree(copy); }
         if (d_out) { (void) cudaFree(d_out); }
         if (h_out) { (void) cudaFreeHost(h_out); }
-        st.failed = true;
-        GGML_LOG_WARN("%s: device %d: could not allocate %.1f MiB for the vocab top-k (full logit copies stay in use)\n",
-                __func__, ctx->device, n_copy * sizeof(float) / 1048576.0);
+        if (!st.reserved) {
+            st.failed = true;
+        }
+        GGML_LOG_WARN("%s: device %d: could not allocate %.1f MiB for the vocab top-k (%d rows x %lld logits)\n",
+                __func__, ctx->device, n_copy * sizeof(float) / 1048576.0, alloc_rows, (long long) alloc_ncols);
         return false;
     }
     if (st.copy)  { (void) cudaFree(st.copy); }
@@ -536,11 +547,16 @@ bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t backend, int64_t ncols) {
     st.d_out     = d_out;
     st.h_out     = h_out;
     st.h_out_dev = h_out_dev;
-    st.ncols     = ncols;
-    st.reserved = true;
+    st.ncols     = alloc_ncols;
+    st.max_rows  = alloc_rows;
+    st.reserved  = true;
     GGML_LOG_INFO("%s: device %d: vocab top-k K=%d, %d rows x %lld logits (%.1f MiB)\n", __func__, ctx->device,
-            GGML_CUDA_VTOPK_K, GGML_CUDA_VTOPK_MAX_ROWS, (long long) ncols, n_copy * sizeof(float) / 1048576.0);
+            GGML_CUDA_VTOPK_K, alloc_rows, (long long) alloc_ncols, n_copy * sizeof(float) / 1048576.0);
     return true;
+}
+
+bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t backend, int64_t ncols) {
+    return ggml_backend_cuda_vtopk_reserve_rows(backend, ncols, 16);
 }
 
 const ggml_cuda_vtopk_row * ggml_backend_cuda_vtopk_async(ggml_backend_t backend, const struct ggml_tensor * t,
@@ -555,7 +571,7 @@ const ggml_cuda_vtopk_row * ggml_backend_cuda_vtopk_async(ggml_backend_t backend
     {
         std::lock_guard<std::mutex> lk(g_vtk_mu);
         st = &g_vtk[ctx->device];
-        if (!st->reserved || st->failed || st->ncols < t->ne[0]) {
+        if (!st->reserved || st->failed || st->ncols < t->ne[0] || st->max_rows < n_rows) {
             return nullptr;
         }
     }
@@ -590,7 +606,7 @@ bool ggml_backend_cuda_vtopk_fetch(ggml_backend_t backend, int32_t n_rows, int64
     {
         std::lock_guard<std::mutex> lk(g_vtk_mu);
         st = &g_vtk[ctx->device];
-        if (!st->reserved || st->failed || st->ncols < ncols) {
+        if (!st->reserved || st->failed || st->ncols < ncols || st->max_rows < n_rows) {
             return false;
         }
     }

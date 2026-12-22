@@ -103,6 +103,46 @@ Measured Dec 21, 2026 with Valinor Autopilot (30B Dense Hybrid SWA/Full-Attn, `2
 
 ---
 
+## Multi-Stream Concurrency Scaling (2× RX 7900 XT TP=2)
+
+Measured Dec 22, 2026 on 2× RX 7900 XT (20+20 GiB, `LLAMA_TP=1`, 120 GiB RAM, ROCm 10.2) with [scripts/bench-concurrency.py](../scripts/bench-concurrency.py) using Valinor Autopilot (`--parallel N` auto-enables `--kv-unified` and `--decode-deadline-ms 200`), multi-slot native GPU DFlash2 (up to 32 slots, adaptive draft cap), inline `Q8_0`/`Q4_0` WMMA FlashAttention, multi-seq `kpool_fixed`/`qsa_decode`/`gdn_replay`, non-destructive prompt cache, and live prefix forking:
+
+### Cross-Family Aggregate Decode Scaling (`T=0.7`, Native GPU DFlash2)
+
+| Model & Quant | Parallel / Mode | Context | `S=1` (span) | `S=2` (span / ovlp) | `S=4` (span / ovlp) | `S=8` (span / ovlp) | Peak Scale | Peak Gap p99 |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| **Muse-Glimmer-1.5-30B `UD-Q4_K_XL`** | `-np 8` · DFlash2 | `ctx=0` | `113.5 t/s` *(solo `134.8`)* | `148.9 / 158.5 t/s` | `160.8 / 195.7 t/s` | **`298.2 / 313.3 t/s`** | **2.76×** *(100.2% no-draft)* | `42.7 ms` |
+| **Muse-Glimmer-1.5-30B `UD-Q4_K_XL`** | `-np 8` · No-Draft | `ctx=0` | `60.4 t/s` | `118.4 / 117.7 t/s` | `212.8 / 211.3 t/s` | **`311.3 / 312.7 t/s`** | **5.18×** | `41.4 ms` |
+| **Qwen4-35B-A3B `IQ4K`** *(All-Resident)* | `-np 4` · DFlash2 | `ctx=0` | `144.3 t/s` | `185.0 / 198.1 t/s` | **`270.7 / 303.4 t/s`** | — | **2.10×** | `144.5 ms` |
+| **Qwen4-35B-A3B `IQ4K`** *(All-Resident)* | `-np 4` · DFlash2 | `ctx=4096` | `161.0 t/s` | `210.1 / 233.5 t/s` | **`275.6 / 324.8 t/s`** | — | **2.02×** | `86.6 ms` |
+| **NemoChonk-Nano-95B `MXFP4_MOE`** | `-np 4` · DFlash2 | `ctx=0` | `86.1 t/s` | `174.5 / 179.7 t/s` | **`245.1 / 262.2 t/s`** | — | **3.05×** | `78.6 ms` |
+| **NemoChonk-Nano-95B `MXFP4_MOE`** | `-np 4` · DFlash2 | `ctx=4096` | `99.7 t/s` | `144.2 / 152.4 t/s` | **`162.5 / 184.2 t/s`** | — | **1.85×** | `126.7 ms` |
+| **Agnes 125B `IQ4_XS`** (`101.8 GiB`) | `-np 4` · DFlash2 | `ctx=0` | `85.6 t/s` | `135.4 / 157.3 t/s` | **`191.4 / 189.8 t/s`** | — | **2.22×** | `40.5 ms` |
+| **Agnes 125B `IQ4_XS`** (`101.8 GiB`) | `-np 4` · DFlash2 | `ctx=4096` | `116.5 t/s` | `151.9 / 156.5 t/s` | **`180.8 / 193.8 t/s`** | — | **1.66×** | `132.7 ms` |
+
+### Muse-Glimmer `UD-Q4_K_XL` Mixed Prefill+Decode & Shared Prefix (`-np 8` + DFlash2)
+
+| Workload / Metric | Baseline (`0d99485af`) | **After Concurrency Opts** | Improvement |
+|---|---:|---:|---:|
+| **`ctx=0` `S=1 / 2 / 4 / 8` (ovlp)** | `24.8 / 33.3 / 36.3 / 120.3 t/s` | **`113.5 / 158.5 / 195.7 / 313.3 t/s`** | **4.6× / 4.8× / 5.4× / 2.6×** (`3.5×` span) |
+| **Mixed (`2 dec + 17.4k pp + 256 short`): Decoder Gap p99** | `2,656.9 ms` | **`245.1 ms`** | **10.8× lower (−90.8%)** |
+| **Mixed: Decoder Median (`t/s`)** | `5.82 t/s` | **`28.72 t/s`** *(up to `41.08`)* | **4.93×** *(up to 7.06×)* |
+| **Mixed: Short Request TTFT** | `12,134.1 ms` | **`665.9 ms`** *(down to `483.7`)* | **18.2× faster (−94.5%)** |
+| **Shared Prefix (`S=4`, 6,544 tok): Cache Hits** | `1 / 4` | **`4 / 4`** (`6,542–6,544 tok`) | **100% hit rate** |
+| **Shared Prefix (`S=4`): Slot TTFT Range** | `14,970–15,854 ms` | **`884–1,070 ms`** | **14.8–17.9× faster** |
+| **Shared Prefix (`S=4`): Slot Decode Range** | `4.9–12.8 t/s` | **`39.5–49.9 t/s`** | **3.9–8.1× faster** |
+
+### Single-Stream Zero-Regression Verification (Dec 22 BetterBench `--quick`, 2× TP, Pure Autopilot)
+
+| Model Family & Quant | Dec 21 Baseline | **Dec 22 Post-Concurrency** | Delta | Update p99 | Prefill (`2k / 8k / 16k / 32k`) |
+|---|---:|---:|---:|---:|---|
+| **Muse-Glimmer `UD-Q4_K_XL`** + Q4 DFlash2 | `121.6 t/s` | **`125.0 t/s`** | **+2.8%** | `45.7 ms` | **`1,359 / 1,417 / 1,436 / 1,442 t/s`** |
+| **Qwen4-35B `IQ4K`** + DFlash2 (`en-fr`) | `284.5 t/s` | **`286.7 t/s`** | **+0.8%** | `14.5 ms` | **`4,965 / 6,024 / 6,628 / 6,933 t/s`** |
+| **NemoChonk `MXFP4_MOE`** + DFlash2 (`en65k`) | `183.9 t/s` | **`185.3 t/s`** | **+0.8%** | `16.5 ms` | **`2,644 / 3,574 / 4,311 / 4,461 t/s`** *(+9.9% @ 32k)* |
+| **Agnes 125B `IQ4_XS`** + DFlash2 (`FR65k`) | `152.1 t/s` | **`153.1 t/s`** | **+0.7%** | `40.8 ms` | **`861 / 2,044 / 2,986 / 3,842 t/s`** |
+
+---
+
 ## Sampled API Throughput & Correctness
 
 - **Sampled OpenAI API (`top_p=0.95`, `min_p`, penalties):** Exact GPU vocab-split top-k (`vtopk`) eliminates 248k-float D2H logit copies across speculative verification steps, cutting sampler accept time by **86%** (`7.12 → 1.02 ms/step`) and lifting real-world sampled throughput by **+20% to +30%** (`top_p=0.95`: `90.7 → 108.6 t/s`; `top_p` + penalties: `67.4 → 87.3 t/s`, `+29.5%`; `top_k` + penalties: `+28.1%`) with `0` verified mismatches (`LLAMA_TP_VOCAB_TOPK_VERIFY=1`).

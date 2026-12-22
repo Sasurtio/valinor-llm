@@ -1625,6 +1625,16 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
             return e ? (uint32_t) std::max(256, atoi(e)) : 2048u;
         }();
         n_pad_cur = std::max(n_pad_cur, nc_pad);
+    } else if (model.arch == LLM_ARCH_MUSE_GLIMMER || n_seq_max > 1) {
+        // With block-wide -inf mask tile-skip in FlashAttention MMA, padded tail KV tiles cost ~15 ns while
+        // coarser n_kv padding eliminates every-(256/S)-step HIP graph recaptures under concurrent decoding.
+        static const uint32_t kv_pad_env = []() {
+            const char * e = getenv("LLAMA_KV_PAD");
+            return e ? (uint32_t) std::max(256, atoi(e)) : 0u;
+        }();
+        if (kv_pad_env > 0) {
+            n_pad_cur = std::max(n_pad_cur, kv_pad_env);
+        }
     }
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
@@ -1633,6 +1643,14 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
         uint32_t pad = n_pad_cur;
         if (model.arch == LLM_ARCH_NEMOCHONK && pad >= 2048u && used > 2048u) {
             pad = std::max(pad, 4096u);
+        } else if (model.arch == LLM_ARCH_MUSE_GLIMMER && (n_seq_max > 1 || used > 1024u)) {
+            if (used > 16384u) {
+                pad = std::max(pad, 4096u);
+            } else if (used > 4096u) {
+                pad = std::max(pad, 2048u);
+            } else {
+                pad = std::max(pad, 1024u);
+            }
         }
 
         result = std::max(std::min(cells.size(), std::max(pad, GGML_PAD(used, pad))), result);

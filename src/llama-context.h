@@ -401,10 +401,13 @@ private:
         bool           active   = false;
         bool           full     = true;
         bool           merged   = false;
+        int            n_ranks  = 2;       // 1 = single GPU, 2 = TP vocab split
+        int32_t        max_rows = 0;       // reserved row capacity
         int32_t        n_rows   = 0;
-        int64_t        half_v   = 0;
+        int64_t        half_v   = 0;       // per-rank logit cols (full vocab when n_ranks == 1)
         const void *   h[2]       = { nullptr, nullptr };
         ggml_backend_t backend[2] = { nullptr, nullptr };
+        std::vector<int32_t>     row_map;  // logical output row j -> raw device row r
         std::vector<llama_token> ids;      // [n_rows][2 K]
         std::vector<float>       vals;
         std::vector<int32_t>     n;
@@ -675,6 +678,7 @@ private:
     size_t capture_size = 0;
 
     bool has_evaluated_once = false;
+    bool is_synced          = true;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

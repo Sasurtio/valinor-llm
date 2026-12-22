@@ -71,7 +71,7 @@ GGML_BACKEND_API void     ggml_backend_cuda_h2d_batch_end(void);
 // on the device. ids are token ids (the slice's offset added); ids/logits sorted by logit, then by id; every token of
 // the slice not listed has a logit <= kth. argmax is the first index of the maximum (-1: every logit -inf or NaN).
 #define GGML_CUDA_VTOPK_K        64
-#define GGML_CUDA_VTOPK_MAX_ROWS 16
+#define GGML_CUDA_VTOPK_MAX_ROWS 64
 typedef struct ggml_cuda_vtopk_row {
     float   max_logit;
     int32_t argmax;
@@ -82,9 +82,10 @@ typedef struct ggml_cuda_vtopk_row {
     int32_t ids[GGML_CUDA_VTOPK_K];
     float   logits[GGML_CUDA_VTOPK_K];
 } ggml_cuda_vtopk_row;
-// device memory for the summaries and a device copy of up to GGML_CUDA_VTOPK_MAX_ROWS rows of ncols logits; once, while
+// device memory for the summaries and a device copy of up to max_rows (<= GGML_CUDA_VTOPK_MAX_ROWS) rows of ncols logits; once, while
 // no graph runs. false if the backend is not a CUDA/HIP one or the memory is not there
 GGML_BACKEND_API bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t backend, int64_t ncols);
+GGML_BACKEND_API bool ggml_backend_cuda_vtopk_reserve_rows(ggml_backend_t backend, int64_t ncols, int32_t max_rows);
 // queue the summary of rows [0, n_rows) of t (F32, rows contiguous) on the backend's stream, and the copy of those rows;
 // the returned host array is valid after the backend synchronizes, until the next call for that device. NULL: not done
 GGML_BACKEND_API const ggml_cuda_vtopk_row * ggml_backend_cuda_vtopk_async(ggml_backend_t backend, const struct ggml_tensor * t,

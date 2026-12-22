@@ -187,6 +187,15 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
 
     cur = inpL;
 
+    // TP rank 1: rank 0 owns the head and logits unless vocab-split is active (rank 1 computes the upper half).
+    // Without this early return, LLAMA_TP_VOCAB_SPLIT=0 places rank 1's output.weight on CPU and stalls every step.
+    const bool tp_rank1_vsplit = llama_tp_get_rank() == 1 && n_outputs > 0 &&
+        model.output != nullptr && model.output->ne[1] * 2 == (int64_t) model.vocab.n_tokens();
+    if (llama_tp_get_rank() == 1 && !tp_rank1_vsplit) {
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
+
     // final norm
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);

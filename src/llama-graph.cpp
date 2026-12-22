@@ -531,8 +531,8 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
         }
     }
     if (gdn_ctl) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(gdn_ctl->buffer) && ubatch->n_seqs == 1);
-        mctx->gdn_ctl_take((int32_t *) gdn_ctl->data, ubatch->n_seq_tokens);
+        GGML_ASSERT(ggml_backend_buffer_is_host(gdn_ctl->buffer) && gdn_ctl->ne[0] >= 4 * (int64_t) ubatch->n_seqs);
+        mctx->gdn_ctl_take((int32_t *) gdn_ctl->data, *ubatch);
     }
 
     if (s_copy) {
@@ -558,6 +558,9 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= s_copy->ne[0] == n_rs;
     res &= (gdn_ctl != nullptr) == mctx->get_gdn_replay();
+    if (gdn_ctl) {
+        res &= gdn_ctl->ne[0] == 4 * n_seqs_rs;
+    }
 
     res &= s_copy_main->ne[0]  == n_seqs_rs;
     res &= s_copy_extra->ne[0] == n_rs - n_seqs_rs;
@@ -1328,8 +1331,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
         }
     }
     if (inp_rs->gdn_ctl) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->gdn_ctl->buffer) && ubatch->n_seqs == 1);
-        mctx->get_recr()->gdn_ctl_take((int32_t *) inp_rs->gdn_ctl->data, ubatch->n_seq_tokens);
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->gdn_ctl->buffer) && inp_rs->gdn_ctl->ne[0] >= 4 * (int64_t) ubatch->n_seqs);
+        mctx->get_recr()->gdn_ctl_take((int32_t *) inp_rs->gdn_ctl->data, *ubatch);
     }
 
     if (inp_rs->s_copy) {
@@ -1363,6 +1366,9 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->s_copy->ne[0] == n_rs;
     res &= (inp_rs->gdn_ctl != nullptr) == mctx->get_recr()->get_gdn_replay();
+    if (inp_rs->gdn_ctl) {
+        res &= inp_rs->gdn_ctl->ne[0] == 4 * n_seqs_rs;
+    }
 
     res &= inp_rs->s_copy_main->ne[0]  == n_seqs_rs;
     res &= inp_rs->s_copy_extra->ne[0] == n_rs - n_seqs_rs;
@@ -4183,7 +4189,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         ggml_set_name(inp->s_copy_s, "rs_s_copy_s");
         inp->s_copy_s_main  = ggml_view_1d(ctx0, inp->s_copy_s, n_seqs, 0);
         inp->s_copy_s_extra = ggml_view_1d(ctx0, inp->s_copy_s, n_rs - n_seqs, n_seqs * inp->s_copy_s->nb[0]);
-        inp->gdn_ctl = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 3);
+        inp->gdn_ctl = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 * n_seqs);
         ggml_set_input(inp->gdn_ctl);
         ggml_set_name(inp->gdn_ctl, "gdn_ctl");
     }

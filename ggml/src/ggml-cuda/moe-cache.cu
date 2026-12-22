@@ -9480,7 +9480,7 @@ struct moe_hosted_state {
     uint64_t ema_fast0 = 0, ema_slow0 = 0;
 };
 
-#define MOE_GPU_FAST_MAX_ROWS 128
+#define MOE_GPU_FAST_MAX_ROWS 256
 static bool moe_gpu_fast_on() {
     static const bool on = getenv("GGML_CUDA_MOE_GPU_FAST")
         ? atoi(getenv("GGML_CUDA_MOE_GPU_FAST")) != 0
@@ -10544,13 +10544,13 @@ static __device__ void moe_group_list(const uint64_t * up, int rows, int32_t * g
         s_head[t] = head;
     }
     ggml_lds_barrier();
-    __shared__ uint32_t s_head_mask[4];
-    if (t < 4) {
+    __shared__ uint32_t s_head_mask[8];
+    if (t < 8) {
         s_head_mask[t] = 0u;
     }
     ggml_lds_barrier();
 #if defined(GGML_USE_HIP)
-    if (t < 128) {
+    if (t < 256) {
         const uint32_t bm = (uint32_t) __ballot(head);
         if ((t & 31) == 0) {
             s_head_mask[t >> 5] = bm;
@@ -10558,14 +10558,14 @@ static __device__ void moe_group_list(const uint64_t * up, int rows, int32_t * g
     }
     ggml_lds_barrier();
 #else
-    if (head && t < 128) {
+    if (head && t < 256) {
         atomicOr(&s_head_mask[t >> 5], 1u << (t & 31));
     }
     ggml_lds_barrier();
 #endif
     if (head) {
         int c = 0;
-        if (rows <= 128) {
+        if (rows <= 256) {
             const int w = t >> 5;
             const int l = t & 31;
             for (int k = 0; k < w; ++k) {
@@ -10591,8 +10591,10 @@ static __device__ void moe_group_list(const uint64_t * up, int rows, int32_t * g
     }
     if (t == 0) {
         int n = 0;
-        if (rows <= 128) {
-            n = __popc(s_head_mask[0]) + __popc(s_head_mask[1]) + __popc(s_head_mask[2]) + __popc(s_head_mask[3]);
+        if (rows <= 256) {
+            for (int k = 0; k < 8; ++k) {
+                n += __popc(s_head_mask[k]);
+            }
         } else {
             for (int j = 0; j < rows; j++) {
                 n += s_head[j];
@@ -10855,7 +10857,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         __shared__ int s_tail_miss;   // non-tail miss (counted when tail_on)
         __shared__ int s_miss_exp;    // distinct non-tail missing experts
         __shared__ int s_bad;         // out-of-range expert id -> slow path
-        __shared__ uint32_t s_mask[4];
+        __shared__ uint32_t s_mask[8];
         __shared__ int32_t s_ex[MOE_GPU_FAST_MAX_ROWS];
         __shared__ int     s_tail[MOE_GPU_FAST_MAX_ROWS];
         const bool fast_rows = rows <= MOE_GPU_FAST_MAX_ROWS;
@@ -10866,7 +10868,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
             s_miss_exp  = 0;
             s_bad       = 0;
         }
-        if (threadIdx.x < 4) {
+        if (threadIdx.x < 8) {
             s_mask[threadIdx.x] = 0;
         }
         ggml_lds_barrier();
@@ -10970,7 +10972,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         // PARTIAL_HIT (unified w/ GPU TAIL_SKIP): 1..partial_max distinct non-tail misses -> GPU computes all hits now,
         // host computes ONLY the listed non-tail missed rows (tail-skipped & other-rank rows are zeroed in merge)
         partial = s_bad == 0 && partial_max > 0 && s_miss_exp > 0 && s_miss_exp <= partial_max &&
-                  m_hit_ids && fast_rows && rows <= 128;
+                  m_hit_ids && fast_rows && rows <= MOE_GPU_FAST_MAX_ROWS;
         if (partial) {
             for (int r = threadIdx.x; r < rows; r += blockDim.x) {
                 const int32_t e = s_ex[r];
@@ -10999,7 +11001,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
                 }
             }
             ggml_lds_barrier();
-            if (threadIdx.x < 4) {
+            if (threadIdx.x < 8) {
                 d_expect[4 + threadIdx.x] = s_mask[threadIdx.x];
             }
             if (threadIdx.x == 0) {
@@ -13271,7 +13273,7 @@ static bool moe_hosted_act_f32() {
 // TAIL_SKIP was fitted on small passes (decode and MTP checks); on a prompt block its per-row loop is quadratic and it
 // almost never skips anything: it stands aside above this many tokens (GGML_CUDA_MOE_SMALL_PASS_MAX)
 static int moe_small_pass_max() {
-    GGML_DEV_ENV_INT(v, "GGML_CUDA_MOE_SMALL_PASS_MAX", 16);
+    GGML_DEV_ENV_INT(v, "GGML_CUDA_MOE_SMALL_PASS_MAX", 64);
     return v;
 }
 
@@ -15602,14 +15604,14 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
     ok = ok && cudaMalloc((void **) &layer->d_fetch, (1 + 3 * MOE_SPLIT_FETCH_MAX) * sizeof(uint64_t)) == cudaSuccess &&
          ggml_cuda_memset_now(layer->d_fetch, 0, sizeof(uint64_t)) == cudaSuccess &&
          cudaMalloc((void **) &layer->d_act_ids, rows * sizeof(int32_t)) == cudaSuccess &&
-         cudaMalloc((void **) &layer->d_expect, 8 * sizeof(uint32_t)) == cudaSuccess;
+         cudaMalloc((void **) &layer->d_expect, 12 * sizeof(uint32_t)) == cudaSuccess;
     if (ok) {
         std::vector<int32_t> act_ids(rows);
         for (int row = 0; row < rows; row++) {
             act_ids[row] = row / n_used;
         }
         ok = cudaMemcpy(layer->d_act_ids, act_ids.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
-             ggml_cuda_memset_now(layer->d_expect, 0, 8 * sizeof(uint32_t)) == cudaSuccess;
+             ggml_cuda_memset_now(layer->d_expect, 0, 12 * sizeof(uint32_t)) == cudaSuccess;
     }
     if (!ok) {
         (void) cudaGetLastError();
@@ -17774,7 +17776,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
 }
 
 // the shared expert computed by the expert kernels: up to this many tokens (the chunk lists of moe_hosted_state)
-#define MOE_SHEXP_ROWS MOE_GROUP_MAX_ROWS
+#define MOE_SHEXP_ROWS 32
 
 // tokens per chunk of the shared expert, and its products with K dealt to several warps (mul_mat_vec_q_moe_grouped_ks)
 static int moe_shexp_cols() { return MOE_GROUP_COLS; }
@@ -18197,15 +18199,16 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     // GPU_MAX_HW_QUEUES=3 (MES keeps the GPU busy at 8 compute queues) and the main stream at high priority (the HIP graph's
     // parallel stream on its launch stream's queue deadlocks the waits): replay 19k T=3 -1.9 % per pass, prefill equal;
     // tg-bench MTP -0.6 % per step
+    static constexpr int MOE_SIDE_MAX_TOK = 32;
     const moe_cache_layer * cache_layer = moe_cache_layer_of(*device, gate->src[0]->data);
     const bool is_guest = cache_layer && cache_layer->guest;
     const bool shexp_stream = !ungated && shexp_stream_mode() == 4 && !is_guest;
-    const bool want_side5 = !ungated && shexp_stream_mode() == 5 && !is_guest && ctx.curr_stream_no == 0 && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS;
-    const bool want_nc_side5 = ungated && shexp_stream_mode() == 5 && !is_guest && ctx.curr_stream_no == 0 && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS;
+    const bool want_side5 = !ungated && shexp_stream_mode() == 5 && !is_guest && ctx.curr_stream_no == 0 && n_tokens <= MOE_SIDE_MAX_TOK;
+    const bool want_nc_side5 = ungated && shexp_stream_mode() == 5 && !is_guest && ctx.curr_stream_no == 0 && n_tokens <= MOE_SIDE_MAX_TOK;
     const bool want_nc_fused_shexp = ungated && !want_nc_side5 && !is_guest && ctx.curr_stream_no == 0 &&
-            n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS && ggml_cuda_nemochonk_fuse_shexp_enabled();
+            n_tokens <= MOE_SIDE_MAX_TOK && ggml_cuda_nemochonk_fuse_shexp_enabled();
     bool side = false;
-    if (shexp_stream && ctx.curr_stream_no == 0 && i + 4 < cgraph->n_nodes && n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
+    if (shexp_stream && ctx.curr_stream_no == 0 && i + 4 < cgraph->n_nodes && n_tokens <= MOE_SIDE_MAX_TOK) {
         const ggml_tensor * nx = cgraph->nodes[i + 4];
         bool reads = false;
         for (int j = 0; j < GGML_MAX_SRC && !reads; j++) {
@@ -18257,7 +18260,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                           d_act8 != nullptr && layer->d_exp_addr != nullptr &&
                           st->split_cards.empty() && moe_pregate_k() == 0 &&
                           !moe_cache_profile_save_path() &&
-                          n_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS && rows <= MOE_GPU_FAST_MAX_ROWS &&
+                          n_tokens <= MOE_SIDE_MAX_TOK && rows <= MOE_GPU_FAST_MAX_ROWS &&
                           st->session->config.defer;
     if (gpu_fast) {
         ctx.moe_gpu_fast_captured = true;
@@ -18295,6 +18298,10 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                     (int) moe_mtp_skip_cold_renorm_on());
         }
     }
+    const int partial_hit_base = moe_partial_hit_max();
+    const int partial_hit_eff  = (gpu_fast && partial_hit_base > 0)
+        ? (n_tokens > 4 ? std::max(partial_hit_base, (int) ((n_tokens + 1) / 2)) : partial_hit_base)
+        : 0;
     const int n_enter_blocks = MOE_HOSTED_ENTER_BLOCKS;
     const unsigned enter_blocks = (unsigned) n_enter_blocks + (rta.x ? (rta.w32_mode > 0 ? (rta.nrows + 7) / 8 : rta.nrows) : 0);
     const bool tk_sigbias = tk && tp.use_sigmoid && tp.bias != nullptr;
@@ -18311,7 +18318,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                                   gpu_fast ? layer->d_exp_addr : nullptr, (int) layer->n_expert,
                                                   layer->role_off[0], layer->role_off[1], layer->role_off[2],
                                                   (gpu_fast && !(device->all_resident.load(std::memory_order_relaxed) && !is_guest)) ? layer->m_hit_ids : nullptr, tail_rank,
-                                                  gpu_fast ? moe_partial_hit_max() : 0, guest_skip_cold_gpu, tp.bias, n_enter_blocks);
+                                                  partial_hit_eff, guest_skip_cold_gpu, tp.bias, n_enter_blocks);
     } else {
         k_moe_hosted_enter<false><<<enter_blocks, 256, 0, stream>>>((const float *) act->data,
                                                   moe_hosted_act_f32() || !st->split_cards.empty() ? layer->m_act : nullptr, layer->m_act8, (int64_t) n_tokens * n_embd,
@@ -18325,7 +18332,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                                   gpu_fast ? layer->d_exp_addr : nullptr, (int) layer->n_expert,
                                                   layer->role_off[0], layer->role_off[1], layer->role_off[2],
                                                   (gpu_fast && !(device->all_resident.load(std::memory_order_relaxed) && !is_guest)) ? layer->m_hit_ids : nullptr, tail_rank,
-                                                  gpu_fast ? moe_partial_hit_max() : 0, guest_skip_cold_gpu, nullptr, n_enter_blocks);
+                                                  partial_hit_eff, guest_skip_cold_gpu, nullptr, n_enter_blocks);
     }
     // DIAGNOSTIC (GGML_CUDA_MOE_ROUTE_TRACE): the routing of this layer, after the entry kernel (its logits and top-k)
     if (moe_route_trace_path() && tk && n_tokens <= MOE_RT_TOK && layer->n_expert == TOPK_MOE_HOSTED_N_EXPERT) {

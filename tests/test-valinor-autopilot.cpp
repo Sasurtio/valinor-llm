@@ -1265,7 +1265,8 @@ static void test_muse_glimmer_quants_and_tp() {
         CHECK(plan.host_tier_desc == "DENSE_PARTIAL");
         CHECK(!plan.warnings.empty());
     }
-    // 7) Dual 7900 XT + --parallel 2 + DFlash2 -> auto-sets LLAMA_TP_VOCAB_SPLIT=0 for ggml DFlash fallback
+    // 7) Dual 7900 XT + --parallel 2 + DFlash2 -> stays on multi-slot native DFlash2 (keeps vocab split);
+    //    LLAMA_DFLASH_NATIVE=0 falls back to ggml DFlash and auto-sets LLAMA_TP_VOCAB_SPLIT=0.
     {
         valinor_hw_snapshot hw;
         hw.probed        = true;
@@ -1280,7 +1281,13 @@ static void test_muse_glimmer_quants_and_tp() {
         const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1790), ov);
         CHECK(plan.active);
         CHECK(plan.use_tp);
-        CHECK(find_env(plan, "LLAMA_TP_VOCAB_SPLIT") == "0");
+        CHECK(find_env(plan, "LLAMA_TP_VOCAB_SPLIT").empty());
+
+        valinor_user_overrides ov_nonat = ov;
+        ov_nonat.dflash_native_off = true;
+        const auto plan_nonat = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1790), ov_nonat);
+        CHECK(plan_nonat.active);
+        CHECK(find_env(plan_nonat, "LLAMA_TP_VOCAB_SPLIT") == "0");
     }
 }
 
@@ -1933,6 +1940,98 @@ static void test_multislot_auto_kv_unified() {
     }
 }
 
+static void test_concurrency_deadline_and_mmproj_ttl() {
+    valinor_hw_snapshot hw;
+    hw.probed        = true;
+    hw.ram_total_mib = 128 * 1024;
+    hw.ram_avail_mib = 120 * 1024;
+    hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+    hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+    const auto m_muse = make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 1955);
+
+    // 1) Default single-slot (--parallel 1): decode_deadline_ms stays 0 (zero single-stream impact)
+    {
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, m_muse, ov);
+        CHECK(plan.active);
+        CHECK(plan.decode_deadline_ms == 0);
+        CHECK(!plan.decode_deadline_from_user);
+        CHECK(plan.mmproj_gpu_ttl_sec == 0);
+
+        common_params params;
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.decode_deadline_ms == 0);
+    }
+
+    // 2) Multi-slot (--parallel 4): auto-enables decode_deadline_ms = 200
+    {
+        const char * argv_c[] = { "llama-server", "-m", "/tmp/muse.gguf", "--parallel", "4" };
+        std::vector<char *> argv_v(5);
+        for (int i = 0; i < 5; ++i) argv_v[i] = const_cast<char *>(argv_c[i]);
+        const auto ov = valinor_parse_overrides(5, argv_v.data());
+        CHECK(ov.parallel_explicit && ov.parallel_value == 4);
+        CHECK(!ov.decode_deadline_ms_explicit);
+
+        const auto plan = valinor_compute_plan(hw, m_muse, ov);
+        CHECK(plan.active);
+        CHECK(plan.decode_deadline_ms == 200);
+        CHECK(!plan.decode_deadline_from_user);
+        const std::string sum = valinor_format_plan_summary(plan, true);
+        CHECK(sum.find("decode_deadline=200ms [auto]") != std::string::npos);
+        CHECK(sum.find("--decode-deadline-ms 200") != std::string::npos);
+
+        common_params params;
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.decode_deadline_ms == 200);
+    }
+
+    // 3) Explicit --decode-deadline-ms 0 disables preemption even when --parallel > 1
+    {
+        const char * argv_c[] = { "llama-server", "-m", "/tmp/muse.gguf", "-np", "4", "--decode-deadline-ms", "0" };
+        std::vector<char *> argv_v(7);
+        for (int i = 0; i < 7; ++i) argv_v[i] = const_cast<char *>(argv_c[i]);
+        const auto ov = valinor_parse_overrides(7, argv_v.data());
+        CHECK(ov.decode_deadline_ms_explicit && ov.decode_deadline_ms_value == 0);
+
+        const auto plan = valinor_compute_plan(hw, m_muse, ov);
+        CHECK(plan.active);
+        CHECK(plan.decode_deadline_ms == 0);
+        CHECK(plan.decode_deadline_from_user);
+        CHECK(valinor_format_plan_summary(plan, false).find("decode_deadline=off [user]") != std::string::npos);
+
+        common_params params;
+        params.decode_deadline_ms = 0;
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.decode_deadline_ms == 0);
+    }
+
+    // 4) Dense Muse + --mmproj-lazy-gpu + --parallel 4 auto-sets mmproj_gpu_ttl_sec = 10; explicit --mmproj-gpu-ttl overrides
+    {
+        const char * argv_c[] = { "llama-server", "-m", "/tmp/muse.gguf", "-np", "4", "--mmproj-lazy-gpu" };
+        std::vector<char *> argv_v(6);
+        for (int i = 0; i < 6; ++i) argv_v[i] = const_cast<char *>(argv_c[i]);
+        const auto ov = valinor_parse_overrides(6, argv_v.data());
+        const auto plan = valinor_compute_plan(hw, m_muse, ov);
+        CHECK(plan.active);
+        CHECK(plan.mmproj_lazy_gpu);
+        CHECK(plan.mmproj_gpu_ttl_sec == 10);
+        CHECK(!plan.mmproj_gpu_ttl_from_user);
+
+        common_params params;
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.mmproj_gpu_ttl_sec == 10);
+
+        const char * argv_u[] = { "llama-server", "-m", "/tmp/muse.gguf", "-np", "4", "--mmproj-lazy-gpu", "--mmproj-gpu-ttl", "30" };
+        std::vector<char *> argv_uv(8);
+        for (int i = 0; i < 8; ++i) argv_uv[i] = const_cast<char *>(argv_u[i]);
+        const auto ov_u = valinor_parse_overrides(8, argv_uv.data());
+        CHECK(ov_u.mmproj_gpu_ttl_explicit && ov_u.mmproj_gpu_ttl_value == 30);
+        const auto plan_u = valinor_compute_plan(hw, m_muse, ov_u);
+        CHECK(plan_u.mmproj_gpu_ttl_sec == 30 && plan_u.mmproj_gpu_ttl_from_user);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1959,6 +2058,7 @@ int main() {
     test_kv_host_sparse_autopilot_policy();
     test_dynamic_prefill_vram_autopilot_policy();
     test_multislot_auto_kv_unified();
+    test_concurrency_deadline_and_mmproj_ttl();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

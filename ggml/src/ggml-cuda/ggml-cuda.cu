@@ -3169,7 +3169,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
     // up to MMVQ_MAX_BATCH_SIZE columns (the kernel fuses the gate and the GLU for each), as many as one matrix of
     // a few tokens; not batched products
-    if (tensor->op == GGML_OP_MUL_MAT && (dst->ne[1] > MMVQ_MAX_BATCH_SIZE || dst->ne[2] != 1 || dst->ne[3] != 1)) {
+    if (tensor->op == GGML_OP_MUL_MAT && (!ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) || dst->ne[2] != 1 || dst->ne[3] != 1)) {
         return false;
     }
 
@@ -5224,10 +5224,10 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
         }
 
         if (node->op == GGML_OP_TP_ADD_PEER) {
-            // Capture small decode/verification graphs (<= 32 rows) using the fused GPU-spin kernel;
+            // Capture small decode/verification graphs (<= GGML_CUDA_TP_P2P_DEC_MAX_TOK rows) using the fused GPU-spin kernel;
             // eager warmup pass 1 pre-loads all Tensile code objects safely via host wait.
             static const bool tp_graphs = !getenv("GGML_TP_GRAPHS") || atoi(getenv("GGML_TP_GRAPHS")) != 0;
-            if (!tp_graphs || ggml_nrows(node->src[0]) > 32) {
+            if (!tp_graphs || ggml_nrows(node->src[0]) > GGML_CUDA_TP_P2P_DEC_MAX_TOK) {
                 return false;
             }
             // GGML_CUDA_TP_DUMP_NODES=N (diagnostic): the graph's nodes around the first N exchanges of the first small
@@ -5284,6 +5284,19 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph, bool variant =
     // the same node count and first node: one shared graph, its properties changed at every call, never captured)
     for (int i = 1; i < std::min(cgraph->n_nodes, 16); i++) {
         key = key*0x100000001B3ull ^ (uintptr_t) cgraph->nodes[i]->ne[1];
+    }
+    // Mix in output shape (distinguishes differing n_outputs for same n_tokens) and first FA n_kv bucket
+    if (cgraph->n_nodes > 1) {
+        const ggml_tensor * nlast = cgraph->nodes[cgraph->n_nodes - 1];
+        key = key*0x100000001B3ull ^ (uintptr_t) nlast->ne[0];
+        key = key*0x100000001B3ull ^ (uintptr_t) nlast->ne[1];
+        for (int i = 0; i < std::min(cgraph->n_nodes, 256); i++) {
+            const ggml_tensor * nd = cgraph->nodes[i];
+            if (nd->op == GGML_OP_FLASH_ATTN_EXT && nd->src[1]) {
+                key = key*0x100000001B3ull ^ (uintptr_t) nd->src[1]->ne[1];
+                break;
+            }
+        }
     }
     // adaptive MoE variant (GGML_CUDA_MOE_SPLIT_ADAPT): the no-split capture has its own graph
     if (variant) {
@@ -12811,10 +12824,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             bool matched = false;
             if (n0->op == GGML_OP_MUL_MAT_ID && n1->op == GGML_OP_MUL_MAT_ID && glu->op == GGML_OP_GLU &&
                     down->op == GGML_OP_MUL_MAT_ID && down->src[1] == glu && n0->src[2] &&
-                    n0->src[2]->ne[1] <= GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
+                    n0->src[2]->ne[1] <= 32) {
                 matched = true;
             } else if (ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &n0, &down, nullptr) &&
-                    n0->src[2] && n0->src[2]->ne[1] <= GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
+                    n0->src[2] && n0->src[2]->ne[1] <= 32) {
                 glu = n0;
                 after = i + 7;
                 matched = true;
@@ -13720,7 +13733,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 opt_tokens = n->src[0]->ne[2];
             }
         }
-        if (use_cuda_graph && opt_tokens >= 1 && opt_tokens <= GGML_CUDA_MOE_SIDE_MAX_TOKENS) {
+        if (use_cuda_graph && opt_tokens >= 1 && opt_tokens <= 32) {
             std::unordered_map<const ggml_tensor *, int> idx_of;
             idx_of.reserve(cgraph->n_nodes);
             for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -15234,16 +15247,23 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             { "ggml_backend_cuda_dflash2_taps",            (void *) ggml_backend_cuda_dflash2_taps },
             { "ggml_backend_cuda_dflash2_mask_token",      (void *) ggml_backend_cuda_dflash2_mask_token },
             { "ggml_backend_cuda_dflash2_reset",           (void *) ggml_backend_cuda_dflash2_reset },
+            { "ggml_backend_cuda_dflash2_reset_slot",      (void *) ggml_backend_cuda_dflash2_reset_slot },
             { "ggml_backend_cuda_dflash2_truncate",        (void *) ggml_backend_cuda_dflash2_truncate },
+            { "ggml_backend_cuda_dflash2_truncate_slot",   (void *) ggml_backend_cuda_dflash2_truncate_slot },
             { "ggml_backend_cuda_dflash2_set_max_drafts",  (void *) ggml_backend_cuda_dflash2_set_max_drafts },
             { "ggml_backend_cuda_dflash2_context_host",    (void *) ggml_backend_cuda_dflash2_context_host },
+            { "ggml_backend_cuda_dflash2_context_host_slot", (void *) ggml_backend_cuda_dflash2_context_host_slot },
             { "ggml_backend_cuda_dflash2_ptrs_local",      (void *) ggml_backend_cuda_dflash2_ptrs_local },
             { "ggml_backend_cuda_dflash2_context_dev",     (void *) ggml_backend_cuda_dflash2_context_dev },
+            { "ggml_backend_cuda_dflash2_context_dev_slot", (void *) ggml_backend_cuda_dflash2_context_dev_slot },
             { "ggml_backend_cuda_dflash2_draft",           (void *) ggml_backend_cuda_dflash2_draft },
+            { "ggml_backend_cuda_dflash2_draft_batch",     (void *) ggml_backend_cuda_dflash2_draft_batch },
             { "ggml_backend_cuda_dflash2_read_dev_taps",   (void *) ggml_backend_cuda_dflash2_read_dev_taps },
             { "ggml_backend_cuda_dflash2_state_size",      (void *) ggml_backend_cuda_dflash2_state_size },
             { "ggml_backend_cuda_dflash2_get_state",       (void *) ggml_backend_cuda_dflash2_get_state },
+            { "ggml_backend_cuda_dflash2_get_state_slot",  (void *) ggml_backend_cuda_dflash2_get_state_slot },
             { "ggml_backend_cuda_dflash2_set_state",       (void *) ggml_backend_cuda_dflash2_set_state },
+            { "ggml_backend_cuda_dflash2_set_state_slot",  (void *) ggml_backend_cuda_dflash2_set_state_slot },
             { "ggml_backend_cuda_dflash2_set_init_moe_session", (void *) ggml_backend_cuda_dflash2_set_init_moe_session },
             { "ggml_backend_cuda_dflash2_prepare_evict",   (void *) ggml_backend_cuda_dflash2_prepare_evict },
             { "ggml_backend_cuda_dflash2_bind_moe_cache",  (void *) ggml_backend_cuda_dflash2_bind_moe_cache },

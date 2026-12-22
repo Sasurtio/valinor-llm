@@ -89,7 +89,7 @@ static void set_env_if_unset(const std::string & name, const std::string & val) 
 }
 
 static bool is_supported_valinor_arch(const std::string & arch) {
-    return arch == "qwen4exp" || arch == "nemochonk" || arch == "muse-glimmer";
+    return arch == "qwen4exp" || arch == "nemochonk" || arch == "muse-glimmer" || arch == "nemotron_h_moe";
 }
 
 static bool parse_u64_file(const std::string & path, uint64_t & out) {
@@ -368,6 +368,12 @@ static double estimate_kv_per_rank_mib(const valinor_model_snapshot & model, int
         // 13 full-attn + 39 SWA(2048) layers, 2 KV heads (1/rank in TP=2), head_dim=128 at q8_0/q4_0
         return (use_tp ? 768.0 : 1480.0) * ctx_scale + (use_tp ? 24.0 : 48.0);
     }
+    if (model.arch == "nemotron_h_moe") {
+        // 6 dense NoPE GQA-2 attention layers (2 KV heads, 1/rank in TP=2, head_dim=128 at q8_0/q4_0)
+        // + 23 Mamba-2 SSM layers (~92 MiB total state, ~46 MiB/rank in TP=2).
+        // Empirically measured on RX 9070 XT: 126 MiB @ 32K ctx (~34 MiB KV + ~92 MiB SSM), ~362 MiB @ 262K ctx.
+        return (use_tp ? 135.0 : 270.0) * ctx_scale + (use_tp ? 46.0 : 92.0);
+    }
     const bool is_qwen38 = (model.expert_count == 0 || model.expert_count >= 512);
     const double idx_gdn_mib = is_qwen38 ? 890.0 : 743.0;
     const double sparse_1x   = is_qwen38 ? 2496.0 : 2080.0;
@@ -379,7 +385,7 @@ static double estimate_kv_per_rank_mib(const valinor_model_snapshot & model, int
 
 // Estimate total host RAM (MiB) consumed by GPU-mapped sparse K/V across all ranks when --kv-host-sparse is active.
 static int64_t estimate_sparse_kv_host_mib(const valinor_model_snapshot & model, int32_t n_ctx, bool use_tp) {
-    if (model.arch == "muse-glimmer") {
+    if (model.arch == "muse-glimmer" || model.arch == "nemotron_h_moe") {
         return 0;
     }
     const double ctx_scale = std::max(0.0625, (double) n_ctx / 262144.0);
@@ -1439,6 +1445,7 @@ valinor_plan valinor_compute_plan(
     const bool is_nemochonk    = (model.arch == "nemochonk");
     const bool is_qwen4exp     = (model.arch == "qwen4exp");
     const bool is_muse_glimmer = (model.arch == "muse-glimmer");
+    const bool is_nemotron_h   = (model.arch == "nemotron_h_moe");
     const bool is_qwen38       = is_qwen4exp && (model.expert_count == 0 || model.expert_count >= 512);
 
     // Dense-model TP VRAM check (muse-glimmer): load-time TP requires all layers on GPU.
@@ -1547,6 +1554,26 @@ valinor_plan valinor_compute_plan(
             plan.n_ctx         = ov.ctx_value > 0 ? ov.ctx_value : 262144;
             plan.ctx_from_user = true;
         }
+    } else if (is_nemotron_h) {
+        // Hybrid Mamba-2 + 6-layer GQA-2 has ultra-compact KV+SSM state (~362 MiB at 262K 1x, ~181 MiB/rank TP=2),
+        // so 262K fits comfortably on 16+ GiB GPUs (including Windows desktop headroom).
+        if (!ov.ctx_explicit) {
+            if (min_free_vram_mib >= 13312) {
+                plan.n_ctx = 262144;
+            } else if (min_free_vram_mib >= 10240) {
+                plan.n_ctx = 131072;
+            } else if (min_free_vram_mib >= 7168) {
+                plan.n_ctx = 65536;
+            } else {
+                plan.n_ctx = 32768;
+            }
+            if (model.draft_kind != VALINOR_DRAFT_NONE && min_free_vram_mib < 10240) {
+                plan.n_ctx = std::min(plan.n_ctx, 32768);
+            }
+        } else {
+            plan.n_ctx         = ov.ctx_value > 0 ? ov.ctx_value : 262144;
+            plan.ctx_from_user = true;
+        }
     } else if (!ov.ctx_explicit) {
         if (min_free_vram_mib >= 18432) {
             plan.n_ctx = 262144;
@@ -1584,7 +1611,7 @@ valinor_plan valinor_compute_plan(
     } else if (is_qwen38 && !hw.is_windows && min_free_vram_mib >= 18432) {
         plan.cache_reserve_mib = 512;
     } else {
-        plan.cache_reserve_mib = is_nemochonk ? 768 : 1024;
+        plan.cache_reserve_mib = (is_nemochonk || is_nemotron_h) ? 768 : 1024;
     }
 
     int64_t raw_avail_mib = (int64_t) hw.ram_avail_mib;
@@ -1634,7 +1661,7 @@ valinor_plan valinor_compute_plan(
     //   AND either:
     //     (a) long context (> 262K, e.g. 512K-1M) on <= 24 GiB-free GPUs, where VRAM KV would steal 1.7-8.3 GiB/GPU, OR
     //     (b) sparse KV would eat >= 1.5 GiB and >= 14% of post-dense free VRAM per card (e.g. 16 GiB 9070 XT @ 262K Qwen4).
-    if (!is_muse_glimmer) {
+    if (!is_muse_glimmer && !is_nemotron_h) {
         if (ov.kv_host_sparse_explicit) {
             plan.kv_host_sparse           = ov.kv_host_sparse_value;
             plan.kv_host_sparse_from_user = true;
@@ -1669,7 +1696,7 @@ valinor_plan valinor_compute_plan(
         } else {
             // Estimate free VRAM slab per card after dense weights, KV cache, scratch, reserve, and rank-0 draft.
             const double dense_mib       = (double) model.dense_bytes / (double) VALINOR_MIB;
-            const double dense_rank_mib  = (dense_mib > 0.0 ? dense_mib : (is_nemochonk ? 4400.0 : 5200.0)) * 0.60;
+            const double dense_rank_mib  = (dense_mib > 0.0 ? dense_mib : (is_nemotron_h ? 2300.0 : (is_nemochonk ? 4400.0 : 5200.0))) * 0.60;
             const double kv_rank_mib     = estimate_kv_per_rank_mib(model, plan.n_ctx, true, plan.kv_host_sparse);
             const double scratch_mib     = min_free_vram_mib >= 14336 ? 1536.0 : 1024.0;
             double draft_rank0_mib       = 0.0;
@@ -1961,6 +1988,21 @@ valinor_plan valinor_compute_plan(
         if (is_qwen38) {
             plan.moe_tail_skip = 5;
         }
+    } else if (is_nemotron_h) {
+        plan.add_cpu_moe = true;
+        if (plan.same_gpu_tp || min_free_vram_mib < 8192) {
+            plan.n_batch  = 2048;
+            plan.n_ubatch = 2048;
+        } else if (min_free_vram_mib < 11264) {
+            plan.n_batch  = 4096;
+            plan.n_ubatch = 4096;
+        } else {
+            // 12+ GiB GPUs (1x and 2x TP): 8192 is the L2/LLC sweet spot for Mamba-2 SSD + 128-expert
+            // MoE prefill on both RDNA3 (gfx1100: +14.8% vs 16384) and RDNA4 (gfx1201), while halving
+            // prefill scratch VRAM and boot time.
+            plan.n_batch  = 8192;
+            plan.n_ubatch = 8192;
+        }
     }
 
     // Reflect explicit CLI/env overrides into the plan summary fields (apply_params still skips writing them).
@@ -1993,6 +2035,11 @@ valinor_plan valinor_compute_plan(
                 if (!model.discovered_draft_vocab_path.empty()) {
                     plan.spec_vocab_path = model.discovered_draft_vocab_path;
                 }
+            } else if (is_nemotron_h) {
+                // Cascade-3 native causal DFlash2 drafter (block_size=8 -> n_max=7)
+                plan.spec_n_max  = 7;
+                plan.spec_ubatch = 256;
+                plan.spec_kv_q8  = true;
             } else if (model.draft_kind == VALINOR_DRAFT_DSPINE) {
                 // Qwen4-35B native causal DFlash2 drafter (block_size=8 -> n_max=7)
                 plan.spec_n_max  = 7;
@@ -2171,6 +2218,27 @@ valinor_plan valinor_compute_plan(
         } else if (model.draft_kind == VALINOR_DRAFT_MTP) {
             add_env("LLAMA_MTP_WINDOW", "4096");
         }
+    } else if (is_nemotron_h) {
+        add_env("LLAMA_TP_EXPERT_VRAM", "0");
+        if (!ov.shexp_stream_env_explicit) {
+            add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
+        }
+        if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
+            add_env("LLAMA_DFLASH_NT", "1");
+            // Q4_0 drafter weights + 131k head cut VRAM from 1008 -> 545 MiB (-463 MiB, +~14 resident experts on 1x GPU)
+            // and cut GPU draft round time from 1.98 -> 1.43 ms with equal/higher acceptance.
+            add_env("LLAMA_DFLASH_HEAD_Q4", "1");
+            add_env("LLAMA_DFLASH_WEIGHT_Q4", "1");
+            if (ov.nextgen_perf_enabled) {
+                if (plan.use_tp && !plan.same_gpu_tp) {
+                    // Calibrated all-resident 2x TP verification curve (~5.2 ms base + ~0.2 ms/extra draft)
+                    add_env("LLAMA_DFLASH_G", "5.2,5.4,5.6,5.8,6.0,6.2,6.4,6.6");
+                } else {
+                    // Calibrated single-GPU curve (protects against cold-expert miss amplification)
+                    add_env("LLAMA_DFLASH_G", "7.0,7.6,8.2,8.8,9.4,10.0,10.6,11.2");
+                }
+            }
+        }
     }
 
     if (!ov.preload_env_explicit && !model.discovered_ranking_path.empty()) {
@@ -2242,6 +2310,17 @@ valinor_plan valinor_compute_plan(
                 add_env("LLAMA_DFLASH_LOOKUP_CHAIN", "7");
                 add_env("LLAMA_DFLASH_COPY_SKIP", "6");
             }
+        }
+        if (is_nemotron_h) {
+            add_env("GGML_CUDA_MOE_ROUTER_F32", "1");
+            add_env("GGML_CUDA_NEMOCHONK_PREFILL_RING", "1");
+            add_env("GGML_CUDA_MOE_RING_PROMOTE", "1");
+            add_env("GGML_CUDA_MOE_FUSE_MERGE_REDUCE", "1");
+            add_env("GGML_CUDA_OOM_SPARE_MB", "256");
+            add_env("GGML_CUDA_SSM_SSD", "1");
+            add_env("GGML_CUDA_SSM_CONV_BIAS_FUSE", "1");
+            add_env("GGML_CUDA_SSM_DT_FUSE", "1");
+            add_env("GGML_CUDA_MAMBA2_POST_FUSE", "1");
         }
         if (plan.add_cpu_moe && model.expert_bytes > 0) {
             add_env("GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW", "1");

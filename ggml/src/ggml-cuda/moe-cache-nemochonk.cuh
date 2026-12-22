@@ -5,20 +5,18 @@
 
 #include "common.cuh"
 
-// Matches NemoChonk's 7-node ungated MoE chain starting at cgraph->nodes[i]:
-//   i+0: up   = MUL_MAT_ID(up_exps, x, ids)
-//   i+1: s1   = SCALE(up, 1/clamp)
-//   i+2: th   = UNARY(TANH, s1)
-//   i+3: s2   = SCALE(th, clamp)
-//   i+4: rl   = UNARY(RELU, s2)
-//   i+5: sq   = SQR(rl)
-//   i+6: down = MUL_MAT_ID(down_exps, sq, ids)
-// Returns true and populates up_out, down_out, clamp_out (16.0f for NemoChonk) on match.
+// Matches ungated ReLU^2 MoE chains starting at cgraph->nodes[i]:
+//   Clamped (NemoChonk, 7 nodes, skip=6):
+//     i+0: up = MUL_MAT_ID -> scale(1/clamp) -> tanh -> scale(clamp) -> relu -> sqr -> down = MUL_MAT_ID
+//   Unclamped (Nemotron-H MoE / Cascade-3, 4 nodes, skip=3):
+//     i+0: up = MUL_MAT_ID -> relu -> sqr -> down = MUL_MAT_ID
+// Returns true and populates up_out, down_out, clamp_out (16.0f or 0.0f), and skip_out (6 or 3) on match.
 bool ggml_cuda_nemochonk_match_ungated_moe(
         const struct ggml_cgraph * cgraph, int i,
         struct ggml_tensor ** up_out,
         struct ggml_tensor ** down_out,
-        float * clamp_out);
+        float * clamp_out,
+        int * skip_out = nullptr);
 
 // Fused clamped-ReLU^2 + Q8_1 quantization directly from up's F32 output [n_ff, rows]
 // into q8_mid [padded_ff / QK8_1, rows]. Rows with plan_up && plan_up[row] == 0ULL are skipped.
@@ -134,6 +132,8 @@ struct ggml_cuda_nemochonk_shexp_match {
     struct ggml_tensor * sq   = nullptr;
     struct ggml_tensor * down = nullptr;
     float clamp_limit = 0.0f;
+    int   start_idx   = -1;
+    int   n_nodes     = 0;
 };
 
 bool ggml_cuda_nemochonk_match_ungated_shexp(

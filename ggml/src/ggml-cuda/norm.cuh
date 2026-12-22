@@ -43,3 +43,13 @@ void ggml_cuda_op_gdp_silu_rms_norm_mul(ggml_backend_cuda_context & ctx,
         const ggml_tensor * x, const ggml_tensor * g, const ggml_tensor * w, ggml_tensor * dst,
         float eps, int64_t v_dim, int64_t n_heads,
         void * dst_q8_1 = nullptr, ggml_cuda_img img = ggml_cuda_img());
+
+// Mamba-2 post-SSM fusion (Nemotron-H / Cascade-3):
+//   rms_norm(silu(z) * (y + x * ssm_d), group_size, eps) * ssm_norm (+ optional q8_1_out / f16 img)
+// Reads strided z (from zxBCdt) and x (from xBC) directly, eliminating mul(x,d), add, cont(z), swiglu_split, rms_norm+mul, and q8_1 quant.
+void ggml_cuda_op_mamba2_post_ssm_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * y, const ggml_tensor * x, const ggml_tensor * ssm_d,
+        const ggml_tensor * z, const ggml_tensor * ssm_norm, ggml_tensor * dst,
+        float eps, int64_t head_dim, int64_t n_head, int64_t n_group,
+        int64_t n_seq_tokens, int64_t n_seqs,
+        void * dst_q8_1 = nullptr, ggml_cuda_img img = ggml_cuda_img());

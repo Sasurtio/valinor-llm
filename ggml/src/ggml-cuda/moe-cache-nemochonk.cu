@@ -23,45 +23,59 @@ bool ggml_cuda_nemochonk_match_ungated_moe(
         const ggml_cgraph * cgraph, int i,
         ggml_tensor ** up_out,
         ggml_tensor ** down_out,
-        float * clamp_out) {
-    if (!cgraph || i < 0 || i + 6 >= cgraph->n_nodes) {
+        float * clamp_out,
+        int * skip_out) {
+    if (!cgraph || i < 0 || i + 3 >= cgraph->n_nodes) {
         return false;
     }
-    ggml_tensor * up   = cgraph->nodes[i + 0];
-    ggml_tensor * s1_n = cgraph->nodes[i + 1];
-    ggml_tensor * th_n = cgraph->nodes[i + 2];
-    ggml_tensor * s2_n = cgraph->nodes[i + 3];
-    ggml_tensor * rl_n = cgraph->nodes[i + 4];
-    ggml_tensor * sq_n = cgraph->nodes[i + 5];
-    ggml_tensor * down = cgraph->nodes[i + 6];
-
-    if (up->op != GGML_OP_MUL_MAT_ID || s1_n->op != GGML_OP_SCALE || th_n->op != GGML_OP_UNARY ||
-            s2_n->op != GGML_OP_SCALE || rl_n->op != GGML_OP_UNARY || sq_n->op != GGML_OP_SQR ||
-            down->op != GGML_OP_MUL_MAT_ID) {
+    ggml_tensor * up = cgraph->nodes[i + 0];
+    if (up->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
-    if (ggml_get_unary_op(th_n) != GGML_UNARY_OP_TANH || ggml_get_unary_op(rl_n) != GGML_UNARY_OP_RELU) {
-        return false;
+    // 7-node clamped ReLU^2 (NemoChonk): up -> scale(1/c) -> tanh -> scale(c) -> relu -> sqr -> down
+    if (i + 6 < cgraph->n_nodes) {
+        ggml_tensor * s1_n = cgraph->nodes[i + 1];
+        ggml_tensor * th_n = cgraph->nodes[i + 2];
+        ggml_tensor * s2_n = cgraph->nodes[i + 3];
+        ggml_tensor * rl_n = cgraph->nodes[i + 4];
+        ggml_tensor * sq_n = cgraph->nodes[i + 5];
+        ggml_tensor * down = cgraph->nodes[i + 6];
+        if (s1_n->op == GGML_OP_SCALE && th_n->op == GGML_OP_UNARY &&
+                s2_n->op == GGML_OP_SCALE && rl_n->op == GGML_OP_UNARY && sq_n->op == GGML_OP_SQR &&
+                down->op == GGML_OP_MUL_MAT_ID &&
+                ggml_get_unary_op(th_n) == GGML_UNARY_OP_TANH && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                s1_n->src[0] == up && th_n->src[0] == s1_n && s2_n->src[0] == th_n &&
+                rl_n->src[0] == s2_n && sq_n->src[0] == rl_n && down->src[1] == sq_n &&
+                up->src[2] == down->src[2] &&
+                ggml_get_op_params_f32(s1_n, 1) == 0.0f && ggml_get_op_params_f32(s2_n, 1) == 0.0f) {
+            const float s1 = ggml_get_op_params_f32(s1_n, 0);
+            const float s2 = ggml_get_op_params_f32(s2_n, 0);
+            if (s1 > 0.0f && s2 > 0.0f && fabsf(s1 * s2 - 1.0f) <= 1e-3f) {
+                if (up_out)    *up_out    = up;
+                if (down_out)  *down_out  = down;
+                if (clamp_out) *clamp_out = s2;
+                if (skip_out)  *skip_out  = 6;
+                return true;
+            }
+        }
     }
-    if (s1_n->src[0] != up || th_n->src[0] != s1_n || s2_n->src[0] != th_n ||
-            rl_n->src[0] != s2_n || sq_n->src[0] != rl_n || down->src[1] != sq_n) {
-        return false;
+    // 4-node unclamped ReLU^2 (Nemotron-H MoE / Cascade-3): up -> relu -> sqr -> down
+    {
+        ggml_tensor * rl_n = cgraph->nodes[i + 1];
+        ggml_tensor * sq_n = cgraph->nodes[i + 2];
+        ggml_tensor * down = cgraph->nodes[i + 3];
+        if (rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                sq_n->op == GGML_OP_SQR && down->op == GGML_OP_MUL_MAT_ID &&
+                rl_n->src[0] == up && sq_n->src[0] == rl_n && down->src[1] == sq_n &&
+                up->src[2] == down->src[2]) {
+            if (up_out)    *up_out    = up;
+            if (down_out)  *down_out  = down;
+            if (clamp_out) *clamp_out = 0.0f;
+            if (skip_out)  *skip_out  = 3;
+            return true;
+        }
     }
-    if (up->src[2] != down->src[2]) {
-        return false;
-    }
-    if (ggml_get_op_params_f32(s1_n, 1) != 0.0f || ggml_get_op_params_f32(s2_n, 1) != 0.0f) {
-        return false;
-    }
-    const float s1 = ggml_get_op_params_f32(s1_n, 0);
-    const float s2 = ggml_get_op_params_f32(s2_n, 0);
-    if (s1 <= 0.0f || s2 <= 0.0f || fabsf(s1 * s2 - 1.0f) > 1e-3f) {
-        return false;
-    }
-    if (up_out)    *up_out    = up;
-    if (down_out)  *down_out  = down;
-    if (clamp_out) *clamp_out = s2;
-    return true;
+    return false;
 }
 
 static __global__ void k_nemochonk_relu2_q8_1(
@@ -826,9 +840,13 @@ size_t ggml_cuda_nemochonk_prefill_zone_bytes(int cc, const ggml_tensor * up_w, 
     const size_t up_stride = GGML_PAD((size_t) up_w->nb[2], 256);
     const size_t dn_stride = GGML_PAD((size_t) down_w->nb[2], 256);
     // Two zones hold the full prefill staging ring; during decode those slots hold preloaded hot experts.
+    // Cap ring slots for smaller expert-count models (e.g. 128-expert Cascade-3) so staging never exceeds
+    // a fraction of a layer's experts.
+    const int n_exp = (int) up_w->ne[2];
+    const int ring_slots_cap = n_exp <= 128 ? std::min(48, std::max(16, n_exp / 2)) : ggml_cuda_nemochonk_ring_total_slots();
     const size_t experts_per_zone = ggml_cuda_nemochonk_prefill_ring_enabled()
-        ? (size_t) ((ggml_cuda_nemochonk_ring_total_slots() + 1) / 2)
-        : (size_t) ggml_cuda_nemochonk_prefill_chunk_experts();
+        ? (size_t) ((std::min(ggml_cuda_nemochonk_ring_total_slots(), ring_slots_cap) + 1) / 2)
+        : (size_t) std::min(ggml_cuda_nemochonk_prefill_chunk_experts(), std::max(8, n_exp / 4));
     const size_t per_zone = experts_per_zone * (up_stride + dn_stride);
     return GGML_PAD(per_zone, 4096);
 }
@@ -1247,12 +1265,17 @@ int ggml_cuda_nemochonk_prefill_exec(
         return 0;
     }
 
-    const ggml_tensor * up   = cgraph->nodes[i + 0];
-    const ggml_tensor * s1_n = cgraph->nodes[i + 1];
-    const ggml_tensor * s2_n = cgraph->nodes[i + 3];
-    const ggml_tensor * down = cgraph->nodes[i + 6];
-    const float s1 = ggml_get_op_params_f32(s1_n, 0);
-    const float s2 = ggml_get_op_params_f32(s2_n, 0);
+    ggml_tensor * up_t   = nullptr;
+    ggml_tensor * down_t = nullptr;
+    float clamp_val      = 0.0f;
+    int   skip_nodes     = 0;
+    if (!ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &up_t, &down_t, &clamp_val, &skip_nodes)) {
+        return 0;
+    }
+    const ggml_tensor * up   = up_t;
+    const ggml_tensor * down = down_t;
+    const float s1 = clamp_val > 0.0f ? (1.0f / clamp_val) : 0.0f;
+    const float s2 = clamp_val;
 
     const ggml_tensor * wu  = up->src[0];
     const ggml_tensor * x   = up->src[1];
@@ -1341,7 +1364,7 @@ int ggml_cuda_nemochonk_prefill_exec(
     if (owned_rows == 0) {
         if (out_resident) *out_resident = 0;
         if (out_copied)   *out_copied   = 0;
-        return 6;
+        return skip_nodes;
     }
 
     res_experts.clear();
@@ -1803,7 +1826,7 @@ int ggml_cuda_nemochonk_prefill_exec(
                 const int64_t h_row0 = exp_row0_ord[o0];
                 void * h_base = (void *) ((uintptr_t) h16_d - (uintptr_t) h_row0 * (size_t) F * 2);
                 ggml_cuda_moe_ungated_f16_run_tiles(
-                    wu->type, wd->type, x16_d, h_base,
+                    wu->type, wd->type, E, F, x16_d, h_base,
                     tiles_d + t0, n_tiles, ids_d, (int) n_used,
                     xe_d, n_expert, (int) wu->nb[1], (int) wd->nb[1],
                     s1, s2, (float *) down->data, (int64_t) (down->nb[1] / sizeof(float)),
@@ -1951,49 +1974,15 @@ int ggml_cuda_nemochonk_prefill_exec(
     if (out_resident) *out_resident = res_count;
     if (out_copied)   *out_copied   = miss_count;
     CUDA_CHECK(cudaGetLastError());
-    return 6;
+    return skip_nodes;
 }
 
 bool ggml_cuda_nemochonk_match_ungated_shexp(
         const ggml_cgraph * cgraph, int start, int n_tokens,
         const ggml_tensor * routed_down,
         ggml_cuda_nemochonk_shexp_match * out) {
-    if (!cgraph || start < 0 || start + 6 >= cgraph->n_nodes ||
+    if (!cgraph || start < 0 || start + 3 >= cgraph->n_nodes ||
             n_tokens < 1 || n_tokens > MMVQ_MAX_BATCH_SIZE) {
-        return false;
-    }
-    ggml_tensor * up   = cgraph->nodes[start + 0];
-    ggml_tensor * s1_n = cgraph->nodes[start + 1];
-    ggml_tensor * th_n = cgraph->nodes[start + 2];
-    ggml_tensor * s2_n = cgraph->nodes[start + 3];
-    ggml_tensor * rl_n = cgraph->nodes[start + 4];
-    ggml_tensor * sq_n = cgraph->nodes[start + 5];
-    ggml_tensor * down = cgraph->nodes[start + 6];
-
-    if (up->op != GGML_OP_MUL_MAT || s1_n->op != GGML_OP_SCALE || th_n->op != GGML_OP_UNARY ||
-            s2_n->op != GGML_OP_SCALE || rl_n->op != GGML_OP_UNARY || sq_n->op != GGML_OP_SQR ||
-            down->op != GGML_OP_MUL_MAT) {
-        return false;
-    }
-    if (ggml_get_unary_op(th_n) != GGML_UNARY_OP_TANH || ggml_get_unary_op(rl_n) != GGML_UNARY_OP_RELU) {
-        return false;
-    }
-    if (s1_n->src[0] != up || th_n->src[0] != s1_n || s2_n->src[0] != th_n ||
-            rl_n->src[0] != s2_n || sq_n->src[0] != rl_n || down->src[1] != sq_n) {
-        return false;
-    }
-    if (ggml_get_op_params_f32(s1_n, 1) != 0.0f || ggml_get_op_params_f32(s2_n, 1) != 0.0f) {
-        return false;
-    }
-    const float s1 = ggml_get_op_params_f32(s1_n, 0);
-    const float s2 = ggml_get_op_params_f32(s2_n, 0);
-    if (s1 <= 0.0f || s2 <= 0.0f || fabsf(s1 * s2 - 1.0f) > 1e-3f) {
-        return false;
-    }
-    const ggml_tensor * wu = up->src[0];
-    const ggml_tensor * x  = up->src[1];
-    const ggml_tensor * wd = down->src[0];
-    if (!wu || !x || !wd || x == routed_down || x->view_src == routed_down) {
         return false;
     }
     const auto on_device_q = [](const ggml_tensor * w) {
@@ -2001,35 +1990,119 @@ bool ggml_cuda_nemochonk_match_ungated_shexp(
                ggml_is_contiguous(w) && ggml_is_quantized(w->type) &&
                w->ne[2] == 1 && w->ne[3] == 1 && (w->ne[0] % QK8_1) == 0;
     };
-    if (!on_device_q(wu) || !on_device_q(wd)) {
-        return false;
-    }
-    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
-            x->ne[0] != wu->ne[0] || x->ne[1] != n_tokens || x->ne[2] != 1 || x->ne[3] != 1) {
-        return false;
-    }
-    if (up->type != GGML_TYPE_F32 || !ggml_is_contiguous(up) ||
-            down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
-            wd->ne[0] != wu->ne[1] || (wu->ne[1] % QK8_1) != 0) {
-        return false;
-    }
-    // Ensure none of the 6 intermediate tensors are consumed outside this 7-node chain.
-    for (int k = start + 7; k < std::min(start + 64, cgraph->n_nodes); ++k) {
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            const ggml_tensor * s = cgraph->nodes[k]->src[j];
-            const ggml_tensor * r = (s && s->view_src) ? s->view_src : s;
-            if (r && (r == up || r == s1_n || r == th_n || r == s2_n || r == rl_n || r == sq_n)) {
-                return false;
+
+    const auto try_at = [&](int pos) -> bool {
+        if (pos + 3 >= cgraph->n_nodes) {
+            return false;
+        }
+        ggml_tensor * up   = cgraph->nodes[pos + 0];
+        if (up->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        ggml_tensor * sq_n = nullptr;
+        ggml_tensor * down = nullptr;
+        float clamp_limit  = 0.0f;
+        int   n_nodes      = 0;
+
+        // 7-node clamped ReLU^2 shared expert (NemoChonk)
+        if (pos + 6 < cgraph->n_nodes) {
+            ggml_tensor * s1_n = cgraph->nodes[pos + 1];
+            ggml_tensor * th_n = cgraph->nodes[pos + 2];
+            ggml_tensor * s2_n = cgraph->nodes[pos + 3];
+            ggml_tensor * rl_n = cgraph->nodes[pos + 4];
+            ggml_tensor * sq_c = cgraph->nodes[pos + 5];
+            ggml_tensor * dn_c = cgraph->nodes[pos + 6];
+            if (s1_n->op == GGML_OP_SCALE && th_n->op == GGML_OP_UNARY &&
+                    s2_n->op == GGML_OP_SCALE && rl_n->op == GGML_OP_UNARY && sq_c->op == GGML_OP_SQR &&
+                    dn_c->op == GGML_OP_MUL_MAT &&
+                    ggml_get_unary_op(th_n) == GGML_UNARY_OP_TANH && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                    s1_n->src[0] == up && th_n->src[0] == s1_n && s2_n->src[0] == th_n &&
+                    rl_n->src[0] == s2_n && sq_c->src[0] == rl_n && dn_c->src[1] == sq_c &&
+                    ggml_get_op_params_f32(s1_n, 1) == 0.0f && ggml_get_op_params_f32(s2_n, 1) == 0.0f) {
+                const float s1 = ggml_get_op_params_f32(s1_n, 0);
+                const float s2 = ggml_get_op_params_f32(s2_n, 0);
+                if (s1 > 0.0f && s2 > 0.0f && fabsf(s1 * s2 - 1.0f) <= 1e-3f) {
+                    sq_n        = sq_c;
+                    down        = dn_c;
+                    clamp_limit = s2;
+                    n_nodes     = 7;
+                }
             }
         }
+        // 4-node unclamped ReLU^2 shared expert (Nemotron-H MoE / Cascade-3)
+        if (!down) {
+            ggml_tensor * rl_n = cgraph->nodes[pos + 1];
+            ggml_tensor * sq_c = cgraph->nodes[pos + 2];
+            ggml_tensor * dn_c = cgraph->nodes[pos + 3];
+            if (rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                    sq_c->op == GGML_OP_SQR && dn_c->op == GGML_OP_MUL_MAT &&
+                    rl_n->src[0] == up && sq_c->src[0] == rl_n && dn_c->src[1] == sq_c) {
+                sq_n        = sq_c;
+                down        = dn_c;
+                clamp_limit = 0.0f;
+                n_nodes     = 4;
+            }
+        }
+        if (!down) {
+            return false;
+        }
+        const ggml_tensor * wu = up->src[0];
+        const ggml_tensor * x  = up->src[1];
+        const ggml_tensor * wd = down->src[0];
+        if (!wu || !x || !wd || x == routed_down || x->view_src == routed_down) {
+            return false;
+        }
+        if (!on_device_q(wu) || !on_device_q(wd)) {
+            return false;
+        }
+        if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+                x->ne[0] != wu->ne[0] || x->ne[1] != n_tokens || x->ne[2] != 1 || x->ne[3] != 1) {
+            return false;
+        }
+        if (up->type != GGML_TYPE_F32 || !ggml_is_contiguous(up) ||
+                down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
+                wd->ne[0] != wu->ne[1] || (wu->ne[1] % QK8_1) != 0) {
+            return false;
+        }
+        // Ensure none of the intermediate tensors are consumed outside this chain.
+        for (int k = pos + n_nodes; k < std::min(pos + 64, cgraph->n_nodes); ++k) {
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                const ggml_tensor * s = cgraph->nodes[k]->src[j];
+                const ggml_tensor * r = (s && s->view_src) ? s->view_src : s;
+                if (r) {
+                    for (int m = 0; m < n_nodes - 1; ++m) {
+                        if (r == cgraph->nodes[pos + m]) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if (out) {
+            out->up          = up;
+            out->sq          = sq_n;
+            out->down        = down;
+            out->clamp_limit = clamp_limit;
+            out->start_idx   = pos;
+            out->n_nodes     = n_nodes;
+        }
+        return true;
+    };
+
+    // Exact match at `start` (NemoChonk), or scan forward past routed expert weight-sum nodes (Nemotron-H MoE)
+    if (try_at(start)) {
+        return true;
     }
-    if (out) {
-        out->up          = up;
-        out->sq          = sq_n;
-        out->down        = down;
-        out->clamp_limit = s2;
+    const int scan_end = std::min(start + 24, cgraph->n_nodes - 3);
+    for (int pos = start + 1; pos < scan_end; ++pos) {
+        if (cgraph->nodes[pos]->op == GGML_OP_MUL_MAT_ID) {
+            break;
+        }
+        if (try_at(pos)) {
+            return true;
+        }
     }
-    return true;
+    return false;
 }
 
 void ggml_cuda_nemochonk_shexp_launch(

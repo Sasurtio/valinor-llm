@@ -847,14 +847,14 @@ void * ggml_cuda_q8_1_produce_out(ggml_backend_cuda_context & ctx, const ggml_cg
     // the first product that reads the output
     for (int k = out_idx + 1; k < cgraph->n_nodes; k++) {
         const ggml_tensor * n = cgraph->nodes[k];
-        if (n->op != GGML_OP_MUL_MAT || root(n->src[1]) != out || !ggml_is_quantized(n->src[0]->type)) {
+        if (n->op != GGML_OP_MUL_MAT || (n->src[1] != out && root(n->src[1]) != out) || !ggml_is_quantized(n->src[0]->type)) {
             continue;
         }
         const ggml_tensor * src1 = n->src[1];
         const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1];
         const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
         if (src1->type != GGML_TYPE_F32 || src1->data != out->data || !ggml_is_contiguous(src1) || src1->ne[2] != 1 ||
-                src1->ne[3] != 1 || ne10 % QK8_1 != 0 || ne11 > MMVQ_MAX_BATCH_SIZE ||
+                src1->ne[3] != 1 || ne10 != out->ne[0] || ne10 % QK8_1 != 0 || ne11 > MMVQ_MAX_BATCH_SIZE ||
                 (size_t) (ne10_padded*ne11) * sizeof(block_q8_1) / QK8_1 > ctx.q8_1_reuse.size) {
             return nullptr;
         }

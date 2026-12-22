@@ -776,6 +776,10 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (dst_q8_1 != nullptr) {
+        // Defensive: caller claimed q8_1_out, but this path does not write it; never leave stale q8_1_out valid.
+        ctx.q8_1_out.valid = false;
+    }
     rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
                           ne00, ne01, ne02, ne03,
                           /*s00*/ s01, s02, s03,
@@ -1359,6 +1363,167 @@ void ggml_cuda_op_gdp_silu_rms_norm_mul(ggml_backend_cuda_context & ctx,
         k_gdp_silu_rms_norm_mul_v64_f32<false, false><<<grid, 128, 0, ctx.stream()>>>(
             (const float *) x->data, (const float *) g->data, (const float *) w->data, (float *) dst->data,
             nullptr, img, (int) n_heads, (int) n_tokens, (int) D,
+            (int) (D / QK8_1), (int) (padded / QK8_1), eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Mamba-2 post-SSM fusion: 1 CTA of 128 threads (4 Wave32 waves) per (group, token).
+// Supports any group_size % 128 == 0 up to 1024 (Cascade-3: group_size=512, head_dim=64, n_group=8 or 4 under TP=2).
+template <bool HAS_Q8, bool HAS_IMG>
+static __global__ void __launch_bounds__(128)
+k_mamba2_post_ssm_norm_f32(
+        const float * __restrict__ y,
+        const float * __restrict__ x,
+        const float * __restrict__ ssm_d,
+        const float * __restrict__ z,
+        const float * __restrict__ ssm_norm,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ dst_q8_1,
+        const ggml_cuda_img img,
+        const int64_t y_tok_stride, const int64_t y_seq_stride,
+        const int64_t x_tok_stride, const int64_t x_seq_stride,
+        const int64_t z_tok_stride, const int64_t z_seq_stride,
+        const int64_t d_stride,
+        const int head_dim, const int group_size, const int n_group,
+        const int n_seq_tokens, const int D,
+        const int d_blks, const int pad_blks,
+        const float eps) {
+    const int64_t gid = (int64_t) blockIdx.x;
+    const int g   = (int) (gid % n_group);
+    const int tok = (int) (gid / n_group);
+    const int t   = tok % n_seq_tokens;
+    const int s   = tok / n_seq_tokens;
+
+    const int wave = threadIdx.x >> 5;   // 0..3
+    const int lane = threadIdx.x & 31;   // 0..31
+
+    const float * y_p = y + (int64_t) s * y_seq_stride + (int64_t) t * y_tok_stride;
+    const float * x_p = x + (int64_t) s * x_seq_stride + (int64_t) t * x_tok_stride;
+    const float * z_p = z + (int64_t) s * z_seq_stride + (int64_t) t * z_tok_stride;
+    float *       d_p = dst + (int64_t) tok * D;
+
+    const int blks_per_group = group_size >> 5;   // 16 for group_size=512
+    const int n_iter         = blks_per_group >> 2; // 4 iterations per wave (max 8 for group_size=1024)
+    const int g_col0         = g * group_size;
+
+    float v_reg[8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        if (it >= n_iter) {
+            break;
+        }
+        const int b   = wave + (it << 2);
+        const int col = g_col0 + (b << 5) + lane;
+        const int h   = col / head_dim;
+        const float yv = y_p[col];
+        const float xv = x_p[col];
+        const float zv = z_p[col];
+        const float dv = ssm_d[(int64_t) h * d_stride];
+        const float yd = yv + xv * dv;
+        const float gz = zv / (1.0f + expf(-zv));
+        const float vv = gz * yd;
+        v_reg[it] = vv;
+        ss += vv * vv;
+    }
+
+    ss = warp_reduce_sum<32>(ss);
+    __shared__ float s_wave[4];
+    if (lane == 0) {
+        s_wave[wave] = ss;
+    }
+    ggml_cuda_lds_barrier();
+    const float total_ss = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+    const float scale    = rsqrtf(total_ss / (float) group_size + eps);
+
+    block_q8_1 * q8_tok = HAS_Q8 ? (dst_q8_1 + (int64_t) tok * pad_blks) : nullptr;
+    const int g_blk0 = g * blks_per_group;
+
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        if (it >= n_iter) {
+            break;
+        }
+        const int b   = wave + (it << 2);
+        const int col = g_col0 + (b << 5) + lane;
+        const float r = (scale * v_reg[it]) * ssm_norm[col];
+        d_p[col] = r;
+        if constexpr (HAS_IMG) {
+            img.store1((int64_t) tok * D + col, r);
+        }
+        if constexpr (HAS_Q8) {
+            const float amax = warp_reduce_max<32>(fabsf(r));
+            const float sum  = warp_reduce_sum<32>(r);
+            const float dq   = amax / 127.0f;
+            q8_tok[g_blk0 + b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(r / dq);
+            if (lane == 0) {
+                q8_tok[g_blk0 + b].ds = make_half2(dq, sum);
+            }
+        }
+    }
+    if constexpr (HAS_Q8) {
+        if (g == n_group - 1 && wave == 0) {
+            for (int pb = d_blks; pb < pad_blks; ++pb) {
+                q8_tok[pb].qs[lane] = 0;
+                if (lane == 0) {
+                    q8_tok[pb].ds = make_half2(0.0f, 0.0f);
+                }
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_mamba2_post_ssm_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * y, const ggml_tensor * x, const ggml_tensor * ssm_d,
+        const ggml_tensor * z, const ggml_tensor * ssm_norm, ggml_tensor * dst,
+        float eps, int64_t head_dim, int64_t n_head, int64_t n_group,
+        int64_t n_seq_tokens, int64_t n_seqs,
+        void * dst_q8_1, ggml_cuda_img img) {
+    const int64_t D          = head_dim * n_head;
+    const int64_t group_size = D / n_group;
+    const int64_t n_tokens   = n_seq_tokens * n_seqs;
+    const int64_t padded     = GGML_PAD(D, MATRIX_ROW_PADDING);
+    GGML_ASSERT(group_size % 128 == 0 && group_size <= 1024);
+    GGML_ASSERT(ggml_cuda_info().devices[ctx.device].warp_size == 32);
+
+    const int64_t y_tok_s = (int64_t) (y->nb[2] / sizeof(float));
+    const int64_t y_seq_s = (int64_t) (y->nb[3] / sizeof(float));
+    const int64_t x_tok_s = (int64_t) (x->nb[2] / sizeof(float));
+    const int64_t x_seq_s = (int64_t) (x->nb[3] / sizeof(float));
+    const int64_t z_tok_s = (int64_t) (z->nb[2] / sizeof(float));
+    const int64_t z_seq_s = (int64_t) (z->nb[3] / sizeof(float));
+    const int64_t d_s     = (int64_t) (ssm_d->nb[1] / sizeof(float));
+
+    const unsigned grid = (unsigned) (n_tokens * n_group);
+    ggml_cuda_mk_direct(ctx.mk, ctx.stream());
+    if (dst_q8_1 != nullptr && img.p == nullptr) {
+        k_mamba2_post_ssm_norm_f32<true, false><<<grid, 128, 0, ctx.stream()>>>(
+            (const float *) y->data, (const float *) x->data, (const float *) ssm_d->data,
+            (const float *) z->data, (const float *) ssm_norm->data, (float *) dst->data,
+            (block_q8_1 *) dst_q8_1, img, y_tok_s, y_seq_s, x_tok_s, x_seq_s, z_tok_s, z_seq_s, d_s,
+            (int) head_dim, (int) group_size, (int) n_group, (int) n_seq_tokens, (int) D,
+            (int) (D / QK8_1), (int) (padded / QK8_1), eps);
+    } else if (img.p != nullptr && dst_q8_1 == nullptr) {
+        k_mamba2_post_ssm_norm_f32<false, true><<<grid, 128, 0, ctx.stream()>>>(
+            (const float *) y->data, (const float *) x->data, (const float *) ssm_d->data,
+            (const float *) z->data, (const float *) ssm_norm->data, (float *) dst->data,
+            nullptr, img, y_tok_s, y_seq_s, x_tok_s, x_seq_s, z_tok_s, z_seq_s, d_s,
+            (int) head_dim, (int) group_size, (int) n_group, (int) n_seq_tokens, (int) D,
+            (int) (D / QK8_1), (int) (padded / QK8_1), eps);
+    } else if (dst_q8_1 != nullptr && img.p != nullptr) {
+        k_mamba2_post_ssm_norm_f32<true, true><<<grid, 128, 0, ctx.stream()>>>(
+            (const float *) y->data, (const float *) x->data, (const float *) ssm_d->data,
+            (const float *) z->data, (const float *) ssm_norm->data, (float *) dst->data,
+            (block_q8_1 *) dst_q8_1, img, y_tok_s, y_seq_s, x_tok_s, x_seq_s, z_tok_s, z_seq_s, d_s,
+            (int) head_dim, (int) group_size, (int) n_group, (int) n_seq_tokens, (int) D,
+            (int) (D / QK8_1), (int) (padded / QK8_1), eps);
+    } else {
+        k_mamba2_post_ssm_norm_f32<false, false><<<grid, 128, 0, ctx.stream()>>>(
+            (const float *) y->data, (const float *) x->data, (const float *) ssm_d->data,
+            (const float *) z->data, (const float *) ssm_norm->data, (float *) dst->data,
+            nullptr, img, y_tok_s, y_seq_s, x_tok_s, x_seq_s, z_tok_s, z_seq_s, d_s,
+            (int) head_dim, (int) group_size, (int) n_group, (int) n_seq_tokens, (int) D,
             (int) (D / QK8_1), (int) (padded / QK8_1), eps);
     }
     CUDA_CHECK(cudaGetLastError());

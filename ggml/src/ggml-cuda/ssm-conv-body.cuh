@@ -28,6 +28,8 @@ struct ssm_conv_cached_args {
     const char * x1 = nullptr; int64_t x1_nb0 = 0, x1_nb2 = 0;
     const char * x2 = nullptr; int64_t x2_nb0 = 0, x2_nb2 = 0;
     int64_t ch0 = 0, ch1 = 0;
+    // optional per-channel bias (Mamba-2 ssm_conv1d_b): nullptr on Qwen4/NemoChonk (0 overhead)
+    const float * bias = nullptr;
 };
 
 // block (bx, s) of 128 threads, tid < 128
@@ -70,13 +72,14 @@ static __device__ __forceinline__ void ssm_conv_cached_body(const ssm_conv_cache
     for (int k = 0; k < d_conv; k++) {
         wc[k] = w[c * (w_nb1 / sizeof(float)) + k];
     }
+    const float bc = a.bias != nullptr ? a.bias[c] : 0.0f;
     for (int64_t t = 0; t < n_t; t++) {
         float sumf = 0.0f;
 #pragma unroll
         for (int k = 0; k < d_conv; k++) {
             sumf += win[t + k] * wc[k];
         }
-        sumf += 0.0f;   // the bias term of ssm_conv_f32, absent here: same rounding
+        sumf += bc;   // bias term (0.0f when absent: same rounding as ssm_conv_f32)
         const float y = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
         dst[(s * n_t + t) * n_ch + c] = y;
         if (qk) {

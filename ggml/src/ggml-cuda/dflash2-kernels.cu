@@ -1930,19 +1930,24 @@ __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, in
     if (lane == 0) xd[(size_t) col * (K / 32) + blk] = d;
 }
 
-// rows [ncols][K] -> planar; grid (ceil(K / 32 / 8), ncols), 256 threads (a warp per block)
-__global__ void quant_rows_kernel(const float* x_, int K, int8_t* xq_, float* xd_) {
+// rows [ncols][K] -> planar [ncols][K_pad]; grid (ceil(K_pad / 32 / 8), ncols), 256 threads (a warp per block)
+__global__ void quant_rows_kernel(const float* x_, int K, int K_pad, int8_t* xq_, float* xd_) {
     const float* DF2_PDL_RESTRICT x = x_;
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), col = blockIdx.y, lane = threadIdx.x & 31;
-    if (blk * 32 >= K) return;
+    if (blk * 32 >= K_pad) return;
+    if (blk * 32 >= K) {
+        xq_[(size_t) col * K_pad + blk * 32 + lane] = 0;
+        if (lane == 0) xd_[(size_t) col * (K_pad / 32) + blk] = 0.0f;
+        return;
+    }
     pdl_wait();
     const float v = x[(size_t) col * K + blk * 32 + lane];
     pdl_trigger();
-    quant_block(v, blk, col, K, xq_, xd_);
+    quant_block(v, blk, col, K_pad, xq_, xd_);
 }
 
-// RMS norm of row `col` (N values) then the planar quantization of the normalized values; also writes them when xn != null.  One block of 256 per row.
-__global__ void rms_quant_kernel(const float* h_, const float* gamma, float* xn_, int N, float eps,
+// RMS norm of row `col` (N values) then the planar quantization of the normalized values (stride N_pad); also writes them when xn != null.  One block of 256 per row.
+__global__ void rms_quant_kernel(const float* h_, const float* gamma, float* xn_, int N, int N_pad, float eps,
                                  int8_t* xq_, float* xd_) {
     const float* DF2_PDL_RESTRICT h = h_;
     float* DF2_PDL_RESTRICT xn = xn_;
@@ -1962,18 +1967,27 @@ __global__ void rms_quant_kernel(const float* h_, const float* gamma, float* xn_
         const int i = blk * 32 + lane;
         const float v = h[(size_t) col * N + i] * scale * gamma[i];
         if (xn) xn[(size_t) col * N + i] = v;
-        quant_block(v, blk, col, N, xq_, xd_);
+        quant_block(v, blk, col, N_pad, xq_, xd_);
+    }
+    for (int blk = (N / 32) + warp; blk * 32 < N_pad; blk += 8) {
+        xq_[(size_t) col * N_pad + blk * 32 + lane] = 0;
+        if (lane == 0) xd_[(size_t) col * (N_pad / 32) + blk] = 0.0f;
     }
 }
 
-// conv (as conv_kernel, no residual) then the planar quantization: grid (ceil(H / 32 / 8), rows), 256 threads
+// conv (as conv_kernel, no residual) then the planar quantization (stride H_pad): grid (ceil(H_pad / 32 / 8), rows), 256 threads
 template <int K_CONV>
-__global__ void conv_quant_kernel(const float* x_, const float* dyn_, int dyn_stride, const float* base, int H, int group,
+__global__ void conv_quant_kernel(const float* x_, const float* dyn_, int dyn_stride, const float* base, int H, int H_pad, int group,
                                   int8_t* xq_, float* xd_) {
     const float* DF2_PDL_RESTRICT x = x_;
     const float* DF2_PDL_RESTRICT dyn = dyn_;
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
-    if (blk * 32 >= H) return;
+    if (blk * 32 >= H_pad) return;
+    if (blk * 32 >= H) {
+        xq_[(size_t) b * H_pad + blk * 32 + lane] = 0;
+        if (lane == 0) xd_[(size_t) b * (H_pad / 32) + blk] = 0.0f;
+        return;
+    }
     const int c = blk * 32 + lane, groups = H / group, g = c / group;
     pdl_wait();
     float acc = 0.0f;
@@ -1985,21 +1999,21 @@ __global__ void conv_quant_kernel(const float* x_, const float* dyn_, int dyn_st
         }
     }
     pdl_trigger();
-    quant_block(acc, blk, b, H, xq_, xd_);
+    quant_block(acc, blk, b, H_pad, xq_, xd_);
 }
 
-// h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization.
+// h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization (stride H_pad).
 // One block of 1024 threads per row: a warp owns whole 32-blocks (96 of them for 3072, 208 for 6656), so the quantization needs no exchange.
 template <int K_CONV, int MAX_J>
 __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, const float* dyn_, int dyn_stride, const float* base,
-                                                              float* h_, const float* gamma, float* xn_, int H, int group,
+                                                              float* h_, const float* gamma, float* xn_, int H, int H_pad, int group,
                                                               float eps, int8_t* xq_, float* xd_) {
     const float* DF2_PDL_RESTRICT x = x_;
     const float* DF2_PDL_RESTRICT dyn = dyn_;
     float* DF2_PDL_RESTRICT h = h_;
     float* DF2_PDL_RESTRICT xn = xn_;
     const int b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int groups = H / group, nb = H / 32;
+    const int groups = H / group, nb = H / 32, nb_pad = H_pad / 32;
     __shared__ float red[32];
     pdl_wait();
     float v[MAX_J];
@@ -2036,8 +2050,12 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
             const int c = blk * 32 + lane;
             const float y = v[j] * scale * gamma[c];
             if (xn) xn[(size_t) b * H + c] = y;
-            quant_block(y, blk, b, H, xq_, xd_);
+            quant_block(y, blk, b, H_pad, xq_, xd_);
         }
+    }
+    for (int blk = nb + warp; blk < nb_pad; blk += 32) {
+        xq_[(size_t) b * H_pad + blk * 32 + lane] = 0;
+        if (lane == 0) xd_[(size_t) b * nb_pad + blk] = 0.0f;
     }
 }
 
@@ -2828,19 +2846,20 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
 }
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream, int k_conv) {
+                        float eps, void* xq, float* xd, void* stream, int k_conv, int H_pad) {
     if (H > 8 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
+    const int hp = (H_pad > H) ? H_pad : H;
     if (k_conv == 2) {
         if (H <= 3 * 1024) {
-            launch_pdl((conv_rms_quant_kernel<2, 3>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+            launch_pdl((conv_rms_quant_kernel<2, 3>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, hp, group, eps, static_cast<int8_t*>(xq), xd);
         } else {
-            launch_pdl((conv_rms_quant_kernel<2, 8>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+            launch_pdl((conv_rms_quant_kernel<2, 8>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, hp, group, eps, static_cast<int8_t*>(xq), xd);
         }
     } else if (k_conv == 4) {
         if (H <= 3 * 1024) {
-            launch_pdl((conv_rms_quant_kernel<4, 3>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+            launch_pdl((conv_rms_quant_kernel<4, 3>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, hp, group, eps, static_cast<int8_t*>(xq), xd);
         } else {
-            launch_pdl((conv_rms_quant_kernel<4, 8>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+            launch_pdl((conv_rms_quant_kernel<4, 8>), dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, hp, group, eps, static_cast<int8_t*>(xq), xd);
         }
     } else {
         throw std::invalid_argument("df2_conv_rms_quant: unsupported k_conv");
@@ -3240,21 +3259,24 @@ void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
     check("q4_tile");
 }
 
-void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream) {
-    launch_pdl(quant_rows_kernel, dim3((K / 32 + 7) / 8, ncols), dim3(256), 0, (cudaStream_t) stream, x, K, static_cast<int8_t*>(xq), xd);
+void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream, int K_pad) {
+    const int kp = (K_pad > K) ? K_pad : K;
+    launch_pdl(quant_rows_kernel, dim3((kp / 32 + 7) / 8, ncols), dim3(256), 0, (cudaStream_t) stream, x, K, kp, static_cast<int8_t*>(xq), xd);
     check("quant_rows");
 }
 
-void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
-    launch_pdl(rms_quant_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);
+void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream, int N_pad) {
+    const int np = (N_pad > N) ? N_pad : N;
+    launch_pdl(rms_quant_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, h, gamma, xn, N, np, eps, static_cast<int8_t*>(xq), xd);
     check("rms_quant");
 }
 
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int k_conv) {
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int k_conv, int H_pad) {
+    const int hp = (H_pad > H) ? H_pad : H;
     if (k_conv == 2) {
-        launch_pdl(conv_quant_kernel<2>, dim3((H / 32 + 7) / 8, rows), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd);
+        launch_pdl(conv_quant_kernel<2>, dim3((hp / 32 + 7) / 8, rows), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, H, hp, group, static_cast<int8_t*>(xq), xd);
     } else if (k_conv == 4) {
-        launch_pdl(conv_quant_kernel<4>, dim3((H / 32 + 7) / 8, rows), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd);
+        launch_pdl(conv_quant_kernel<4>, dim3((hp / 32 + 7) / 8, rows), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, H, hp, group, static_cast<int8_t*>(xq), xd);
     } else {
         throw std::invalid_argument("df2_conv_quant: unsupported k_conv");
     }

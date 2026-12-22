@@ -5208,29 +5208,83 @@ bool ggml_cuda_moe_cache_mmv_ungated_q8(
         return false;
     }
     switch (type0) {
-        case GGML_TYPE_IQ3_XXS:
-            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ3_XXS>(
-                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
-        case GGML_TYPE_MXFP4:
-            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_MXFP4>(
-                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
-        case GGML_TYPE_IQ3_S:
-            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ3_S>(
-                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
-        case GGML_TYPE_IQ4_XS:
-            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ4_XS>(
-                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
-        case GGML_TYPE_IQ4_NL:
-            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ4_NL>(
-                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
-        case GGML_TYPE_Q4_K:
-            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q4_K>(
+        case GGML_TYPE_Q2_0:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q2_0>(
                 act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
         case GGML_TYPE_Q4_0:
             return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q4_0>(
                 act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_Q4_1:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q4_1>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_Q5_0:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q5_0>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_Q5_1:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q5_1>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
         case GGML_TYPE_Q8_0:
             return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q8_0>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_MXFP4:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_MXFP4>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_NVFP4:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_NVFP4>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_Q2_K:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q2_K>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_Q3_K:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q3_K>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_Q4_K:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q4_K>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_Q5_K:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q5_K>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_Q6_K:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_Q6_K>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ2_XXS:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ2_XXS>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ2_XS:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ2_XS>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ2_S:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ2_S>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ3_XXS:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ3_XXS>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ3_S:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ3_S>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ4_NL:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ4_NL>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ4_XS:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ4_XS>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ3_K:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ3_K>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ3_KS:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ3_KS>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ4_K:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ4_K>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ4_KS:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ4_KS>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ5_K:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ5_K>(
+                act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
+        case GGML_TYPE_IQ6_K:
+            return ggml_cuda_moe_cache_mmv_ungated_q8_t<GGML_TYPE_IQ6_K>(
                 act_q8, entries_dev, act_ids_dev, q8_dst, q8_stride, n_in, n_out, n_hits, act_rows, clamp_limit, stream, groups, max_group);
         default: return false;
     }
@@ -6212,8 +6266,35 @@ bool ggml_cuda_moe_cache_mmv_ungated_up_down(
         ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
         return false;
     }
-    if (gtype != dtype || (gtype != GGML_TYPE_IQ3_XXS && gtype != GGML_TYPE_MXFP4 &&
-                           gtype != GGML_TYPE_IQ4_XS && gtype != GGML_TYPE_IQ4_NL && gtype != GGML_TYPE_IQ3_S)) {
+    auto ud_supported = [](ggml_type g, ggml_type d) -> bool {
+        if (g == d) {
+            switch (g) {
+                case GGML_TYPE_Q2_0:    case GGML_TYPE_Q4_0:   case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:    case GGML_TYPE_Q5_1:   case GGML_TYPE_Q8_0:
+                case GGML_TYPE_IQ3_XXS: case GGML_TYPE_MXFP4:  case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_IQ4_NL:  case GGML_TYPE_IQ3_S:  case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:    case GGML_TYPE_Q6_K:   case GGML_TYPE_NVFP4:
+                    return true;
+                default: return false;
+            }
+        }
+        // Mixed (up, down) pairs used by Xylolabs Cascade-3 Hessian-calibrated GGUFs
+        return (g == GGML_TYPE_Q2_0   && d == GGML_TYPE_IQ4_NL) ||
+               (g == GGML_TYPE_IQ4_NL && d == GGML_TYPE_Q2_0)   ||
+               (g == GGML_TYPE_IQ4_NL && d == GGML_TYPE_Q4_1)   ||
+               (g == GGML_TYPE_Q4_1   && d == GGML_TYPE_IQ4_NL) ||
+               (g == GGML_TYPE_IQ4_NL && d == GGML_TYPE_Q5_0)   ||
+               (g == GGML_TYPE_Q5_0   && d == GGML_TYPE_IQ4_NL) ||
+               (g == GGML_TYPE_IQ4_NL && d == GGML_TYPE_Q5_1)   ||
+               (g == GGML_TYPE_Q5_1   && d == GGML_TYPE_IQ4_NL) ||
+               (g == GGML_TYPE_Q5_0   && d == GGML_TYPE_Q5_1)   ||
+               (g == GGML_TYPE_Q5_1   && d == GGML_TYPE_Q5_0)   ||
+               (g == GGML_TYPE_Q5_0   && d == GGML_TYPE_Q8_0)   ||
+               (g == GGML_TYPE_Q8_0   && d == GGML_TYPE_Q5_0)   ||
+               (g == GGML_TYPE_Q5_1   && d == GGML_TYPE_Q8_0)   ||
+               (g == GGML_TYPE_Q8_0   && d == GGML_TYPE_Q5_1);
+    };
+    if (!ud_supported(gtype, dtype)) {
         return false;
     }
     static const int group_grid = getenv("GGML_CUDA_MOE_GROUP_GRID") ? atoi(getenv("GGML_CUDA_MOE_GROUP_GRID")) : 0;
@@ -6251,14 +6332,43 @@ bool ggml_cuda_moe_cache_mmv_ungated_up_down(
     const dim3 block_nums((a.gx + a.dx) * a.gy);
     const dim3 block_dims(32, 8);
     const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
-    switch (gtype) {
-        case GGML_TYPE_IQ3_XXS: ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, 16>, lp, a); return true;
-        case GGML_TYPE_MXFP4:   ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_MXFP4,   GGML_TYPE_MXFP4,   16>, lp, a); return true;
-        case GGML_TYPE_IQ4_XS:  ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_IQ4_XS,  GGML_TYPE_IQ4_XS,  16>, lp, a); return true;
-        case GGML_TYPE_IQ4_NL:  ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_IQ4_NL,  GGML_TYPE_IQ4_NL,  16>, lp, a); return true;
-        case GGML_TYPE_IQ3_S:   ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_S,   16>, lp, a); return true;
-        default: return false;
+    if (gtype == dtype) {
+        switch (gtype) {
+            case GGML_TYPE_Q2_0:    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_Q2_0,    GGML_TYPE_Q2_0,    16>, lp, a); return true;
+            case GGML_TYPE_Q4_0:    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_Q4_0,    GGML_TYPE_Q4_0,    16>, lp, a); return true;
+            case GGML_TYPE_Q4_1:    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_Q4_1,    GGML_TYPE_Q4_1,    16>, lp, a); return true;
+            case GGML_TYPE_Q5_0:    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_Q5_0,    GGML_TYPE_Q5_0,    16>, lp, a); return true;
+            case GGML_TYPE_Q5_1:    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_Q5_1,    GGML_TYPE_Q5_1,    16>, lp, a); return true;
+            case GGML_TYPE_Q8_0:    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_Q8_0,    GGML_TYPE_Q8_0,    16>, lp, a); return true;
+            case GGML_TYPE_IQ3_XXS: ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, 16>, lp, a); return true;
+            case GGML_TYPE_MXFP4:   ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_MXFP4,   GGML_TYPE_MXFP4,   16>, lp, a); return true;
+            case GGML_TYPE_NVFP4:   ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_NVFP4,   GGML_TYPE_NVFP4,   16>, lp, a); return true;
+            case GGML_TYPE_IQ4_XS:  ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_IQ4_XS,  GGML_TYPE_IQ4_XS,  16>, lp, a); return true;
+            case GGML_TYPE_IQ4_NL:  ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_IQ4_NL,  GGML_TYPE_IQ4_NL,  16>, lp, a); return true;
+            case GGML_TYPE_IQ3_S:   ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_S,   16>, lp, a); return true;
+            case GGML_TYPE_Q4_K:    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_Q4_K,    GGML_TYPE_Q4_K,    16>, lp, a); return true;
+            case GGML_TYPE_Q5_K:    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_Q5_K,    GGML_TYPE_Q5_K,    16>, lp, a); return true;
+            case GGML_TYPE_Q6_K:    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<GGML_TYPE_Q6_K,    GGML_TYPE_Q6_K,    16>, lp, a); return true;
+            default: return false;
+        }
     }
+#define MOE_UD_MIX(G, D) if (gtype == (G) && dtype == (D)) { ggml_cuda_kernel_launch(mul_mat_vec_q_moe_ungated_up_down<G, D, 16>, lp, a); return true; }
+    MOE_UD_MIX(GGML_TYPE_Q2_0,   GGML_TYPE_IQ4_NL)
+    MOE_UD_MIX(GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0)
+    MOE_UD_MIX(GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_1)
+    MOE_UD_MIX(GGML_TYPE_Q4_1,   GGML_TYPE_IQ4_NL)
+    MOE_UD_MIX(GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0)
+    MOE_UD_MIX(GGML_TYPE_Q5_0,   GGML_TYPE_IQ4_NL)
+    MOE_UD_MIX(GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_1)
+    MOE_UD_MIX(GGML_TYPE_Q5_1,   GGML_TYPE_IQ4_NL)
+    MOE_UD_MIX(GGML_TYPE_Q5_0,   GGML_TYPE_Q5_1)
+    MOE_UD_MIX(GGML_TYPE_Q5_1,   GGML_TYPE_Q5_0)
+    MOE_UD_MIX(GGML_TYPE_Q5_0,   GGML_TYPE_Q8_0)
+    MOE_UD_MIX(GGML_TYPE_Q8_0,   GGML_TYPE_Q5_0)
+    MOE_UD_MIX(GGML_TYPE_Q5_1,   GGML_TYPE_Q8_0)
+    MOE_UD_MIX(GGML_TYPE_Q8_0,   GGML_TYPE_Q5_1)
+#undef MOE_UD_MIX
+    return false;
 }
 
 bool ggml_cuda_moe4_supported(const ggml_type gu_type, const ggml_type down_type) {

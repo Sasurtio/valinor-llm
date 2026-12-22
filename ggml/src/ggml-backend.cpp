@@ -1642,23 +1642,45 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         const struct ggml_tensor * glu  = graph->nodes[i + 2];
         const struct ggml_tensor * down = graph->nodes[i + 3];
         if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || down->src[1] != glu) {
-            // 2-matrix ungated clamped-ReLU^2 MoE block (NemoChonk):
-            //   up(MUL_MAT_ID) -> scale(1/c) -> tanh -> scale(c) -> relu -> sqr -> down(MUL_MAT_ID)
-            if (ggml_moe_cache.cpu_experts_ungated && i + 6 < graph->n_nodes) {
+            // 2-matrix ungated ReLU^2 MoE block:
+            //   Clamped (NemoChonk, 7 nodes):   up(MUL_MAT_ID) -> scale(1/c) -> tanh -> scale(c) -> relu -> sqr -> down(MUL_MAT_ID)
+            //   Unclamped (Nemotron-H, 4 nodes): up(MUL_MAT_ID) -> relu -> sqr -> down(MUL_MAT_ID)
+            if (ggml_moe_cache.cpu_experts_ungated && i + 3 < graph->n_nodes) {
                 const struct ggml_tensor * up_u   = graph->nodes[i + 0];
-                const struct ggml_tensor * s1_n   = graph->nodes[i + 1];
-                const struct ggml_tensor * th_n   = graph->nodes[i + 2];
-                const struct ggml_tensor * s2_n   = graph->nodes[i + 3];
-                const struct ggml_tensor * rl_n   = graph->nodes[i + 4];
-                const struct ggml_tensor * sq_n   = graph->nodes[i + 5];
-                const struct ggml_tensor * down_u = graph->nodes[i + 6];
-                if (host_weights(up_u) && host_weights(down_u) &&
-                        s1_n->op == GGML_OP_SCALE && th_n->op == GGML_OP_UNARY && ggml_get_unary_op(th_n) == GGML_UNARY_OP_TANH &&
-                        s2_n->op == GGML_OP_SCALE && rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
-                        sq_n->op == GGML_OP_SQR &&
-                        s1_n->src[0] == up_u && th_n->src[0] == s1_n && s2_n->src[0] == th_n &&
-                        rl_n->src[0] == s2_n && sq_n->src[0] == rl_n && down_u->src[1] == sq_n &&
-                        up_u->src[2] == down_u->src[2]) {
+                const struct ggml_tensor * down_u = nullptr;
+                int skip_u = 0;
+                if (i + 6 < graph->n_nodes) {
+                    const struct ggml_tensor * s1_n = graph->nodes[i + 1];
+                    const struct ggml_tensor * th_n = graph->nodes[i + 2];
+                    const struct ggml_tensor * s2_n = graph->nodes[i + 3];
+                    const struct ggml_tensor * rl_n = graph->nodes[i + 4];
+                    const struct ggml_tensor * sq_n = graph->nodes[i + 5];
+                    const struct ggml_tensor * dn_n = graph->nodes[i + 6];
+                    if (host_weights(up_u) && host_weights(dn_n) &&
+                            s1_n->op == GGML_OP_SCALE && th_n->op == GGML_OP_UNARY && ggml_get_unary_op(th_n) == GGML_UNARY_OP_TANH &&
+                            s2_n->op == GGML_OP_SCALE && rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                            sq_n->op == GGML_OP_SQR &&
+                            s1_n->src[0] == up_u && th_n->src[0] == s1_n && s2_n->src[0] == th_n &&
+                            rl_n->src[0] == s2_n && sq_n->src[0] == rl_n && dn_n->src[1] == sq_n &&
+                            up_u->src[2] == dn_n->src[2]) {
+                        down_u = dn_n;
+                        skip_u = 6;
+                    }
+                }
+                if (!down_u) {
+                    const struct ggml_tensor * rl_n = graph->nodes[i + 1];
+                    const struct ggml_tensor * sq_n = graph->nodes[i + 2];
+                    const struct ggml_tensor * dn_n = graph->nodes[i + 3];
+                    if (host_weights(up_u) && host_weights(dn_n) &&
+                            rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                            sq_n->op == GGML_OP_SQR &&
+                            rl_n->src[0] == up_u && sq_n->src[0] == rl_n && dn_n->src[1] == sq_n &&
+                            up_u->src[2] == dn_n->src[2]) {
+                        down_u = dn_n;
+                        skip_u = 3;
+                    }
+                }
+                if (down_u) {
                     const struct ggml_tensor * ids_u = down_u->src[2];
                     if (ids_u && ids_u->ne[1] > 64 && ggml_moe_cache.ungated_prefill_ok &&
                             ggml_moe_cache.ungated_prefill_ok(sched->moe_cache_session, sched->backends[0], up_u->src[0], down_u->src[0], ids_u->ne[1])) {
@@ -1666,7 +1688,7 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
                         sched->moe_hosted->insert(down_u);
                         sched->moe_hosted_ring_rows = std::min<int64_t>(sched->moe_hosted_ring_rows, ids_u->ne[0] * ids_u->ne[1] - 1);
                         sched->moe_prompt_graph = true;
-                        i += 6;
+                        i += skip_u;
                         continue;
                     }
                     const bool in_limits_u = ggml_get_op_params_i32(up_u, 11) != 0x4e454731 &&
@@ -1684,7 +1706,7 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
                             cross_min = std::min(cross_min, cross);
                             cross_max = std::max(cross_max, cross);
                         }
-                        i += 6;
+                        i += skip_u;
                     }
                 }
             }
@@ -4501,28 +4523,51 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
         size_t ungated_zone_half = 0;
         int n_ungated_mmid = 0;
         if (ggml_moe_cache.ungated_prefill_zone_bytes) {
-            for (int gi = 0; gi + 6 < graph->n_nodes; gi++) {
+            for (int gi = 0; gi + 3 < graph->n_nodes; gi++) {
                 const ggml_tensor * up_u   = graph->nodes[gi + 0];
-                const ggml_tensor * s1_n   = graph->nodes[gi + 1];
-                const ggml_tensor * th_n   = graph->nodes[gi + 2];
-                const ggml_tensor * s2_n   = graph->nodes[gi + 3];
-                const ggml_tensor * rl_n   = graph->nodes[gi + 4];
-                const ggml_tensor * sq_n   = graph->nodes[gi + 5];
-                const ggml_tensor * down_u = graph->nodes[gi + 6];
-                if (up_u->op == GGML_OP_MUL_MAT_ID && down_u->op == GGML_OP_MUL_MAT_ID &&
-                        up_u->src[0] && up_u->src[0]->buffer && ggml_backend_buffer_is_host(up_u->src[0]->buffer) &&
-                        down_u->src[0] && down_u->src[0]->buffer && ggml_backend_buffer_is_host(down_u->src[0]->buffer) &&
-                        s1_n->op == GGML_OP_SCALE && th_n->op == GGML_OP_UNARY && ggml_get_unary_op(th_n) == GGML_UNARY_OP_TANH &&
-                        s2_n->op == GGML_OP_SCALE && rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
-                        sq_n->op == GGML_OP_SQR &&
-                        s1_n->src[0] == up_u && th_n->src[0] == s1_n && s2_n->src[0] == th_n &&
-                        rl_n->src[0] == s2_n && sq_n->src[0] == rl_n && down_u->src[1] == sq_n &&
-                        up_u->src[2] == down_u->src[2]) {
+                const ggml_tensor * down_u = nullptr;
+                int skip_u = 0;
+                if (gi + 6 < graph->n_nodes) {
+                    const ggml_tensor * s1_n = graph->nodes[gi + 1];
+                    const ggml_tensor * th_n = graph->nodes[gi + 2];
+                    const ggml_tensor * s2_n = graph->nodes[gi + 3];
+                    const ggml_tensor * rl_n = graph->nodes[gi + 4];
+                    const ggml_tensor * sq_n = graph->nodes[gi + 5];
+                    const ggml_tensor * dn_n = graph->nodes[gi + 6];
+                    if (up_u->op == GGML_OP_MUL_MAT_ID && dn_n->op == GGML_OP_MUL_MAT_ID &&
+                            up_u->src[0] && up_u->src[0]->buffer && ggml_backend_buffer_is_host(up_u->src[0]->buffer) &&
+                            dn_n->src[0] && dn_n->src[0]->buffer && ggml_backend_buffer_is_host(dn_n->src[0]->buffer) &&
+                            s1_n->op == GGML_OP_SCALE && th_n->op == GGML_OP_UNARY && ggml_get_unary_op(th_n) == GGML_UNARY_OP_TANH &&
+                            s2_n->op == GGML_OP_SCALE && rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                            sq_n->op == GGML_OP_SQR &&
+                            s1_n->src[0] == up_u && th_n->src[0] == s1_n && s2_n->src[0] == th_n &&
+                            rl_n->src[0] == s2_n && sq_n->src[0] == rl_n && dn_n->src[1] == sq_n &&
+                            up_u->src[2] == dn_n->src[2]) {
+                        down_u = dn_n;
+                        skip_u = 6;
+                    }
+                }
+                if (!down_u) {
+                    const ggml_tensor * rl_n = graph->nodes[gi + 1];
+                    const ggml_tensor * sq_n = graph->nodes[gi + 2];
+                    const ggml_tensor * dn_n = graph->nodes[gi + 3];
+                    if (up_u->op == GGML_OP_MUL_MAT_ID && dn_n->op == GGML_OP_MUL_MAT_ID &&
+                            up_u->src[0] && up_u->src[0]->buffer && ggml_backend_buffer_is_host(up_u->src[0]->buffer) &&
+                            dn_n->src[0] && dn_n->src[0]->buffer && ggml_backend_buffer_is_host(dn_n->src[0]->buffer) &&
+                            rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                            sq_n->op == GGML_OP_SQR &&
+                            rl_n->src[0] == up_u && sq_n->src[0] == rl_n && dn_n->src[1] == sq_n &&
+                            up_u->src[2] == dn_n->src[2]) {
+                        down_u = dn_n;
+                        skip_u = 3;
+                    }
+                }
+                if (down_u) {
                     const size_t z = ggml_moe_cache.ungated_prefill_zone_bytes(sched->backends[0], up_u->src[0], down_u->src[0]);
                     if (z > 0) {
                         ungated_zone_half = std::max(ungated_zone_half, z);
                         n_ungated_mmid += 2;
-                        gi += 6;
+                        gi += skip_u;
                     }
                 }
             }

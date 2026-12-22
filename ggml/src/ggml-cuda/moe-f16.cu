@@ -34,14 +34,24 @@ using moe_f16_tile = ggml_cuda_moe_f16_tile;   // up to 128 routed rows of exper
 static constexpr int T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_Q2_0 = GGML_TYPE_Q2_0, T_IQ3_K = GGML_TYPE_IQ3_K, T_IQ3_KS = GGML_TYPE_IQ3_KS, T_IQ4_XS = GGML_TYPE_IQ4_XS;
 static constexpr int T_IQ4_K = GGML_TYPE_IQ4_K, T_IQ5_K = GGML_TYPE_IQ5_K, T_IQ6_K = GGML_TYPE_IQ6_K, T_IQ4_KS = GGML_TYPE_IQ4_KS;
 static constexpr int T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_MXFP4 = GGML_TYPE_MXFP4;
+static constexpr int T_Q4_0 = GGML_TYPE_Q4_0, T_Q4_1 = GGML_TYPE_Q4_1, T_Q5_0 = GGML_TYPE_Q5_0, T_Q5_1 = GGML_TYPE_Q5_1, T_Q8_0 = GGML_TYPE_Q8_0;
 // WP 3.4: internal tag for column-major striped MXFP4 down weights (ggml-moe-mxfp4-col.h)
 static constexpr int T_MXFP4_COL = -100;
 static __host__ __device__ constexpr int block_bytes(int t) {
-    return (t == T_MXFP4 || t == T_MXFP4_COL) ? 17 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136 : t == T_IQ4_KS ? 140 : t == T_IQ4_K ? 144 : t == T_IQ5_K ? 176 : t == T_IQ6_K ? 212 : 18;
+    return (t == T_MXFP4 || t == T_MXFP4_COL) ? 17 : t == T_Q4_1 ? 20 : t == T_Q5_0 ? 22 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
+         : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_K ? 110 : t == T_IQ3_KS ? 104 : t == T_IQ4_XS ? 136
+         : t == T_IQ4_KS ? 140 : t == T_IQ4_K ? 144 : t == T_IQ5_K ? 176 : t == T_IQ6_K ? 212 : 18;
 }
-static __host__ __device__ constexpr int block_vals(int t)  { return (t == T_IQ4_NL || t == T_MXFP4 || t == T_MXFP4_COL) ? 32 : t == T_Q2_0 ? 64 : 256; }
-static __host__ __device__ constexpr int raw_words(int t)   {
-    return t == T_IQ4_KS ? 6 : t == T_IQ4_NL || t == T_IQ4_XS || t == T_IQ4_K || t == T_MXFP4 || t == T_MXFP4_COL ? 5 : t == T_IQ3_XXS ? 4 : t == T_IQ5_K ? 9 : t == T_IQ3_K || t == T_IQ3_KS || t == T_IQ6_K ? 10 : 3;
+static __host__ __device__ constexpr int block_vals(int t) {
+    return (t == T_IQ4_NL || t == T_MXFP4 || t == T_MXFP4_COL ||
+            t == T_Q4_0 || t == T_Q4_1 || t == T_Q5_0 || t == T_Q5_1 || t == T_Q8_0) ? 32 : t == T_Q2_0 ? 64 : 256;
+}
+static __host__ __device__ constexpr int raw_words(int t) {
+    return (t == T_IQ4_KS || t == T_Q5_0 || t == T_Q5_1) ? 6
+         : (t == T_IQ4_NL || t == T_IQ4_XS || t == T_IQ4_K || t == T_MXFP4 || t == T_MXFP4_COL || t == T_Q4_0 || t == T_Q4_1) ? 5
+         : t == T_IQ3_XXS ? 4
+         : (t == T_IQ5_K || t == T_Q8_0) ? 9
+         : (t == T_IQ3_K || t == T_IQ3_KS || t == T_IQ6_K) ? 10 : 3;
 }
 
 // MOE_F16_KSCALE_F32 (1): IQ4_K, IQ5_K, IQ6_K decoded with their sub-block scale d x ls in FP32, each value rounded once
@@ -121,6 +131,14 @@ static __device__ __forceinline__ void conv4_biased(const uint32_t u, const h2 s
     w0 = __builtin_bit_cast(uint32_t, h0 * sc + neg1152_sc);
     w1 = __builtin_bit_cast(uint32_t, h1 * sc + neg1152_sc);
 }
+// conv4_dm: unsigned 0..31 codes in bytes of q -> exact q * d + m in FP16
+static __device__ __forceinline__ void conv4_dm(const uint32_t q, const h2 sc, const h2 mv, uint32_t & w0, uint32_t & w1) {
+    const h2 neg1024 = {(_Float16) -1024.0f, (_Float16) -1024.0f};
+    const h2 h0 = __builtin_bit_cast(h2, __builtin_amdgcn_perm(0x64646464u, q, 0x07010700u)) + neg1024;
+    const h2 h1 = __builtin_bit_cast(h2, __builtin_amdgcn_perm(0x64646464u, q, 0x07030702u)) + neg1024;
+    w0 = __builtin_bit_cast(uint32_t, h0 * sc + mv);
+    w1 = __builtin_bit_cast(uint32_t, h1 * sc + mv);
+}
 // 4 indices (0..31) through a 32-entry int8 table held in 8 words; 0..63 through 64 entries in 16 words
 static __device__ __forceinline__ uint32_t table32_one(const uint32_t x, const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3,
         const uint32_t t4, const uint32_t t5, const uint32_t t6, const uint32_t t7) {
@@ -158,11 +176,33 @@ static __device__ __forceinline__ void conv4(const uint32_t q, const h2 sc, uint
 // pl (IQ3_K, IQ3_KS): the block's bit planes kept from a stage to the next ones that read them: the 2-bit plane of
 // 4 units (two stages of a thread), the high-bit plane of the block's 8 units (four stages)
 template <int WT> static __device__ __forceinline__ void load_unit(const uint8_t * wrow, const int s, const int uj, uint32_t (& raw)[raw_words(WT)], uint32_t (& pl)[16]) {
-    if constexpr (WT == T_IQ4_NL) {
+    if constexpr (WT == T_IQ4_NL || WT == T_Q4_0) {
         const uint8_t * bp = wrow + (2*s + uj)*18;
 #pragma unroll
         for (int k = 0; k < 4; k++) raw[k] = ld32(bp + 2 + 4*k);
         raw[4] = ld16(bp);
+    } else if constexpr (WT == T_Q4_1) {
+        const uint8_t * bp = wrow + (2*s + uj)*20;
+#pragma unroll
+        for (int k = 0; k < 4; k++) raw[k] = ld32(bp + 4 + 4*k);
+        raw[4] = ld32(bp); // lo16=d, hi16=m
+    } else if constexpr (WT == T_Q5_0) {
+        const uint8_t * bp = wrow + (2*s + uj)*22;
+#pragma unroll
+        for (int k = 0; k < 4; k++) raw[k] = ld32(bp + 6 + 4*k);
+        raw[4] = ld16(bp);     // d
+        raw[5] = ld32(bp + 2); // qh
+    } else if constexpr (WT == T_Q5_1) {
+        const uint8_t * bp = wrow + (2*s + uj)*24;
+#pragma unroll
+        for (int k = 0; k < 4; k++) raw[k] = ld32(bp + 8 + 4*k);
+        raw[4] = ld32(bp);     // lo16=d, hi16=m
+        raw[5] = ld32(bp + 4); // qh
+    } else if constexpr (WT == T_Q8_0) {
+        const uint8_t * bp = wrow + (2*s + uj)*34;
+#pragma unroll
+        for (int k = 0; k < 8; k++) raw[k] = ld32(bp + 2 + 4*k);
+        raw[8] = ld16(bp);     // d
     } else if constexpr (WT == T_IQ4_XS) {   // IQ4_NL's values, 8 units a block of 256 with a 6-bit scale each
         const uint8_t * bp = wrow + (s >> 2)*136;
         const int ib = 2*(s & 3) + uj;
@@ -268,7 +308,65 @@ template <int WT> static __device__ __forceinline__ void load_unit(const uint8_t
 // the unit as 32 FP16 with their scale, into 4 x 16 bytes of LDS
 template <int WT> static __device__ __forceinline__ void put_unit(const uint32_t (& raw)[raw_words(WT)], u4 * wdst, const uint8_t * sgrid, const u2 * ssign) {
     uint32_t hw[16];
-    if constexpr (WT == T_IQ4_NL || WT == T_IQ4_XS) {
+    if constexpr (WT == T_Q4_0) {
+        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[4]);
+        const h2 sc = {d, d};
+        const h2 nsc = {(_Float16) (-1152.0f * (float) d), (_Float16) (-1152.0f * (float) d)};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const uint32_t u_lo = (raw[k] & 0x0F0F0F0Fu) + 0x78787878u;
+            const uint32_t u_hi = ((raw[k] >> 4) & 0x0F0F0F0Fu) + 0x78787878u;
+            conv4_biased(u_lo, sc, nsc, hw[2*k],     hw[2*k + 1]);
+            conv4_biased(u_hi, sc, nsc, hw[2*k + 8], hw[2*k + 9]);
+        }
+    } else if constexpr (WT == T_Q4_1) {
+        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) (raw[4] & 0xFFFFu));
+        const _Float16 m = __builtin_bit_cast(_Float16, (uint16_t) (raw[4] >> 16));
+        const h2 sc = {d, d}, mv = {m, m};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            conv4_dm(raw[k] & 0x0F0F0F0Fu,        sc, mv, hw[2*k],     hw[2*k + 1]);
+            conv4_dm((raw[k] >> 4) & 0x0F0F0F0Fu, sc, mv, hw[2*k + 8], hw[2*k + 9]);
+        }
+    } else if constexpr (WT == T_Q5_0) {
+        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[4]);
+        const uint32_t qh = raw[5];
+        const h2 sc = {d, d};
+        const h2 nsc = {(_Float16) (-1152.0f * (float) d), (_Float16) (-1152.0f * (float) d)};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const uint32_t ql = (qh >> (4*k)) & 0xFu;
+            const uint32_t qhi = (qh >> (16 + 4*k)) & 0xFu;
+            const uint32_t hb_lo = ((ql & 1u) << 4) | ((ql & 2u) << 11) | ((ql & 4u) << 18) | ((ql & 8u) << 25);
+            const uint32_t hb_hi = ((qhi & 1u) << 4) | ((qhi & 2u) << 11) | ((qhi & 4u) << 18) | ((qhi & 8u) << 25);
+            const uint32_t u_lo = ((raw[k] & 0x0F0F0F0Fu) | hb_lo) + 0x70707070u;
+            const uint32_t u_hi = (((raw[k] >> 4) & 0x0F0F0F0Fu) | hb_hi) + 0x70707070u;
+            conv4_biased(u_lo, sc, nsc, hw[2*k],     hw[2*k + 1]);
+            conv4_biased(u_hi, sc, nsc, hw[2*k + 8], hw[2*k + 9]);
+        }
+    } else if constexpr (WT == T_Q5_1) {
+        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) (raw[4] & 0xFFFFu));
+        const _Float16 m = __builtin_bit_cast(_Float16, (uint16_t) (raw[4] >> 16));
+        const uint32_t qh = raw[5];
+        const h2 sc = {d, d}, mv = {m, m};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const uint32_t ql = (qh >> (4*k)) & 0xFu;
+            const uint32_t qhi = (qh >> (16 + 4*k)) & 0xFu;
+            const uint32_t hb_lo = ((ql & 1u) << 4) | ((ql & 2u) << 11) | ((ql & 4u) << 18) | ((ql & 8u) << 25);
+            const uint32_t hb_hi = ((qhi & 1u) << 4) | ((qhi & 2u) << 11) | ((qhi & 4u) << 18) | ((qhi & 8u) << 25);
+            conv4_dm((raw[k] & 0x0F0F0F0Fu) | hb_lo,        sc, mv, hw[2*k],     hw[2*k + 1]);
+            conv4_dm(((raw[k] >> 4) & 0x0F0F0F0Fu) | hb_hi, sc, mv, hw[2*k + 8], hw[2*k + 9]);
+        }
+    } else if constexpr (WT == T_Q8_0) {
+        const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[8]);
+        const h2 sc = {d, d};
+        const h2 nsc = {(_Float16) (-1152.0f * (float) d), (_Float16) (-1152.0f * (float) d)};
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            conv4_biased(raw[k] ^ 0x80808080u, sc, nsc, hw[2*k], hw[2*k + 1]);
+        }
+    } else if constexpr (WT == T_IQ4_NL || WT == T_IQ4_XS) {
         _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) raw[4]);
         if constexpr (WT == T_IQ4_XS) {
             d = (_Float16) ((float) d*(float) ((int) (raw[4] >> 16) - 32));
@@ -1318,8 +1416,9 @@ const uint8_t * ggml_cuda_moe_f16_iq3xxs_grid(cudaStream_t stream) {
 template <int WT, int E, int F>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))
 k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
-    static_assert(E % 64 == 0 && F % 128 == 0, "E multiple of 64, F multiple of 128");
-    constexpr int K = E, NS = K / 64, NFB = F / 128;
+    static_assert(E % 64 == 0 && F % 64 == 0, "E multiple of 64, F multiple of 64");
+    constexpr int K = E, NS = K / 64, NFB = (F + 127) / 128;
+    constexpr bool F_TAIL = (F % 128) != 0;
     constexpr bool HG = WT == T_IQ2_S || WT == T_IQ3_XXS;
     __shared__ __attribute__((aligned(32))) _Float16 smem[(128 + 128) * HLD];
     const uint8_t * sgrid = a.grid16;
@@ -1340,6 +1439,7 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const moe_f16_tile t = a.tiles[w / NFB];
         const int fb = w % NFB, nrows = t.n;
+        const bool row_ok = !F_TAIL || (fb * 128 + ur < F);
         const uint8_t * wrow = (const uint8_t *) (uintptr_t) a.xw0[t.e] + (int64_t) (fb * 128 + ur) * a.row_bytes;
         u4 * bdst = (u4 *) &bt[ur][32 * uj];
         u4 * wdst = (u4 *) &wt[ur][32 * uj];
@@ -1350,13 +1450,21 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
             const int r = t.row0 + min(tid, nrows - 1);
             srow[tid] = a.ids[r] / a.n_used;
         }
-        load_unit<WT>(wrow, 0, uj, raw, pl);
+        if (row_ok) {
+            load_unit<WT>(wrow, 0, uj, raw, pl);
+        }
         lds_barrier();
         const u4 * bsrc = (const u4 *) (a.X + (int64_t) srow[ur] * K + 32 * uj);
         u4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
-        put_unit<WT>(raw, wdst, sgrid, ssign);
+        if (row_ok) {
+            put_unit<WT>(raw, wdst, sgrid, ssign);
+        } else {
+            wdst[0] = u4{0, 0, 0, 0}; wdst[1] = u4{0, 0, 0, 0}; wdst[2] = u4{0, 0, 0, 0}; wdst[3] = u4{0, 0, 0, 0};
+        }
         bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
-        load_unit<WT>(wrow, 1, uj, raw, pl);
+        if (row_ok) {
+            load_unit<WT>(wrow, 1, uj, raw, pl);
+        }
         b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11];
         const bool on = 64 * wn < nrows;
         const int ncol = min(4, (nrows - 64 * wn + 15) >> 4);
@@ -1401,10 +1509,14 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
             }
             if (s + 1 < NS) {
                 lds_barrier();
-                put_unit<WT>(raw, wdst, sgrid, ssign);
+                if (row_ok) {
+                    put_unit<WT>(raw, wdst, sgrid, ssign);
+                }
                 bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
                 if (s + 2 < NS) {
-                    load_unit<WT>(wrow, s + 2, uj, raw, pl);
+                    if (row_ok) {
+                        load_unit<WT>(wrow, s + 2, uj, raw, pl);
+                    }
                     b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
                 }
             }
@@ -1413,7 +1525,12 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
             continue;
         }
 #pragma unroll
-        for (int mt = 0; mt < 2; mt++)
+        for (int mt = 0; mt < 2; mt++) {
+            if constexpr (F_TAIL) {
+                if (fb * 128 + 32 * wm + 16 * mt >= F) {
+                    continue;
+                }
+            }
 #pragma unroll
             for (int nt = 0; nt < 4; nt++) {
                 const int r = 64 * wn + 16 * nt + l16;
@@ -1425,7 +1542,7 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
                         const float v = acc[mt][nt][i];
                         float y = 0.0f;
                         if (v > 0.0f) {
-                            const float th = tanhf(s1 * v) * s2;
+                            const float th = s1 > 0.0f ? (tanhf(s1 * v) * s2) : v;
                             y = fminf(th * th, 65504.0f);
                         }
                         d[i] = (_Float16) y;
@@ -1437,7 +1554,7 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
                         const float v = acc[mt][nt][i];
                         float y = 0.0f;
                         if (v > 0.0f) {
-                            const float th = tanhf(s1 * v) * s2;
+                            const float th = s1 > 0.0f ? (tanhf(s1 * v) * s2) : v;
                             y = fminf(th * th, 65504.0f);
                         }
                         d[2 * i] = (_Float16) y;
@@ -1445,13 +1562,20 @@ k_exp_f16_up_relu2(const exp_args a, const float s1, const float s2) {
 #endif
                 }
             }
+        }
     }
 }
 
 template <int E, int F>
 void launch_ungated_up(const ggml_type t, const exp_args & a, const int n_tiles, const float s1, const float s2, cudaStream_t stream) {
-    const unsigned grid = (unsigned) (n_tiles * (F / 128));
+    const unsigned grid = (unsigned) (n_tiles * ((F + 127) / 128));
     switch (t) {
+        case GGML_TYPE_Q2_0:    k_exp_f16_up_relu2<T_Q2_0,    E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_Q4_0:    k_exp_f16_up_relu2<T_Q4_0,    E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_Q4_1:    k_exp_f16_up_relu2<T_Q4_1,    E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_Q5_0:    k_exp_f16_up_relu2<T_Q5_0,    E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_Q5_1:    k_exp_f16_up_relu2<T_Q5_1,    E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
+        case GGML_TYPE_Q8_0:    k_exp_f16_up_relu2<T_Q8_0,    E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
         case GGML_TYPE_IQ3_XXS: k_exp_f16_up_relu2<T_IQ3_XXS, E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
         case GGML_TYPE_MXFP4:   k_exp_f16_up_relu2<T_MXFP4,   E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
         case GGML_TYPE_IQ3_KS:  k_exp_f16_up_relu2<T_IQ3_KS,  E, F><<<grid, 256, 0, stream>>>(a, s1, s2); break;
@@ -1469,6 +1593,12 @@ void launch_ungated_down(const ggml_type t, const exp_args & a, const int n_tile
         return;
     }
     switch (t) {
+        case GGML_TYPE_Q2_0:    launch<T_Q2_0,    false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q4_0:    launch<T_Q4_0,    false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q4_1:    launch<T_Q4_1,    false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q5_0:    launch<T_Q5_0,    false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q5_1:    launch<T_Q5_1,    false, false, E, F>(a, n_tiles, stream); break;
+        case GGML_TYPE_Q8_0:    launch<T_Q8_0,    false, false, E, F>(a, n_tiles, stream); break;
         case GGML_TYPE_IQ3_XXS: launch<T_IQ3_XXS, false, false, E, F>(a, n_tiles, stream); break;
         case GGML_TYPE_MXFP4:   launch<T_MXFP4,   false, false, E, F>(a, n_tiles, stream); break;
         case GGML_TYPE_IQ3_KS:  launch<T_IQ3_KS,  false, false, E, F>(a, n_tiles, stream); break;
@@ -1479,8 +1609,13 @@ void launch_ungated_down(const ggml_type t, const exp_args & a, const int n_tile
     }
 }
 
-bool ungated_f16_type_ok(const ggml_type t) {
-    return t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_MXFP4 || t == GGML_TYPE_IQ3_KS ||
+bool ungated_f16_type_ok(const ggml_type t, int64_t K) {
+    if (K % block_vals(t) != 0) {
+        return false;
+    }
+    return t == GGML_TYPE_Q2_0    || t == GGML_TYPE_Q4_0  || t == GGML_TYPE_Q4_1  ||
+           t == GGML_TYPE_Q5_0    || t == GGML_TYPE_Q5_1  || t == GGML_TYPE_Q8_0  ||
+           t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_MXFP4 || t == GGML_TYPE_IQ3_KS ||
            t == GGML_TYPE_IQ3_K   || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS;
 }
 
@@ -1494,11 +1629,12 @@ bool ggml_cuda_moe_ungated_f16_types_ok(int cc, const ggml_tensor * wu, const gg
         return false;
     }
     const int64_t E = wu->ne[0], F = wu->ne[1], n_expert = wu->ne[2];
-    if (E != 768 || F != 4096 || wu->ne[3] != 1 || wd->ne[3] != 1 ||
+    const bool shape_ok = (E == 768 && F == 4096) || (E == 2688 && F == 1856);
+    if (!shape_ok || wu->ne[3] != 1 || wd->ne[3] != 1 ||
             wd->ne[0] != F || wd->ne[1] != E || wd->ne[2] != n_expert) {
         return false;
     }
-    if (!ungated_f16_type_ok(wu->type) || !ungated_f16_type_ok(wd->type)) {
+    if (!ungated_f16_type_ok(wu->type, E) || !ungated_f16_type_ok(wd->type, F)) {
         return false;
     }
     return wu->nb[1] == (size_t) (E / block_vals(wu->type) * block_bytes(wu->type)) &&
@@ -1512,34 +1648,48 @@ bool ggml_cuda_moe_ungated_f16_types_ok(int cc, const ggml_tensor * wu, const gg
 static bool ggml_cuda_moe_ungated_f16_match_common(const ggml_cgraph * cgraph, int i, int cc, bool host_weights, int64_t min_tok) {
 #if defined(MOE_F16_HIP)
     static const bool on = !getenv("GGML_CUDA_MOE_UNGATED_F16") || atoi(getenv("GGML_CUDA_MOE_UNGATED_F16")) != 0;
-    if (!on || i + 6 >= cgraph->n_nodes || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
+    if (!on || i + 3 >= cgraph->n_nodes || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
         return false;
     }
     const ggml_tensor * up   = cgraph->nodes[i];
-    const ggml_tensor * s1_n = cgraph->nodes[i + 1];
-    const ggml_tensor * th_n = cgraph->nodes[i + 2];
-    const ggml_tensor * s2_n = cgraph->nodes[i + 3];
-    const ggml_tensor * rl_n = cgraph->nodes[i + 4];
-    const ggml_tensor * sq_n = cgraph->nodes[i + 5];
-    const ggml_tensor * down = cgraph->nodes[i + 6];
-    if (up->op != GGML_OP_MUL_MAT_ID || s1_n->op != GGML_OP_SCALE || th_n->op != GGML_OP_UNARY ||
-            s2_n->op != GGML_OP_SCALE || rl_n->op != GGML_OP_UNARY || sq_n->op != GGML_OP_SQR ||
-            down->op != GGML_OP_MUL_MAT_ID) {
+    const ggml_tensor * down = nullptr;
+    bool clamped = false;
+    if (up->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
-    if (ggml_get_unary_op(th_n) != GGML_UNARY_OP_TANH || ggml_get_unary_op(rl_n) != GGML_UNARY_OP_RELU) {
-        return false;
+    // 7-node clamped ReLU^2 (NemoChonk)
+    if (i + 6 < cgraph->n_nodes) {
+        const ggml_tensor * s1_n = cgraph->nodes[i + 1];
+        const ggml_tensor * th_n = cgraph->nodes[i + 2];
+        const ggml_tensor * s2_n = cgraph->nodes[i + 3];
+        const ggml_tensor * rl_n = cgraph->nodes[i + 4];
+        const ggml_tensor * sq_n = cgraph->nodes[i + 5];
+        const ggml_tensor * dn_n = cgraph->nodes[i + 6];
+        if (s1_n->op == GGML_OP_SCALE && th_n->op == GGML_OP_UNARY &&
+                s2_n->op == GGML_OP_SCALE && rl_n->op == GGML_OP_UNARY && sq_n->op == GGML_OP_SQR &&
+                dn_n->op == GGML_OP_MUL_MAT_ID &&
+                ggml_get_unary_op(th_n) == GGML_UNARY_OP_TANH && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                s1_n->src[0] == up && th_n->src[0] == s1_n && s2_n->src[0] == th_n &&
+                rl_n->src[0] == s2_n && sq_n->src[0] == rl_n && dn_n->src[1] == sq_n &&
+                ggml_get_op_params_f32(s1_n, 1) == 0.0f && ggml_get_op_params_f32(s2_n, 1) == 0.0f &&
+                ggml_get_op_params_f32(s1_n, 0) > 0.0f && ggml_get_op_params_f32(s2_n, 0) > 0.0f) {
+            down = dn_n;
+            clamped = true;
+        }
     }
-    if (s1_n->src[0] != up || th_n->src[0] != s1_n || s2_n->src[0] != th_n ||
-            rl_n->src[0] != s2_n || sq_n->src[0] != rl_n || down->src[1] != sq_n) {
-        return false;
+    // 4-node unclamped ReLU^2 (Nemotron-H MoE / Cascade-3)
+    if (!down) {
+        const ggml_tensor * rl_n = cgraph->nodes[i + 1];
+        const ggml_tensor * sq_n = cgraph->nodes[i + 2];
+        const ggml_tensor * dn_n = cgraph->nodes[i + 3];
+        if (rl_n->op == GGML_OP_UNARY && ggml_get_unary_op(rl_n) == GGML_UNARY_OP_RELU &&
+                sq_n->op == GGML_OP_SQR && dn_n->op == GGML_OP_MUL_MAT_ID &&
+                rl_n->src[0] == up && sq_n->src[0] == rl_n && dn_n->src[1] == sq_n) {
+            down = dn_n;
+            clamped = false;
+        }
     }
-    if (ggml_get_op_params_f32(s1_n, 1) != 0.0f || ggml_get_op_params_f32(s2_n, 1) != 0.0f) {
-        return false;
-    }
-    const float s1 = ggml_get_op_params_f32(s1_n, 0);
-    const float s2 = ggml_get_op_params_f32(s2_n, 0);
-    if (s1 <= 0.0f || s2 <= 0.0f) {
+    if (!down) {
         return false;
     }
     const ggml_tensor * wu  = up->src[0];
@@ -1574,11 +1724,18 @@ static bool ggml_cuda_moe_ungated_f16_match_common(const ggml_cgraph * cgraph, i
     if (!ggml_cuda_moe_ungated_f16_types_ok(cc, wu, wd)) {
         return false;
     }
-    const int nodes[7] = { i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6 };
-    const enum ggml_op ops[7] = { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE,
-                                  GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID };
-    const int out_idx = i + 6;
-    return ggml_can_fuse_subgraph_ext(cgraph, nodes, 7, ops, &out_idx, 1);
+    if (clamped) {
+        const int nodes[7] = { i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6 };
+        const enum ggml_op ops[7] = { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE,
+                                      GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID };
+        const int out_idx = i + 6;
+        return ggml_can_fuse_subgraph_ext(cgraph, nodes, 7, ops, &out_idx, 1);
+    } else {
+        const int nodes[4] = { i, i + 1, i + 2, i + 3 };
+        const enum ggml_op ops[4] = { GGML_OP_MUL_MAT_ID, GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID };
+        const int out_idx = i + 3;
+        return ggml_can_fuse_subgraph_ext(cgraph, nodes, 4, ops, &out_idx, 1);
+    }
 #else
     GGML_UNUSED_VARS(cgraph, i, cc, host_weights, min_tok);
     return false;
@@ -1607,6 +1764,7 @@ void ggml_cuda_moe_ungated_f16_act(
 
 void ggml_cuda_moe_ungated_f16_run_tiles(
         ggml_type up_type, ggml_type dn_type,
+        int64_t E, int64_t F,
         const void * x16_d, void * h_base,
         const ggml_cuda_moe_f16_tile * tiles_d, int n_tiles,
         const int32_t * ids_d, int n_used,
@@ -1633,7 +1791,11 @@ void ggml_cuda_moe_ungated_f16_run_tiles(
     a.row_bytes = up_row_bytes;
     a.X         = (const _Float16 *) x16_d;
     a.out16     = (_Float16 *) h_base;
-    launch_ungated_up<768, 4096>(up_type, a, n_tiles, s1, s2, stream);
+    if (E == 2688 && F == 1856) {
+        launch_ungated_up<2688, 1856>(up_type, a, n_tiles, s1, s2, stream);
+    } else {
+        launch_ungated_up<768, 4096>(up_type, a, n_tiles, s1, s2, stream);
+    }
 
     a.grid16      = grid_dn;
     a.xw0         = xe_d + n_expert;
@@ -1649,10 +1811,14 @@ void ggml_cuda_moe_ungated_f16_run_tiles(
         a.outp[p]     = down_d;
         a.out_row0[p] = INT32_MAX;
     }
-    launch_ungated_down<768, 4096>(dn_type, a, n_tiles, stream, dn_is_col);
+    if (E == 2688 && F == 1856) {
+        launch_ungated_down<2688, 1856>(dn_type, a, n_tiles, stream, dn_is_col);
+    } else {
+        launch_ungated_down<768, 4096>(dn_type, a, n_tiles, stream, dn_is_col);
+    }
     CUDA_CHECK(cudaGetLastError());
 #else
-    GGML_UNUSED_VARS(up_type, dn_type, x16_d, h_base, tiles_d, n_tiles, ids_d, n_used, xe_d, n_expert,
+    GGML_UNUSED_VARS(up_type, dn_type, E, F, x16_d, h_base, tiles_d, n_tiles, ids_d, n_used, xe_d, n_expert,
                      up_row_bytes, dn_row_bytes, s1, s2, down_d, down_stride, stream, dn_is_col);
 #endif
 }
@@ -1664,11 +1830,11 @@ int ggml_cuda_moe_ungated_f16(ggml_backend_cuda_context & ctx, const ggml_cgraph
         return 0;
     }
     const ggml_tensor * up   = cgraph->nodes[i];
-    const ggml_tensor * s1_n = cgraph->nodes[i + 1];
-    const ggml_tensor * s2_n = cgraph->nodes[i + 3];
-    const ggml_tensor * down = cgraph->nodes[i + 6];
-    const float s1 = ggml_get_op_params_f32(s1_n, 0);
-    const float s2 = ggml_get_op_params_f32(s2_n, 0);
+    const bool clamped = cgraph->nodes[i + 1]->op == GGML_OP_SCALE;
+    const int  skip    = clamped ? 6 : 3;
+    const ggml_tensor * down = cgraph->nodes[i + skip];
+    const float s1 = clamped ? ggml_get_op_params_f32(cgraph->nodes[i + 1], 0) : 0.0f;
+    const float s2 = clamped ? ggml_get_op_params_f32(cgraph->nodes[i + 3], 0) : 0.0f;
     const ggml_tensor * wu  = up->src[0];
     const ggml_tensor * x   = up->src[1];
     const ggml_tensor * ids = up->src[2];
@@ -1727,7 +1893,7 @@ int ggml_cuda_moe_ungated_f16(ggml_backend_cuda_context & ctx, const ggml_cgraph
         CUDA_CHECK(cudaMemsetAsync(down->data, 0, ggml_nbytes(down), stream));
     }
     if (owned_rows == 0) {
-        return 6;
+        return skip;
     }
 
     cur = bounds;
@@ -1809,7 +1975,11 @@ int ggml_cuda_moe_ungated_f16(ggml_backend_cuda_context & ctx, const ggml_cgraph
             a.row_bytes = (int) wu->nb[1];
             a.X         = x16_d;
             a.out16     = h_base;
-            launch_ungated_up<768, 4096>(wu->type, a, n_tiles, s1, s2, stream);
+            if (E == 2688 && F == 1856) {
+                launch_ungated_up<2688, 1856>(wu->type, a, n_tiles, s1, s2, stream);
+            } else {
+                launch_ungated_up<768, 4096>(wu->type, a, n_tiles, s1, s2, stream);
+            }
 
             a.grid16     = grid_dn;
             a.xw0        = xe_d + n_expert;
@@ -1825,13 +1995,17 @@ int ggml_cuda_moe_ungated_f16(ggml_backend_cuda_context & ctx, const ggml_cgraph
                 a.outp[p]     = (float *) down->data;
                 a.out_row0[p] = INT32_MAX;
             }
-            launch_ungated_down<768, 4096>(wd->type, a, n_tiles, stream,
-                wd->type == GGML_TYPE_MXFP4 && ggml_cuda_down_is_col_mxfp4(wd->data));
+            const bool is_col_mxfp4 = wd->type == GGML_TYPE_MXFP4 && ggml_cuda_down_is_col_mxfp4(wd->data);
+            if (E == 2688 && F == 1856) {
+                launch_ungated_down<2688, 1856>(wd->type, a, n_tiles, stream, is_col_mxfp4);
+            } else {
+                launch_ungated_down<768, 4096>(wd->type, a, n_tiles, stream, is_col_mxfp4);
+            }
         }
         e0 = e1;
     }
     CUDA_CHECK(cudaGetLastError());
-    return 6;
+    return skip;
 #else
     GGML_UNUSED_VARS(ctx, cgraph, i);
     return 0;

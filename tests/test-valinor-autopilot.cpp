@@ -79,6 +79,20 @@ static valinor_model_snapshot make_qwen38(uint64_t exp_mib, uint64_t dense_mib, 
     return m;
 }
 
+static valinor_model_snapshot make_cascade3(uint64_t exp_mib = 15758, uint64_t dense_mib = 2257) {
+    valinor_model_snapshot m;
+    m.probed       = true;
+    m.path         = "/models/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M.gguf";
+    m.arch         = "nemotron_h_moe";
+    m.block_count  = 52;
+    m.expert_count = 128;
+    m.split_count  = 1;
+    m.expert_bytes = exp_mib * 1024ull * 1024ull;
+    m.dense_bytes  = dense_mib * 1024ull * 1024ull;
+    m.total_bytes  = m.expert_bytes + m.dense_bytes;
+    return m;
+}
+
 static std::string find_env(const valinor_plan & plan, const std::string & key) {
     for (const auto & kv : plan.env_vars) {
         if (kv.first == key) {
@@ -2032,6 +2046,160 @@ static void test_concurrency_deadline_and_mmproj_ttl() {
     }
 }
 
+static void test_nemotron_cascade3_matrix_and_tp() {
+    // 1) Windows 1x RX 9070 XT (16 GiB) + Ryzen 610M iGPU + 64 GiB RAM (IQ4_NL_M)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 48 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 100306, 512, 128));    // 610M iGPU
+        hw.gpus.push_back(make_gpu(1, 1, 120001, 16304, 1500)); // RX 9070 XT (14804 MiB free)
+
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, make_cascade3(15758, 2257), ov);
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.set_hip_visible);
+        CHECK(plan.hip_visible_value == "1");
+        CHECK(plan.device_name == "ROCm0");
+        CHECK(plan.add_cpu_moe);
+        CHECK(plan.n_ctx == 262144);
+        CHECK(plan.n_batch == 8192);
+        CHECK(plan.n_ubatch == 8192);
+        CHECK(plan.cache_reserve_mib == 768);
+        CHECK(!plan.kv_host_sparse);
+        CHECK(plan.host_tier_desc == "WIN_PAGE_CACHE");
+        CHECK(plan.cache_ram_mib > 0);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GGML_CUDA_SSM_SSD") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_SSM_CONV_BIAS_FUSE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_SSM_DT_FUSE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MAMBA2_POST_FUSE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_NEMOCHONK_PREFILL_RING") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_MERGE_REDUCE") == "1");
+        CHECK(find_env(plan, "GGML_CPU_WIN_PIN") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SMOOTH_SWAP") == "1");
+    }
+
+    // 2) Linux 2x RX 7900 XT (20 GiB each) + 128 GiB RAM -> auto TP=2 with BAR1 P2P & 8192 L2-optimal batch
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, make_cascade3(15758, 2257), ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(!plan.same_gpu_tp);
+        CHECK(plan.device_name == "ROCm0");
+        CHECK(plan.tp_expert_pct0 == 50);
+        CHECK(plan.n_ctx == 262144);
+        CHECK(plan.n_batch == 8192);
+        CHECK(plan.n_ubatch == 8192);
+        CHECK(!plan.kv_host_sparse);
+        CHECK(plan.host_tier_desc == "PIN_ALL");
+        CHECK(find_env(plan, "LLAMA_TP") == "1");
+        CHECK(find_env(plan, "GGML_TP_FP16") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_PREFILL_P2P") == "1");
+        CHECK(find_env(plan, "LLAMA_TP_EXPERT_VRAM") == "0");
+        CHECK(find_env(plan, "GGML_CUDA_SSM_SSD") == "1");
+    }
+
+    // 2b) Cascade-3 + DFlash2 on 2x RX 7900 XT -> Q4_0 drafter + calibrated LLAMA_DFLASH_G + n_max=7
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        auto m = make_cascade3(15758, 2257);
+        m.draft_kind  = VALINOR_DRAFT_DFLASH2;
+        m.draft_bytes = 544ULL * 1024ULL * 1024ULL;
+        const auto plan = valinor_compute_plan(hw, m, {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+        CHECK(plan.spec_n_max == 7);
+        CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_HEAD_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_WEIGHT_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_G") == "5.2,5.4,5.6,5.8,6.0,6.2,6.4,6.6");
+    }
+
+    // 3) Mixed 7900 XT (20 GiB) + 7900 XTX (24 GiB) -> auto-reorder XTX to rank 0, pct0 > 50
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 118 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 128));
+
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, make_cascade3(18200, 5120), ov); // Q4_K_M
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.set_hip_visible);
+        CHECK(plan.hip_visible_value == "1,0");
+        CHECK(plan.tp_expert_pct0 >= 54 && plan.tp_expert_pct0 <= 58);
+    }
+
+    // 4) Tight 12 GiB & 8 GiB cards + tight 24 GiB RAM (PARTIAL_ARENA -> cache_ram=0)
+    {
+        valinor_hw_snapshot hw12;
+        hw12.probed        = true;
+        hw12.ram_total_mib = 24 * 1024;
+        hw12.ram_avail_mib = 17 * 1024; // 17408 MiB avail, experts=18200 -> PARTIAL_ARENA
+        hw12.gpus.push_back(make_gpu(0, 0, 110001, 12288, 1200)); // 11088 MiB free
+        const auto p12 = valinor_compute_plan(hw12, make_cascade3(18200, 5120), {});
+        CHECK(p12.active);
+        CHECK(p12.n_ctx == 131072);
+        CHECK(p12.n_batch == 4096);
+        CHECK(p12.partial_arena_expected);
+        CHECK(p12.cache_ram_mib == 0);
+
+        valinor_hw_snapshot hw8;
+        hw8.probed        = true;
+        hw8.ram_total_mib = 32 * 1024;
+        hw8.ram_avail_mib = 28 * 1024;
+        hw8.gpus.push_back(make_gpu(0, 0, 110002, 8192, 600)); // 7592 MiB free
+        const auto p8 = valinor_compute_plan(hw8, make_cascade3(15758, 2257), {});
+        CHECK(p8.active);
+        CHECK(p8.n_ctx == 65536);
+        CHECK(p8.n_batch == 2048);
+    }
+
+    // 5) Multi-slot (--parallel 8) auto-enables --kv-unified and --decode-deadline-ms 200
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 48 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16304, 1500));
+
+        const char * argv_c[] = { "llama-server", "-m", "/tmp/cascade3.gguf", "--parallel", "8" };
+        std::vector<char *> argv_v(5);
+        for (int i = 0; i < 5; ++i) argv_v[i] = const_cast<char *>(argv_c[i]);
+        const auto ov = valinor_parse_overrides(5, argv_v.data());
+
+        const auto plan = valinor_compute_plan(hw, make_cascade3(15758, 2257), ov);
+        CHECK(plan.active);
+        CHECK(plan.set_kv_unified);
+        CHECK(plan.decode_deadline_ms == 200);
+        CHECK(!plan.kv_host_sparse);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2059,6 +2227,7 @@ int main() {
     test_dynamic_prefill_vram_autopilot_policy();
     test_multislot_auto_kv_unified();
     test_concurrency_deadline_and_mmproj_ttl();
+    test_nemotron_cascade3_matrix_and_tp();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

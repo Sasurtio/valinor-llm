@@ -10795,10 +10795,17 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
             config.with_norm         = true;
             config.delayed_softmax   = false;
             if constexpr (TK_SIGMOID_BIAS) {
-                topk_moe_warp<TOPK_MOE_HOSTED_N_EXPERT, true, false>(warp < n_tokens,
-                    tk_logits + (int64_t) TOPK_MOE_HOSTED_N_EXPERT * t, tk_weights + (int64_t) n_used * t,
-                    (int32_t *) ((char *) ids + (int64_t) t * ids_nb1), tk_bias, n_used, tk_clamp, tk_scale, config,
-                    threadIdx.x % WARP_SIZE);
+                if (n_expert == 128) {
+                    topk_moe_warp<128, true, false>(warp < n_tokens,
+                        tk_logits + (int64_t) 128 * t, tk_weights + (int64_t) n_used * t,
+                        (int32_t *) ((char *) ids + (int64_t) t * ids_nb1), tk_bias, n_used, tk_clamp, tk_scale, config,
+                        threadIdx.x % WARP_SIZE);
+                } else {
+                    topk_moe_warp<TOPK_MOE_HOSTED_N_EXPERT, true, false>(warp < n_tokens,
+                        tk_logits + (int64_t) TOPK_MOE_HOSTED_N_EXPERT * t, tk_weights + (int64_t) n_used * t,
+                        (int32_t *) ((char *) ids + (int64_t) t * ids_nb1), tk_bias, n_used, tk_clamp, tk_scale, config,
+                        threadIdx.x % WARP_SIZE);
+                }
             } else {
                 topk_moe_warp<TOPK_MOE_HOSTED_N_EXPERT, false, true>(warp < n_tokens,
                     tk_logits + (int64_t) TOPK_MOE_HOSTED_N_EXPERT * t, tk_weights + (int64_t) n_used * t,
@@ -18001,6 +18008,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     }
     bool ungated = false;
     float relu_clamp = 0.0f;
+    int ungated_skip = 3;
     ggml_tensor * gate = nullptr;
     ggml_tensor * up   = nullptr;
     ggml_tensor * glu  = nullptr;
@@ -18018,7 +18026,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         up   = n2->src[1];
         glu  = n2;
         down = n3;
-    } else if (ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &up, &down, &relu_clamp)) {
+    } else if (ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &up, &down, &relu_clamp, &ungated_skip)) {
         ungated = true;
         gate = up;
         glu  = up;
@@ -18362,7 +18370,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     ggml_cuda_nemochonk_shexp_match nc_sx{};
     bool nc_sx_ready = false;
     bool nc_fused_shexp_ready = false;
-    if ((want_nc_side5 || want_nc_fused_shexp) && ggml_cuda_nemochonk_match_ungated_shexp(cgraph, i + 7, (int) n_tokens, down, &nc_sx)) {
+    if ((want_nc_side5 || want_nc_fused_shexp) && ggml_cuda_nemochonk_match_ungated_shexp(cgraph, i + 1 + ungated_skip, (int) n_tokens, down, &nc_sx)) {
         const size_t x_q8_bytes = (size_t) MOE_SHEXP_ROWS * (GGML_PAD(nc_sx.up->src[0]->ne[0], MATRIX_ROW_PADDING) / QK8_1) * sizeof(block_q8_1);
         const size_t mid_q8_bytes = (size_t) MOE_SHEXP_ROWS * (GGML_PAD(nc_sx.up->src[0]->ne[1], MATRIX_ROW_PADDING) / QK8_1) * sizeof(block_q8_1);
         if ((!st->d_nc_sx_q8_x || x_q8_bytes > st->nc_sx_q8_x_bytes || !st->d_sx_mid || mid_q8_bytes > st->sx_mid_bytes) && !is_capturing) {
@@ -18420,8 +18428,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         side5_active = true;
         side5_ev_join = ev[1];
         side5_sx_down = nc_sx.down;
-        for (int k = 0; k < 7; ++k) {
-            ctx.absorbed.insert(cgraph->nodes[i + 7 + k]);
+        for (int k = 0; k < nc_sx.n_nodes; ++k) {
+            ctx.absorbed.insert(cgraph->nodes[nc_sx.start_idx + k]);
         }
         static std::atomic<bool> logged_nc_s5{false};
         if (!logged_nc_s5.exchange(true)) {
@@ -18509,8 +18517,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                 (float *) glu->data, q8_mid, (float *) down->data,
                 n_embd, n_ff, padded_ff, rows, (int) n_tokens, relu_clamp,
                 nc_sx, st->d_nc_sx_q8_x, st->d_sx_mid, stream);
-        for (int k = 0; k < 7; ++k) {
-            ctx.absorbed.insert(cgraph->nodes[i + 7 + k]);
+        for (int k = 0; k < nc_sx.n_nodes; ++k) {
+            ctx.absorbed.insert(cgraph->nodes[nc_sx.start_idx + k]);
         }
         static std::atomic<bool> logged_nc_fused{false};
         if (!logged_nc_fused.exchange(true)) {
@@ -18716,7 +18724,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     if (side) {
         ctx.curr_stream_no = 1;
     }
-    return ungated ? 6 : 3;
+    return ungated ? ungated_skip : 3;
 }
 
 static bool moe_direct_resident_on() {
@@ -19089,8 +19097,13 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
             break;
         }
     }
-    const ggml_tensor * wu = cgraph->nodes[i + 0]->src[0];
-    const ggml_tensor * wd = cgraph->nodes[i + 6]->src[0];
+    ggml_tensor * up_t = nullptr;
+    ggml_tensor * dn_t = nullptr;
+    if (!ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &up_t, &dn_t, nullptr, nullptr)) {
+        return 0;
+    }
+    const ggml_tensor * wu = up_t->src[0];
+    const ggml_tensor * wd = dn_t->src[0];
     if (!device || (!device->arenas.empty() && !moe_cache_nc_arena_prefill_enabled(session, wu, wd))) {
         return 0;
     }

@@ -32,9 +32,9 @@ Setting `LLAMA_TP=1` runs all model layers in lockstep across both GPUs for both
 
 Valinor includes a native RDNA3 GPU DFlash2/DSpine drafter (`ggml/src/ggml-cuda/dflash2*.{cu,cuh}`, `dspine2*.{cu,cuh}`) that loads standard DFlash2/DSpine GGUF files directly — no sidecar packing required — while keeping stock `--spec-type draft-mtp` intact:
 
-- **RDNA3 kernel suite:** Wave32 `Q8_0` and `Q4_0` GEMMs, FP16 KV ring, dynamic split-K attention, native `Q8_0` selector codebooks, arbitrary draft vocabulary filtering (`--spec-draft-vocab`), in-graph GPU tap gather, and fused head+selector projection.
+- **RDNA3 kernel suite:** Wave32 `Q8_0` and `Q4_0` GEMMs (with transparent padded-512 row/col support for `N % 128 == 0` models like Cascade-3's `N = 2688`), FP16 KV ring, dynamic split-K attention, native `Q8_0` selector codebooks, arbitrary draft vocabulary filtering (`--spec-draft-vocab`), in-graph GPU tap gather, and fused head+selector projection.
 - **Full TP & RAM cache support:** Reads target LM head rows directly from GGUF shards when vocab split is active, places the drafter on the GPU hosting tap layers, and serializes the active KV ring window for `--cache-ram` park/restore.
-- **Low VRAM footprint:** `833 MiB` (`65k Q8_0` on Flash-Next), `565 MiB` (`Q8_0` + `en-fr.bin` on Qwen4), or `794 MiB` (`Q4_0_Q8cb` + `Q4_0` 65k head on NemoChonk).
+- **Low VRAM footprint:** `545 MiB` (`Q4_0` weights + `Q4_0` 131k head on Cascade-3), `565 MiB` (`Q8_0` + `en-fr.bin` on Qwen4), `794 MiB` (`Q4_0_Q8cb` + `Q4_0` 65k head on NemoChonk), or `833 MiB` (`65k Q8_0` on Flash-Next).
 
 ### Key Drafter Options
 
@@ -49,6 +49,16 @@ Valinor includes a native RDNA3 GPU DFlash2/DSpine drafter (`ggml/src/ggml-cuda/
 ---
 
 ## 3. Supported Models & Model-Specific Notes
+
+### Nemotron-Labs-Cascade-3-30B-A3B (Hybrid Mamba-2 + NoPE GQA + ReLU² MoE)
+- Full 1× and **2-GPU Tensor Parallel (`LLAMA_TP=1`)** support for [Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF](https://huggingface.co/Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) (`general.architecture = "nemotron_h_moe"`) across **all quant families** (all 10 Xylolabs quants + stock GGUFs, including mixed expert quants `IQ3_XXS`, `Q2_0`, `Q3_M`, `IQ4_NL_M`, `Q4_K_M`, `Q5_0`/`Q5_1`, `Q6_K`, `Q8_0`, `BF16`).
+- **4-node unclamped ReLU² MoE fast path & 128-expert fused router:** Extends Valinor's hosted `moe-cache`, fused `mmv_ungated_up_down` (all 15 same-type quants + 14 mixed Xylolabs pairs), and RDNA3/RDNA4 FP16 WMMA `moe-f16` streaming prefill (`F=1856` tail guard + `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0` decoders) to `nemotron_h_moe`'s 128-expert top-6 unclamped `relu(up)^2 -> down` FFN blocks.
+- **RDNA3/RDNA4 Mamba-2 kernel suite (strictly gated, zero cross-family impact):**
+  - **HIP Mamba-2 SSD chunked matmul prefill + Hybrid `K`-tail rollback (`GGML_CUDA_SSM_SSD=1`):** Enables chunked SSD matrix-multiply prefill on AMD HIP with an unbounded slab-streaming parallel Wave32/Wave64 prefix scan (`ssm_ssd_prepare_dt_kernel`) supporting 16K–32K+ ubatches, plus a hybrid `n_ssd = n_t - K` SSD prefix + sequential `K`-token rollback tail so long prefills with speculative decoding (`K = 8`) stay on fast SSD matmul.
+  - **Fused Mamba-2 decode & prefill kernels:** `GGML_CUDA_SSM_CONV_BIAS_FUSE=1` fuses `ssm_conv1d` bias + SiLU; `GGML_CUDA_SSM_DT_FUSE=1` fuses strided `dt` copy + bias add + `SSM_SCAN` (+ state `CPY`); `GGML_CUDA_MAMBA2_POST_FUSE=1` fuses `mul(x, ssm_d) -> add -> SwiGLU -> grouped RMSNorm * ssm_norm` + direct `Q8_1` quantization — cutting decode to just **9 launch units/Mamba-2 layer** and **11 launch units/MoE layer** (537 total).
+- **Native GPU DFlash2 (`N = 2688` padded-512 GEMM):** Supports [leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2](https://huggingface.co/leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2) natively on GPU (`Q4_0` weights + `Q4_0` 131k head = `545 MiB` VRAM, `1.43 ms`/round, calibrated `LLAMA_DFLASH_G`, multi-slot up to `S=8`) — lifting BetterBench decode to **`231.1 t/s`** (1× 7900 XT) and **`284.3 t/s`** (2× TP `IQ4_NL_M`, `338.4 t/s` peak Math) / **`218.1 t/s`** (2× TP full `Q8_0`, **+103% / 2.03×** vs 1×).
+- **Full Mamba-2 + NoPE GQA + MoE Tensor Parallel (`LLAMA_TP=1`):** Slices all 23 Mamba-2 blocks across heads/groups (5-range `ssm_in`, 3-range `ssm_conv1d`, `ssm_dt.bias`, `ssm_a`, `ssm_d`, `ssm_norm`, `ssm_out`), 6 NoPE GQA layers (1 KV head/rank), shared experts (fused with routed MoE into 1 AllReduce per MoE layer — 52 total AllReduces/token), and vocab-split `output.weight` with exact `vtopk` and automatic `PRELOAD_ALL` 100% VRAM residency on 2× 20+ GiB GPUs.
+- **Ultra-compact long context & fast concurrency:** Only ~`362 MiB` KV+SSM at `262K` ctx (1×) or ~`181 MiB`/rank (TP=2), scaling cleanly to `S=8` concurrent streams (**`682.9 t/s`** DFlash2 / **`698.1 t/s`** no-draft on 2× 7900 XT TP=2; `367.0 t/s` on 1× RX 9070 XT).
 
 ### Muse-Glimmer-1.5-30B (Dense + Vision)
 - Full 1× and **zero-bloat load-time 2-GPU Tensor Parallel (`LLAMA_TP=1`)** support for [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) across **all quant families**: `BF16` (`51.9 GB`), `Q8_0` (`27.6 GB`), `UD-Q6_K_XL` (`24.4 GB`), `UD-Q5_K_XL/L/M` (`17.9–20.3 GB`), **`NVFP4`** (`15.2 GB`, with full `.scale` / `.input_scale` wiring), `UD-Q4_K_XL` (`14.6 GB`), `UD-IQ4_XS`, `UD-Q3_K_XL`, `UD-IQ3_*`, `UD-Q2_K_XL`, and `UD-IQ2_*` (`10.0 GB`).

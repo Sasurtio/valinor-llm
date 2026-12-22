@@ -1859,7 +1859,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         }
     }
     if (N != llama_model_n_embd(model_tgt) || window <= 0 || window > 16384 || window_full <= 0 || window_full > 16384 ||
-        N < 512 || N > 8192 || N % 512 != 0 || I % 512 != 0 ||
+        N < 512 || N > 8192 || (is_dspine ? (N % 512 != 0) : (N % 128 != 0)) || I % 512 != 0 || (NH * HD) % 512 != 0 ||
         L < 1 || L > 8 || NKV < 1 || NH < NKV || NH % NKV != 0) {
         return nullptr;
     }

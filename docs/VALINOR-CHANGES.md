@@ -6,6 +6,42 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-22 — Nemotron-Labs-Cascade-3-30B-A3B (`nemotron_h_moe`) Full Support, Mamba-2 Kernels, TP=2 & Autopilot
+
+- **Upstream Grouped-RMSNorm `q8_1_out` Corruption Fix (`ggml/src/ggml-cuda/{ggml-cuda.cu,quantize.cu,norm.cu}`):**
+  - Fixed a latent bug where fused `RMS_NORM + MUL` marked `q8_1_out.valid = true` on 2D grouped weight tensors (`ssm_norm [512, 8]`), while `ggml_cuda_op_rms_norm_fused` skipped the Q8_1 fused kernel (`mul_nrows > 1`) without invalidating `q8_1_out`, causing downstream `MUL_MAT` (`ssm_out`) to read uninitialized garbage.
+  - Also fixed `ggml_cuda_q8_1_produce_out` (`quantize.cu`) to match direct `RESHAPE` outputs (`n->src[1] == out || root(n->src[1]) == out`), unlocking direct `Q8_1` output from `k_mamba2_post_ssm_norm_f32`.
+- **Full Quant Support & 4-Node Unclamped ReLU² MoE Fast Path (`ggml/src/ggml-backend.cpp`, `ggml/src/ggml-cuda/{topk-moe.cu,moe-cache.cu,moe-cache-nemochonk.{cuh,cu},mmvq.cu,moe-f16.{cuh,cu},ggml-cuda.cu}`):**
+  - Added 128-expert `sigbias` fused router deferral (`topk-moe.cu`, `moe-cache.cu`) and dynamic 3-vs-6 `ungated_skip` matching for 4-node unclamped ReLU² MoE blocks (`up -> relu -> sqr -> down`) in decode, prefill, scratch skip, and graph elision (`ggml-cuda.cu`).
+  - Expanded `mmv_ungated_q8` to all 26 GGML quant types and `mmv_ungated_up_down` to all 15 same-type quants + 14 mixed Xylolabs pairs (`IQ3_XXS`/`Q2_0`/`IQ4_NL`/`Q4_K`/`Q5_0`/`Q5_1`/`Q6_K`/`Q8_0`).
+  - Added `T_Q4_0`, `T_Q4_1`, `T_Q5_0`, `T_Q5_1`, `T_Q8_0` decoders and `F_TAIL` guard (`E=2688, F=1856`) to RDNA3/RDNA4 FP16 WMMA `moe-f16` streaming prefill (`up to 84%` in-place resident prefill on 16 GiB RX 9070 XT).
+- **RDNA3/RDNA4 Mamba-2 Kernel Optimizations (strictly gated with live `/dev/reconfigure` `GGML_DEV_ENV_BOOL` kill switches):**
+  - `GGML_CUDA_SSM_SSD` (default `1`): Enabled Mamba-2 SSD chunked matmul prefill on AMD HIP (`ssm-scan.cu`) and replaced the fixed-size serial scan in `ssm_ssd_prepare_dt_kernel` with an unbounded slab-streaming parallel Wave32/Wave64 prefix scan supporting 16K–32K+ ubatches (`test-backend-ops -o SSM_SCAN` 15/15 PASS).
+  - `GGML_CUDA_SSM_CONV_BIAS_FUSE` (default `1`): Fused optional per-channel `ssm_conv1d_b` bias + `SiLU` into `ssm_conv_cached_f32` / `ssm_conv_cached_long_f32` (`ssm-conv-body.cuh`, `ssm-conv.cu`, `ggml-cuda.cu`).
+  - `GGML_CUDA_SSM_DT_FUSE` (default `1`): Fused strided `dt` `CONT` + `ssm_dt.bias` `ADD` directly into `SSM_SCAN` (+ optional state `CPY`).
+  - `GGML_CUDA_MAMBA2_POST_FUSE` (default `1`): Added `k_mamba2_post_ssm_norm_f32` (`norm.{cuh,cu}`, `ggml-cuda.cu`) fusing `mul(x, ssm_d) -> add -> cont(z) -> swiglu_split -> grouped RMSNorm * ssm_norm` + direct `Q8_1` output quantization — reducing decode to 537 total launch units (9/Mamba-2 layer, 11/MoE layer).
+- **Full Tensor Parallel (`LLAMA_TP=1`) for `nemotron_h_moe` (`src/llama-tp.cpp`, `src/models/{mamba-base,nemotron-h}.cpp`, `src/llama-model.cpp`, `src/llama-context.cpp`):**
+  - Added head/group-partitioned Mamba-2 slicing (5-range `ssm_in`, 3-range `ssm_conv1d` weight/bias, `ssm_dt.bias`, `ssm_a`, `ssm_d`, `ssm_norm`, `ssm_out`), 6-layer NoPE GQA slicing, shared-expert slicing fused with routed MoE into 1 AllReduce per MoE layer (52 total AllReduces/token), and vocab-split `output.weight` with rank-1 `tp_rank1_vsplit` lm_head skip. Verified exact token-for-token parity via `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` across F32, FP16, SSD prefill, and 4-stream concurrent TP.
+- **Native GPU DFlash2 for `N % 128 == 0` & Hybrid Mamba-2 SSD `K`-Tail Rollback (`ggml/src/ggml-cuda/{dflash2-strata.cuh,dflash2-kernels.cu,dflash2.cu,ssm-scan.cu}`, `common/speculative.cpp`):**
+  - Relaxed native GPU DFlash2 hidden-dim guard from `N % 512 == 0` to `N % 128 == 0` (`N = 2688` for Cascade-3, keeping `fmask = 0` when `N % 512 != 0`) by zero-padding quantized row/column strides to `cols_pad = (cols + 511) & ~511` (`cudaMemcpy2D` / `hipMemcpy2D`) with zero overhead when `*_pad == N`. Supports [leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2](https://huggingface.co/leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2) natively on GPU (`545 MiB` VRAM with `Q4_0` weights + `Q4_0` 131k head, `1.43 ms`/round, multi-slot up to `S=8`).
+  - Added hybrid Mamba-2 SSD prefix (`n_ssd = n_t - K`) + sequential `K`-token rollback tail in `ssm-scan.cu` so long prefills with speculative decoding (`K = 8`) stay on fast SSD matmul instead of falling back to sequential scan.
+- **Valinor Autopilot & Unit Tests (`common/valinor-autopilot.cpp`, `tests/test-valinor-autopilot.cpp`):**
+  - Added `nemotron_h_moe` support across Linux & Windows AMD GPUs (`262K` default ctx on 16+ GiB cards thanks to compact `~362 MiB` KV+SSM, `--kv-host-sparse` kept off, `-b/-ub 8192` on `≥ 12 GiB` GPUs — empirically **+14.8% faster 16k prefill** `7,213 → 8,278 t/s` than `16384` while cutting boot by `4.9 s` and halving scratch VRAM — `GGML_TP_DECODE_P2P=1` & `GGML_TP_PREFILL_P2P=1` on Linux 2× TP, auto `--kv-unified` + `--decode-deadline-ms 200` for `--parallel > 1`).
+  - Added Cascade-3 + DFlash2 Autopilot defaults: `--spec-draft-n-max 7`, `LLAMA_DFLASH_NT=1`, `LLAMA_DFLASH_HEAD_Q4=1`, `LLAMA_DFLASH_WEIGHT_Q4=1`, calibrated `LLAMA_DFLASH_G` (`5.2..6.6` 2× TP / `7.0..11.2` 1× GPU), plus 6 new Autopilot unit test suites (100% PASS on both Linux ROCm and Windows HIP).
+- **Verified on CT121 (1× & 2× RX 7900 XT, 20 / 40 GiB, Linux ROCm 10.2, zero-flag Autopilot, 262K ctx):**
+  - **`IQ4_NL_M` (`18.9 GB`) + Native GPU DFlash2 (`545 MiB`):** 1× GPU **`231.1 t/s`** weighted (`3.11 tok/upd`, `265.1` peak File Edit, `77 ms` TTFT, `100.0%` hit, PP `5,214 / 5,334 / 5,447 / 4,995 t/s`; `+10.8%` vs Qwen4-35B 1×); 2× TP **`284.3 t/s`** weighted (`+23%` vs 1×, `3.21 tok/upd`, **`338.4`** peak Math / `327.1` Reasoning, **`67 ms` TTFT**, `100.0%` ALL-RESIDENT, PP `6,247 / 6,529 / 6,839 / 6,377 t/s`).
+  - **`Q8_0` (`33.5 GB`, full 8-bit) + Native GPU DFlash2 (`545 MiB`):** 1× GPU **`107.2 t/s`** (`84.7%` hit, `792 ms` TTFT, PP `1,364 / 3,139 / 3,292 / 3,597 t/s`) → 2× TP **`218.1 t/s`** (**`+103% / 2.03×` superlinear TP scaling**, `99.9%` resident / `0` evictions, `262.4` peak Math, `75 ms` TTFT, PP `6,086 / 6,506 / 6,777 / 6,273 t/s`).
+  - **`IQ4_NL_M` No-Draft Baselines & Live A-B-A:** 1× **`145.1 t/s`** / 2× TP **`193.1 t/s`** (`+33%`); live `/dev/reconfigure` Mamba-2 opts OFF→ON lifted greedy decode `178.00 → 194.49 t/s` (+9.3%) and 19.8k prefill `5,999.7 → 6,815.3 t/s` (+13.6%) with 100% bit-exact parity.
+  - **2× TP Multi-Stream Concurrency (`--parallel 8`, `T=0.7`):** With multi-slot DFlash2 `S=1: 228.8 → S=8:` **`682.9 t/s`** ovlp / **`684.7 t/s`** span (`2.99×`, `20.2 ms` Gap p99, `ctx=0`; `551.7 t/s` ovlp at `ctx=4096`); no-draft `S=1: 190.2 → S=8:` **`698.1 t/s`** span / `696.5 t/s` ovlp (`3.66×`, `21.1 ms` Gap p99, `ctx=0`; `585.0 t/s` ovlp at `ctx=4096`).
+- **Verified on RX 9070 XT (16 GiB Windows ROCm 10.2, zero-flag Autopilot, 262K ctx):**
+  - **With Native GPU DFlash2 (`545 MiB` Q4_0 weights + head, `11.4–11.8 ms` PCIe 5.0 `--spec-prefill-evict 16384` restore):**
+    - `Q3_M` (`17.0 GB`): BetterBench `--quick` **`181.0 t/s`** weighted decode (`+55.8%` vs no-draft, `+23.6%` vs Qwen4-35B on 9070 XT; **`240.3 t/s`** peak JSON, `200.6` Math, `22.0 ms` p99, `96.0%` hit), prefill **`3,274 / 5,045 / 5,695 / 5,777 t/s`** (`2k/8k/16k/32k`).
+    - `IQ4_NL_M` (`18.9 GB`): BetterBench `--quick` **`148.6 t/s`** weighted (`176.8` peak Math, `30.3 ms` p99, `93.0%` hit), prefill **`2,823 / 5,249 / 5,447 / 5,688 t/s`**; multi-slot DFlash2 concurrency `S=1→8` **`97.6 → 143.7 → 176.4 → 244.7 t/s`** (`2.49×`).
+    - `Q4_K_M` (`22.8 GB`): BetterBench `--quick` **`114.6 t/s`** weighted (`140.3` peak File Edit, `85.1%` hit), prefill **`2,035 / 4,334 / 4,405 / 4,813 t/s`**.
+  - **Without drafter:** `IQ4_NL_M` **`125.3 t/s`** weighted (`13.2 ms` p99, `95.4%` hit, PP `4,057 / 6,814 / 6,887 / 6,643 t/s`; concurrency `S=1→8` **`123.6 → 367.0 t/s`**, `2.97×`); `Q3_M` **`116.2 t/s`** weighted (`12.0 ms` p99, `144 ms` TTFT, `97.9%` hit, PP **`5,160 / 7,486 / 7,475 / 7,192 t/s`**); zero regression verified on `Qwen4-35B-A3B-UD-Q4_K_XL` + DFlash2 (`154.42 t/s`, 100% needle recall).
+
+---
+
 ## 2026-12-22 — Multi-Stream Concurrency Architecture & Dense/MoE Scaling (Phases 0–4)
 
 - **Phase 0 — Graph Cache, `vtopk`, & Batch-Shape Scaling (`src/llama-context.{h,cpp}`, `ggml/src/ggml-cuda/{common.cuh,ggml-cuda.cu,tp-vtopk.cu}`, `common/sampling.cpp`):**

@@ -1121,8 +1121,10 @@ void ggml_cuda_nemochonk_prefill_hoist_notify(
     st.hoist_armed   = true;
 
     // Also hoist latent_down activation D2H onto the dedicated SDMA stream while GDP/MQA runs!
+    // Skip when PARTIAL_ARENA is active because CPU split is disabled there (avoids pinning/copying unused latent).
     st.hoist_x_armed = false;
-    if (nc_prefill_cpu_split_enabled() && latent_opt && latent_opt->data &&
+    if (nc_prefill_cpu_split_enabled() && !ggml_cuda_moe_device_has_arena(ctx.device) &&
+            latent_opt && latent_opt->data &&
             latent_opt->type == GGML_TYPE_F32 && ggml_is_contiguous(latent_opt)) {
         const int64_t x_floats = latent_opt->ne[0] * latent_opt->ne[1];
         if (x_floats > 0 && nc_ensure_cpu_split_bufs(st, (size_t) x_floats, 0, 0)) {

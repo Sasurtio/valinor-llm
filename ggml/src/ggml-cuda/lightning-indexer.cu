@@ -895,7 +895,6 @@ static bool lightning_indexer_f16_on(const int cc) {
 // earlier one, so the dropped equal ones never come back); the output is in key order. Masked keys score -inf as there.
 static constexpr int LI_TOPK_CAP_SMALL = 1024;
 static constexpr int LI_TOPK_CAP_LARGE = 2560;
-#define LI_TOPK_CAP LI_TOPK_CAP_SMALL
 
 static inline int li_topk_cap_for(const int k_top) {
     return k_top <= LI_TOPK_CAP_SMALL - 128 ? LI_TOPK_CAP_SMALL : LI_TOPK_CAP_LARGE;
@@ -1362,7 +1361,9 @@ static void ggml_cuda_lightning_indexer_topk(ggml_backend_cuda_context & ctx, gg
                 (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_Q8_0));
     GGML_ASSERT(k_top > 0 && k_top <= LI_TOPK_CAP_LARGE - 128 && n_kv >= k_top && n_kv <= INT32_MAX);
     GGML_ASSERT(q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && (uintptr_t) q->data % 16 == 0);
-    GGML_ASSERT((k->type == GGML_TYPE_Q8_0 || (k->nb[2] % 16 == 0 && (uintptr_t) k->data % 16 == 0)) && (uintptr_t) cpos % 16 == 0);
+    GGML_ASSERT((k->type == GGML_TYPE_Q8_0 ? (k->nb[2] % 2 == 0 && (uintptr_t) k->data % 2 == 0)
+                                           : (k->nb[2] % 16 == 0 && (uintptr_t) k->data % 16 == 0)) &&
+                (uintptr_t) cpos % 16 == 0);
 
     const int cap = li_topk_cap_for(k_top);
     const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
@@ -1680,7 +1681,7 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         return lightning_indexer_topk_device(ggml_cuda_info().devices[device].cc) && neq1 == 4 && neq3 == 1 &&
             (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_Q8_0) && m->type == GGML_TYPE_I32 &&
             k_top <= LI_TOPK_CAP_LARGE - 128 && nek2 >= k_top && nbq0 == sizeof(float) && nbq1 % 16 == 0 && nbq2 % 16 == 0 &&
-            (k->type == GGML_TYPE_Q8_0 || nbk2 % 16 == 0);
+            (k->type == GGML_TYPE_Q8_0 ? nbk2 % 2 == 0 : nbk2 % 16 == 0);
 #else
         return false;
 #endif // defined(GGML_USE_HIP)

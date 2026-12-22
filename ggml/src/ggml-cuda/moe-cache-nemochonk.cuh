@@ -121,6 +121,9 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats);
 // slots read by the previous layer's H2D copies can be released without stalling GPU compute.
 void ggml_cuda_nemochonk_prefill_wait_copy(int device);
 
+// Returns true when `device` has an active partial host expert arena in the current moe-cache session.
+bool ggml_cuda_moe_device_has_arena(int device);
+
 // Stream-1 ungated shared-expert overlap (GGML_CUDA_MOE_SHEXP_STREAM=5) for NemoChonk:
 // Matches the 7-node ungated shared expert right after the hosted MoE block at cgraph->nodes[start]:
 //   start+0: up_shexp = MUL_MAT(ffn_up_shexp, x)

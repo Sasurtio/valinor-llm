@@ -637,9 +637,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
         const bool kv_direct = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0;
         if (ggml_is_quantized(k->type) && !kv_direct) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+        } else if (n_tokens >= 64) {
+            k = llama_kv_cache::stage_host_kv_to_vram(ctx0, k);
         }
         if (ggml_is_quantized(v->type) && !kv_direct) {
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+        } else if (n_tokens >= 64) {
+            v = llama_kv_cache::stage_host_kv_to_vram(ctx0, v);
         }
 
         static const bool li_topk_env = !getenv("LLAMA_LI_TOPK") || atoi(getenv("LLAMA_LI_TOPK")) != 0;
@@ -651,20 +655,22 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
             const char * e = getenv("LLAMA_NEMOCHONK_ATT_SLICE");
             return e ? std::max<int64_t>(64, (int64_t) atoll(e)) : (int64_t) 4096;
         }();
-        const int64_t n_sl    = (n_tokens + att_slice - 1) / att_slice;
-        const int64_t slice_q = (n_tokens + n_sl - 1) / n_sl;
-        const float   kq_scale = 1.0f / sqrtf((float) n_embd_head_k);
-        static bool logged_dsa = false;
-        if (!logged_dsa) {
-            logged_dsa = true;
+        const int64_t n_sl      = (n_tokens + att_slice - 1) / att_slice;
+        const int64_t slice_lo  = n_tokens / n_sl;
+        const int64_t slice_rem = n_tokens % n_sl;
+        const int64_t slice_q   = slice_lo + (slice_rem > 0 ? 1 : 0);
+        const float   kq_scale  = 1.0f / sqrtf((float) n_embd_head_k);
+        static std::atomic<bool> logged_dsa{false};
+        if (!logged_dsa.exchange(true)) {
             fprintf(stderr, "[nemochonk] DSA tiles active: slice=%lld, li_topk=%d, kv_direct=%d\n",
                     (long long) slice_q, (int) li_topk, (int) kv_direct);
         }
 
         const int64_t q_chunk = n_kv <= 16384 ? 2048 : (n_kv <= 32768 ? 1024 : (n_kv <= 65536 ? 512 : (n_kv <= 131072 ? 256 : 128)));
         ggml_tensor * out = nullptr;
-        for (int64_t c0 = 0; c0 < n_tokens; c0 += slice_q) {
-            const int64_t nc = std::min<int64_t>(slice_q, n_tokens - c0);
+        int64_t c0 = 0;
+        for (int64_t sl = 0; sl < n_sl; ++sl) {
+            const int64_t nc = slice_lo + (sl < slice_rem ? 1 : 0);
             ggml_tensor * x_c  = nc == n_tokens ? x : ggml_view_2d(ctx0, x, x->ne[0], nc, x->nb[1], c0 * x->nb[1]);
             ggml_tensor * tp_c = nc == n_tokens ? inp_idx->tok_pos : ggml_view_1d(ctx0, inp_idx->tok_pos, nc, c0 * sizeof(int32_t));
 
@@ -722,6 +728,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
                 out = ggml_set_2d_inplace(ctx0, out, o_c, out->nb[1], c0 * out->nb[1]);
             }
             ggml_build_forward_expand(gf, out);
+            c0 += nc;
         }
         return out;
     }

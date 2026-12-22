@@ -60,6 +60,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
   - Force 1 GPU on 2-GPU host: `LLAMA_TP=0` or `HIP_VISIBLE_DEVICES=0`
   - Force layer split instead of TP=2: `-sm layer`
   - Pin GPU order: `HIP_VISIBLE_DEVICES=0,1`
+  - Long-context & dynamic prefill VRAM (all C++ default `off`/`0`, auto-managed by Autopilot on Linux & Windows discrete AMD GPUs): `--kv-host-sparse` / `--no-kv-host-sparse`, `--ubatch-fit-nkv` / `--no-ubatch-fit-nkv`, `--spec-skip-prefill-taps` / `--no-spec-skip-prefill-taps`, `--spec-prefill-evict N` (`0` = off), `--mmproj-lazy-gpu` / `--no-mmproj-lazy-gpu` (`--mmproj-gpu-ttl SEC`)
 
 ---
 
@@ -76,7 +77,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 
 ## Continuous RAM Sizing & Linux Host Tuning
 
-- **Smooth proportional RAM sizing (16 GB – 256+ GB, incl. 24/48/80/96/192 GB):** `margin = clamp(avail * 8.5% Linux / 10% Win, min_m, 10240)` with generalized `-1024 MiB` `PIN_ALL` rescue nudge; `--cache-ram` scales continuously at 45% (Linux) / 40% (Win) of excess headroom above 4 GiB up to `32768 MiB` (`0` whenever `PARTIAL_ARENA` / `WIN_PAGING` or headroom `< 6 GiB`).
+- **Smooth proportional RAM sizing (16 GB – 256+ GB, incl. 24/48/80/96/192 GB):** `margin = clamp(avail * 8.5% Linux / 10% Win, min_m, 10240)` with generalized `-1024 MiB` `PIN_ALL` rescue nudge; `--cache-ram` scales continuously at 45% (Linux) / 40% (Win) of excess headroom above 4 GiB up to `32768 MiB` (`0` whenever `PARTIAL_ARENA` / `WIN_PAGING` or headroom `< 6 GiB`). Auto-enables `--kv-host-sparse`, `--mmproj-lazy-gpu`, and `--spec-prefill-evict 16384` only when host RAM comfortably fits without pushing experts into `PARTIAL_ARENA`/`WIN_PAGING` (kept off on Strix Halo unified APUs and dense `muse-glimmer`).
 - **Host sysctl/limits (recommended):**
   - `ulimit -l unlimited` (or `LimitMEMLOCK=infinity` in systemd)
   - `sysctl -w vm.compact_unevictable_allowed=0`

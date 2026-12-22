@@ -29,7 +29,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+    const layer_filter_cb & filter_host) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -49,7 +50,9 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        filter_host
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -129,6 +132,14 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
 
 llama_memory_context_ptr llama_memory_hybrid::init_full() {
     return std::make_unique<llama_memory_hybrid_context>(this);
+}
+
+llama_memory_context_ptr llama_memory_hybrid::init_for_n_kv(uint32_t n_kv_cap) {
+    return std::make_unique<llama_memory_hybrid_context>(this, n_kv_cap);
+}
+
+uint32_t llama_memory_hybrid::get_n_kv_used() const {
+    return mem_attn ? mem_attn->get_n_kv_used() : 0;
 }
 
 llama_memory_context_ptr llama_memory_hybrid::init_update(llama_context * lctx, bool optimize) {
@@ -228,8 +239,8 @@ llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
 
-llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem) :
-    ctx_attn(mem->get_mem_attn()->init_full()),
+llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem, uint32_t n_kv_cap) :
+    ctx_attn(n_kv_cap == UINT32_MAX ? mem->get_mem_attn()->init_full() : mem->get_mem_attn()->init_for_n_kv(n_kv_cap)),
     ctx_recr(mem->get_mem_recr()->init_full()),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }
@@ -292,6 +303,10 @@ const llama_ubatch & llama_memory_hybrid_context::get_ubatch() const {
 
 void llama_memory_hybrid::get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const {
     mem_attn->get_lendable_kv(out);
+}
+
+uint32_t llama_memory_hybrid::n_layers_in_host() const {
+    return mem_attn->n_layers_in_host();
 }
 
 void llama_memory_hybrid::set_kv_lent_from(uint32_t rows) {

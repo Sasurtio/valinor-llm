@@ -54,7 +54,8 @@ On Linux, Valinor automatically detects your AMD GPUs, free VRAM, available syst
 **What Autopilot does for you:**
 - **1 GPU vs 2-GPU TP:** Automatically enables **2-GPU Tensor Parallel (`LLAMA_TP=1`)** when two free compatible AMD GPUs are present, and falls back cleanly to single-GPU mode when only one GPU is free (including inside 1-GPU LXC containers).
 - **Symmetric & mixed VRAM cards:** Works on 1× or 2× **RX 7900 XT**, **RX 7900 XTX**, or mixed **7900 XT + 7900 XTX** (places the larger-VRAM card on rank 0 and balances the expert cache split automatically).
-- **RAM-safe sizing (16 GB – 256+ GB, including 24 / 48 / 80 / 96 / 192 GB):** Continuously scales host expert arena margins and `--cache-ram` automatically so unusual or smaller RAM capacities never starve the expert cache or thrash SSD.
+- **RAM-safe sizing (16 GB – 256+ GB, including 24 / 48 / 80 / 96 / 192 GB):** Continuously scales host expert arena margins, PLE RAM vs disk residency (`LLAMA_PLE_RAM`), and `--cache-ram` automatically so unusual or smaller RAM capacities never starve the expert cache or thrash SSD.
+- **512K–1M Long Context & Dynamic Prefill VRAM Reclamation:** Automatically enables GPU-mapped pinned host sparse KV (`--kv-host-sparse`), live `n_kv` bucket micro-batch sizing (`--ubatch-fit-nkv`), zero-leak native DFlash2/DSpine prefill eviction (`--spec-prefill-evict 16384` + `--spec-skip-prefill-taps`), and RAM-resident lazy-GPU `--mmproj` (`--mmproj-lazy-gpu`) when VRAM benefits and host RAM comfortably fits — reclaiming up to `3.9 GiB` of hot `moe-cache` VRAM on 16–20 GiB GPUs (both Linux and Windows).
 - **Model & drafter detection:** Auto-configures `Qwen3.8-Flash-Next`, `Agnes`, `Qwen4-35B-A3B`, `NemoChonk-Nano-95B`, and `Muse-Glimmer-1.5-30B` (all quants including `NVFP4`, `UD-Q*`, `UD-IQ*`, `Q8_0`, `BF16`), detects DFlash2 / DSpine / DSpine2 / MTP drafters, and picks up companion `moe-cache-ranking*.bin` and `nemochonk-en65k.bin` files in the model folder.
 - **Easy overrides:** Any explicit CLI flag or environment variable takes precedence over Autopilot (`CLI > env > Autopilot > default`). Pass `--valinor-auto off` (or `VALINOR_AUTO=0`) to disable it completely, or `LLAMA_TP=0` / `HIP_VISIBLE_DEVICES=0` to force single-GPU mode.
 
@@ -101,16 +102,17 @@ Valinor is tuned for four model families (other models still run via standard `l
 | Model | Recommended Quants | Context | Recommended Drafter |
 |---|---|---:|---|
 | **[Muse-Glimmer-1.5-30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)** (30B Dense + Vision) | All quants: `UD-Q4_K_XL` (`14.6 GB`), `NVFP4` (`15.2 GB`), `UD-Q5_K_L`/`XL` (`18.4–20.3 GB`), `Q8_0` (`27.6 GB`), `UD-IQ2_XXS` (`10.0 GB`), `BF16` (`51.9 GB`) | 262k (up to 1M) | [DFlash2](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) (`Q4_K_M`, `NVFP4`, `Q8_0`, `BF16`) + Vision `--mmproj` |
-| **[NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** | `IQ3_XXS` (`36.5 GiB`) / `MXFP4_MOE` (`51.0 GiB`) | 262k | [DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2), DSpine, or MTP |
-| **Qwen3.8-Flash-Next (125B MoE)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (`101.8 GiB`, rec.) / [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF) (`89.0 GiB`) / [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF) (`97.4 GiB`) | 262k | DFlash2 `Q8_0-FR65k` or MTP |
-| **Qwen4-35B-A3B** | [Avalon hybrid 5-bit](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF) (`~39 GiB`) or stock GGUFs | 262k | DFlash2 (`en-fr.bin`), DSpine2, or MTP |
+| **[NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** | `IQ3_XXS` (`36.5 GiB`) / `MXFP4_MOE` (`51.0 GiB`) | 262k–512k | [DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2), DSpine, or MTP + Vision `--mmproj` |
+| **Qwen3.8-Flash-Next (125B MoE)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (`101.8 GiB`, rec.) / [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF) (`89.0 GiB`) / [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF) (`97.4 GiB`) | 262k–512k | DFlash2 `Q8_0-FR65k` or MTP |
+| **Qwen4-35B-A3B** | [Avalon hybrid 5-bit](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF) (`~39 GiB`) or stock GGUFs | 262k–1M | DFlash2 (`en-fr.bin`), DSpine2, or MTP + Vision `--mmproj` |
 
 ---
 
 ## What Valinor Adds
 
 - **Full 2-GPU Tensor Parallel (`LLAMA_TP=1`):** Slices attention, GDN/GDP, shared experts, and the LM head across both GPUs from standard GGUF files, with disjoint per-GPU expert caches (~2× cached experts) and zero extra host RAM.
-- **Valinor Autopilot:** Zero-config Linux hardware, VRAM, RAM, and GGUF auto-detection for 1× and 2× AMD GPUs.
+- **Valinor Autopilot:** Zero-config Linux & Windows AMD GPU, VRAM, RAM, and GGUF auto-detection for 1× and 2× GPUs.
+- **Host-Mapped Sparse KV & Dynamic Prefill VRAM Reclamation:** Keeps sparse-attention K/V in zero-split GPU-mapped host RAM (`--kv-host-sparse`), scales prompt micro-batching by live `n_kv` bucket (`--ubatch-fit-nkv`), and lazily borrows `moe-cache` VRAM for native DFlash2/DSpine (`--spec-prefill-evict`) and vision projectors (`--mmproj-lazy-gpu`) — unlocking 512K–1M contexts on 16–20 GiB GPUs.
 - **Native RDNA3 GPU DFlash2 / DSpine / DSpine2:** Loads standard DFlash2/DSpine GGUFs directly onto the GPU with Wave32 kernels for 1–2 ms draft steps, alongside stock MTP.
 - **Faster sampled generation (`vtopk`):** Exact GPU vocab-split top-k cuts sampler latency by 86% and speeds up OpenAI-API sampled generation (`top_p`, `min_p`, penalties) by +20–30%.
 - **RAM conversation caching (`--cache-ram`):** Parks inactive conversations (KV + recurrent + draft state) in bounded host RAM so switching chats does not re-prefill from scratch.

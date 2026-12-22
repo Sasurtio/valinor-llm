@@ -487,7 +487,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     bool any_recr = false;
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
-        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        const bool tap = !cparams.embeddings_layer_inp_skip && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         ggml_tensor * cur = nullptr;
         if (tap && cparams.embeddings_layer_inp_pre_norm) {
             // DSpine target tap point: exact post_wres_read (PRE-attn_norm), matching
@@ -569,7 +569,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         }
     }
     auto * final_h = read(model.hc_head_read, model.output_norm, -1);
-    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+    if (!cparams.embeddings_layer_inp_skip && (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
         emit_tap(final_h, n_layer);
     }
     return final_h;
@@ -930,6 +930,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_attn_masked(
         const int64_t n_q   = top_k->ne[1];
         const bool prefer_dense = !mask && inp_idx && inp_idx->pos_mode && n_q > 8 && 4 * n_q * n_sel >= k->ne[2];
         if (prefer_dense) {
+            if (n_q >= 64) {
+                k = llama_kv_cache::stage_host_kv_to_vram(ctx0, k);
+                v = llama_kv_cache::stage_host_kv_to_vram(ctx0, v);
+            }
             // Prefill: chunked dense FlashAttention via pos_mode GGML_QSA_SELECT_DENSE (zero kq_mask copy,
             // avoids O(n_q * 2048) scattered KV row gathers). Copy chunk 0's tiny output via ggml_dup so chunk 0's
             // FLASH_ATTN_EXT split-KV workspace (~128-256 MiB at 262k) is freed before chunk 1 allocates its own.

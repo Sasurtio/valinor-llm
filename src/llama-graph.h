@@ -939,6 +939,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.embeddings_layer_inp_skip != other.cparams.embeddings_layer_inp_skip) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&

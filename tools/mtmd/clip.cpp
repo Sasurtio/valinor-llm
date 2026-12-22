@@ -160,6 +160,22 @@ struct clip_ctx {
     ggml_backend_t backend_cpu = nullptr;
     ggml_backend_buffer_ptr buf;
 
+    // Phase 3: lazy GPU residency (weights stay in pinned/CPU host RAM; staged to borrowed VRAM on demand)
+    bool lazy_gpu = false;
+    int  gpu_ttl_sec = 0;
+    void * moe_cache_session = nullptr;
+    struct lazy_tensor_entry {
+        ggml_tensor * t      = nullptr;
+        size_t        offset = 0;
+        size_t        size   = 0;
+    };
+    std::vector<lazy_tensor_entry> lazy_tensors;
+    size_t lazy_total_bytes = 0;
+    ggml_backend_buffer_ptr buf_gpu;
+    bool    gpu_resident = false;
+    int     gpu_refcount = 0;
+    int64_t last_used_us = 0;
+
 
     int max_nodes = 8192;
     ggml_backend_sched_ptr sched;
@@ -182,6 +198,8 @@ struct clip_ctx {
     clip_ctx(clip_context_params & ctx_params) {
         flash_attn_type = ctx_params.flash_attn_type;
         no_alloc = ctx_params.no_alloc;
+        lazy_gpu = ctx_params.lazy_gpu && ctx_params.use_gpu;
+        gpu_ttl_sec = std::max(0, ctx_params.gpu_ttl_sec);
         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
@@ -233,6 +251,7 @@ struct clip_ctx {
     }
 
     ~clip_ctx() {
+        buf_gpu.reset();
         sched.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
@@ -2340,8 +2359,9 @@ struct clip_model_loader {
                 ggml_set_name(data_tensor, cur->name);
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
-                // add to weight memory counter
-                ctx_clip.mem_usage[ggml_backend_get_device(ctx_clip.backend)] += ggml_nbytes(cur);
+                // add to weight memory counter (lazy_gpu keeps idle weights in host RAM -> 0 MiB VRAM)
+                ggml_backend_t mem_be = (ctx_clip.lazy_gpu && ctx_clip.backend_cpu) ? ctx_clip.backend_cpu : ctx_clip.backend;
+                ctx_clip.mem_usage[ggml_backend_get_device(mem_be)] += ggml_nbytes(cur);
             }
             return cur;
         };
@@ -3836,9 +3856,52 @@ struct clip_model_loader {
             }
 
             // alloc memory and offload data
-            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
-            ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            const bool use_lazy_host = ctx_clip.lazy_gpu && ctx_clip.backend && ctx_clip.backend != ctx_clip.backend_cpu;
+            ggml_backend_buffer_type_t buft = nullptr;
+            if (use_lazy_host) {
+                ggml_backend_buffer_type_t gpu_buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+                const size_t align = std::max<size_t>(512, ggml_backend_buft_get_alignment(gpu_buft));
+                ctx_clip.lazy_tensors.clear();
+                size_t total_size = 0;
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx_clip.ctx_data.get()); t != nullptr; t = ggml_get_next_tensor(ctx_clip.ctx_data.get(), t)) {
+                    if (t->view_src != nullptr) {
+                        continue;
+                    }
+                    total_size = (total_size + align - 1) & ~(align - 1);
+                    const size_t sz = std::max(ggml_nbytes(t), ggml_backend_buft_get_alloc_size(gpu_buft, t));
+                    ctx_clip.lazy_tensors.push_back({ t, total_size, sz });
+                    total_size += sz;
+                }
+                total_size = (total_size + align - 1) & ~(align - 1);
+                ctx_clip.lazy_total_bytes = total_size;
+
+                ggml_backend_dev_t dev = ggml_backend_get_device(ctx_clip.backend);
+                ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+                buft = host_buft ? host_buft : ggml_backend_get_default_buffer_type(ctx_clip.backend_cpu);
+                if (!ctx_clip.no_alloc && total_size > 0) {
+                    ctx_clip.buf.reset(ggml_backend_buft_alloc_buffer(buft, total_size));
+                    if (!ctx_clip.buf && host_buft) {
+                        buft = ggml_backend_get_default_buffer_type(ctx_clip.backend_cpu);
+                        ctx_clip.buf.reset(ggml_backend_buft_alloc_buffer(buft, total_size));
+                    }
+                    if (!ctx_clip.buf) {
+                        throw std::runtime_error(string_format("%s: failed to allocate %.1f MiB host buffer for lazy mmproj\n",
+                                    __func__, total_size / 1048576.0));
+                    }
+                    ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    uint8_t * host_base = (uint8_t *) ggml_backend_buffer_get_base(ctx_clip.buf.get());
+                    std::memset(host_base, 0, total_size);
+                    for (const auto & e : ctx_clip.lazy_tensors) {
+                        ggml_backend_tensor_alloc(ctx_clip.buf.get(), e.t, host_base + e.offset);
+                    }
+                    LOG_INF("%s: lazy_gpu enabled: %.2f MiB mmproj weights resident in %s host RAM (0 MiB VRAM idle)\n",
+                            __func__, total_size / 1048576.0, ggml_backend_buft_name(buft));
+                }
+            } else {
+                buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+                ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
+                ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            }
             // read the weight from file
             if (!ctx_clip.no_alloc) {
                 size_t data_loaded = 0;
@@ -4210,7 +4273,7 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
             loader.load_hparams(ctx_vision->model, CLIP_MODALITY_VISION);
             loader.load_tensors(*ctx_vision);
             loader.init_ctx(*ctx_vision);
-            if (ctx_params.warmup) {
+            if (ctx_params.warmup && !ctx_vision->lazy_gpu) {
                 loader.warmup(*ctx_vision);
             }
 
@@ -4224,7 +4287,7 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
             loader.load_hparams(ctx_audio->model, CLIP_MODALITY_AUDIO);
             loader.load_tensors(*ctx_audio);
             loader.init_ctx(*ctx_audio);
-            if (ctx_params.warmup) {
+            if (ctx_params.warmup && !ctx_audio->lazy_gpu) {
                 loader.warmup(*ctx_audio);
             }
         }
@@ -4278,8 +4341,128 @@ void clip_free(clip_ctx * ctx) {
 }
 
 void clip_share_moe_cache(clip_ctx * ctx, void * moe_cache_session) {
-    if (ctx && ctx->sched && moe_cache_session) {
-        ggml_backend_sched_share_moe_cache(ctx->sched.get(), moe_cache_session);
+    if (ctx && moe_cache_session) {
+        ctx->moe_cache_session = moe_cache_session;
+        if (ctx->sched) {
+            ggml_backend_sched_share_moe_cache(ctx->sched.get(), moe_cache_session);
+        }
+    }
+}
+
+bool clip_is_lazy_gpu(const clip_ctx * ctx) {
+    return ctx && ctx->lazy_gpu;
+}
+
+bool clip_gpu_acquire(clip_ctx * ctx) {
+    if (!ctx || !ctx->lazy_gpu || !ctx->backend || ctx->backend == ctx->backend_cpu ||
+            ctx->lazy_tensors.empty() || !ctx->buf || ctx->lazy_total_bytes == 0) {
+        return true;
+    }
+    if (ctx->gpu_resident) {
+        ++ctx->gpu_refcount;
+        return true;
+    }
+
+    const int64_t t0 = ggml_time_us();
+    ggml_backend_buffer_t gpu_buf = nullptr;
+    bool borrowed = false;
+
+    if (ctx->moe_cache_session) {
+        using transient_alloc_fn = ggml_backend_buffer_t (*)(ggml_backend_t, void *, size_t);
+        ggml_backend_dev_t dev = ggml_backend_get_device(ctx->backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto alloc_fn = reg ? (transient_alloc_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_transient_buffer_alloc") : nullptr;
+        if (alloc_fn) {
+            gpu_buf = alloc_fn(ctx->backend, ctx->moe_cache_session, ctx->lazy_total_bytes);
+            if (gpu_buf) {
+                borrowed = true;
+            }
+        }
+    }
+    if (!gpu_buf) {
+        ggml_backend_buffer_type_t gpu_buft = ggml_backend_get_default_buffer_type(ctx->backend);
+        gpu_buf = ggml_backend_buft_alloc_buffer(gpu_buft, ctx->lazy_total_bytes);
+    }
+    if (!gpu_buf) {
+        LOG_WRN("%s: failed to acquire %.1f MiB VRAM for lazy mmproj; falling back to CPU encoding\n",
+                __func__, ctx->lazy_total_bytes / 1048576.0);
+        return false;
+    }
+
+    ctx->buf_gpu.reset(gpu_buf);
+    ggml_backend_buffer_set_usage(ctx->buf_gpu.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    uint8_t * gpu_base  = (uint8_t *) ggml_backend_buffer_get_base(ctx->buf_gpu.get());
+    uint8_t * host_base = (uint8_t *) ggml_backend_buffer_get_base(ctx->buf.get());
+    for (const auto & e : ctx->lazy_tensors) {
+        e.t->buffer = nullptr;
+        e.t->data   = nullptr;
+        ggml_backend_tensor_alloc(ctx->buf_gpu.get(), e.t, gpu_base + e.offset);
+    }
+
+    // Single bulk H2D transfer of the entire contiguous aligned weight slab
+    ggml_tensor bulk = {};
+    bulk.type   = GGML_TYPE_I8;
+    bulk.ne[0]  = (int64_t) ctx->lazy_total_bytes;
+    bulk.ne[1] = bulk.ne[2] = bulk.ne[3] = 1;
+    bulk.nb[0]  = 1;
+    bulk.nb[1] = bulk.nb[2] = bulk.nb[3] = ctx->lazy_total_bytes;
+    bulk.buffer = ctx->buf_gpu.get();
+    bulk.data   = gpu_base;
+    ggml_backend_tensor_set(&bulk, host_base, 0, ctx->lazy_total_bytes);
+
+    ctx->gpu_resident = true;
+    ctx->gpu_refcount = 1;
+    ctx->last_used_us = ggml_time_us();
+    LOG_INF("%s: staged %.1f MiB mmproj weights to %s (%s) in %.1f ms\n",
+            __func__, ctx->lazy_total_bytes / 1048576.0, ggml_backend_name(ctx->backend),
+            borrowed ? "moe-cache borrower" : "direct VRAM",
+            (ctx->last_used_us - t0) / 1000.0);
+    return true;
+}
+
+void clip_gpu_release(clip_ctx * ctx, bool force) {
+    if (!ctx || !ctx->lazy_gpu || !ctx->gpu_resident) {
+        return;
+    }
+    if (!force && ctx->gpu_refcount > 0) {
+        --ctx->gpu_refcount;
+    }
+    if (!force && ctx->gpu_refcount > 0) {
+        return;
+    }
+    ctx->last_used_us = ggml_time_us();
+    if (!force && ctx->gpu_ttl_sec > 0) {
+        return;
+    }
+    if (ctx->backend) {
+        ggml_backend_synchronize(ctx->backend);
+    }
+    if (ctx->sched && ggml_backend_sched_compute_borrowed(ctx->sched.get())) {
+        ggml_backend_sched_release_borrowed(ctx->sched.get());
+    }
+    if (ctx->buf) {
+        uint8_t * host_base = (uint8_t *) ggml_backend_buffer_get_base(ctx->buf.get());
+        for (const auto & e : ctx->lazy_tensors) {
+            e.t->buffer = nullptr;
+            e.t->data   = nullptr;
+            ggml_backend_tensor_alloc(ctx->buf.get(), e.t, host_base + e.offset);
+        }
+    }
+    ctx->buf_gpu.reset();
+    ctx->gpu_resident = false;
+    ctx->gpu_refcount = 0;
+    LOG_INF("%s: released %.1f MiB mmproj VRAM back to %s\n",
+            __func__, ctx->lazy_total_bytes / 1048576.0,
+            ctx->moe_cache_session ? "moe-cache" : "GPU");
+}
+
+void clip_gpu_poll_ttl(clip_ctx * ctx) {
+    if (!ctx || !ctx->lazy_gpu || !ctx->gpu_resident || ctx->gpu_refcount > 0 || ctx->gpu_ttl_sec <= 0) {
+        return;
+    }
+    const int64_t elapsed_us = ggml_time_us() - ctx->last_used_us;
+    if (elapsed_us >= (int64_t) ctx->gpu_ttl_sec * 1000000ll) {
+        clip_gpu_release(ctx, /*force=*/true);
     }
 }
 
@@ -4704,6 +4887,18 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         LOG_ERR("%s: batch size %d exceeds maximum supported batch/temporal-merge size %d\n", __func__, n_batch_cur, clip_model_n_temporal_merge(ctx));
         return false;
     }
+
+    // Phase 3: stage lazy_gpu weights to borrowed VRAM before warmup/alloc, and release after compute_guard returns
+    struct lazy_gpu_guard {
+        clip_ctx * ctx;
+        bool       acquired;
+        explicit lazy_gpu_guard(clip_ctx * c) : ctx(c), acquired(c && c->lazy_gpu ? clip_gpu_acquire(c) : false) {}
+        ~lazy_gpu_guard() {
+            if (acquired) {
+                clip_gpu_release(ctx, false);
+            }
+        }
+    } lazy_guard(ctx);
 
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!ctx->is_allocated) {

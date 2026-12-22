@@ -103,6 +103,16 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // so non-tail prefill ubatches whose KV would be 100% evicted before generation can be skipped cleanly.
 void common_speculative_set_prompt_rem(common_speculative * spec, int32_t rem_after_batch);
 
+// Phase 2A: query the sliding/tail window (tokens) required before generation and toggle target tap extraction.
+int32_t common_speculative_tail_window(const common_speculative * spec);
+void    common_speculative_set_taps_enabled(common_speculative * spec, bool enabled);
+
+// Phase 2B: bind target moe-cache session for transient drafter VRAM borrowing and evict/restore on long prompts.
+bool common_speculative_bind_moe_cache(common_speculative * spec, llama_context * ctx_tgt);
+bool common_speculative_evict_vram(common_speculative * spec);
+bool common_speculative_restore_vram(common_speculative * spec);
+bool common_speculative_is_vram_evicted(const common_speculative * spec);
+
 // true if a drafter reads common_speculative_draft_params::prompt (the n-gram ones): the others draft without it, and the
 // server does not copy the slot's whole context into it at each step (65k tokens: 39 us of the step's host path)
 bool common_speculative_reads_prompt(common_speculative * spec);

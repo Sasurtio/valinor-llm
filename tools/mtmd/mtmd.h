@@ -96,6 +96,8 @@ typedef bool (*mtmd_progress_callback)(float progress, void * user_data);
 
 struct mtmd_context_params {
     bool use_gpu;
+    bool lazy_gpu;       // keep mmproj weights in host RAM and borrow VRAM on demand during encoding
+    int  gpu_ttl_sec;    // seconds to retain lazy GPU weights after encoding (0 = immediate release)
     ggml_backend_dev_t device;
     bool print_timings;
     int n_threads;
@@ -140,6 +142,12 @@ MTMD_API void mtmd_free(mtmd_context * ctx);
 // borrow their transient compute buffers from the cache pool instead of allocating beside it.
 // Caller must call mtmd_free(ctx) before freeing the owning llama_context.
 MTMD_API void mtmd_share_moe_cache(mtmd_context * ctx, void * moe_cache_session);
+
+// On-demand GPU staging for lazy_gpu mode (ref-counted; multi-image batches upload once and release immediately when ttl == 0).
+MTMD_API bool mtmd_gpu_acquire(mtmd_context * ctx);
+MTMD_API void mtmd_gpu_release(mtmd_context * ctx, bool force);
+MTMD_API void mtmd_gpu_poll_ttl(mtmd_context * ctx);
+MTMD_API bool mtmd_is_lazy_gpu(const mtmd_context * ctx);
 
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk

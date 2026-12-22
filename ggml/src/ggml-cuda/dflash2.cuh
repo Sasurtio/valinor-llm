@@ -86,5 +86,14 @@ bool    ggml_backend_cuda_dflash2_read_dev_taps(ggml_cuda_dflash2 * d, const flo
 size_t  ggml_backend_cuda_dflash2_state_size(const ggml_cuda_dflash2 * d, int64_t ring_hi);
 size_t  ggml_backend_cuda_dflash2_get_state(ggml_cuda_dflash2 * d, int64_t ring_hi, void * dst, size_t dst_cap);
 bool    ggml_backend_cuda_dflash2_set_state(ggml_cuda_dflash2 * d, const void * src, size_t src_len, int64_t * out_ring_hi);
+// Dynamic prefill VRAM reclamation (Phase 2B): shadow tiled weights in host RAM, release initial cudaMalloc so
+// moe-cache sizes its slab with full VRAM, then borrow/give_back [blob | dhead | rings] on demand.
+void    ggml_backend_cuda_dflash2_set_init_moe_session(void * moe_session);
+bool    ggml_backend_cuda_dflash2_prepare_evict(ggml_cuda_dflash2 * d);
+bool    ggml_backend_cuda_dflash2_bind_moe_cache(ggml_cuda_dflash2 * d, void * moe_session);
+bool    ggml_backend_cuda_dflash2_evict_vram(ggml_cuda_dflash2 * d);
+bool    ggml_backend_cuda_dflash2_restore_vram(ggml_cuda_dflash2 * d);
+bool    ggml_backend_cuda_dflash2_is_evicted(const ggml_cuda_dflash2 * d);
+size_t  ggml_backend_cuda_dflash2_evictable_bytes(const ggml_cuda_dflash2 * d);
 int     ggml_backend_cuda_dflash2_debug_top(ggml_cuda_dflash2 * d, int32_t * tok, float * val);
 bool    ggml_backend_cuda_dflash2_debug_rows(ggml_cuda_dflash2 * d, int stage, float * out);

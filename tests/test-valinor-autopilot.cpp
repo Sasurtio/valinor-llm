@@ -1477,6 +1477,462 @@ static void test_ple_ram_accounting_and_cache_ram_eviction() {
     }
 }
 
+static void test_kv_host_sparse_autopilot_policy() {
+    // 1) CT121-class Linux 2x RX 7900 XT (20+20 GiB) + 120 GiB avail RAM + Qwen4-35B:
+    //    - Default 262K: OFF (plenty of VRAM; zero latency overhead at default ctx)
+    //    - 512K / 1M: auto ON, deducts host KV (~4.1 / ~8.1 GiB) from RAM headroom before sizing cache_ram
+    //    - Explicit --no-kv-host-sparse at 512K: stays OFF [user]
+    //    - Explicit --kv-host-sparse at 262K: turns ON [user]
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = false;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+        const auto m_q4 = make_qwen4_35b(32500, 2350, VALINOR_DRAFT_DFLASH2, 750);
+
+        const auto p_262 = valinor_compute_plan(hw, m_q4, {});
+        CHECK(p_262.active);
+        CHECK(p_262.n_ctx == 262144);
+        CHECK(!p_262.kv_host_sparse);
+        CHECK(!p_262.kv_host_sparse_from_user);
+        CHECK(p_262.kv_host_sparse_mib == 0);
+
+        valinor_user_overrides ov_512;
+        ov_512.ctx_explicit = true;
+        ov_512.ctx_value    = 524288;
+        const auto p_512 = valinor_compute_plan(hw, m_q4, ov_512);
+        CHECK(p_512.active);
+        CHECK(p_512.kv_host_sparse);
+        CHECK(!p_512.kv_host_sparse_from_user);
+        CHECK(p_512.kv_host_sparse_mib >= 4000 && p_512.kv_host_sparse_mib <= 4300);
+        const std::string s512 = valinor_format_plan_summary(p_512, true);
+        CHECK(s512.find("kv_host_sparse=on") != std::string::npos);
+        CHECK(s512.find("[auto]") != std::string::npos);
+        CHECK(s512.find("--kv-host-sparse") != std::string::npos);
+
+        common_params params;
+        params.tensor_buft_overrides.assign(4, { nullptr, nullptr });
+        valinor_autopilot_apply_params(p_512, params, ov_512);
+        CHECK(params.kv_host_sparse);
+
+        valinor_user_overrides ov_1m;
+        ov_1m.ctx_explicit = true;
+        ov_1m.ctx_value    = 1048576;
+        const auto p_1m = valinor_compute_plan(hw, m_q4, ov_1m);
+        CHECK(p_1m.kv_host_sparse);
+        CHECK(p_1m.kv_host_sparse_mib >= 8000 && p_1m.kv_host_sparse_mib <= 8600);
+        CHECK(p_1m.cache_ram_mib <= p_512.cache_ram_mib);
+
+        // Explicit --no-kv-host-sparse at 512K overrides auto-ON
+        valinor_user_overrides ov_512_off = ov_512;
+        ov_512_off.kv_host_sparse_explicit = true;
+        ov_512_off.kv_host_sparse_value    = false;
+        const auto p_512_off = valinor_compute_plan(hw, m_q4, ov_512_off);
+        CHECK(!p_512_off.kv_host_sparse);
+        CHECK(p_512_off.kv_host_sparse_from_user);
+        CHECK(p_512_off.kv_host_sparse_mib == 0);
+        CHECK(valinor_format_plan_summary(p_512_off, false).find("kv_host_sparse=off [user]") != std::string::npos);
+
+        common_params params_off;
+        params_off.tensor_buft_overrides.assign(4, { nullptr, nullptr });
+        valinor_autopilot_apply_params(p_512_off, params_off, ov_512_off);
+        CHECK(!params_off.kv_host_sparse);
+
+        // Explicit --kv-host-sparse at 262K overrides auto-OFF
+        valinor_user_overrides ov_262_on;
+        ov_262_on.kv_host_sparse_explicit = true;
+        ov_262_on.kv_host_sparse_value    = true;
+        const auto p_262_on = valinor_compute_plan(hw, m_q4, ov_262_on);
+        CHECK(p_262_on.kv_host_sparse);
+        CHECK(p_262_on.kv_host_sparse_from_user);
+        CHECK(p_262_on.kv_host_sparse_mib >= 2000 && p_262_on.kv_host_sparse_mib <= 2200);
+        CHECK(valinor_format_plan_summary(p_262_on, false).find("[user]") != std::string::npos);
+    }
+
+    // 2) Windows 1x RX 9070 XT (16 GiB, ~15 GiB free) + 64 GB RAM (~56 GiB avail):
+    //    - Qwen4-35B @ default 131K: OFF (sparse KV ~1.0 GiB < 1.5 GiB threshold)
+    //    - Qwen4-35B @ 262K: auto ON (saves ~2.08 GiB = ~16% of post-dense VRAM)
+    //    - Qwen4-35B @ 512K: auto ON (saves ~4.16 GiB)
+    //    - NemoChonk IQ2_XXS @ 512K: auto ON (saves ~1.66 GiB; 21.7 GiB exp fits easily in 56 GiB RAM)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 56 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16304, 1200));
+
+        const auto m_q4 = make_qwen4_35b(32500, 2350, VALINOR_DRAFT_DFLASH2, 750);
+        const auto p_131 = valinor_compute_plan(hw, m_q4, {});
+        CHECK(p_131.active);
+        CHECK(p_131.n_ctx == 131072);
+        CHECK(!p_131.kv_host_sparse);
+
+        valinor_user_overrides ov_262;
+        ov_262.ctx_explicit = true;
+        ov_262.ctx_value    = 262144;
+        const auto p_262 = valinor_compute_plan(hw, m_q4, ov_262);
+        CHECK(p_262.kv_host_sparse);
+        CHECK(p_262.kv_host_sparse_mib >= 2000 && p_262.kv_host_sparse_mib <= 2200);
+
+        valinor_user_overrides ov_512;
+        ov_512.ctx_explicit = true;
+        ov_512.ctx_value    = 524288;
+        const auto p_512 = valinor_compute_plan(hw, m_q4, ov_512);
+        CHECK(p_512.kv_host_sparse);
+
+        const auto m_nemo = make_nemochonk(22200, 3300);
+        const auto p_nemo_512 = valinor_compute_plan(hw, m_nemo, ov_512);
+        CHECK(p_nemo_512.kv_host_sparse);
+        CHECK(p_nemo_512.kv_host_sparse_mib >= 1600 && p_nemo_512.kv_host_sparse_mib <= 1750);
+    }
+
+    // 3) Hard RAM safety gate: tight 32 GB host must NOT auto-enable kv_host_sparse (protects expert arena)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = false;
+        hw.ram_total_mib = 32 * 1024;
+        hw.ram_avail_mib = 29 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16304, 512));
+
+        valinor_user_overrides ov_512;
+        ov_512.ctx_explicit = true;
+        ov_512.ctx_value    = 524288;
+        const auto p_tight = valinor_compute_plan(hw, make_qwen4_35b(32500, 2350), ov_512);
+        CHECK(p_tight.active);
+        CHECK(!p_tight.kv_host_sparse);
+        CHECK(p_tight.partial_arena_expected);
+    }
+
+    // 4) Unified memory APU (Strix Halo gfx1151) & dense muse-glimmer must NOT auto-enable kv_host_sparse
+    {
+        valinor_hw_snapshot hw_uma;
+        hw_uma.probed        = true;
+        hw_uma.ram_total_mib = 128 * 1024;
+        hw_uma.ram_avail_mib = 110 * 1024;
+        hw_uma.gpus.push_back(make_gpu(0, 0, 110501, 65536, 1024));
+        valinor_user_overrides ov_512;
+        ov_512.ctx_explicit = true;
+        ov_512.ctx_value    = 524288;
+        const auto p_uma = valinor_compute_plan(hw_uma, make_qwen4_35b(32500, 2350), ov_512);
+        CHECK(p_uma.active);
+        CHECK(!p_uma.kv_host_sparse);
+
+        valinor_hw_snapshot hw_dgpu;
+        hw_dgpu.probed        = true;
+        hw_dgpu.ram_total_mib = 128 * 1024;
+        hw_dgpu.ram_avail_mib = 120 * 1024;
+        hw_dgpu.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        const auto p_muse = valinor_compute_plan(hw_dgpu, make_muse_glimmer(14960), ov_512);
+        CHECK(p_muse.active);
+        CHECK(!p_muse.kv_host_sparse);
+    }
+
+    // 5) 2x 7900 XT + NemoChonk IQ3_XXS @ 512K (120 GiB RAM) -> auto ON (~3328 MiB host across 2 MQA ranks, saves ~1664 MiB/GPU)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+        valinor_user_overrides ov_512;
+        ov_512.ctx_explicit = true;
+        ov_512.ctx_value    = 524288;
+        const auto p_nemo_tp = valinor_compute_plan(hw, make_nemochonk(32928, 4433, VALINOR_DRAFT_DFLASH2, 794), ov_512);
+        CHECK(p_nemo_tp.active);
+        CHECK(p_nemo_tp.use_tp);
+        CHECK(p_nemo_tp.kv_host_sparse);
+        CHECK(p_nemo_tp.kv_host_sparse_mib >= 3200 && p_nemo_tp.kv_host_sparse_mib <= 3500);
+    }
+}
+
+static void test_dynamic_prefill_vram_autopilot_policy() {
+    // 1) Windows 1x RX 9070 XT (16 GiB, ~15 GiB free) + 64 GB RAM (~56 GiB avail) + Qwen4-35B + DFlash2 + mmproj (861 MiB):
+    //    All 4 dynamic prefill VRAM phases auto-ON: ubatch_fit_nkv, spec_skip_prefill_taps, spec_prefill_evict=16384, mmproj_lazy_gpu.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 56 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16304, 1200));
+
+        auto m_q4 = make_qwen4_35b(32500, 2350, VALINOR_DRAFT_DFLASH2, 750);
+        m_q4.mmproj_path  = "/models/mmproj-BF16.gguf";
+        m_q4.mmproj_bytes = 861ull * 1024ull * 1024ull;
+
+        const auto plan = valinor_compute_plan(hw, m_q4, {});
+        CHECK(plan.active);
+        CHECK(plan.ubatch_fit_nkv && !plan.ubatch_fit_nkv_from_user);
+        CHECK(plan.spec_skip_prefill_taps && !plan.spec_skip_prefill_taps_from_user);
+        CHECK(plan.spec_prefill_evict_tokens == 16384 && !plan.spec_prefill_evict_from_user);
+        CHECK(plan.mmproj_lazy_gpu && !plan.mmproj_lazy_gpu_from_user);
+
+        const std::string verbose = valinor_format_plan_summary(plan, true);
+        CHECK(verbose.find("ubatch_fit=nkv") != std::string::npos);
+        CHECK(verbose.find("skip_taps=on") != std::string::npos);
+        CHECK(verbose.find("spec_evict=16384") != std::string::npos);
+        CHECK(verbose.find("mmproj=lazy-gpu") != std::string::npos);
+        CHECK(verbose.find("--ubatch-fit-nkv") != std::string::npos);
+        CHECK(verbose.find("--spec-skip-prefill-taps") != std::string::npos);
+        CHECK(verbose.find("--spec-prefill-evict 16384") != std::string::npos);
+        CHECK(verbose.find("--mmproj-lazy-gpu") != std::string::npos);
+
+        common_params params;
+        params.tensor_buft_overrides.assign(4, { nullptr, nullptr });
+        valinor_autopilot_apply_params(plan, params, {});
+        CHECK(params.ubatch_fit_by_nkv);
+        CHECK(params.spec_skip_prefill_taps);
+        CHECK(params.spec_prefill_evict_tokens == 16384);
+        CHECK(params.mmproj_lazy_gpu);
+
+        // Explicit CLI overrides disable every single phase cleanly (and apply_params leaves them untouched)
+        const char * off_argv[] = {
+            "llama-server", "-m", "/tmp/m.gguf",
+            "--no-ubatch-fit-nkv",
+            "--no-spec-skip-prefill-taps",
+            "--spec-prefill-evict", "0",
+            "--no-mmproj-lazy-gpu"
+        };
+        std::vector<char *> argv_v(8);
+        for (int i = 0; i < 8; ++i) argv_v[i] = const_cast<char *>(off_argv[i]);
+        const auto ov_off = valinor_parse_overrides(8, argv_v.data());
+        CHECK(ov_off.ubatch_fit_nkv_explicit && !ov_off.ubatch_fit_nkv_value);
+        CHECK(ov_off.spec_skip_prefill_taps_explicit && !ov_off.spec_skip_prefill_taps_value);
+        CHECK(ov_off.spec_prefill_evict_explicit && ov_off.spec_prefill_evict_value == 0);
+        CHECK(ov_off.mmproj_lazy_gpu_explicit && !ov_off.mmproj_lazy_gpu_value);
+
+        const auto p_off = valinor_compute_plan(hw, m_q4, ov_off);
+        CHECK(!p_off.ubatch_fit_nkv && p_off.ubatch_fit_nkv_from_user);
+        CHECK(!p_off.spec_skip_prefill_taps && p_off.spec_skip_prefill_taps_from_user);
+        CHECK(p_off.spec_prefill_evict_tokens == 0 && p_off.spec_prefill_evict_from_user);
+        CHECK(!p_off.mmproj_lazy_gpu && p_off.mmproj_lazy_gpu_from_user);
+
+        const std::string s_off = valinor_format_plan_summary(p_off, false);
+        CHECK(s_off.find("ubatch_fit=ctx [user]") != std::string::npos);
+        CHECK(s_off.find("skip_taps=off [user]") != std::string::npos);
+        CHECK(s_off.find("spec_evict=off [user]") != std::string::npos);
+        CHECK(s_off.find("mmproj=static-gpu [user]") != std::string::npos);
+
+        common_params params_off;
+        params_off.tensor_buft_overrides.assign(4, { nullptr, nullptr });
+        valinor_autopilot_apply_params(p_off, params_off, ov_off);
+        CHECK(!params_off.ubatch_fit_by_nkv);
+        CHECK(!params_off.spec_skip_prefill_taps);
+        CHECK(params_off.spec_prefill_evict_tokens == 0);
+        CHECK(!params_off.mmproj_lazy_gpu);
+    }
+
+    // 2) Dual RX 7900 XTX (24+24 GiB) + 128 GB RAM + Qwen4-35B + DFlash2:
+    //    At default 262K: ample VRAM -> spec_prefill_evict=0 (while ubatch_fit_nkv & skip_taps stay ON).
+    //    At 512K: long context -> spec_prefill_evict auto-enables (16384)!
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
+        const auto m_q4 = make_qwen4_35b(32500, 2350, VALINOR_DRAFT_DFLASH2, 750);
+
+        const auto p_262 = valinor_compute_plan(hw, m_q4, {});
+        CHECK(p_262.active);
+        CHECK(p_262.ubatch_fit_nkv);
+        CHECK(p_262.spec_skip_prefill_taps);
+        CHECK(p_262.spec_prefill_evict_tokens == 0);
+
+        valinor_user_overrides ov_512;
+        ov_512.ctx_explicit = true;
+        ov_512.ctx_value    = 524288;
+        const auto p_512 = valinor_compute_plan(hw, m_q4, ov_512);
+        CHECK(p_512.active);
+        CHECK(p_512.ubatch_fit_nkv);
+        CHECK(p_512.spec_skip_prefill_taps);
+        CHECK(p_512.spec_prefill_evict_tokens == 16384);
+    }
+
+    // 3) Hard RAM safety gate: tight 32 GB host (PARTIAL_ARENA) must NOT auto-enable mmproj_lazy_gpu or spec_prefill_evict
+    //    (protects host expert arena), while zero-RAM-cost ubatch_fit_nkv and skip_taps remain ON.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 32 * 1024;
+        hw.ram_avail_mib = 29 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16304, 512));
+
+        auto m_q4 = make_qwen4_35b(32500, 2350, VALINOR_DRAFT_DFLASH2, 750);
+        m_q4.mmproj_path  = "/models/mmproj-BF16.gguf";
+        m_q4.mmproj_bytes = 861ull * 1024ull * 1024ull;
+
+        const auto p_tight = valinor_compute_plan(hw, m_q4, {});
+        CHECK(p_tight.active);
+        CHECK(p_tight.partial_arena_expected);
+        CHECK(p_tight.ubatch_fit_nkv);
+        CHECK(p_tight.spec_skip_prefill_taps);
+        CHECK(p_tight.spec_prefill_evict_tokens == 0);
+        CHECK(!p_tight.mmproj_lazy_gpu);
+    }
+
+    // 4) Unified APU (Strix Halo) & dense muse-glimmer do NOT auto-enable mmproj_lazy_gpu or spec_prefill_evict.
+    {
+        valinor_hw_snapshot hw_uma;
+        hw_uma.probed        = true;
+        hw_uma.ram_total_mib = 128 * 1024;
+        hw_uma.ram_avail_mib = 110 * 1024;
+        hw_uma.gpus.push_back(make_gpu(0, 0, 110501, 65536, 1024));
+        auto m_q4 = make_qwen4_35b(32500, 2350, VALINOR_DRAFT_DFLASH2, 750);
+        m_q4.mmproj_path  = "/models/mmproj-BF16.gguf";
+        m_q4.mmproj_bytes = 861ull * 1024ull * 1024ull;
+        const auto p_uma = valinor_compute_plan(hw_uma, m_q4, {});
+        CHECK(p_uma.active);
+        CHECK(p_uma.ubatch_fit_nkv);
+        CHECK(!p_uma.mmproj_lazy_gpu);
+        CHECK(p_uma.spec_prefill_evict_tokens == 0);
+
+        valinor_hw_snapshot hw_dgpu;
+        hw_dgpu.probed        = true;
+        hw_dgpu.ram_total_mib = 128 * 1024;
+        hw_dgpu.ram_avail_mib = 120 * 1024;
+        hw_dgpu.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        const auto p_muse = valinor_compute_plan(hw_dgpu, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 1955), {});
+        CHECK(p_muse.active);
+        CHECK(!p_muse.ubatch_fit_nkv);
+        CHECK(!p_muse.mmproj_lazy_gpu);
+        CHECK(p_muse.spec_prefill_evict_tokens == 0);
+        CHECK(!p_muse.spec_skip_prefill_taps);
+    }
+
+    // 5) Multi-slot (--parallel 2) or LLAMA_DFLASH_NATIVE=0 disables auto spec_prefill_evict and skip_taps
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 56 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16304, 1200));
+        const auto m_q4 = make_qwen4_35b(32500, 2350, VALINOR_DRAFT_DFLASH2, 750);
+
+        valinor_user_overrides ov_par;
+        ov_par.parallel_explicit = true;
+        ov_par.parallel_value    = 2;
+        const auto p_par = valinor_compute_plan(hw, m_q4, ov_par);
+        CHECK(p_par.active);
+        CHECK(p_par.spec_prefill_evict_tokens == 0);
+        CHECK(!p_par.spec_skip_prefill_taps);
+
+        valinor_user_overrides ov_nonat;
+        ov_nonat.dflash_native_off = true;
+        const auto p_nonat = valinor_compute_plan(hw, m_q4, ov_nonat);
+        CHECK(p_nonat.active);
+        CHECK(p_nonat.spec_prefill_evict_tokens == 0);
+        CHECK(!p_nonat.spec_skip_prefill_taps);
+    }
+}
+
+static void test_multislot_auto_kv_unified() {
+    valinor_hw_snapshot hw;
+    hw.probed        = true;
+    hw.ram_total_mib = 64 * 1024;
+    hw.ram_avail_mib = 58 * 1024;
+    hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+    hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
+
+    const auto m_q4 = make_qwen4_35b(32500, 2350, VALINOR_DRAFT_NONE, 0);
+
+    // 1) Default (-np unset): single-slot (--parallel 1), set_kv_unified remains false
+    {
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, m_q4, ov);
+        CHECK(plan.active);
+        CHECK(plan.set_parallel_1);
+        CHECK(!plan.set_kv_unified);
+        CHECK(!plan.kv_unified_from_user);
+    }
+
+    // 2) Explicit -np 2 without -kvu: auto-enables --kv-unified and applies params.kv_unified = true
+    {
+        char arg0[] = "llama-server";
+        char arg1[] = "-m";
+        char arg2[] = "/models/Qwen4-35B.gguf";
+        char arg3[] = "-np";
+        char arg4[] = "2";
+        char * argv[] = { arg0, arg1, arg2, arg3, arg4 };
+        const auto ov = valinor_parse_overrides(5, argv);
+        CHECK(ov.parallel_explicit && ov.parallel_value == 2);
+        CHECK(!ov.kv_unified_explicit);
+
+        const auto plan = valinor_compute_plan(hw, m_q4, ov);
+        CHECK(plan.active);
+        CHECK(plan.set_kv_unified);
+        CHECK(!plan.kv_unified_from_user);
+        const std::string sum = valinor_format_plan_summary(plan, true);
+        CHECK(sum.find("kv_unified=on [auto]") != std::string::npos);
+        CHECK(sum.find("auto-enabling --kv-unified") != std::string::npos);
+        CHECK(sum.find("--kv-unified") != std::string::npos);
+
+        common_params params;
+        params.n_parallel = 2;
+        params.kv_unified = false;
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.n_parallel == 2);
+        CHECK(params.kv_unified == true);
+    }
+
+    // 3) Explicit -np 2 --no-kv-unified: respects user override, does not force kv_unified, emits warning
+    {
+        char arg0[] = "llama-server";
+        char arg1[] = "-m";
+        char arg2[] = "/models/Qwen4-35B.gguf";
+        char arg3[] = "-np";
+        char arg4[] = "2";
+        char arg5[] = "--no-kv-unified";
+        char * argv[] = { arg0, arg1, arg2, arg3, arg4, arg5 };
+        const auto ov = valinor_parse_overrides(6, argv);
+        CHECK(ov.parallel_explicit && ov.parallel_value == 2);
+        CHECK(ov.kv_unified_explicit && !ov.kv_unified_value);
+
+        const auto plan = valinor_compute_plan(hw, m_q4, ov);
+        CHECK(plan.active);
+        CHECK(!plan.set_kv_unified);
+        CHECK(plan.kv_unified_from_user);
+        const std::string sum = valinor_format_plan_summary(plan, false);
+        CHECK(sum.find("kv_unified=off [user]") != std::string::npos);
+        CHECK(sum.find("disables sparse pos_mode") != std::string::npos);
+
+        common_params params;
+        params.n_parallel = 2;
+        params.kv_unified = false;
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.kv_unified == false);
+    }
+
+    // 4) Explicit -np 2 -kvu: reflects user override cleanly without auto-enable note
+    {
+        char arg0[] = "llama-server";
+        char arg1[] = "-m";
+        char arg2[] = "/models/Qwen4-35B.gguf";
+        char arg3[] = "-np";
+        char arg4[] = "2";
+        char arg5[] = "-kvu";
+        char * argv[] = { arg0, arg1, arg2, arg3, arg4, arg5 };
+        const auto ov = valinor_parse_overrides(6, argv);
+        CHECK(ov.kv_unified_explicit && ov.kv_unified_value);
+
+        const auto plan = valinor_compute_plan(hw, m_q4, ov);
+        CHECK(plan.active);
+        CHECK(plan.set_kv_unified);
+        CHECK(plan.kv_unified_from_user);
+        const std::string sum = valinor_format_plan_summary(plan, false);
+        CHECK(sum.find("kv_unified=on [user]") != std::string::npos);
+        CHECK(sum.find("auto-enabling --kv-unified") == std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1500,6 +1956,9 @@ int main() {
     test_nextgen_perf_autopilot_profile();
     test_muse_glimmer_quants_and_tp();
     test_ple_ram_accounting_and_cache_ram_eviction();
+    test_kv_host_sparse_autopilot_policy();
+    test_dynamic_prefill_vram_autopilot_policy();
+    test_multislot_auto_kv_unified();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

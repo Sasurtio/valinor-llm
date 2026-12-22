@@ -2917,6 +2917,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     filter_recr = [&](uint32_t)    { return false; };
                 }
 
+                llama_memory_hybrid_idx::layer_filter_cb filter_host = nullptr;
+                if (cparams.kv_host_sparse && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+                    filter_host = filter_attn;
+                }
+
                 res = new llama_memory_hybrid_idx(
                     /* model             */ *this,
                     /* attn_type_k       */ params.type_k,
@@ -2935,7 +2940,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* unified           */ cparams.kv_unified,
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
-                    /* filter_idx        */ std::move(filter_idx));
+                    /* filter_idx        */ std::move(filter_idx),
+                    /* filter_host       */ std::move(filter_host));
             } break;
         case LLM_ARCH_HY_V4:
             {
@@ -3204,6 +3210,19 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        llama_memory_hybrid::layer_filter_cb filter_host = nullptr;
+                        if (cparams.kv_host_sparse && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && filter_idx != nullptr) {
+                            if (arch == LLM_ARCH_QWEN4EXP) {
+                                // QSA sparse attention layers only (layers with a compression ratio > 0)
+                                filter_host = [this, filter_attn](int32_t il) {
+                                    return filter_attn(il) && (size_t) il < hparams.dsv4_compress_ratios.size() &&
+                                           hparams.dsv4_compress_ratios[il] > 0;
+                                };
+                            } else if (arch == LLM_ARCH_NEMOCHONK) {
+                                // NemoChonk MQA sparse attention layers
+                                filter_host = filter_attn;
+                            }
+                        }
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3223,7 +3242,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* filter_host       */ std::move(filter_host));
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

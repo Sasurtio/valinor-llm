@@ -41,7 +41,8 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+    const layer_filter_cb & filter_host = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -56,6 +57,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+    llama_memory_context_ptr init_for_n_kv(uint32_t n_kv_cap) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -184,8 +186,8 @@ public:
     // used for errors
     explicit llama_memory_hybrid_idx_context(llama_memory_status status);
 
-    // used to create a full-cache context
-    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
+    // used to create a full-cache context (or capped at n_kv_cap cells for live-n_kv ubatch_fit sizing)
+    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t n_kv_cap = UINT32_MAX);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(

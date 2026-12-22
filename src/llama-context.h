@@ -138,10 +138,12 @@ struct llama_context {
     bool mtp_h_rows_record(ggml_backend_t backend, ggml_backend_event_t ev);
     bool share_moe_cache(llama_context & owner);                                            // llama_share_moe_cache
     void * get_moe_cache_session() const;                                                   // llama_get_moe_cache_session
+    void   release_borrowed_compute();                                                      // llama_release_borrowed_compute
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_tail(uint32_t n_tail);                                    // llama_set_embeddings_layer_inp_tail
     void set_embeddings_layer_inp_dev_only(bool dev_only) { cparams.embeddings_layer_inp_dev_only = dev_only; }
     void set_embeddings_layer_inp_pre_norm(bool pre_norm) { cparams.embeddings_layer_inp_pre_norm = pre_norm; }
+    void set_embeddings_layer_inp_skip(bool skip) { cparams.embeddings_layer_inp_skip = skip; }
     void set_keep_embd_dev(bool enable) { cparams.keep_embd_dev = enable; }
     bool get_dspine2_kv_layer(int32_t il, llama_dspine2_kv_info * out);
     bool get_dspine2_gdn_layer(int32_t il, llama_seq_id seq_id, llama_dspine2_gdn_info * out);
@@ -428,20 +430,25 @@ private:
     uint32_t stage_ub_full = 0;   // and the requested one (LLAMA_STAGES_FULL_UBATCH_FROM)
 
     // the device compute buffer of a prompt ubatch, a + b x tokens (b in bytes per token), from two measures of the
-    // worst-case graph at the first reservation whose buffers are borrowed (ubatch_fit); 0: not known
-    double   ub_cb_fixed     = 0.0;
-    double   ub_cb_per_token = 0.0;
-    // the same line with the indexer's slices halved (cparams.li_slice_mib 256), or 0 when it is not smaller
-    double   ub_cb_fixed_half     = 0.0;
-    double   ub_cb_per_token_half = 0.0;
-    uint32_t ub_fit_last     = 0;
-    bool     ub_fit_li_half  = false;
+    // graph at the first reservation whose buffers are borrowed (ubatch_fit); keyed by n_kv bucket (UINT32_MAX = init_full)
+    struct ub_line_t {
+        double fixed          = 0.0;
+        double per_token      = 0.0;
+        // the same line with the indexer's slices halved (cparams.li_slice_mib 256), or 0 when it is not smaller
+        double fixed_half     = 0.0;
+        double per_token_half = 0.0;
+        bool   measured       = false;
+    };
+    std::map<uint64_t, ub_line_t> ub_lines;
+    uint32_t ub_fit_last        = 0;
+    uint64_t ub_fit_last_key    = UINT64_MAX;
+    bool     ub_fit_li_half     = false;
     // the line deferred (sched_reserve): the device compute buffer allocated for a full ubatch at the first reservation,
     // and the shape to measure the line at (ub_line_measure) when ubatch_fit first finds the cache short; 0: none to measure
     size_t   ub_cb_full_bytes = 0;
     uint32_t ub_line_tokens   = 0;
     uint32_t ub_line_seqs     = 0;
-    bool   ub_line_measure(const llama_memory_context_i * mctx, uint32_t n_tokens, uint32_t n_seqs);
+    bool   ub_line_measure(const llama_memory_context_i * mctx, uint32_t n_tokens, uint32_t n_seqs, ub_line_t & out, uint32_t bucket_tag);
     double ub_fit_need(double bytes) const;
     // the stage buffers each kept graph was built with (process_ubatch reuses a graph for the same ones only)
     std::map<const void *, std::pair<const ggml_tensor *, const ggml_tensor *>> stage_graph_bufs;

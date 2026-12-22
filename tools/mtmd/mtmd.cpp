@@ -498,6 +498,8 @@ static clip_flash_attn_type mtmd_get_clip_flash_attn_type(enum llama_flash_attn_
 mtmd_context_params mtmd_context_params_default() {
     mtmd_context_params params {
         /* use_gpu           */ true,
+        /* lazy_gpu          */ false,
+        /* gpu_ttl_sec       */ 0,
         /* device            */ nullptr,
         /* print_timings     */ true,
         /* n_threads         */ 4,
@@ -618,6 +620,8 @@ struct mtmd_context {
             /* cb_eval           */ ctx_params.cb_eval,
             /* cb_eval_user_data */ ctx_params.cb_eval_user_data,
             /* no_alloc          */ no_alloc,
+            /* lazy_gpu          */ ctx_params.lazy_gpu,
+            /* gpu_ttl_sec       */ ctx_params.gpu_ttl_sec,
             /* progress_callback */ ctx_params.progress_callback,
             /* progress_callback_user_data */ ctx_params.progress_callback_user_data,
         };
@@ -1195,6 +1199,52 @@ void mtmd_share_moe_cache(mtmd_context * ctx, void * moe_cache_session) {
     if (ctx->ctx_a) {
         clip_share_moe_cache(ctx->ctx_a, moe_cache_session);
     }
+}
+
+bool mtmd_gpu_acquire(mtmd_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    bool ok = true;
+    if (ctx->ctx_v) {
+        ok &= clip_gpu_acquire(ctx->ctx_v);
+    }
+    if (ctx->ctx_a) {
+        ok &= clip_gpu_acquire(ctx->ctx_a);
+    }
+    return ok;
+}
+
+void mtmd_gpu_release(mtmd_context * ctx, bool force) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->ctx_v) {
+        clip_gpu_release(ctx->ctx_v, force);
+    }
+    if (ctx->ctx_a) {
+        clip_gpu_release(ctx->ctx_a, force);
+    }
+}
+
+void mtmd_gpu_poll_ttl(mtmd_context * ctx) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->ctx_v) {
+        clip_gpu_poll_ttl(ctx->ctx_v);
+    }
+    if (ctx->ctx_a) {
+        clip_gpu_poll_ttl(ctx->ctx_a);
+    }
+}
+
+bool mtmd_is_lazy_gpu(const mtmd_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    return (ctx->ctx_v && clip_is_lazy_gpu(ctx->ctx_v)) ||
+           (ctx->ctx_a && clip_is_lazy_gpu(ctx->ctx_a));
 }
 
 std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_internal_part> & parts, int n_merge) {

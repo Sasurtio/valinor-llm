@@ -56,6 +56,8 @@ struct clip_context_params {
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
     bool no_alloc;
+    bool lazy_gpu;
+    int  gpu_ttl_sec;
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
 };
@@ -144,3 +146,9 @@ struct clip_cap clip_get_cap(const char * fname);
 // Attach an existing MoE cache session (owned by the text llama_context) as a guest so
 // clip_encode borrows its transient compute buffer from the cache pool and releases it after encode.
 void clip_share_moe_cache(struct clip_ctx * ctx, void * moe_cache_session);
+
+// On-demand GPU staging for lazy_gpu mode (weights stay in host RAM when idle, borrow VRAM during encode).
+bool clip_gpu_acquire(struct clip_ctx * ctx);
+void clip_gpu_release(struct clip_ctx * ctx, bool force = false);
+void clip_gpu_poll_ttl(struct clip_ctx * ctx);
+bool clip_is_lazy_gpu(const struct clip_ctx * ctx);

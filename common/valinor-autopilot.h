@@ -89,6 +89,8 @@ struct valinor_user_overrides {
     std::string draft_path;
     std::string mmproj_path;
     bool        mmproj_no_offload       = false;
+    bool        mmproj_lazy_gpu_explicit = false;
+    bool        mmproj_lazy_gpu_value    = false;
 
     bool        tp_explicit             = false;
     bool        tp_value                = false;
@@ -109,6 +111,8 @@ struct valinor_user_overrides {
     bool        ctv_explicit            = false;
     bool        parallel_explicit       = false;
     int32_t     parallel_value          = 1;
+    bool        kv_unified_explicit     = false;
+    bool        kv_unified_value        = false;
     bool        jinja_explicit          = false;
     bool        cache_ram_explicit      = false;
     int32_t     cache_ram_value         = 0;
@@ -141,6 +145,14 @@ struct valinor_user_overrides {
     bool        dflash_env_explicit     = false;
     bool        dflash_native_off       = false;
     bool        tp_vocab_split_env_explicit = false;
+    bool        kv_host_sparse_explicit = false;
+    bool        kv_host_sparse_value    = false;
+    bool        ubatch_fit_nkv_explicit = false;
+    bool        ubatch_fit_nkv_value    = false;
+    bool        spec_skip_prefill_taps_explicit = false;
+    bool        spec_skip_prefill_taps_value    = false;
+    bool        spec_prefill_evict_explicit     = false;
+    int32_t     spec_prefill_evict_value        = 0;
 
     // WP 7.1: Valinor nextgen perf profile (promoted default ON after X399 hardware sign-off; VALINOR_NEXTGEN_PERF=0 to opt out).
     bool        nextgen_perf_enabled    = true;
@@ -186,6 +198,19 @@ struct valinor_plan {
     bool        set_kv_q8_q4            = false;
     bool        set_jinja               = false;
     bool        set_parallel_1          = false;
+    bool        set_kv_unified          = false;
+    bool        kv_unified_from_user    = false;
+    bool        kv_host_sparse          = false;
+    bool        kv_host_sparse_from_user = false;
+    int64_t     kv_host_sparse_mib      = 0;
+    bool        mmproj_lazy_gpu         = false;
+    bool        mmproj_lazy_gpu_from_user = false;
+    bool        ubatch_fit_nkv          = false;
+    bool        ubatch_fit_nkv_from_user = false;
+    bool        spec_skip_prefill_taps  = false;
+    bool        spec_skip_prefill_taps_from_user = false;
+    int32_t     spec_prefill_evict_tokens = 0;
+    bool        spec_prefill_evict_from_user = false;
     int32_t     moe_tail_skip           = -1;
     bool        tail_skip_from_user     = false;
 

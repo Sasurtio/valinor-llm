@@ -39,7 +39,8 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+    const layer_filter_cb & filter_host = nullptr);
 
     ~llama_memory_hybrid() = default;
 
@@ -53,10 +54,14 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+    llama_memory_context_ptr init_for_n_kv(uint32_t n_kv_cap) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+
+    uint32_t n_layers_in_host() const override;
+    uint32_t get_n_kv_used() const override;
 
     void clear(bool data) override;
 
@@ -101,8 +106,8 @@ public:
     // init failure
     explicit llama_memory_hybrid_context(llama_memory_status status);
 
-    // init full
-    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem);
+    // init full (or capped at n_kv_cap cells for live-n_kv ubatch_fit sizing)
+    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem, uint32_t n_kv_cap = UINT32_MAX);
 
     // init update
     explicit llama_memory_hybrid_context(

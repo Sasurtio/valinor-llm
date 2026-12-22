@@ -1,6 +1,6 @@
 # Valinor Features, Architecture & Manual Launch Guide
 
-In most cases on Linux, **Valinor Autopilot** configures everything automatically from a single `llama-server -m model.gguf [-md draft.gguf]` command (see [VALINOR-AUTOPILOT.md](VALINOR-AUTOPILOT.md)).
+In most cases on Linux & Windows AMD GPUs, **Valinor Autopilot** configures everything automatically from a single `llama-server -m model.gguf [-md draft.gguf] [-mm mmproj.gguf]` command (see [VALINOR-AUTOPILOT.md](VALINOR-AUTOPILOT.md)).
 
 This document covers the underlying Valinor features, environment variables, and full manual launch recipes when you want to tune settings by hand or run with `--valinor-auto off`.
 
@@ -87,6 +87,19 @@ Allows `--parallel 1` servers to switch between long conversations without re-pr
 - `--cache-ram-park-checkpoints N` *(default `2`)*, `--cache-ram-min-tokens 4096`, `--cache-ram-park-gain 2048`: Controls checkpoint trimming and minimum parking thresholds.
 - `--cache-ram-headroom-mib 4096` / `--cache-ram-slots N`: Inspects `/proc/meminfo` and Linux cgroup limits before parking to prevent OOM.
 - Exposes `valinor:prompt_cache_*` counters and byte gauges on `/metrics`.
+
+### GPU-Mapped Pinned Host Sparse KV (`--kv-host-sparse`)
+Unlocks **512K–1M** contexts on 16–24 GiB GPUs without starving the GPU MoE expert cache (`moe-cache`):
+- **Single-split GPU-mapped pinned memory (`ROCm<n>_Mapped` / `CUDA<n>_Mapped`):** Allocates sparse attention layers' K/V cache (QSA on `qwen4exp`, MQA on `nemochonk`, DSA on `glm5-next`) in `hipHostMalloc(Mapped | Portable)` pinned host RAM where `dev_ptr == host_ptr`, while keeping indexer KV, GDN/GDP recurrent state, Hadamard rotation matrices, and draft KV in VRAM. All reads and coalesced `f32`-word writes remain on GPU with `splits = 1` (HIP graphs preserved) and full `--cache-ram` park/restore compatibility (verified past `569K` tokens on 2× RX 7900 XT TP=2).
+- **One-copy-per-layer VRAM prefill staging (`LLAMA_KV_HOST_STAGE_MAX_MB`, default `600` MiB/tensor):** During multi-tile FlashAttention prefill (`n_tokens >= 64`), stages the active sparse K/V window once per layer via a coalesced `f32` copy into temporary VRAM so Q-tiles read from VRAM instead of repeating PCIe reads (within `1.7%–2.8%` of full-VRAM prefill at 512K on 2× 7900 XT, and up to `2.63×` faster than unstaged PCIe reads on RX 9070 XT).
+- **Automatic control via Autopilot:** Auto-enabled on discrete GPUs when host RAM affords it and context > `262K` (on `< 32 GiB` GPUs) or sparse KV eats `≥ 1.5 GiB` & `≥ 14%` of post-dense VRAM; override anytime with `--kv-host-sparse`, `--no-kv-host-sparse`, or `LLAMA_KV_HOST_SPARSE=0|1`.
+
+### Dynamic Prefill VRAM Reclamation (Phases 1, 2A, 2B & 3)
+Complements `--kv-host-sparse` on 16–24 GiB GPUs by reclaiming static compute-buffer, drafter, and vision projector VRAM during long prefill and text-only decode (every path is independently optional in C++ and auto-tuned by Autopilot):
+- **Phase 1 — Live `n_kv` bucket `ubatch_fit` (`--ubatch-fit-nkv`):** Computes prompt micro-batch size from the live occupied KV length bucket (`{16K, 32K, 64K, 128K, 256K, 480K, 512K, 1M}`) instead of worst-case `-c`. Including the `480 Ki` (`491,520`) bucket matches Qwen4's compact `qsa_tiles` bitmap cap, keeping full `8,320`-token ubatches up to `491K` on a `1M` server (`2.86×–3.40×` faster prefill) and stepping down smoothly across `491K → 524K → 1M` with zero OOM.
+- **Phase 2A — Skip non-tail prompt taps (`--spec-skip-prefill-taps`):** Skips target `layer_inp` tap extraction on single-slot prompt chunks outside the drafter's `2,048`-token tail window, reducing fixed compute scratch by `~49 MiB` (`225 → 176 MiB`).
+- **Phase 2B — Zero-leak dynamic native DFlash2/DSpine prefill eviction (`--spec-prefill-evict N`):** Defers native drafter creation until after `moe-cache` reserves VRAM, tiles weights/heads inside transient `moe-cache` borrows, keeps the tiled `[blob | dhead]` shadow (`~546–1,043 MiB`) in pinned host RAM (`0 MiB` static weight VRAM, avoiding WDDM/PAL allocator high-water retention), and borrows the evictable slab (`556–1,123 MiB`) back right before the tail window in `11–58 ms`. Mid-prompt checkpoints serialize an empty ring header without waking VRAM early, reclaiming **`+579–1,123 MiB`** of `moe-cache` capacity (`+51%–68%` faster 137K prefill on 16 GiB RX 9070 XT Qwen4; `+859–1,282 MiB` on 2× 7900 XT Agnes).
+- **Phase 3 — RAM-resident lazy-GPU `--mmproj` (`--mmproj-lazy-gpu`, `--mmproj-gpu-ttl SEC`):** Keeps multimodal projector weights in pinned host RAM (`0 MiB` idle VRAM, skipping startup vision warmup), stages weights via bulk H2D copy into a transient `moe-cache` borrow on vision requests (`861 MiB` Qwen4 in `18–21 ms`, `1,742.5 MiB` Pixtral NemoChonk in `139–140 ms`), and releases VRAM immediately afterward (or after `TTL` seconds). Reclaims **`+1.25 GiB`** on Qwen4 (`+2.02 GiB` combined with Phase 2B) and **`+3.89 GiB`** combined on RX 9070 XT NemoChonk (`+2.67–2.80 GiB` rank-0 on 2× 7900 XT TP=2), cutting startup by `25%–44%` and boosting decode by `+5.3%–54.5%`.
 
 ---
 

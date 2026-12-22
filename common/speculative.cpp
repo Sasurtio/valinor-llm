@@ -228,6 +228,16 @@ struct common_speculative_impl {
     // Inform sliding-window drafters how many prompt tokens remain after the upcoming prefill ubatch (0 = last/decode).
     virtual void set_prompt_rem(int32_t /*rem_after_batch*/) {}
 
+    // Phase 2A: tail window (tokens) needed from prefill before generation, and toggling target layer_inp taps.
+    virtual int32_t get_tail_window() const { return 0; }
+    virtual void    set_taps_enabled(bool /*enabled*/) {}
+
+    // Phase 2B: moe-cache borrower lifecycle for native GPU drafters.
+    virtual bool bind_moe_cache(llama_context * /*ctx_tgt*/) { return false; }
+    virtual bool evict_vram() { return false; }
+    virtual bool restore_vram() { return true; }
+    virtual bool is_vram_evicted() const { return false; }
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -2177,6 +2187,44 @@ static void * g_df2_pre          = nullptr;
 static bool   g_df2_pre_gpu_embd = false;
 static std::string g_df2_pre_src;
 
+// Phase 2B deferred init: build native GPU DFlash2 inside target moe-cache after moe-cache sizes itself
+// so WDDM/ROCr never sees a startup cudaMalloc high-water mark from [blob | dhead | tmp | rows].
+static bool                 g_df2_defer_evict = false;
+static std::vector<int32_t> g_df2_defer_vocab;
+static std::string          g_df2_defer_pack;
+static std::string          g_df2_defer_src;
+
+static bool df2_native_can_create(const llama_model * model_tgt, const llama_model * model_dft) {
+    if (!model_tgt || !model_dft || !df2_proc("ggml_backend_cuda_dflash2_init_tensors")) {
+        return false;
+    }
+    if (df2_target_device_index(model_tgt, model_dft) < 0) {
+        return false;
+    }
+    const bool is_dspine = llama_model_is_dspine(model_dft);
+    const int32_t top_k = llama_model_dflash_selector_top_k(model_dft);
+    if (is_dspine ? (top_k != 16) : (top_k != 16 && top_k != 32)) {
+        return false;
+    }
+    char buf[64] = {};
+    int32_t block_size = is_dspine ? 8 : 16;
+    if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
+        block_size = atoi(buf);
+    }
+    if (is_dspine ? (block_size != 8) : (block_size != 8 && block_size != 16)) {
+        return false;
+    }
+    if (llama_model_get_tensor_by_name(model_dft, "blk.0.attn_post_norm.weight") ||
+        llama_model_get_tensor_by_name(model_dft, "blk.0.ffn_post_norm.weight") ||
+        llama_model_get_tensor_by_name(model_dft, "blk.0.attn_sinks.weight") ||
+        llama_model_get_tensor_by_name(model_dft, "blk.0.out_scale.weight")) {
+        return false;
+    }
+    return llama_model_get_tensor_by_name(model_dft, "fc.weight") != nullptr &&
+           llama_model_get_tensor_by_name(model_dft, "enc.output_norm.weight") != nullptr &&
+           llama_model_get_tensor_by_name(model_dft, "output_norm.weight") != nullptr;
+}
+
 static void * g_ds2_pre          = nullptr;
 static std::string g_ds2_pre_src;
 
@@ -2565,6 +2613,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         size_t (*state_size)(const void *, int64_t) = nullptr;
         size_t (*get_state)(void *, int64_t, void *, size_t) = nullptr;
         bool (*set_state)(void *, const void *, size_t, int64_t *) = nullptr;
+        bool (*bind_moe_cache)(void *, void *) = nullptr;
+        bool (*evict_vram)(void *) = nullptr;
+        bool (*restore_vram)(void *) = nullptr;
+        bool (*is_evicted)(const void *) = nullptr;
+        size_t (*evictable_bytes)(const void *) = nullptr;
         const ggml_tensor * tok_embd = nullptr;
         bool   gpu_embd = false;
         float  embd_scale = 0.0f;
@@ -2701,9 +2754,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         nat.ctx_dev       = (bool (*)(void *, const float * const *, int, int64_t, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_dev");
         nat.draft         = (decltype(nat.draft)) df2_proc("ggml_backend_cuda_dflash2_draft");
         nat.read_dev_taps = (bool (*)(void *, const float * const *, int, int64_t, int, float *)) df2_proc("ggml_backend_cuda_dflash2_read_dev_taps");
-        nat.state_size    = (size_t (*)(const void *, int64_t)) df2_proc("ggml_backend_cuda_dflash2_state_size");
-        nat.get_state     = (size_t (*)(void *, int64_t, void *, size_t)) df2_proc("ggml_backend_cuda_dflash2_get_state");
-        nat.set_state     = (bool (*)(void *, const void *, size_t, int64_t *)) df2_proc("ggml_backend_cuda_dflash2_set_state");
+        nat.state_size      = (size_t (*)(const void *, int64_t)) df2_proc("ggml_backend_cuda_dflash2_state_size");
+        nat.get_state       = (size_t (*)(void *, int64_t, void *, size_t)) df2_proc("ggml_backend_cuda_dflash2_get_state");
+        nat.set_state       = (bool (*)(void *, const void *, size_t, int64_t *)) df2_proc("ggml_backend_cuda_dflash2_set_state");
+        nat.bind_moe_cache  = (bool (*)(void *, void *)) df2_proc("ggml_backend_cuda_dflash2_bind_moe_cache");
+        nat.evict_vram      = (bool (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_evict_vram");
+        nat.restore_vram    = (bool (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_restore_vram");
+        nat.is_evicted      = (bool (*)(const void *)) df2_proc("ggml_backend_cuda_dflash2_is_evicted");
+        nat.evictable_bytes = (size_t (*)(const void *)) df2_proc("ggml_backend_cuda_dflash2_evictable_bytes");
         nat.tok_embd      = llama_model_get_tensor_by_name(model_tgt, "token_embd.weight");
         {
             char sbuf[32] = {};
@@ -2722,6 +2780,32 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             g_df2_pre          = nullptr;
             g_df2_pre_gpu_embd = false;
             g_df2_pre_src.clear();
+        } else if (g_df2_defer_evict) {
+            const std::vector<int32_t> defer_vocab = std::move(g_df2_defer_vocab);
+            const std::string          defer_pack  = std::move(g_df2_defer_pack);
+            src_label                              = std::move(g_df2_defer_src);
+            g_df2_defer_evict = false;
+            g_df2_defer_vocab.clear();
+            g_df2_defer_pack.clear();
+            g_df2_defer_src.clear();
+
+            auto set_init_ms = (void (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_set_init_moe_session");
+            void * moe_session = this->params.ctx_tgt ? llama_get_moe_cache_session(this->params.ctx_tgt) : nullptr;
+            if (moe_session && set_init_ms) {
+                llama_release_borrowed_compute(this->params.ctx_tgt);
+                set_init_ms(moe_session);
+            }
+            struct InitMsReset {
+                void (*fn)(void *);
+                ~InitMsReset() { if (fn) { fn(nullptr); } }
+            } init_ms_reset { set_init_ms };
+
+            if (!defer_pack.empty() && !llama_model_is_dspine(model_dft)) {
+                nat.d = df2_native_create(defer_pack.c_str(), model_tgt, model_dft, nat.gpu_embd);
+            } else {
+                nat.d = df2_native_create_from_model(model_tgt, model_dft, defer_vocab, nat.gpu_embd);
+            }
+            // If target had no moe-cache (e.g. dense model), nat.d initialized with normal cudaMalloc.
         } else if (pack && !llama_model_is_dspine(model_dft)) {
             nat.d = df2_native_create(pack, model_tgt, model_dft, nat.gpu_embd);
             src_label = pack;
@@ -2741,9 +2825,63 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     int32_t nat_tail_window  = 0;
     int32_t prompt_rem_after = 0;
+    bool    taps_enabled     = true;
 
     void set_prompt_rem(int32_t rem_after_batch) override {
         prompt_rem_after = rem_after_batch > 0 ? rem_after_batch : 0;
+    }
+
+    int32_t get_tail_window() const override {
+        return nat_tail_window;
+    }
+
+    void set_taps_enabled(bool enabled) override {
+        if (taps_enabled == enabled) {
+            return;
+        }
+        taps_enabled = enabled;
+        if (this->params.ctx_tgt) {
+            llama_set_embeddings_layer_inp_skip(this->params.ctx_tgt, !enabled);
+        }
+    }
+
+    bool bind_moe_cache(llama_context * ctx_tgt) override {
+        if (!nat.d || !nat.bind_moe_cache || !ctx_tgt) {
+            return false;
+        }
+        void * moe_session = llama_get_moe_cache_session(ctx_tgt);
+        return nat.bind_moe_cache(nat.d, moe_session);
+    }
+
+    bool evict_vram() override {
+        if (!nat.d || !nat.evict_vram) {
+            return false;
+        }
+        if (nat.evict_vram(nat.d)) {
+            nat.pend_n        = 0;
+            nat.pend_pos0     = -1;
+            nat.pend_dev      = false;
+            nat.pend_dev_row0 = 0;
+            return true;
+        }
+        return false;
+    }
+
+    bool restore_vram() override {
+        if (!nat.d || !nat.restore_vram) {
+            return true;
+        }
+        if (nat.is_evicted && !nat.is_evicted(nat.d)) {
+            return true;
+        }
+        if (this->params.ctx_tgt) {
+            llama_release_borrowed_compute(this->params.ctx_tgt);
+        }
+        return nat.restore_vram(nat.d);
+    }
+
+    bool is_vram_evicted() const override {
+        return nat.d && nat.is_evicted && nat.is_evicted(nat.d);
     }
 
     bool nat_process(const common_batch & b) {
@@ -3282,7 +3420,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (is_dflash2 && n_seq == 1) {
             const char * pack = df2_pack_env();
             const bool allow_nat = llama_model_is_dspine(model_dft) ? df2_dspine_native_env_on() : (pack || df2_native_env_on());
-            if (g_df2_pre || allow_nat) {
+            if (g_df2_pre || g_df2_defer_evict || allow_nat) {
                 nat_init(pack, model_tgt, model_dft);
             }
         } else if (df2_pack_env()) {
@@ -6592,6 +6730,10 @@ common_speculative_init_result::common_speculative_init_result(
         bool nat_active           = false;
 
         llama_model * model_dft = nullptr;
+        int32_t evict_th_init = params.spec_prefill_evict_tokens;
+        if (const char * ev_env = getenv("LLAMA_DFLASH_PREFILL_EVICT_TOKENS"); ev_env && ev_env[0]) {
+            evict_th_init = std::max(0, atoi(ev_env));
+        }
         if (want_df2_nat && !df2_cmp) {
             auto mparams_cpu = mparams;
             mparams_cpu.n_gpu_layers = 0;
@@ -6603,14 +6745,24 @@ common_speculative_init_result::common_speculative_init_result(
             const bool is_ds = llama_model_is_dspine(model_dft);
             const bool allow_nat = is_ds ? df2_dspine_native_env_on() : (df2_pack != nullptr || df2_native_env_on());
             if (allow_nat && llama_model_dflash_selector_top_k(model_dft) > 0) {
-                if (df2_pack && !is_ds) {
-                    g_df2_pre     = df2_native_create(df2_pack, model_tgt, model_dft, g_df2_pre_gpu_embd);
-                    g_df2_pre_src = df2_pack;
+                if (evict_th_init > 0 && df2_native_can_create(model_tgt, model_dft)) {
+                    // Phase 2B: defer GPU init until after ctx_tgt sizes moe-cache so zero startup VRAM is
+                    // committed in PAL/ROCr allocator caches outside moe-cache.
+                    g_df2_defer_evict = true;
+                    g_df2_defer_vocab = cli_vocab;
+                    g_df2_defer_pack  = (df2_pack && !is_ds) ? df2_pack : "";
+                    g_df2_defer_src   = !g_df2_defer_pack.empty() ? g_df2_defer_pack : model_path;
+                    nat_active        = true;
                 } else {
-                    g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd);
-                    g_df2_pre_src = model_path;
+                    if (df2_pack && !is_ds) {
+                        g_df2_pre     = df2_native_create(df2_pack, model_tgt, model_dft, g_df2_pre_gpu_embd);
+                        g_df2_pre_src = df2_pack;
+                    } else {
+                        g_df2_pre     = df2_native_create_from_model(model_tgt, model_dft, cli_vocab, g_df2_pre_gpu_embd);
+                        g_df2_pre_src = model_path;
+                    }
+                    nat_active = (g_df2_pre != nullptr);
                 }
-                nat_active = (g_df2_pre != nullptr);
             }
             if (!nat_active) {
                 // Not a compatible DFlash2 model (e.g. DFlash1/DSpark) or native init declined: reload with requested -ngld
@@ -6661,7 +6813,20 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         auto cparams_dft = cparams;
+        cparams_dft.kv_host_sparse = false;
         if (nat_active) {
+            // Phase 2B: when prefill eviction is requested, shadow tiled weights in host RAM and free initial
+            // cudaMalloc BEFORE ctx_tgt's deferred reserve sizes moe-cache so moe-cache gets the full slab VRAM.
+            int32_t evict_th = params.spec_prefill_evict_tokens;
+            if (const char * ev_env = getenv("LLAMA_DFLASH_PREFILL_EVICT_TOKENS"); ev_env && ev_env[0]) {
+                evict_th = std::max(0, atoi(ev_env));
+            }
+            if (evict_th > 0 && g_df2_pre) {
+                auto prep_fn = (bool (*)(void *)) df2_proc("ggml_backend_cuda_dflash2_prepare_evict");
+                if (prep_fn && !prep_fn(g_df2_pre)) {
+                    LOG_WRN("%s: dflash2 prepare_evict failed; drafter will stay statically resident in VRAM\n", __func__);
+                }
+            }
             // Native GPU DFlash2 owns its own KV ring & compute scratch; keep ctx_dft as a tiny deferred CPU stub (0 MiB VRAM)
             cparams_dft.n_ctx           = 64;
             cparams_dft.n_batch         = 64;
@@ -6993,6 +7158,71 @@ void common_speculative_set_prompt_rem(common_speculative * spec, int32_t rem_af
     for (auto & impl : spec->impls) {
         impl->set_prompt_rem(rem_after_batch);
     }
+}
+
+int32_t common_speculative_tail_window(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return 0;
+    }
+    int32_t win = 0;
+    for (const auto & impl : spec->impls) {
+        win = std::max(win, impl->get_tail_window());
+    }
+    return win;
+}
+
+void common_speculative_set_taps_enabled(common_speculative * spec, bool enabled) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->set_taps_enabled(enabled);
+    }
+}
+
+bool common_speculative_bind_moe_cache(common_speculative * spec, llama_context * ctx_tgt) {
+    if (spec == nullptr) {
+        return false;
+    }
+    bool ok = false;
+    for (auto & impl : spec->impls) {
+        ok |= impl->bind_moe_cache(ctx_tgt);
+    }
+    return ok;
+}
+
+bool common_speculative_evict_vram(common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    bool evicted = false;
+    for (auto & impl : spec->impls) {
+        evicted |= impl->evict_vram();
+    }
+    return evicted;
+}
+
+bool common_speculative_restore_vram(common_speculative * spec) {
+    if (spec == nullptr) {
+        return true;
+    }
+    bool ok = true;
+    for (auto & impl : spec->impls) {
+        ok &= impl->restore_vram();
+    }
+    return ok;
+}
+
+bool common_speculative_is_vram_evicted(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->is_vram_evicted()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void common_speculative_draft(common_speculative * spec) {

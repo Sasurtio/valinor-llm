@@ -1834,6 +1834,105 @@ static void test_dynamic_prefill_vram_autopilot_policy() {
     }
 }
 
+static void test_multislot_auto_kv_unified() {
+    valinor_hw_snapshot hw;
+    hw.probed        = true;
+    hw.ram_total_mib = 64 * 1024;
+    hw.ram_avail_mib = 58 * 1024;
+    hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+    hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 256));
+
+    const auto m_q4 = make_qwen4_35b(32500, 2350, VALINOR_DRAFT_NONE, 0);
+
+    // 1) Default (-np unset): single-slot (--parallel 1), set_kv_unified remains false
+    {
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, m_q4, ov);
+        CHECK(plan.active);
+        CHECK(plan.set_parallel_1);
+        CHECK(!plan.set_kv_unified);
+        CHECK(!plan.kv_unified_from_user);
+    }
+
+    // 2) Explicit -np 2 without -kvu: auto-enables --kv-unified and applies params.kv_unified = true
+    {
+        char arg0[] = "llama-server";
+        char arg1[] = "-m";
+        char arg2[] = "/models/Qwen4-35B.gguf";
+        char arg3[] = "-np";
+        char arg4[] = "2";
+        char * argv[] = { arg0, arg1, arg2, arg3, arg4 };
+        const auto ov = valinor_parse_overrides(5, argv);
+        CHECK(ov.parallel_explicit && ov.parallel_value == 2);
+        CHECK(!ov.kv_unified_explicit);
+
+        const auto plan = valinor_compute_plan(hw, m_q4, ov);
+        CHECK(plan.active);
+        CHECK(plan.set_kv_unified);
+        CHECK(!plan.kv_unified_from_user);
+        const std::string sum = valinor_format_plan_summary(plan, true);
+        CHECK(sum.find("kv_unified=on [auto]") != std::string::npos);
+        CHECK(sum.find("auto-enabling --kv-unified") != std::string::npos);
+        CHECK(sum.find("--kv-unified") != std::string::npos);
+
+        common_params params;
+        params.n_parallel = 2;
+        params.kv_unified = false;
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.n_parallel == 2);
+        CHECK(params.kv_unified == true);
+    }
+
+    // 3) Explicit -np 2 --no-kv-unified: respects user override, does not force kv_unified, emits warning
+    {
+        char arg0[] = "llama-server";
+        char arg1[] = "-m";
+        char arg2[] = "/models/Qwen4-35B.gguf";
+        char arg3[] = "-np";
+        char arg4[] = "2";
+        char arg5[] = "--no-kv-unified";
+        char * argv[] = { arg0, arg1, arg2, arg3, arg4, arg5 };
+        const auto ov = valinor_parse_overrides(6, argv);
+        CHECK(ov.parallel_explicit && ov.parallel_value == 2);
+        CHECK(ov.kv_unified_explicit && !ov.kv_unified_value);
+
+        const auto plan = valinor_compute_plan(hw, m_q4, ov);
+        CHECK(plan.active);
+        CHECK(!plan.set_kv_unified);
+        CHECK(plan.kv_unified_from_user);
+        const std::string sum = valinor_format_plan_summary(plan, false);
+        CHECK(sum.find("kv_unified=off [user]") != std::string::npos);
+        CHECK(sum.find("disables sparse pos_mode") != std::string::npos);
+
+        common_params params;
+        params.n_parallel = 2;
+        params.kv_unified = false;
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.kv_unified == false);
+    }
+
+    // 4) Explicit -np 2 -kvu: reflects user override cleanly without auto-enable note
+    {
+        char arg0[] = "llama-server";
+        char arg1[] = "-m";
+        char arg2[] = "/models/Qwen4-35B.gguf";
+        char arg3[] = "-np";
+        char arg4[] = "2";
+        char arg5[] = "-kvu";
+        char * argv[] = { arg0, arg1, arg2, arg3, arg4, arg5 };
+        const auto ov = valinor_parse_overrides(6, argv);
+        CHECK(ov.kv_unified_explicit && ov.kv_unified_value);
+
+        const auto plan = valinor_compute_plan(hw, m_q4, ov);
+        CHECK(plan.active);
+        CHECK(plan.set_kv_unified);
+        CHECK(plan.kv_unified_from_user);
+        const std::string sum = valinor_format_plan_summary(plan, false);
+        CHECK(sum.find("kv_unified=on [user]") != std::string::npos);
+        CHECK(sum.find("auto-enabling --kv-unified") == std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1859,6 +1958,7 @@ int main() {
     test_ple_ram_accounting_and_cache_ram_eviction();
     test_kv_host_sparse_autopilot_policy();
     test_dynamic_prefill_vram_autopilot_policy();
+    test_multislot_auto_kv_unified();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

@@ -111,6 +111,8 @@ struct valinor_user_overrides {
     bool        ctv_explicit            = false;
     bool        parallel_explicit       = false;
     int32_t     parallel_value          = 1;
+    bool        kv_unified_explicit     = false;
+    bool        kv_unified_value        = false;
     bool        jinja_explicit          = false;
     bool        cache_ram_explicit      = false;
     int32_t     cache_ram_value         = 0;
@@ -196,6 +198,8 @@ struct valinor_plan {
     bool        set_kv_q8_q4            = false;
     bool        set_jinja               = false;
     bool        set_parallel_1          = false;
+    bool        set_kv_unified          = false;
+    bool        kv_unified_from_user    = false;
     bool        kv_host_sparse          = false;
     bool        kv_host_sparse_from_user = false;
     int64_t     kv_host_sparse_mib      = 0;

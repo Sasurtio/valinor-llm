@@ -1121,6 +1121,16 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
         ov.parallel_explicit = true;
         ov.parallel_value    = std::atoi(std::getenv("LLAMA_ARG_N_PARALLEL"));
     }
+    if (flag_in_argv(argc, argv, { "-kvu", "--kv-unified" })) {
+        ov.kv_unified_explicit = true;
+        ov.kv_unified_value    = true;
+    } else if (flag_in_argv(argc, argv, { "-no-kvu", "--no-kv-unified" })) {
+        ov.kv_unified_explicit = true;
+        ov.kv_unified_value    = false;
+    } else if (env_is_set("LLAMA_ARG_KV_UNIFIED")) {
+        ov.kv_unified_explicit = true;
+        ov.kv_unified_value    = env_truthy("LLAMA_ARG_KV_UNIFIED", false);
+    }
     ov.jinja_explicit     = flag_in_argv(argc, argv, { "--jinja", "--no-jinja" }) || env_is_set("LLAMA_ARG_JINJA");
 
     std::string cram_str;
@@ -1820,6 +1830,40 @@ valinor_plan valinor_compute_plan(
     plan.set_jinja      = true;
     plan.set_parallel_1 = true;
 
+    // Multi-slot KV unification: llama-server only auto-enables --kv-unified when -np is auto (-1).
+    // Passing an explicit -np N (N > 1) without -kvu leaves kv_unified=false (n_stream=N), which
+    // disables sparse QSA/DSA pos_mode on qwen4exp/nemochonk (exploding prefill compute VRAM and
+    // disabling fused QSA decode) and statically partitions the KV pool on dense models.
+    if (ov.parallel_explicit && ov.parallel_value > 1) {
+        if (ov.kv_unified_explicit) {
+            plan.set_kv_unified       = ov.kv_unified_value;
+            plan.kv_unified_from_user = true;
+            if (!ov.kv_unified_value && (is_qwen4exp || is_nemochonk)) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                        "--parallel %d with --no-kv-unified disables sparse pos_mode (n_stream=%d), increasing prefill compute VRAM and disabling fused QSA/DSA decode; prefer --kv-unified or --parallel 1",
+                        ov.parallel_value, ov.parallel_value);
+                plan.warnings.push_back(buf);
+            }
+        } else {
+            plan.set_kv_unified = true;
+            char buf[256];
+            if (is_qwen4exp || is_nemochonk) {
+                std::snprintf(buf, sizeof(buf),
+                        "--parallel %d set without --kv-unified; auto-enabling --kv-unified to keep sparse pos_mode active (pass --no-kv-unified to force per-slot streams)",
+                        ov.parallel_value);
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                        "--parallel %d set without --kv-unified; auto-enabling --kv-unified to share the KV pool across slots (pass --no-kv-unified to disable)",
+                        ov.parallel_value);
+            }
+            plan.warnings.push_back(buf);
+        }
+    } else if (ov.kv_unified_explicit) {
+        plan.set_kv_unified       = ov.kv_unified_value;
+        plan.kv_unified_from_user = true;
+    }
+
     if (is_muse_glimmer) {
         plan.add_cpu_moe = false;
         if (!plan.same_gpu_tp && muse_avail_kv_mib >= 3072.0) {
@@ -2256,6 +2300,11 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
     } else if (plan.mmproj_lazy_gpu_from_user) {
         oss << ", mmproj=static-gpu [user]";
     }
+    if (plan.set_kv_unified) {
+        oss << ", kv_unified=on" << (plan.kv_unified_from_user ? " [user]" : " [auto]");
+    } else if (plan.kv_unified_from_user) {
+        oss << ", kv_unified=off [user]";
+    }
     if (plan.moe_tail_skip >= 0) {
         oss << ", tail_skip=" << plan.moe_tail_skip << (plan.tail_skip_from_user ? " [user]" : "");
     }
@@ -2301,6 +2350,7 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
             << " -b " << plan.n_batch
             << " -ub " << plan.n_ubatch
             << " -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1"
+            << (plan.set_kv_unified ? " --kv-unified" : "")
             << " --cache-ram " << plan.cache_ram_mib
             << " --ctx-checkpoints " << plan.ctx_checkpoints;
         if (plan.cache_ram_mib > 0) {
@@ -2437,6 +2487,9 @@ void valinor_autopilot_apply_params(
     }
     if (!ov.parallel_explicit && plan.set_parallel_1) {
         params.n_parallel = 1;
+    }
+    if (!ov.kv_unified_explicit && plan.set_kv_unified) {
+        params.kv_unified = true;
     }
     if (!ov.kv_host_sparse_explicit && plan.kv_host_sparse) {
         params.kv_host_sparse = true;

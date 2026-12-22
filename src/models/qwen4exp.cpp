@@ -1670,8 +1670,12 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // instead of one (-128 MiB); the target's batches already run several slices there (4 at -ub 4096), each one more
     // would cost a launch per 1024 queries
     const size_t  slice_bytes = (size_t) (mtp_graph ? 256 : cparams.li_slice_mib) << 20;
-    // the fused top-k has no scores to slice: one selection for the batch (or for an attention slice)
-    const int64_t n_slice     = li_topk ? n_tokens : std::max<int64_t>(1, (int64_t) (slice_bytes / (n_kv*ggml_type_size(GGML_TYPE_F16))));
+    // the fused top-k has no scores to slice: one selection for the batch (or for an attention slice).
+    // Bound by the larger of the dense mask [n_kv, n_t] F16 and the indexer scores [n_pool, n_t] F32
+    // (under multi-stream non-unified KV, n_pool scales with n_seq_max and score can exceed the dense mask).
+    const size_t  slice_row_bytes = std::max<size_t>((size_t) n_kv * ggml_type_size(GGML_TYPE_F16),
+                                                     (size_t) n_pool * ggml_type_size(GGML_TYPE_F32));
+    const int64_t n_slice     = li_topk ? n_tokens : std::max<int64_t>(1, (int64_t) (slice_bytes / slice_row_bytes));
     qsa_sel res_d;
     // the tile mask: the indexer's scores still by slices (its [n_pool, n_t] F32 grows like the dense mask), their
     // selections joined, then one mask by tiles of 16 queries for one flash attention (ggml-cuda's sparse kernel reads
@@ -1756,7 +1760,7 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
         cb(res_d.tiles, "indexer_sel_tiles", il);
         return res_d;
     }
-    if (n_slice < n_tokens && (pos_mode || kq_mask->ne[2]*kq_mask->ne[3] == 1)) {
+    if (n_slice < n_tokens && (pos_mode || (kq_mask->ne[2] == 1 && (kq_mask->ne[3] == 1 || n_tokens % kq_mask->ne[3] == 0)))) {
         res_d.dense_slice = dense;
         res_d.n_slice     = n_slice;
         return res_d;
@@ -1875,30 +1879,39 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     if (sel.dense_slice) {
         // the queries by slices, each with its own dense mask (see build_qsa_sel). Flash attention
         // converts a quantized K/V to f16 into a buffer counted in its node, once per launch (512 MiB at
-        // 256k): convert them once for the layer, every slice reads the copies. From 64k cells a q8_0 K and a
-        // q4_0 V stay as they are: ggml-cuda's sparse gather reads them directly (no copy: 512 MiB at 256k)
+        // 256k): convert them once per stream for the layer, every slice reads the copies. From 64k cells
+        // a q8_0 K and a q4_0 V stay as they are: ggml-cuda's sparse gather reads them directly (no copy:
+        // 512 MiB at 256k)
         const bool kv_direct = k->type == GGML_TYPE_Q8_0 && (v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0) &&
             k->ne[2] >= 65536;
-        if (ggml_is_quantized(k->type) && !kv_direct) {
-            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
-        } else if (n_tokens >= 64) {
-            k = llama_kv_cache::stage_host_kv_to_vram(ctx0, k);
-        }
-        if (ggml_is_quantized(v->type) && !kv_direct) {
-            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
-        } else if (n_tokens >= 64) {
-            v = llama_kv_cache::stage_host_kv_to_vram(ctx0, v);
-        }
-        const int64_t n_tok = q->ne[2];
+        const int64_t n_stream     = k->ne[3];
+        const int64_t n_tok        = q->ne[2];
+        const int64_t n_tok_stream = n_tok / n_stream;
+        GGML_ASSERT(v->ne[3] == n_stream && n_tok == n_tok_stream * n_stream);
         ggml_tensor * cur = nullptr;
-        for (int64_t t0 = 0; t0 < n_tok; t0 += sel.n_slice) {
-            const int64_t n = std::min(sel.n_slice, n_tok - t0);
-            ggml_tensor * q_s    = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n, q->nb[1], q->nb[2], t0*q->nb[2]);
-            ggml_tensor * mask_s = ggml_reshape_4d(ctx0, sel.dense_slice(t0, n), k->ne[2], n, 1, 1);
-            ggml_tensor * out_s  = build_attn_mha(q_s, k, v, nullptr, mask_s, nullptr, nullptr, n_sel, kq_scale, il);
-            // queued now, so that the next slice can reuse this one's memory
-            ggml_build_forward_expand(gf, out_s);
-            cur = cur ? ggml_concat(ctx0, cur, out_s, 1) : out_s;
+        for (int64_t s = 0; s < n_stream; ++s) {
+            ggml_tensor * k_s = n_stream == 1 ? k : ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], (size_t) s * k->nb[3]);
+            ggml_tensor * v_s = n_stream == 1 ? v : ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], (size_t) s * v->nb[3]);
+            if (ggml_is_quantized(k_s->type) && !kv_direct) {
+                k_s = ggml_cast(ctx0, k_s, GGML_TYPE_F16);
+            } else if (n_tokens >= 64) {
+                k_s = llama_kv_cache::stage_host_kv_to_vram(ctx0, k_s);
+            }
+            if (ggml_is_quantized(v_s->type) && !kv_direct) {
+                v_s = ggml_cast(ctx0, v_s, GGML_TYPE_F16);
+            } else if (n_tokens >= 64) {
+                v_s = llama_kv_cache::stage_host_kv_to_vram(ctx0, v_s);
+            }
+            const int64_t s_base = s * n_tok_stream;
+            for (int64_t t0 = 0; t0 < n_tok_stream; t0 += sel.n_slice) {
+                const int64_t n = std::min(sel.n_slice, n_tok_stream - t0);
+                ggml_tensor * q_s    = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n, q->nb[1], q->nb[2], (size_t) (s_base + t0) * q->nb[2]);
+                ggml_tensor * mask_s = ggml_reshape_4d(ctx0, sel.dense_slice(s_base + t0, n), k_s->ne[2], n, 1, 1);
+                ggml_tensor * out_s  = build_attn_mha(q_s, k_s, v_s, nullptr, mask_s, nullptr, nullptr, n_sel, kq_scale, il);
+                // queued now, so that the next slice can reuse this one's memory
+                ggml_build_forward_expand(gf, out_s);
+                cur = cur ? ggml_concat(ctx0, cur, out_s, 1) : out_s;
+            }
         }
         cb(cur, "kqv_out", il);
 

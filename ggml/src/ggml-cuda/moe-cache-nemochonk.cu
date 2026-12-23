@@ -784,6 +784,11 @@ bool ggml_cuda_nemochonk_prefill_ring_enabled() {
     return on;
 }
 
+bool ggml_cuda_nemochonk_prefill_nvme_overlap_enabled() {
+    GGML_DEV_ENV_BOOL(on, "GGML_CUDA_NEMOCHONK_PREFILL_NVME_OVERLAP", true);
+    return on;
+}
+
 static inline bool nc_prefill_cpu_split_enabled() {
     GGML_DEV_ENV_BOOL(on, "GGML_CUDA_MOE_PREFILL_CPU_SPLIT", false);
     return on;
@@ -1409,11 +1414,31 @@ int ggml_cuda_nemochonk_prefill_exec(
     const double hit_rate = (res_count + raw_miss_count) > 0
             ? (double) res_count / (double) (res_count + raw_miss_count) : 1.0;
 
+    const bool want_async_arena = arena && arena->begin && arena->wait_range && arena->finish &&
+                                  raw_miss_count > 0 && ggml_cuda_nemochonk_prefill_nvme_overlap_enabled();
+    static thread_local std::vector<int32_t> ready_misses;
+    static thread_local std::vector<int32_t> pending_misses;
+    static thread_local std::vector<int32_t> mapping_misses;
+    bool use_async_loop = false;
+    int  n_ready_misses = 0;
+
     std::vector<const void *> up_sources, dn_sources;
     if (arena && raw_miss_count) {
         up_sources.resize(n_expert);
         dn_sources.resize(n_expert);
-        arena->acquire(arena->context, miss_experts, up_sources.data(), dn_sources.data());
+        if (want_async_arena) {
+            const int n_pending_nvme = arena->begin(arena->context, miss_experts, up_sources.data(), dn_sources.data(),
+                                                    &ready_misses, &pending_misses, &mapping_misses);
+            if (n_pending_nvme == 0) {
+                // Fast path: all misses resolved from RAM arena/ahead (or mapping); keep exact legacy loop.
+                arena->finish(arena->context, miss_experts, up_sources.data(), dn_sources.data());
+            } else {
+                use_async_loop = true;
+                n_ready_misses = (int) ready_misses.size();
+            }
+        } else {
+            arena->acquire(arena->context, miss_experts, up_sources.data(), dn_sources.data());
+        }
     }
     const auto * arena_up = arena ? up_sources.data() : nullptr;
     const auto * arena_dn = arena ? dn_sources.data() : nullptr;
@@ -1474,6 +1499,11 @@ int ggml_cuda_nemochonk_prefill_exec(
             gpu_miss_experts = miss_experts;
             cpu_total_rows = 0;
         }
+    } else if (use_async_loop) {
+        gpu_miss_experts.reserve((size_t) raw_miss_count);
+        gpu_miss_experts.insert(gpu_miss_experts.end(), ready_misses.begin(), ready_misses.end());
+        gpu_miss_experts.insert(gpu_miss_experts.end(), pending_misses.begin(), pending_misses.end());
+        gpu_miss_experts.insert(gpu_miss_experts.end(), mapping_misses.begin(), mapping_misses.end());
     } else {
         gpu_miss_experts = miss_experts;
     }
@@ -1844,48 +1874,100 @@ int ggml_cuda_nemochonk_prefill_exec(
     // takes <50 us CPU and overlaps SDMA with resident WMMA immediately. When unpinned (pageable bounce),
     // launch resident WMMA FIRST (and flush stream) so the GPU stays 100% busy while the CPU stages
     // the first 2 chunks via bounce memcpy instead of stalling GPU startup for ~90 ms!
-    bool arena_all_pinned = (arena_up != nullptr && arena_dn != nullptr && miss_count > 0);
-    if (arena_all_pinned) {
-        for (int k = 0; k < miss_count; ++k) {
-            const int32_t e = gpu_miss_experts[k];
-            if (!arena_up[e] || !arena_dn[e]) {
-                arena_all_pinned = false;
-                break;
+    bool arena_all_pinned = false;
+    if (use_async_loop) {
+        arena_all_pinned = (miss_count > 0 && mapping_misses.empty());
+    } else {
+        arena_all_pinned = (arena_up != nullptr && arena_dn != nullptr && miss_count > 0);
+        if (arena_all_pinned) {
+            for (int k = 0; k < miss_count; ++k) {
+                const int32_t e = gpu_miss_experts[k];
+                if (!arena_up[e] || !arena_dn[e]) {
+                    arena_all_pinned = false;
+                    break;
+                }
             }
         }
     }
     const bool both_pinned = (up_pinned && dn_pinned) || arena_all_pinned;
     const int pre_issue = std::min(n_chunks, both_pinned ? R : std::min(R, 2));
-    if (both_pinned) {
-        for (int g = 0; g < pre_issue; ++g) {
-            issue_miss_chunk(g);
+    if (use_async_loop) {
+        int issued = 0;
+        auto ensure_chunk_issued = [&](int cg) {
+            const int k0 = cg * C;
+            const int k1 = std::min(k0 + C, miss_count);
+            if (k1 > n_ready_misses) {
+                // Flush queued GPU/SDMA work immediately before blocking on this chunk's NVMe reads.
+                (void) cudaStreamQuery(compute_stream);
+                (void) cudaStreamQuery(active_copy);
+                arena->wait_range(arena->context, gpu_miss_experts.data() + k0, k1 - k0,
+                                  up_sources.data(), dn_sources.data());
+            }
+            issue_miss_chunk(cg);
+        };
+        while (issued < pre_issue) {
+            const int k1 = std::min((issued + 1) * C, miss_count);
+            if (k1 > n_ready_misses) {
+                break;
+            }
+            issue_miss_chunk(issued);
+            issued++;
         }
         if (res_count > 0) {
             run_expert_range(0, res_count, res_is_col);
         }
+        for (int g = 0; g < n_chunks; ++g) {
+            const int b = g % R;
+            if (issued <= g) {
+                ensure_chunk_issued(g);
+                issued = g + 1;
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_ready[b], 0));
+            run_expert_range(res_count + g * C, res_count + std::min((g + 1) * C, miss_count), host_is_col);
+            CUDA_CHECK(cudaEventRecord(ev_free[b], compute_stream));
+            part_used[b] = true;
+            if (issued < n_chunks && issued < g + pre_issue) {
+                ensure_chunk_issued(issued);
+                issued++;
+            }
+        }
+        if (!use_fallback_stage && n_chunks > 0 && st.nc_copy_done) {
+            CUDA_CHECK(cudaEventRecord(st.nc_copy_done, active_copy));
+            st.copy_ev_armed.store(true, std::memory_order_release);
+        }
+        arena->finish(arena->context, miss_experts, up_sources.data(), dn_sources.data());
     } else {
-        if (res_count > 0) {
-            run_expert_range(0, res_count, res_is_col);
-            (void) cudaStreamQuery(compute_stream);
+        if (both_pinned) {
+            for (int g = 0; g < pre_issue; ++g) {
+                issue_miss_chunk(g);
+            }
+            if (res_count > 0) {
+                run_expert_range(0, res_count, res_is_col);
+            }
+        } else {
+            if (res_count > 0) {
+                run_expert_range(0, res_count, res_is_col);
+                (void) cudaStreamQuery(compute_stream);
+            }
+            for (int g = 0; g < pre_issue; ++g) {
+                issue_miss_chunk(g);
+            }
         }
-        for (int g = 0; g < pre_issue; ++g) {
-            issue_miss_chunk(g);
-        }
-    }
 
-    for (int g = 0; g < n_chunks; ++g) {
-        const int b = g % R;
-        CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_ready[b], 0));
-        run_expert_range(res_count + g * C, res_count + std::min((g + 1) * C, miss_count), host_is_col);
-        CUDA_CHECK(cudaEventRecord(ev_free[b], compute_stream));
-        part_used[b] = true;
-        if (g + pre_issue < n_chunks) {
-            issue_miss_chunk(g + pre_issue);
+        for (int g = 0; g < n_chunks; ++g) {
+            const int b = g % R;
+            CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_ready[b], 0));
+            run_expert_range(res_count + g * C, res_count + std::min((g + 1) * C, miss_count), host_is_col);
+            CUDA_CHECK(cudaEventRecord(ev_free[b], compute_stream));
+            part_used[b] = true;
+            if (g + pre_issue < n_chunks) {
+                issue_miss_chunk(g + pre_issue);
+            }
         }
-    }
-    if (!use_fallback_stage && n_chunks > 0 && st.nc_copy_done) {
-        CUDA_CHECK(cudaEventRecord(st.nc_copy_done, active_copy));
-        st.copy_ev_armed.store(true, std::memory_order_release);
+        if (!use_fallback_stage && n_chunks > 0 && st.nc_copy_done) {
+            CUDA_CHECK(cudaEventRecord(st.nc_copy_done, active_copy));
+            st.copy_ev_armed.store(true, std::memory_order_release);
+        }
     }
 
     const int64_t t_after_gpu_launch = ggml_time_us();

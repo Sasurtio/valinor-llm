@@ -831,6 +831,20 @@ class DFlashModel(Qwen3Model):
                 extract_layer_ids = [int(i) + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
+        # which target hidden state the draft was trained on: the layer input (default) or the attention input.
+        # The Qwen4-35B-A3B drafts (RadixArk, incoai) tap the attention input without saying so;
+        # the Qwen3.8-Flash-Next drafts tap the hyper-connection mean, i.e. the layer input
+        tap_mode = dflash_config.get("feature_tap_mode")
+        if tap_mode is None and self.target_model_dir is not None:
+            target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
+            if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Qwen4Moe"):
+                tap_mode = "attn_mix"
+        if tap_mode is not None:
+            taps = {"hc_mean": "layer_input", "attn_mix": "attn_input"}
+            if tap_mode not in taps:
+                raise ValueError(f"DFlash: unknown feature_tap_mode {tap_mode!r}")
+            self.gguf_writer.add_target_feature_tap(taps[tap_mode])
+
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
         sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")
         layer_types = self.hparams.get("layer_types")

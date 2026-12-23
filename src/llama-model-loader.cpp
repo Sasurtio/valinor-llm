@@ -2009,6 +2009,7 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                mmaps_inplace.push_back({ (size_t) weight->idx, weight->offs, n_size });
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
                 mmaps_copied.push_back({ (size_t) weight->idx, weight->offs, n_size });
@@ -2148,11 +2149,35 @@ bool llama_model_loader::load_all_data(
             // cached for good (4 Dec., IQ3_KS hybrid: 3.9 GiB of dense and output pages; MemFree at kswapd's watermarks, ~0.5
             // GiB, and its reclaims took the PLE table's rows the next prompt reads again; dropped: ~4.3 GiB free, no
             // reclaim over 18 prompts). LLAMA_LOAD_KEEP_CACHE=1 keeps them (comparison)
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
             static const bool keep = getenv("LLAMA_LOAD_KEEP_CACHE") && atoi(getenv("LLAMA_LOAD_KEEP_CACHE")) != 0;
             if (!keep && !mmaps_copied.empty()) {
-                size_t dropped = 0;
+                // a copied range that a tensor read in place overlaps keeps its pages: a duplicated tensor (gemma3's
+                // output tied to token_embd, sent to the card or repacked) has the file range of the one read in place,
+                // whose pages were unmapped under it (21 Dec.: SIGSEGV at the warm-up's GET_ROWS, the server CI on ARM)
+                std::sort(mmaps_inplace.begin(), mmaps_inplace.end());
+                std::vector<size_t> end_max(mmaps_inplace.size());   // the largest end of the ranges up to each one
+                for (size_t i = 0; i < mmaps_inplace.size(); ++i) {
+                    const size_t e = mmaps_inplace[i][1] + mmaps_inplace[i][2];
+                    end_max[i] = i > 0 && mmaps_inplace[i - 1][0] == mmaps_inplace[i][0] ? std::max(end_max[i - 1], e) : e;
+                }
+                const auto read_in_place = [&](size_t idx, size_t offs, size_t size) {
+                    // the last range of this file that starts before the end of [offs, offs + size)
+                    const auto it = std::lower_bound(mmaps_inplace.begin(), mmaps_inplace.end(),
+                        std::array<size_t, 3>{ idx, offs + size, 0 });
+                    if (it == mmaps_inplace.begin()) {
+                        return false;
+                    }
+                    const size_t i = (size_t) (it - mmaps_inplace.begin()) - 1;
+                    return mmaps_inplace[i][0] == idx && end_max[i] > offs;
+                };
+                size_t dropped = 0, kept = 0;
                 for (const auto & r : mmaps_copied) {
+                    if (read_in_place(r[0], r[1], r[2])) {
+                        kept += r[2];
+                        continue;
+                    }
+#if defined(__linux__)
                     const auto & mmap_used = mmaps_used.at(r[0]);
                     if (r[1] < mmap_used.second && r[1] + r[2] > mmap_used.first) {
                         mappings.at(r[0])->unmap_fragment(r[1], r[1] + r[2]);   // whole pages only, inward
@@ -2160,23 +2185,20 @@ bool llama_model_loader::load_all_data(
                     if (posix_fadvise(files.at(r[0])->file_id(), (off_t) r[1], (off_t) r[2], POSIX_FADV_DONTNEED) == 0) {
                         dropped += r[2];
                     }
-                }
-                LLAMA_LOG_INFO("%s: %.0f MiB of copied tensors dropped from the mapping and the page cache\n", __func__,
-                    dropped / 1048576.0);
-                mmaps_copied.clear();
-            }
 #elif defined(_WIN32)
-            static const bool keep = getenv("LLAMA_LOAD_KEEP_CACHE") && atoi(getenv("LLAMA_LOAD_KEEP_CACHE")) != 0;
-            if (!keep && !mmaps_copied.empty()) {
-                size_t dropped = 0;
-                for (const auto & r : mmaps_copied) {
                     if (r[0] < mappings.size() && mappings.at(r[0]) && mappings.at(r[0])->addr()) {
                         llama_release_mapped_working_set((const char *) mappings.at(r[0])->addr() + r[1], r[2]);
                         dropped += r[2];
                     }
+#endif
                 }
-                LLAMA_LOG_INFO("%s: %.0f MiB of copied tensors released from the Windows working set\n", __func__,
-                    dropped / 1048576.0);
+#if defined(__linux__)
+                LLAMA_LOG_INFO("%s: %.0f MiB of copied tensors dropped from the mapping and the page cache (%.0f MiB kept: "
+                    "also read in place)\n", __func__, dropped / 1048576.0, kept / 1048576.0);
+#elif defined(_WIN32)
+                LLAMA_LOG_INFO("%s: %.0f MiB of copied tensors released from the Windows working set (%.0f MiB kept: "
+                    "also read in place)\n", __func__, dropped / 1048576.0, kept / 1048576.0);
+#endif
                 mmaps_copied.clear();
             }
 #endif

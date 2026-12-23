@@ -143,6 +143,7 @@ struct llama_context {
     void set_embeddings_layer_inp_tail(uint32_t n_tail);                                    // llama_set_embeddings_layer_inp_tail
     void set_embeddings_layer_inp_dev_only(bool dev_only) { cparams.embeddings_layer_inp_dev_only = dev_only; }
     void set_embeddings_layer_inp_pre_norm(bool pre_norm) { cparams.embeddings_layer_inp_pre_norm = pre_norm; }
+    bool set_embeddings_layer_inp_attn(bool value);
     void set_embeddings_layer_inp_skip(bool skip) { cparams.embeddings_layer_inp_skip = skip; }
     void set_keep_embd_dev(bool enable) { cparams.keep_embd_dev = enable; }
     bool get_dspine2_kv_layer(int32_t il, llama_dspine2_kv_info * out);

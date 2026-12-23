@@ -17,9 +17,10 @@ struct unicode_cpt_flags {
         CONTROL         = 0x0080,  // regex: \p{C}
         MASK_CATEGORIES = 0x00FF,
         WHITESPACE      = 0x0100,
-        LOWERCASE       = 0x0200,
-        UPPERCASE       = 0x0400,
+        LOWERCASE       = 0x0200,  // regex: \p{Ll}
+        UPPERCASE       = 0x0400,  // regex: \p{Lu}
         NFD             = 0x0800,
+        TITLECASE       = 0x1000,  // regex: \p{Lt}
     };
 
     // codepoint type
@@ -33,9 +34,10 @@ struct unicode_cpt_flags {
     uint16_t is_control     : 1;  // regex: \p{C}
     // helper flags
     uint16_t is_whitespace  : 1;  // regex: \s
-    uint16_t is_lowercase   : 1;
-    uint16_t is_uppercase   : 1;
+    uint16_t is_lowercase   : 1;  // regex: \p{Ll}
+    uint16_t is_uppercase   : 1;  // regex: \p{Lu}
     uint16_t is_nfd         : 1;
+    uint16_t is_titlecase   : 1;  // regex: \p{Lt}
 
     // decode from uint16
     inline unicode_cpt_flags(const uint16_t flags = 0) {
@@ -54,6 +56,7 @@ struct unicode_cpt_flags {
         is_lowercase   = (flags & LOWERCASE)   ? 1 : 0;
         is_uppercase   = (flags & UPPERCASE)   ? 1 : 0;
         is_nfd         = (flags & NFD)         ? 1 : 0;
+        is_titlecase   = (flags & TITLECASE)   ? 1 : 0;
 #else
 #error Unexpected or undefined __BYTE_ORDER__
 #endif
@@ -76,6 +79,7 @@ struct unicode_cpt_flags {
             + is_lowercase   * LOWERCASE
             + is_uppercase   * UPPERCASE
             + is_nfd         * NFD
+            + is_titlecase   * TITLECASE
             ;
 
         return result;

@@ -25,6 +25,8 @@ def create_server():
     server.temperature = 0.0
     server.server_slots = True
     server.cache_ram = 100
+    server.cache_ram_min_tokens = 0
+    server.cache_ram_park_gain = 0
     server.kv_unified = True
     server.debug = True
     fd, server.log_path = tempfile.mkstemp(suffix='.log')
@@ -87,6 +89,81 @@ def test_clear_and_restore():
     })
     assert res.status_code == 200
     assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log.drain()
+
+
+@pytest.mark.parametrize("n_slots,n_ctx,cache_ram,n_tokens_a,n_tokens_b", [
+    (2, 512, 100, 350, 300),
+    (3, 512, 100, 350, 300),
+    # Both prompts fit in KV, but their states do not fit together in RAM.
+    (2, 2048, 1, 1200, 700),
+])
+def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_tokens_b):
+    global server
+    server.n_slots = n_slots
+    server.n_ctx = n_ctx
+    server.cache_ram = cache_ram
+    server.override_kv = f"llama.context_length=int:{n_ctx}"
+    server.start()
+
+    res = server.make_request("POST", "/tokenize", data={"content": "Hello world"})
+    assert res.status_code == 200
+    tokens = res.body["tokens"]
+    prompt_a = [tokens[0]] * n_tokens_a
+    prompt_b = [tokens[-1]] * n_tokens_b
+
+    for prompt, n_cached in [
+        (prompt_a, 0),
+        (prompt_a + [tokens[0]] * 10, n_tokens_a),
+        (prompt_b, 0),
+        (prompt_a + [tokens[0]] * 20, n_tokens_a + 10),
+        (prompt_b + [tokens[-1]] * 10, n_tokens_b),
+        (prompt_a + [tokens[0]] * 30, n_tokens_a + 20),
+    ]:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 1,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        assert res.body["timings"]["cache_n"] >= n_cached
+        assert res.body["timings"]["prompt_n"] <= len(prompt) - n_cached
+
+
+# a request pinned to its slot by id_slot, after that slot was saved and cleared,
+# must be restored from cache-ram too (not only requests that pick a slot themselves)
+def test_clear_and_restore_requested_slot():
+    global server
+    server.start()
+    log = LogReader(server.log_path)
+    assert "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__" in log.drain()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": LONG_PROMPT,
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    original_prompt_n = res.body["timings"]["prompt_n"]
+
+    # a request on slot 1 saves idle slot 0 to cache-ram and clears it
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "The quick brown fox",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert "__TEST_TAG_CACHE_IDLE_SLOT__" in log.drain()
+
+    # the conversation continues on its own slot: its prefix must come back from cache-ram
+    res = server.make_request("POST", "/completion", data={
+        "prompt": LONG_PROMPT + " The knight finally reached the castle gates.",
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert "updating prompt cache" in log.drain()
+    assert res.body["timings"]["cache_n"] > 0
+    assert res.body["timings"]["prompt_n"] < original_prompt_n
 
 
 def test_disabled_with_flag():

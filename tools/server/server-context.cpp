@@ -1970,6 +1970,7 @@ private:
                 /* reasoning_budget      */ params_base.sampling.reasoning_budget_tokens,
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* media_path            */ params_base.media_path,
+                /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser
             };
 
@@ -2085,7 +2086,7 @@ private:
 
             if (ret != nullptr) {
                 const size_t lcp_live = ret->prompt.tokens.get_common_prefix(task.tokens);
-                const float f_keep = float(lcp_live) / ret->prompt.tokens.size();
+                const float f_keep = ret->prompt.tokens.empty() ? 0.0f : float(lcp_live) / ret->prompt.tokens.size();
                 const size_t unique_tail = ret->prompt.tokens.size() > lcp_live ? (ret->prompt.tokens.size() - lcp_live) : 0;
 
                 if (task.id_slot == -1) {
@@ -2103,6 +2104,12 @@ private:
                     update_cache = true;
                 }
             }
+        }
+
+        // a requested slot that was emptied (e.g. saved and cleared by --cache-idle-slots on a unified KV)
+        // must still be restored from the prompt cache: above, its f_keep is 0/0 and never sets update_cache
+        if (ret != nullptr && task.id_slot != -1 && ret->prompt.tokens.empty()) {
+            update_cache = true;
         }
 
         // find the slot that has been least recently used
@@ -2145,6 +2152,18 @@ private:
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens, spec.get())) {
                     ret->prompt_clear();
+
+                    // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+                    // the cache entry is kept on failure, so free those slots and retry once
+                    if (params_base.kv_unified && params_base.cache_idle_slots) {
+                        cache_idle_slots(ret->id);
+
+                        SLT_INF(*ret, "%s", "retrying prompt restore after clearing idle slots\n");
+
+                        if (!ret->prompt_load(*prompt_cache, task.tokens, spec.get())) {
+                            ret->prompt_clear();
+                        }
+                    }
                 }
 
                 prompt_cache->update();
@@ -2154,6 +2173,29 @@ private:
         }
 
         return ret;
+    }
+
+    // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
+    void cache_idle_slots(int32_t id_slot_keep = -1) {
+        if (!params_base.cache_idle_slots) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            if (slot.id != id_slot_keep && !slot.is_processing()) {
+                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
+
+                if (slot.prompt_save(*prompt_cache, spec.get())) {
+                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                    prompt_cache->update();
+                }
+
+                if (params_base.kv_unified) {
+                    // [TAG_IDLE_SLOT_CLEAR]
+                    slot.prompt_clear();
+                }
+            }
+        }
     }
 
     // return true if at least one slot has been cleared
@@ -2423,7 +2465,7 @@ private:
         // if context shifting is disabled, make sure that we don't run out of context
         if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
             slot.truncated      = true;
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_gen = %d, n_ctx = %d\n",
@@ -2432,11 +2474,13 @@ private:
 
         // check the limits
         if (slot.stats.n_gen > 0 && slot.has_next_token && !slot.has_budget()) {
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_TOKEN;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped by limit, n_gen = %d, n_predict = %d\n", (int) slot.stats.n_gen, slot.task->params.n_predict);
         }
+
+        const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
 
         if (slot.has_new_line) {
             // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
@@ -2453,13 +2497,15 @@ private:
                     }
 
                     if (pos < slot.generated.text.size() && n_indent < slot.task->params.n_indent) {
-                        slot.stop           = STOP_TYPE_LIMIT;
+                        // Still trim the line if the token or context limit stopped generation.
+                        if (!hit_token_or_context_limit) {
+                            slot.stop = STOP_TYPE_LIMIT_INDENTATION;
+                            SLT_DBG(slot, "stopped by indentation limit, n_gen = %d, n_indent = %d\n", (int) slot.stats.n_gen, n_indent);
+                        }
                         slot.has_next_token = false;
 
                         // cut the last line
                         slot.generated.truncate(pos);
-
-                        SLT_DBG(slot, "stopped by indentation limit, n_gen = %d, n_indent = %d\n", (int) slot.stats.n_gen, n_indent);
                     }
                 }
 
@@ -2479,8 +2525,8 @@ private:
             slot.has_new_line = true;
 
             // if we have seen a new line, we stop after a certain time limit, but only upon another new line
-            if (slot.task->params.t_max_predict_ms > 0 && slot.stats.t_gen_ms() > slot.task->params.t_max_predict_ms) {
-                slot.stop           = STOP_TYPE_LIMIT;
+            if (slot.stop == STOP_TYPE_NONE && slot.task->params.t_max_predict_ms > 0 && slot.stats.t_gen_ms() > slot.task->params.t_max_predict_ms) {
+                slot.stop           = STOP_TYPE_LIMIT_TIME;
                 slot.has_next_token = false;
 
                 SLT_DBG(slot, "stopped by time limit, n_gen = %d, t_max_predict_ms = %d ms\n", (int) slot.stats.n_gen, (int) slot.task->params.t_max_predict_ms);
@@ -3300,23 +3346,7 @@ private:
                         break; // drop the task
                     }
 
-                    if (params_base.cache_idle_slots) {
-                        for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
-                                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
-
-                                if (slot.prompt_save(*prompt_cache, spec.get())) {
-                                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                                    prompt_cache->update();
-                                }
-
-                                if (params_base.kv_unified) {
-                                    // [TAG_IDLE_SLOT_CLEAR]
-                                    slot.prompt_clear();
-                                }
-                            }
-                        }
-                    }
+                    cache_idle_slots();
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
@@ -3940,6 +3970,9 @@ private:
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
                 slot.release();
+
+                // the failed batch may not have reached the memory, so the cached prompt cannot be trusted
+                slot.prompt_clear();
             }
         }
     }
@@ -5863,7 +5896,7 @@ private:
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
+                } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_draft_q);
@@ -6166,6 +6199,7 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->queue_tasks.terminate();
+    impl->queue_results.terminate();
 }
 
 llama_context * server_context::get_llama_context() const {

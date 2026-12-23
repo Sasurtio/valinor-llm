@@ -477,6 +477,23 @@ static std::filesystem::path get_server_exec_path() {
 #endif
 }
 
+// router already checked the origin; child sees a loopback Host, so do not forward origin headers
+static bool is_browser_origin_header(const std::string & key) {
+    std::string lower = key;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    return lower == "origin" || lower.compare(0, 10, "sec-fetch-") == 0;
+}
+
+static std::map<std::string, std::string> child_request_headers(const std::map<std::string, std::string> & headers) {
+    std::map<std::string, std::string> out;
+    for (const auto & [key, value] : headers) {
+        if (!is_browser_origin_header(key)) {
+            out.emplace(key, value);
+        }
+    }
+    return out;
+}
+
 static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     preset.unset_option("LLAMA_ARG_SSL_KEY_FILE");
     preset.unset_option("LLAMA_ARG_SSL_CERT_FILE");
@@ -1919,7 +1936,7 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             CHILD_ADDR,
             meta->port,
             proxy_path,
-            req.headers,
+            child_request_headers(req.headers),
             req.body,
             req.files,
             // a detached request belongs to a replay session
@@ -2642,7 +2659,7 @@ void server_models_routes::init_routes() {
                 CHILD_ADDR,
                 owner->port,
                 child_path,
-                req.headers,
+                child_request_headers(req.headers),
                 req.body,
                 req.files,
                 req.should_stop,
@@ -2857,7 +2874,8 @@ server_http_proxy::server_http_proxy(
         const std::map<std::string, uploaded_file> & files,
         const std::function<bool()> should_stop,
         int32_t timeout_read,
-        int32_t timeout_write
+        int32_t timeout_write,
+        const std::string & resolved_addr
         ) {
     // shared between reader and writer threads
     auto cli  = std::make_shared<httplib::ClientImpl>(host, port);
@@ -2872,7 +2890,11 @@ server_http_proxy::server_http_proxy(
     }
 
     // setup Client
-    cli->set_follow_location(true);
+    if (!resolved_addr.empty()) {
+        // pin the checked address; a redirect could lead to an unchecked one
+        cli->set_direct_hostname_addr_map({{host, resolved_addr}});
+    }
+    cli->set_follow_location(resolved_addr.empty());
     cli->set_connection_timeout(timeout_read, 0); // use --timeout value instead of hardcoded 5 s
     cli->set_write_timeout(timeout_read, 0); // reversed for cli (client) vs srv (server)
     cli->set_read_timeout(timeout_write, 0);

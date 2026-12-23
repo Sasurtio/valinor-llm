@@ -2211,6 +2211,12 @@ static void * df2_native_create(const char * pack, const llama_model * model_tgt
                 __func__, (long long) head->ne[1]);
         return nullptr;
     }
+    auto is_hp_planar = (bool (*)(const ggml_tensor *)) df2_proc("ggml_backend_cuda_head_prune_is_planar");
+    if (is_hp_planar && is_hp_planar(head)) {
+        LOG_ERR("%s: LLAMA_DFLASH_PACK: target output.weight is rewritten in place as 4-bit planes (GGML_CUDA_HEAD_PRUNE); use native GGUF DFlash2 (unset LLAMA_DFLASH_PACK) or set GGML_CUDA_HEAD_PRUNE=0\n",
+                __func__);
+        return nullptr;
+    }
     std::vector<int64_t> v64(ggml_nelements(d2t));
     ggml_backend_tensor_get(d2t, v64.data(), 0, ggml_nbytes(d2t));
     std::vector<int32_t> vocab(v64.begin(), v64.end());
@@ -2339,11 +2345,13 @@ static void * ds2_native_create_gguf(const std::string & gguf_path, const llama_
     }
 
     const ggml_tensor * to = llama_model_get_tensor_by_name(model_tgt, "output.weight");
+    auto is_hp_planar = (bool (*)(const ggml_tensor *)) df2_proc("ggml_backend_cuda_head_prune_is_planar");
+    const bool to_is_hp_planar = to && is_hp_planar && is_hp_planar(to);
     const void * lm_ptr = nullptr;
     int32_t lm_type = 0;
     size_t lm_rb = 0;
     bool lm_is_dev = false;
-    if (to && to->buffer && to->ne[1] >= n_vocab_full && to->data &&
+    if (to && !to_is_hp_planar && to->buffer && to->ne[1] >= n_vocab_full && to->data &&
             df2_dev_ordinal(reg, ggml_backend_buft_get_device(ggml_backend_buffer_get_type(to->buffer))) == dev_idx) {
         lm_ptr = to->data;
         lm_type = (int32_t) to->type;
@@ -4130,6 +4138,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         llama_set_embeddings_layer_inp_pre_norm(ctx_tgt, llama_model_is_dspine(model_dft));
         for (uint32_t k = 0; k < target_layer_ids_n && !df2_no_taps(); ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+        }
+        // the hidden state the draft was trained on: "layer_input" or "attn_input"
+        // (when absent, Qwen4Exp keeps its legacy model.type / LLAMA_DFLASH_TAP default)
+        {
+            char tap[32] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0) {
+                if (std::strcmp(tap, "layer_input") == 0) {
+                    llama_set_embeddings_layer_inp_attn(ctx_tgt, false);
+                } else if (std::strcmp(tap, "attn_input") == 0) {
+                    if (!llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
+                        throw std::runtime_error("DFlash: the draft reads the attention input, which this target does not expose");
+                    }
+                } else {
+                    throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
+                }
+            }
         }
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);

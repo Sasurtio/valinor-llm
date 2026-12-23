@@ -37,6 +37,8 @@ using json = common_json;
 #define SRV_ERR(fmt, ...) LOG_ERR("srv  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SRV_CNT(fmt, ...) LOG_CNT(""              fmt,               __VA_ARGS__)
 
+#define SERVER_ENV_ROUTER_PORT "LLAMA_SERVER_ROUTER_PORT"
+
 using raw_buffer = std::vector<uint8_t>;
 
 template <typename T>
@@ -284,11 +286,19 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
 // if validate_utf8(text) == text.size(), then the whole text is valid utf8
 size_t validate_utf8(const std::string& text);
 
+// true if the address is publicly routable
+bool server_addr_is_public(const std::string & addr);
+
+// resolve host to an address to connect to; throws if not resolvable or not public (unless allow_private)
+std::string server_resolve_public_addr(const std::string & host, bool allow_private);
+
 // load a media file from an URL (http, file, data) or from raw base64 data
+// http(s) URLs must resolve to public addresses unless allow_private_urls
 void handle_media(
         std::vector<raw_buffer> & out_files,
         const std::string & url,
-        const std::string & media_path);
+        const std::string & media_path,
+        bool allow_private_urls = false);
 
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
@@ -347,6 +357,7 @@ struct server_chat_params {
     int  reasoning_budget = -1;
     std::string reasoning_budget_message;
     std::string media_path;
+    bool media_allow_private_urls = false;
     bool force_pure_content = false;
 };
 
@@ -665,6 +676,33 @@ enum server_subproc_stream {
 // gives the current stdout to the caller as a stream of its own, and sends everything else written to stdout to stderr
 FILE * server_reserve_stdout();
 
+struct server_subproc;
+
+// wait until one of a set of children has output, wake() is called, or a timeout passes
+struct server_fd_waiter {
+    server_fd_waiter();
+    ~server_fd_waiter();
+
+    // thread-safe and async-signal-safe; on Windows this is a no-op, wait() returns within 50 ms anyway
+    void wake();
+
+    // timeout_ms < 0 waits until data or wake(); ready[i] is set for each child with data on an open pipe (or a broken pipe)
+    void wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms);
+
+private:
+#ifndef _WIN32
+    intptr_t wake_fd[2] = { -1, -1 }; // POSIX self-pipe
+#endif
+};
+
+// async-signal-safe helpers, to be used inside a signal handler
+
+// store sig to received, then wake up the waiter
+void server_signal_notify(server_fd_waiter & waiter, std::atomic<int> & received, int sig);
+
+// print msg to stderr, then exit without running the exit handlers
+[[noreturn]] void server_signal_exit(const char * msg);
+
 // wrapper around common_subproc to manage a child server process
 // mainly used by router mode
 struct server_subproc {
@@ -685,24 +723,11 @@ struct server_subproc {
     // returns the number of bytes read, 0 when nothing is available, -1 when the pipe is closed or broken
     int read_output(server_subproc_stream stream, char * buf, size_t len);
 
-    // wait until one of a set of children has output, wake() is called, or a timeout passes
-    struct waiter {
-        waiter();
-        ~waiter();
-
-        // thread-safe; on Windows this is a no-op, wait() returns within 50 ms anyway
-        void wake();
-
-        // timeout_ms < 0 waits until data or wake(); ready[i] is set for each child with data on an open pipe (or a broken pipe)
-        void wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms);
-
-    private:
-#ifndef _WIN32
-        intptr_t wake_fd[2] = { -1, -1 }; // POSIX self-pipe
-#endif
-    };
+    using waiter = server_fd_waiter;
 
 private:
+    friend struct server_fd_waiter;
+
     intptr_t out_handles[SERVER_SUBPROC_STREAMS] = { -1, -1 }; // fd on POSIX, HANDLE on Windows; taken lazily from sproc
     bool     out_closed [SERVER_SUBPROC_STREAMS] = { false, false };
 };

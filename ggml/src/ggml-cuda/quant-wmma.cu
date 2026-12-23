@@ -19,6 +19,7 @@
 #include "quant-wmma.cuh"
 #include "q4k-planar.cuh"
 #include "q8-planar.cuh"
+#include "mmvq.cuh"
 #include "dequantize.cuh"
 #include "ggml-cuda.h"
 #include "ggml-backend-impl.h"
@@ -2166,7 +2167,7 @@ static int choose_unrepacked_split_k(const int dev, const int n_bands, const int
 
 static bool qwmma_not_other_planar(const int device, const ggml_tensor * w) {
     if (w->type == GGML_TYPE_Q4_K && ggml_cuda_q4k_planar_lookup(device, w->data, nullptr)) return false;
-    if (w->type == GGML_TYPE_Q8_0 && ggml_cuda_q8_planar_lookup(device, w->data, nullptr)) return false;
+    if (w->type == GGML_TYPE_Q8_0 && (ggml_cuda_q8_planar_lookup(device, w->data, nullptr) || ggml_cuda_head_prune_planar(w))) return false;
     return true;
 }
 

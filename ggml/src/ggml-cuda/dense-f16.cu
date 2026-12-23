@@ -17,6 +17,7 @@
 // each, alternated; KLD 0.00313 against a floor of 0.00322 between two runs), Qwen4's -0.6 / -0.7 % (two alternated pairs).
 
 #include "common.cuh"
+#include "mmvq.cuh"
 #include "q8-planar.cuh"
 #include "qwen4-hc.cuh"
 
@@ -1283,6 +1284,7 @@ void ggml_cuda_q8_planar_prepare(ggml_backend_cuda_context & ctx, const ggml_cgr
                     ((uintptr_t) w->data % 16) == 0 &&
                     ggml_nbytes(w) <= max_bytes &&
                     !ggml_cuda_hc_repack_lookup(ctx.device, w->data, nullptr) &&
+                    !ggml_cuda_head_prune_planar(w) &&
                     std::strstr(w->name, "embd") == nullptr &&
                     std::strcmp(w->name, "output.weight") != 0 &&
                     std::strstr(w->name, "output_head") == nullptr &&

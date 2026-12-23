@@ -28,6 +28,8 @@
 #include <string>
 #include <unordered_set>
 
+extern "C" bool llama_tp_vocab_split_on(void);
+
 // dedup helpers
 
 static ggml_tensor * build_attn_inp_kq_mask(
@@ -265,14 +267,14 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
             }
         }
     } else if (ubatch->embd_state) {
-        GGML_ASSERT(n_embd == h->ne[0]);
+        GGML_ASSERT(n_embd_h == h->ne[0]);
 
-        ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_tokens*n_embd*ggml_element_size(h));
+        ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_tokens*n_embd_h*ggml_element_size(h));
     } else if (ubatch->token && ubatch->embd) {
         // legacy callers pass the hidden state in ubatch->embd alongside token ids
-        GGML_ASSERT(n_embd == h->ne[0]);
+        GGML_ASSERT(n_embd_h == h->ne[0]);
 
-        ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
+        ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd_h*ggml_element_size(h));
     }
 }
 
@@ -1592,6 +1594,7 @@ void llm_graph_result::reset() {
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
+    t_sampling_all.clear();
 
     params = {};
 
@@ -1686,22 +1689,8 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             }
         }
     }
-    for (auto * tensor : t_sampled) {
-        if (tensor != nullptr) {
-            ggml_set_output(tensor);
-        }
-    }
-    for (auto * tensor : t_sampled_probs) {
-        if (tensor != nullptr) {
-            ggml_set_output(tensor);
-        }
-    }
-    for (auto * tensor : t_sampled_logits) {
-        if (tensor != nullptr) {
-            ggml_set_output(tensor);
-        }
-    }
-    for (auto * tensor : t_candidates) {
+    // the chains are read on the host after compute, so keep every one alive
+    for (auto * tensor : t_sampling_all) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
         }
@@ -4496,6 +4485,31 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
+    // GGML_CUDA_HEAD_PRUNE: when every output row is sampled by a backend chain that reads only the head's k best rows
+    // (greedy, top-k), the head's product is told so (op_params[4] = the largest k): a backend may then compute exactly
+    // only the rows that can be among them and write -inf to the others (ggml-cuda, head-prune.cuh). The logits are not
+    // copied to the host then (needs_raw_logits), and the graph is rebuilt for other chains or rows (can_reuse).
+    // Valinor: skip pruning when LLAMA_TP_VOCAB_SPLIT is active so TP vtopk's full-vocab LSE remains exact.
+    if (res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->ne[1] > 0 && !llama_tp_vocab_split_on()) {
+        int32_t k_max = 0;
+        bool    all   = true;
+        for (uint32_t i = 0; i < ubatch.n_tokens && all; ++i) {
+            if (!ubatch.output[i]) {
+                continue;
+            }
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const auto it = samplers.find(ubatch.seq_id[i][j]);
+                const int32_t k = it != samplers.end() ? llama_sampler_backend_head_k(it->second) : 0;
+                if (k <= 0) {
+                    all = false;
+                    break;
+                }
+                k_max = std::max(k_max, k);
+            }
+        }
+        ((int32_t *) res->t_logits->op_params)[4] = all ? k_max : 0;   // ggml_set_op_params_i32 is ggml-internal
+    }
+
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     // (only when the ubatch outputs no row: a copy of all the logits otherwise, 19.6 us for 5 rows of 248,320 on RDNA3)
     ggml_tensor * logits_t = res->t_logits->ne[1] > 0 ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
@@ -4532,16 +4546,10 @@ void llm_graph_context::build_sampling() const {
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
 
-            // with several samplers, outputs whether the chain has a row or not: a graph rebuilt for other sequences has
-            // the same shape, the allocator keeps its plan, and a chain without a row in that plan had lent the place of
-            // its candidates to the next chain (its logits read as token ids by the MTP draft at 4 slots)
-            if (samplers.size() > 1) {
-                for (ggml_tensor * t : { data.sampled, data.probs, data.logits, data.candidates }) {
-                    if (t != nullptr) {
-                        ggml_set_output(t);
-                    }
-                }
-            }
+            if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
+            if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
+            if (data.logits      != nullptr) { res->t_sampling_all.push_back(data.logits);      }
+            if (data.candidates  != nullptr) { res->t_sampling_all.push_back(data.candidates);  }
 
             if (data.sampled != nullptr) {
                 if (active) {

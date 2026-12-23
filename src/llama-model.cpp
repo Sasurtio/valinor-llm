@@ -1942,7 +1942,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // simple heuristic to disable prefetch when it is (probably) not helpful
+    // if the model (without the lazy tensors, which are never prefetched) is larger than host RAM, then the first shards may be evicted before they are uploaded,
+    // defeating the purpose of prefetching in the first place
+    bool prefetch = true;
+    if (ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
+        size_t free, total;
+        ggml_backend_dev_memory(cpu_dev, &free, &total);
+        prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
+    }
+    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -3579,8 +3588,21 @@ bool llama_model::cut_mtp_head(const llama_model & target, const std::vector<int
 // holds the head. Also called after llama_model_cut_mtp_head, for a head cut at load.
 void llama_model::prepare_head_screen() const {
     const ggml_tensor * w = output;
-    if (d2t == nullptr || w == nullptr || w->buffer == nullptr || w->data == nullptr ||
-            ggml_backend_buffer_is_host(w->buffer)) {
+    if (w == nullptr || w->buffer == nullptr || w->data == nullptr || ggml_backend_buffer_is_host(w->buffer)) {
+        return;
+    }
+    if (d2t == nullptr) {
+        // GGML_CUDA_HEAD_PRUNE (ggml-cuda, head-prune.cuh): the LM head rewritten in place as bit planes (read by its
+        // products only: not a head tied to the token embeddings, which GET_ROWS reads)
+        if (output == tok_embd) {
+            return;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto * prepare = reg ? (bool (*)(const ggml_tensor *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head_prune_prepare") : nullptr;
+        if (prepare != nullptr) {
+            prepare(w);
+        }
         return;
     }
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));

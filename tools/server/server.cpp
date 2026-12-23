@@ -14,6 +14,7 @@
 #include "llama.h"
 #include "log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <clocale>
 #include <exception>
@@ -27,16 +28,72 @@
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
-static inline void signal_handler(int signal) {
+#if !defined (_WIN32)
+// shutdown_handler locks mutexes, so it cannot run inside a signal handler
+// the signal handler wakes up server_signal_handlers, which calls shutdown_handler
+// never freed, so a late signal cannot use a destroyed waiter
+static server_fd_waiter * signal_waiter = nullptr;
+static std::atomic<int> signal_received{0};
+#endif
+
+static void signal_handler(int signal) {
     if (is_terminating.test_and_set()) {
         // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
         // this is for better developer experience, we can remove when the server is stable enough
-        fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        exit(1);
+        server_signal_exit("Received second interrupt, terminating immediately.\n");
+    }
+#if defined (_WIN32)
+    // the console handler runs on its own thread, so it can call shutdown_handler directly
+    shutdown_handler(signal);
+#else
+    server_signal_notify(*signal_waiter, signal_received, signal);
+#endif
+}
+
+// must be declared after the variables used by shutdown_handler, so the thread is joined before they are destroyed
+struct server_signal_handlers {
+    std::thread th;
+    std::atomic<bool> stopping{false};
+
+    void install() {
+#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
+        if (signal_waiter == nullptr) {
+            signal_waiter = new server_fd_waiter();
+        }
+        th = std::thread([this]() {
+            std::vector<bool> ready;
+            while (!stopping.load()) {
+                signal_waiter->wait({}, ready, -1);
+                const int signal = signal_received.exchange(0);
+                if (signal != 0) {
+                    shutdown_handler(signal);
+                }
+            }
+        });
+        struct sigaction sigint_action;
+        sigint_action.sa_handler = signal_handler;
+        sigemptyset (&sigint_action.sa_mask);
+        sigint_action.sa_flags = 0;
+        sigaction(SIGINT, &sigint_action, NULL);
+        sigaction(SIGTERM, &sigint_action, NULL);
+#elif defined (_WIN32)
+        auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
+            return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
+        };
+        SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
+#endif
     }
 
-    shutdown_handler(signal);
-}
+    ~server_signal_handlers() {
+#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
+        if (th.joinable()) {
+            stopping.store(true);
+            signal_waiter->wake();
+            th.join();
+        }
+#endif
+    }
+};
 
 // satisfies -Wmissing-declarations (used by llama command)
 int llama_server(int argc, char ** argv);
@@ -364,6 +421,17 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         SRV_WRN("%s", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)\n");
     }
 
+    // tools can run shell commands: do not expose them to the network without auth
+    const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
+    const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
+        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
+    });
+    if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
+        SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
+        SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");
+        return 1;
+    }
+
     // CORS proxy (EXPERIMENTAL, only used by the Web UI for MCP)
     std::vector<std::string> warn_names;
     if (is_router_server) {
@@ -546,20 +614,9 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
     }
 
     // register signal handler if not running by CLI
+    server_signal_handlers sig_handlers;
     if (!is_run_by_cli) {
-#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
-        struct sigaction sigint_action;
-        sigint_action.sa_handler = signal_handler;
-        sigemptyset (&sigint_action.sa_mask);
-        sigint_action.sa_flags = 0;
-        sigaction(SIGINT, &sigint_action, NULL);
-        sigaction(SIGTERM, &sigint_action, NULL);
-#elif defined (_WIN32)
-        auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
-            return (ctrl_type == CTRL_C_EVENT) ? (signal_handler(SIGINT), true) : false;
-        };
-        SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
-#endif
+        sig_handlers.install();
     }
 
     for (const auto & address : ctx_http.listening_addresses) {

@@ -497,6 +497,33 @@ static void test_merge_free_block(size_t max_buffer_size) {
     GGML_ASSERT(backend.context->allocated_total() <= 32 + 32 + 24);
 }
 
+// Check that freeing a zero-size tensor whose address lies inside a free block does not stop that block from merging with its neighbours
+static void test_free_zero_size() {
+    dummy_backend backend      = dummy_backend_init(SIZE_MAX);
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[10];
+    x[0]  = make_input_with_size(ctx, 16);      // [0, 16)
+    x[1]  = make_input_1d(ctx, 0);              // zero-size, at 16
+    x[2]  = make_input_with_size(ctx, 16);      // [16, 32)
+    x[3]  = ggml_pad(ctx, x[0], 1, 0, 0, 0);    // [32, 56), frees x0
+    x[4]  = ggml_cont(ctx, x[1]);               // x1 is visited before x2, so it is allocated at 16
+    x[5]  = ggml_pad(ctx, x[2], 1, 0, 0, 0);    // [56, 80), frees x2: [0, 32) is free
+    x[6]  = ggml_cont(ctx, x[1]);               // frees x1 inside the free block [0, 32)
+    x[7]  = ggml_concat(ctx, x[3], x[5], 0);    // [80, 120), frees x3 and x5: [0, 80) is free
+    x[8]  = ggml_mean(ctx, x[7]);               // [0, 8), frees x7: [8, inf) is free
+    x[9]  = ggml_pad(ctx, x[8], 31, 0, 0, 0);   // 128 bytes, fits at 8
+    assign_names(ctx);
+
+    for (int i : { 3, 4, 5, 6 }) {
+        ggml_build_forward_expand(graph, x[i]);
+    }
+    ggml_gallocr_ptr galloc = allocate_graph(graph, x[9], &backend.buffer_type);
+    check_all_allocated(graph);
+    check_no_overlap(graph);
+    GGML_ASSERT(backend.context->allocated_total() <= 136);
+}
+
 // Check that previously allocated but freed memory is preferred over allocating
 // additional memory, even if the remaining space in a chunk would match tensor size better
 static void test_prefer_already_allocated_memory() {
@@ -1129,6 +1156,30 @@ static void test_buft_get_alloc_size_n_does_not_allocate() {
     GGML_ASSERT(x[1]->data == nullptr);
 }
 
+// Parent larger than max_size splits off a view-only tail with size 0.
+// That tail is not in the alloc plan, so views must be initialized after the split.
+static void test_view_init_after_max_size_split() {
+    const size_t max_size = 16;
+    dummy_backend backend = dummy_backend_init(max_size);
+    auto [ctx, graph, ctx_ptr] = make_context();
+    (void) graph;
+
+    ggml_tensor * parent = make_input_with_size(ctx, 24); // 6 x f32, > max_size
+    ggml_tensor * view0  = ggml_view_1d(ctx, parent, 2, 0);
+    ggml_tensor * view1  = ggml_view_1d(ctx, parent, 2, 2 * sizeof(float));
+    assign_names(ctx);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx, &backend.buffer_type));
+    GGML_ASSERT(buf);
+
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        GGML_ASSERT(t->buffer != nullptr);
+        GGML_ASSERT(t->data != nullptr);
+    }
+    GGML_ASSERT(view0->view_src == parent);
+    GGML_ASSERT(view1->view_src == parent);
+}
+
 // a graph that needs a larger buffer than the device can give: the scheduler must report
 // the failure (not crash on the missing buffer), and a graph that fits must work again
 static ggml_tensor * build_chain(test_context_with_graph & c, size_t size_bytes) {
@@ -1186,6 +1237,7 @@ int main() {
     run("test_reuse_and_free", test_reuse_and_free);
     run("test_merge_free_block(32)", []() { test_merge_free_block(32); });
     run("test_merge_free_block(SIZE_MAX)", []() { test_merge_free_block(SIZE_MAX); });
+    run("test_free_zero_size", test_free_zero_size);
     run("test_prefer_already_allocated_memory", test_prefer_already_allocated_memory);
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
@@ -1210,6 +1262,7 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override", test_buft_get_alloc_size_n_custom_override);
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
+    run("test_view_init_after_max_size_split", test_view_init_after_max_size_split);
     run("test_sched_realloc_failure", test_sched_realloc_failure);
     return 0;
 }

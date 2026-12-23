@@ -5,6 +5,27 @@
 #include "moe-cache.cuh"
 #include "moe-weighted-reduction.cuh"
 
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(GGML_USE_HIP)
+// MSVC host compiler has no GCC __atomic builtins; on x86 a volatile access plus a compiler barrier is acquire/release
+#include <intrin.h>
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
+template <typename T> static inline T __atomic_load_n(const T * p, int) {
+    const T v = *(const volatile T *) p; _ReadWriteBarrier(); return v;
+}
+template <typename T, typename V> static inline void __atomic_store_n(T * p, V v, int) {
+    _ReadWriteBarrier(); *(volatile T *) p = (T) v; _ReadWriteBarrier();
+}
+static inline int __atomic_add_fetch(int * p, int v, int) {
+    return _InterlockedExchangeAdd((volatile long *) p, v) + v;
+}
+static inline int32_t __atomic_exchange_n(int32_t * p, int32_t v, int) {
+    return (int32_t) _InterlockedExchange((volatile long *) p, (long) v);
+}
+#endif
+
 #if defined(GGML_USE_MUSA)
 
 extern "C" size_t ggml_moe_cache_trim(int device) {
@@ -88,6 +109,9 @@ bool ggml_cuda_moe_hosted_wait(void * stream, void * event, int device) {
 void ggml_cuda_moe_split_capture_begin(int device, const void * owner) { (void) device; (void) owner; }
 void ggml_cuda_moe_split_capture_end(int device, const void * owner) { (void) device; (void) owner; }
 void ggml_cuda_moe_split_graph_launch(int device, const void * owner) { (void) device; (void) owner; }
+void ggml_cuda_moe_hosted_capture_begin(const void * owner) { (void) owner; }
+void ggml_cuda_moe_hosted_capture_end(const void * owner) { (void) owner; }
+void ggml_cuda_moe_hosted_graph_launch(const void * owner) { (void) owner; }
 void ggml_cuda_moe_hosted_prepare_graph(int device, void * stream, bool nosplit, bool guest_only) { (void) device; (void) stream; (void) nosplit; (void) guest_only; }
 bool ggml_cuda_moe_nosplit_variant(int device) { (void) device; return false; }
 
@@ -4719,6 +4743,21 @@ static moe_expert_arena * moe_arena_of(const moe_cache_device & d, const moe_cac
     return a && a->active() ? a : nullptr;
 }
 
+// Borrow the prefill zone on `a` independently of whether another arena shape on this device
+// already holds a loan, while keeping the device-level refcount on `sh.zone_lenders` balanced.
+static void moe_arena_lend_locked(moe_cache_device & device,
+                                  moe_cache_device::moe_arena_shared & sh,
+                                  moe_expert_arena & a) {
+    if (!a.zone_active) {
+        a.lend();
+        sh.gen++;   // a restoration still under way gives up
+    }
+    if (!device.arena_zone_lent) {
+        sh.zone_lenders++;
+        device.arena_zone_lent = true;
+    }
+}
+
 // a job's host side: the expert's tensors in the weights (one range for a packed layer)
 static void moe_cache_job_sources(const moe_cache_layer & layer, const moe_cache_pool & pool, int32_t expert,
                                   moe_cache_job & job) {
@@ -8655,8 +8694,12 @@ static int moe_cache_hosts(void * opaque, const void * gate, const void * up, co
         if (pool >= 0 && moe_cache_pool_of(device, up) == pool && moe_cache_pool_of(device, down) == pool) {
             return 1;
         }
-        refused = refused || (gate && moe_cache_layer_of(device, gate)) || moe_cache_layer_of(device, up) ||
-                  moe_cache_layer_of(device, down);
+        // the pools are built and none holds the block: ggml-cuda cannot host it (ggml_cuda_moe_hosted_block needs the
+        // pool of its three tensors), whether the cache knows its layer or not. A tensor moe_cache_begin never took is
+        // unknown here: the MTP draft's unpacked experts (IQ3_K gate / up 688 KiB, IQ4_NL down 900 KiB an expert), under
+        // the 1 MiB floor of a pre-Ampere card (before: hosted by the draft's scheduler, then an abort in
+        // ggml_cuda_graph_evaluate_and_capture at the draft's first graph, ffn_moe_gate-48)
+        refused = true;
     }
     return refused ? 0 : 1;
 }
@@ -8827,14 +8870,7 @@ static int moe_cache_prefill_sources(void * opaque, void * backend, const ggml_t
             }
             // read into the zone the prefill borrows (lent at its first read, given back when generation starts):
             // copied from there, never admitted; the zone full, the expert is copied from the mapping
-            if (!device->arena_zone_lent) {
-                if (!ar->zone_active) {
-                    ar->lend();
-                    sh->gen++;   // a restoration still under way gives up
-                }
-                sh->zone_lenders++;
-                device->arena_zone_lent = true;
-            }
+            moe_arena_lend_locked(*device, *sh, *ar);
             const int t = ar->transit_take(moe_cache_key{key, (int32_t) e}, pi);
             if (t >= 0) {
                 loads.push_back({t, (int32_t) e, jb});
@@ -9929,7 +9965,9 @@ struct moe_hosted_state {
     std::thread server;
     std::mutex server_mu;
     std::condition_variable server_cv;
-    uint32_t server_pending = 0;   // blocks launched outside a capture whose publication is not served yet
+    uint32_t server_pending = 0;   // blocks whose mailbox publication is guaranteed and not served yet
+    std::atomic<uint32_t> server_pending_hint{0}; // mirrors server_pending for lock-free exit checks
+    std::atomic<uint32_t> server_fast_pending{0}; // launched graphs with gpu_fast blocks (conditional mailbox); cleared on stream sync
     std::atomic<bool> server_stop{false};
     uint32_t last_seq = 0;
     std::vector<int32_t> cpu_rows, experts;
@@ -10150,6 +10188,47 @@ static __global__ void k_moe_shadow_sync(moe_shadow_sync_batch batch) {
 static std::mutex g_hosted_mu;
 // one state per (session, device logical index): with the layers split over several GPUs, each device hosts its own layers
 static std::map<std::pair<moe_cache_session *, int>, std::unique_ptr<moe_hosted_state>> g_hosted;
+
+// the hosted blocks recorded into the graph being captured by this thread, per state, and those of each captured graph
+// (owner: its ggml_cuda_graph, captured before its first launch), under g_hosted_mu. A replay's blocks wait for their mailbox like blocks launched outside a
+// capture: the server thread is woken for them at each launch (ggml_cuda_moe_hosted_graph_launch). Served only by the
+// thread that waits for the stream before, a replay hung as soon as that thread blocked in a driver call first (MTP: the
+// verification graph replayed, the next graph's launches queued behind its first hosted block: Quadro RTX 5000, 20 Dec.)
+// Valinor: gpu_fast blocks publish to the mailbox only on cache miss, so they are tracked separately and cleared on stream sync.
+struct moe_hosted_graph_blocks {
+    uint32_t always = 0;
+    uint32_t fast   = 0;
+};
+typedef std::pair<moe_cache_session *, int> moe_hosted_key;
+static thread_local std::map<moe_hosted_key, moe_hosted_graph_blocks> g_hosted_capturing;
+static std::map<const void *, std::map<moe_hosted_key, moe_hosted_graph_blocks>> g_hosted_graphs;
+
+// a hosted block launched on the stream: served by the server thread now, or counted for the replays of the graph
+// being captured
+static void moe_hosted_launched(moe_hosted_state * st, cudaStream_t stream, bool is_fast) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (capture != cudaStreamCaptureStatusNone) {
+        auto & b = g_hosted_capturing[{st->session, st->device->logical}];
+        if (is_fast) {
+            b.fast++;
+        } else {
+            b.always++;
+        }
+        return;
+    }
+    if (capture == cudaStreamCaptureStatusNone) {
+        {
+            std::lock_guard<std::mutex> lock(st->server_mu);
+            st->server_pending++;
+            st->server_pending_hint.store(st->server_pending, std::memory_order_release);
+        }
+        st->server_cv.notify_one();
+    }
+}
 
 // a hosted block queued but whose CPU rows are not copied in yet (graph evaluation thread)
 #define MOE_HOSTED_ENTER_BLOCKS 8
@@ -15606,6 +15685,9 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
                         }
                     }
                     for (moe_hosted_state * s : done_states) {
+                        if (s->server_fast_pending.load(std::memory_order_relaxed) != 0) {
+                            s->server_fast_pending.store(0, std::memory_order_release);
+                        }
                         moe_hosted_finish_fast_pass(*s);
                     }
                 }
@@ -15660,6 +15742,9 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
                         std::lock_guard<std::mutex> lock(sts[k]->session->mu);
                         moe_hosted_unpin_locked(*sts[k]);
                         moe_cache_prefill_unpin_locked(*sts[k]->session);
+                    }
+                    if (sts[k]->server_fast_pending.load(std::memory_order_relaxed) != 0) {
+                        sts[k]->server_fast_pending.store(0, std::memory_order_release);
                     }
                     moe_hosted_finish_fast_pass(*sts[k]);
                 }
@@ -15845,7 +15930,10 @@ static void moe_hosted_server(moe_hosted_state * st) {
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(st->server_mu);
-            st->server_cv.wait(lock, [st] { return st->server_stop || st->server_pending > 0; });
+            st->server_cv.wait(lock, [st] {
+                return st->server_stop || st->server_pending > 0 ||
+                       st->server_fast_pending.load(std::memory_order_acquire) > 0;
+            });
             if (st->server_stop) {
                 return;
             }
@@ -15874,7 +15962,14 @@ static void moe_hosted_server(moe_hosted_state * st) {
             if (advanced) {
                 std::lock_guard<std::mutex> lock(st->server_mu);
                 st->server_pending = st->server_pending > advanced ? st->server_pending - advanced : 0;
-                if (st->server_pending == 0 || st->server_stop) {
+                st->server_pending_hint.store(st->server_pending, std::memory_order_release);
+                if ((st->server_pending == 0 && st->server_fast_pending.load(std::memory_order_acquire) == 0) || st->server_stop) {
+                    break;
+                }
+            } else if (st->server_pending_hint.load(std::memory_order_acquire) == 0 &&
+                       st->server_fast_pending.load(std::memory_order_acquire) == 0) {
+                std::lock_guard<std::mutex> lock(st->server_mu);
+                if ((st->server_pending == 0 && st->server_fast_pending.load(std::memory_order_acquire) == 0) || st->server_stop) {
                     break;
                 }
             }
@@ -16368,6 +16463,48 @@ void ggml_cuda_moe_split_graph_launch(int device, const void * owner) {
         CUDA_CHECK(cudaGraphLaunch(g.exec, g.stream));
     }
     ggml_cuda_set_device(device);
+}
+
+void ggml_cuda_moe_hosted_capture_begin(const void * owner) {
+    GGML_UNUSED(owner);
+    g_hosted_capturing.clear();
+}
+
+void ggml_cuda_moe_hosted_capture_end(const void * owner) {
+    std::lock_guard<std::mutex> lock(g_hosted_mu);
+    if (g_hosted_capturing.empty()) {
+        g_hosted_graphs.erase(owner);
+    } else {
+        g_hosted_graphs[owner] = std::move(g_hosted_capturing);
+    }
+    g_hosted_capturing.clear();
+}
+
+void ggml_cuda_moe_hosted_graph_launch(const void * owner) {
+    std::lock_guard<std::mutex> lock(g_hosted_mu);
+    const auto it = g_hosted_graphs.find(owner);
+    if (it == g_hosted_graphs.end()) {
+        return;
+    }
+    for (const auto & blocks : it->second) {
+        const auto entry = g_hosted.find(blocks.first);
+        if (entry == g_hosted.end() || !entry->second) {
+            continue;
+        }
+        if (blocks.second.always == 0 && blocks.second.fast == 0) {
+            continue;
+        }
+        moe_hosted_state * st = entry->second.get();
+        {
+            std::lock_guard<std::mutex> lock_s(st->server_mu);
+            st->server_pending += blocks.second.always;
+            st->server_pending_hint.store(st->server_pending, std::memory_order_release);
+            if (blocks.second.fast > 0) {
+                st->server_fast_pending.fetch_add(1, std::memory_order_release);
+            }
+        }
+        st->server_cv.notify_one();
+    }
 }
 
 // EXPERT SPLIT: the other cards of the session, each with a stream and buffers for the largest block (made once, by the
@@ -17227,14 +17364,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     A.lend = [dp](moe_expert_arena & a) {
                         auto sh = dp->arena_shared;
                         if (!sh) return;
-                        if (!dp->arena_zone_lent) {
-                            if (!a.zone_active) {
-                                a.lend();
-                                sh->gen++;   // a restoration still under way gives up
-                            }
-                            sh->zone_lenders++;
-                            dp->arena_zone_lent = true;
-                        }
+                        moe_arena_lend_locked(*dp, *sh, a);
                         sh->zone_ring = true;
                     };
                     // the reader threads, the lock not held; the pool is the device's as long as the plan is current
@@ -17327,14 +17457,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     if (!jb.whole || !moe_arena_wanted(*device, ar, jb, *pp)) {
                         continue;   // registered in place: the mapping's address is that memory
                     }
-                    if (!device->arena_zone_lent) {
-                        if (!ar->zone_active) {
-                            ar->lend();
-                            sh_ring->gen++;   // a restoration still under way gives up
-                        }
-                        sh_ring->zone_lenders++;
-                        device->arena_zone_lent = true;
-                    }
+                    moe_arena_lend_locked(*device, *sh_ring, *ar);
                     sh_ring->zone_ring = true;
                     const int t = ar->transit_take(moe_cache_key{key, (int32_t) e}, pi);
                     if (t >= 0) {
@@ -18886,14 +19009,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                     (int) slot, layer->layer_number);
         }
     }
-    // a block launched now (not recorded into a graph) waits for its mailbox: the server thread serves it
-    if (!is_capturing) {
-        {
-            std::lock_guard<std::mutex> lock(st->server_mu);
-            st->server_pending++;
-        }
-        st->server_cv.notify_one();
-    }
+    // a block launched now waits for its mailbox: the server thread serves it (one recorded into a graph: at each replay)
+    moe_hosted_launched(st, stream, gpu_fast);
     if (tk) {
         tp.logits = nullptr;
         tp.bias   = nullptr;
@@ -19408,15 +19525,7 @@ bool ggml_cuda_moe4_cache_args(ggml_backend_cuda_context & ctx, const ggml_tenso
     ctx.split_wait_queued = true;
     ctx.split_wait_captured = true;
 #endif
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(ctx.stream(), &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
-        {
-            std::lock_guard<std::mutex> lock(st->server_mu);
-            st->server_pending++;
-        }
-        st->server_cv.notify_one();
-    }
-    (void) cudaGetLastError();
+    moe_hosted_launched(st, ctx.stream(), false);
     return true;
 }
 
@@ -19812,14 +19921,7 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                         A.lend = [dp](moe_expert_arena & a) {
                             auto sh = dp->arena_shared;
                             if (!sh) return;
-                            if (!dp->arena_zone_lent) {
-                                if (!a.zone_active) {
-                                    a.lend();
-                                    sh->gen++;
-                                }
-                                sh->zone_lenders++;
-                                dp->arena_zone_lent = true;
-                            }
+                            moe_arena_lend_locked(*dp, *sh, a);
                             sh->zone_ring = true;
                         };
                         A.load = [dp](const ahead_t::layer & L, const std::vector<ahead_t::read> & batch, std::vector<char> & ok) {
@@ -20059,14 +20161,7 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                         continue;
                     }
                     unprefetched_misses++;
-                    if (!s.device->arena_zone_lent) {
-                        if (!ar_out->zone_active) {
-                            ar_out->lend();
-                            sh->gen++;
-                        }
-                        sh->zone_lenders++;
-                        s.device->arena_zone_lent = true;
-                    }
+                    moe_arena_lend_locked(*s.device, *sh, *ar_out);
                     if (s.owns_ring) {
                         sh->zone_ring = true;
                     }

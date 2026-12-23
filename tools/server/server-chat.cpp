@@ -306,6 +306,14 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         chatcmpl_body.erase("reasoning");
     }
 
+    // llama.cpp params (e.g. seed, min_p, grammar, n_indent) go under extra_params and are merged into the converted body
+    if (response_body.contains("extra_params") && response_body.at("extra_params").is_object()) {
+        for (const auto & [key, value] : response_body.at("extra_params").items()) {
+            chatcmpl_body[key] = value;
+        }
+        chatcmpl_body.erase("extra_params");
+    }
+
     return chatcmpl_body;
 }
 
@@ -412,7 +420,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                 std::string type = json_value(block, "type", std::string());
 
                 if (type == "text") {
-                    converted_content.push_back(block);
+                    converted_content.push_back({{"type", "text"}, {"text", json_value(block, "text", std::string())}});
                 } else if (type == "thinking") {
                     reasoning_content += json_value(block, "thinking", std::string());
                 } else if (type == "image") {
@@ -523,7 +531,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
 
             if (!converted_content.empty() || has_tool_calls || !reasoning_content.empty()) {
                 json new_msg = {{"role", role}};
-                if (!converted_content.empty()) {
+                if (converted_content.size() == 1 && json_value(converted_content[0], "type", std::string()) == "text") {
+                    new_msg["content"] = converted_content[0].at("text");
+                } else if (!converted_content.empty()) {
                     new_msg["content"] = converted_content;
                 } else if (has_tool_calls || !reasoning_content.empty()) {
                     new_msg["content"] = "";
@@ -603,6 +613,15 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         if (thinking_type == "enabled") {
             int budget_tokens = json_value(thinking, "budget_tokens", 10000);
             oai_body["thinking_budget_tokens"] = budget_tokens;
+        }
+    }
+
+    // Handle Anthropic-specific output_config param
+    if (body.contains("output_config")) {
+        json output_config = json_value(body, "output_config", json::object());
+        std::string effort = json_value(output_config, "effort", std::string());
+        if (!effort.empty()) {
+            oai_body["reasoning_effort"] = effort;
         }
     }
 

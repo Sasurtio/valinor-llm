@@ -223,14 +223,15 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         qwen4exp_require_nonzero(ml, LLM_KV_PLE_CONV_KERNEL,             hparams.ple_conv_kernel);
         qwen4exp_require_nonzero(ml, LLM_KV_EMBEDDING_LENGTH_PER_LAYER,  hparams.n_embd_per_layer);
 
-        hparams.ple_n_heads  = (hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
-        hparams.ple_head_dim = hparams.n_embd_per_layer;
         if (hparams.ple_ngram_size < 2 || hparams.ple_ngram_size > LLAMA_MAX_PLE_NGRAM) {
             throw std::runtime_error(format("PLE n-gram size %u is out of range", hparams.ple_ngram_size));
         }
-        if (hparams.ple_n_heads == 0 || hparams.ple_n_heads > LLAMA_MAX_PLE_HEADS) {
-            throw std::runtime_error(format("PLE head count %u is out of range", hparams.ple_n_heads));
+        const uint64_t ple_n_heads = (uint64_t)(hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
+        if (ple_n_heads == 0 || ple_n_heads > LLAMA_MAX_PLE_HEADS) {
+            throw std::runtime_error(format("PLE head count %" PRIu64 " is out of range", ple_n_heads));
         }
+        hparams.ple_n_heads  = (uint32_t) ple_n_heads;
+        hparams.ple_head_dim = hparams.n_embd_per_layer;
 
         qwen4exp_require_arr_len(ml, LLM_KV_PLE_LAYER_MULTIPLIERS, hparams.ple_ngram_size);
         qwen4exp_require_arr_len(ml, LLM_KV_PLE_HEAD_OFFSETS,      hparams.ple_n_heads);
@@ -460,8 +461,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         auto & nextn = layers[il].nextn;
         nextn.eh_proj      = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,      "weight", il), { 2*n_embd, n_embd }, mtp_flags);
         nextn.enorm        = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,        "weight", il), { n_embd }, mtp_flags);
-        // RMS per hc stream of the trunk residual, so the gammas load as [n_embd, hc] like the mixer norms
-        nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
+        // one RMS over the whole hc*n_embd trunk residual, not per hc stream (as in the reference MTP)
+        nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { hc_dim }, mtp_flags);
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
@@ -750,6 +751,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     static const char * tap_env = getenv("LLAMA_DFLASH_TAP");
     const bool tap_mix = tap_env && strcmp(tap_env, "mix")  == 0 ? true
                        : tap_env && strcmp(tap_env, "mean") == 0 ? false
+                       : cparams.embeddings_layer_inp_attn_mode >= 0 ? (cparams.embeddings_layer_inp_attn_mode != 0)
                        : model.type == LLM_TYPE_35B_A3B;
     for (int il = il0; il < il1; ++il) {
         const bool tap = !cparams.embeddings_layer_inp_skip && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
@@ -946,12 +948,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     int sections[4];
     std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
-    auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_out());
+    auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
 
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(inp->tokens);
 
-    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_out(), n_tokens);
+    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
     ggml_set_input(inp->embd);
 
     inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_out(), n_tokens);
@@ -982,15 +984,22 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     // a shared head without its own embeddings or LM head is built alone only for --fit to measure it, before the target
     // exists (llama_model_share_mtp_io): what the target's tensors would produce stands in, as inputs of the same shape
     ggml_tensor * tok_embd;
-    if (model.tok_embd && (mtp_pf & 1) && n_tokens > 8 && llama_embd_raw_rows(model.tok_embd)) {
-        ggml_tensor * rows = ggml_get_rows_raw(ctx0, model.tok_embd, inp->tokens);
-        ggml_build_forward_expand(gf, rows);
-        tok_embd = ggml_cast(ctx0, rows, GGML_TYPE_F32);
-    } else if (model.tok_embd) {
-        tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+    inp->use_embd = ubatch.token ? 0 : 1;
+    if (ubatch.token) {
+        if (model.tok_embd && (mtp_pf & 1) && n_tokens > 8 && llama_embd_raw_rows(model.tok_embd)) {
+            ggml_tensor * rows = ggml_get_rows_raw(ctx0, model.tok_embd, inp->tokens);
+            ggml_build_forward_expand(gf, rows);
+            tok_embd = ggml_cast(ctx0, rows, GGML_TYPE_F32);
+        } else if (model.tok_embd) {
+            tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+        } else {
+            tok_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(tok_embd);
+        }
     } else {
-        tok_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(tok_embd);
+        tok_embd = hparams.n_embd_inp() == n_embd
+            ? inp->embd
+            : ggml_view_2d(ctx0, inp->embd, n_embd, n_tokens, inp->embd->nb[1], 0);
     }
     cb(tok_embd, "mtp_tok_embd", il);
     // first in the graph: the lookup runs on the CPU (token embeddings in RAM), before the GPU part, which then makes a
@@ -1022,7 +1031,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
-    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * eh_w = layer.nextn.eh_proj;

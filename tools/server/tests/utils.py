@@ -115,10 +115,15 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    cache_ram_min_tokens: int | None = None
+    cache_ram_park_gain: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
+    debug_proxy_allow_private: bool = False # test-only: lets the CORS proxy reach local servers
+    media_allow_private_urls: bool = False
+    allow_unauthenticated_tools: bool = False
     backend_sampling: bool = False
     gcp_compat: bool = False
     server_tools: str | None = None
@@ -126,7 +131,9 @@ class ServerProcess:
     mcp_servers_config: str | None = None
     mcp_servers_json: str | None = None
     cors_origins: str | None = None
+    cors_credentials: bool | None = None
     llama_cache: str | None = None
+    share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
 
     # session variables
     process: subprocess.Popen | None = None
@@ -145,6 +152,8 @@ class ServerProcess:
             **os.environ,
             "LLAMA_SERVER_DEBUG_FAKE_TIMING": "1",
         }
+        if self.debug_proxy_allow_private:
+            env["LLAMA_SERVER_DEBUG_PROXY_ALLOW_PRIVATE"] = "1"
         if self.llama_cache is not None:
             env["LLAMA_CACHE"] = self.llama_cache
         elif "LLAMA_CACHE" not in os.environ:
@@ -191,6 +200,8 @@ class ServerProcess:
             server_args.extend(["--models-preset", self.models_preset])
         if self.cors_origins:
             server_args.extend(["--cors-origins", self.cors_origins])
+        if self.cors_credentials is not None:
+            server_args.append("--cors-credentials" if self.cors_credentials else "--no-cors-credentials")
         if self.n_batch:
             server_args.extend(["--batch-size", self.n_batch])
         if self.n_ubatch:
@@ -287,12 +298,20 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.cache_ram_min_tokens is not None:
+            server_args.extend(["--cache-ram-min-tokens", self.cache_ram_min_tokens])
+        if self.cache_ram_park_gain is not None:
+            server_args.extend(["--cache-ram-park-gain", self.cache_ram_park_gain])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.ui_mcp_proxy:
             server_args.append("--ui-mcp-proxy")
+        if self.media_allow_private_urls:
+            server_args.append("--media-allow-private-urls")
+        if self.allow_unauthenticated_tools:
+            server_args.append("--allow-unauthenticated-tools")
         if self.server_tools:
             server_args.extend(["--tools", self.server_tools])
         if self.server_tools_runtime:
@@ -312,9 +331,10 @@ class ServerProcess:
 
         flags = 0
         if "nt" == os.name:
-            flags |= subprocess.DETACHED_PROCESS
             flags |= subprocess.CREATE_NEW_PROCESS_GROUP
-            flags |= subprocess.CREATE_NO_WINDOW
+            if not self.share_console:
+                flags |= subprocess.DETACHED_PROCESS
+                flags |= subprocess.CREATE_NO_WINDOW
 
         if self.log_path:
             self._log = open(self.log_path, "w")
@@ -379,6 +399,8 @@ class ServerProcess:
     def make_url(self, path: str, host: str | None = None) -> str:
         if host is None:
             host = self.server_host.split(",")[0].strip()
+            # a wildcard bind cannot be connected to on Windows
+            host = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(host, host)
         return f"http://{host}:{self.server_port}{path}"
 
     def make_request(
@@ -769,6 +791,18 @@ def download_file(url: str, output_file_path: str | None = None) -> str:
     else:
         print(f"File already exists at {output_file}")
     return output_file
+
+
+def get_lan_ip() -> str | None:
+    # address of the interface that routes outside, no packet is sent
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            ip = s.getsockname()[0]
+    except OSError:
+        return None
+    return None if ip.startswith("127.") else ip
 
 
 def is_slow_test_allowed():

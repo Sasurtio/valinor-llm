@@ -1,7 +1,11 @@
 #include "testing.h"
 
+#include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-queue.h"
+#include "../tools/server/server-schema.h"
+#include "../tools/server/server-task.h"
 
 #include <cstdlib>
 #include <regex>
@@ -374,6 +378,36 @@ static void test_server_pipe(testing & t) {
 }
 
 //
+// server_response
+//
+
+static void test_server_response_terminate(testing & t) {
+    auto is_unavailable = [](const server_task_result_ptr & res) {
+        const auto * err = dynamic_cast<const server_task_result_error *>(res.get());
+        return err != nullptr && err->err_type == ERROR_TYPE_UNAVAILABLE;
+    };
+    auto post_completion = [](server_response_reader & rd) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = rd.get_new_id();
+        rd.post_task(std::move(task));
+    };
+    auto stop_now = []() { return true; };
+
+    server_queue    queue_tasks;
+    server_response queue_results;
+
+    // task loop is not running, so no result will ever be sent
+    server_response_reader rd(queue_tasks, queue_results, 1);
+    post_completion(rd);
+    queue_results.terminate();
+    t.assert_true("waiting reader gets an error", is_unavailable(rd.next(stop_now)));
+
+    server_response_reader rd_late(queue_tasks, queue_results, 1);
+    post_completion(rd_late);
+    t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
+}
+
+//
 // server_decision_escape_special_tokens
 //
 
@@ -435,6 +469,255 @@ static void test_decision_escape(testing & t) {
     });
 }
 
+// DRY sequence breakers
+//
+
+static void test_dry_sequence_breakers(testing & t) {
+    common_params params_base;
+
+    const auto eval = [&](const json & data) {
+        return server_schema::eval_llama_cmpl_schema(nullptr, params_base, {}, data);
+    };
+
+    {
+        json data;
+        data["dry_sequence_breakers"] = json::array({"ab", "ab", "cd", "ab"});
+        const auto params = eval(data);
+        const std::vector<std::string> expected = {"ab", "cd"};
+        t.assert_true("duplicates removed, order kept", params.sampling.dry_sequence_breakers == expected);
+    }
+
+    {
+        std::vector<std::string> many;
+        for (int i = 0; i <= LLAMA_DRY_MAX_SEQ_BREAKERS; ++i) {
+            many.push_back("b" + std::to_string(i));
+        }
+        json data;
+        data["dry_sequence_breakers"] = many;
+
+        bool thrown = false;
+        try {
+            eval(data);
+        } catch (const std::exception &) {
+            thrown = true;
+        }
+        t.assert_true("more than the cap is rejected", thrown);
+    }
+}
+
+//
+// glob_match
+//
+
+static void test_glob_match(testing & t) {
+    t.test("patterns", [](testing & t) {
+        t.assert_true("literal", glob_match("src/main.cpp", "src/main.cpp"));
+        t.assert_true("star", glob_match("src/*.cpp", "src/main.cpp"));
+        t.assert_true("star stops at /", !glob_match("*.cpp", "src/main.cpp"));
+        t.assert_true("double star", glob_match("**/*.cpp", "a/b/c/main.cpp"));
+        t.assert_true("double star at end", glob_match("src/**", "src/a/b"));
+        t.assert_true("question mark", glob_match("ma?n.cpp", "main.cpp"));
+        t.assert_true("question mark not /", !glob_match("a?b", "a/b"));
+        t.assert_true("class", glob_match("[a-c]x", "bx"));
+        t.assert_true("negated class", !glob_match("[!a-c]x", "bx"));
+        t.assert_true("unclosed class", glob_match("[ab", "[ab"));
+        t.assert_true("mismatch", !glob_match("main.cpp", "main.c"));
+    });
+    t.test("long input", [](testing & t) {
+        const std::string path(100000, 'a');
+        t.assert_true("long literal", glob_match(path, path));
+        t.assert_true("long path", glob_match("**", path));
+        t.assert_true("too many wildcards", !glob_match(std::string(1000, '*'), "a"));
+    });
+}
+
+static void test_anthropic_text_content(testing & t) {
+    auto convert = [](const char * role, const json & content) {
+        return server_chat_convert_anthropic_to_oai({
+            {"messages", json::array({{{"role", role}, {"content", content}}})}
+        }).at("messages");
+    };
+    const json cache_control = {{"type", "ephemeral"}, {"ttl", "1h"}};
+
+    t.test("single_text", [&](testing & t) {
+        for (const char * role : {"system", "user", "assistant"}) {
+            for (const char * text : {"# Environment\nKeep this prefix unchanged.", ""}) {
+                json block = {{"type", "text"}, {"text", text}};
+                const json expected = convert(role, text);
+                t.assert_equal("plain block", expected.dump(), convert(role, json::array({block})).dump());
+                block["cache_control"] = cache_control;
+                t.assert_equal("cached block", expected.dump(), convert(role, json::array({block})).dump());
+            }
+        }
+    });
+
+    t.test("system_parameter", [&](testing & t) {
+        json body = {{"system", "Environment"}, {"messages", json::array({{{"role", "user"}, {"content", "Hello"}}})}};
+        const json expected = server_chat_convert_anthropic_to_oai(body);
+        body["system"] = json::array({{{"type", "text"}, {"text", "Environment"}, {"cache_control", cache_control}}});
+        t.assert_equal("system block", expected.dump(), server_chat_convert_anthropic_to_oai(body).dump());
+    });
+
+    t.test("multipart_text", [&](testing & t) {
+        const json expected = json::array({
+            {{"type", "text"}, {"text", "First"}},
+            {{"type", "text"}, {"text", "Second"}}
+        });
+        json content = expected;
+        content[0]["cache_control"] = cache_control;
+        content[1]["cache_control"] = cache_control;
+        const json messages = convert("user", content);
+        t.assert_equal("parts preserved without metadata", expected.dump(), messages.at(0).at("content").dump());
+    });
+
+    t.test("image", [&](testing & t) {
+        const json image = {{"type", "image"}, {"source", {{"type", "url"}, {"url", "https://example.com/image.png"}}}};
+        const json expected_image = {{"type", "image_url"}, {"image_url", {{"url", "https://example.com/image.png"}}}};
+        const json text = {{"type", "text"}, {"text", "Describe this"}};
+        json cached_text = text;
+        cached_text["cache_control"] = cache_control;
+        const json messages = convert("user", json::array({cached_text, image}));
+        t.assert_equal("text and image preserved", json::array({text, expected_image}).dump(), messages.at(0).at("content").dump());
+        const json image_only = convert("user", json::array({image}));
+        t.assert_equal("single image stays an array", json::array({expected_image}).dump(), image_only.at(0).at("content").dump());
+    });
+
+    t.test("thinking_and_tool_use", [&](testing & t) {
+        const json messages = convert("assistant", json::array({
+            {{"type", "thinking"}, {"thinking", "Check the weather"}},
+            {{"type", "text"}, {"text", "Looking it up"}, {"cache_control", cache_control}},
+            {{"type", "tool_use"}, {"id", "call_1"}, {"name", "weather"}, {"input", {{"city", "Chicago"}}}}
+        }));
+        const json expected = json::array({{
+            {"role", "assistant"},
+            {"content", "Looking it up"},
+            {"reasoning_content", "Check the weather"},
+            {"tool_calls", json::array({{
+                {"id", "call_1"}, {"type", "function"},
+                {"function", {{"name", "weather"}, {"arguments", "{\"city\":\"Chicago\"}"}}}
+            }})}
+        }});
+        t.assert_equal("one assistant message", expected.size(), messages.size());
+        for (const char * field : {"role", "content", "reasoning_content", "tool_calls"}) {
+            t.assert_equal(field, expected.at(0).at(field).dump(), messages.at(0).at(field).dump());
+        }
+    });
+}
+
+static void test_responses_tool_output_items(testing & t, stop_type stop, size_t expected_arguments_done) {
+    server_task_result_cmpl_final result{};
+    result.oaicompat_msg.role              = "assistant";
+    result.oaicompat_msg.reasoning_content = "Choose the tools.";
+    result.oaicompat_msg.content           = "Checking.";
+    const char * clock_args = stop == STOP_TYPE_LIMIT_TOKEN ? "{\"zone\":" : "{}";
+    result.oaicompat_msg.tool_calls = {
+        {"weather", "{\"city\":\"Paris\"}", "weather_id"},
+        {"clock",   clock_args,             "clock_id"},
+    };
+    result.stop = stop;
+
+    const json events = result.to_json_oaicompat_resp_stream();
+    const json & terminal = events.at(events.size() - 1);
+    const char * terminal_type = stop == STOP_TYPE_LIMIT_TOKEN ? "response.incomplete" : "response.completed";
+    t.assert_true("response ends last", terminal.at("event") == terminal_type);
+    const json & output = terminal.at("data").at("response").at("output");
+
+    size_t count = 0;
+    size_t arguments_done = 0;
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto & event = events[i];
+        if (event.at("event") == "response.function_call_arguments.done") {
+            ++arguments_done;
+        }
+        if (event.at("event") != "response.output_item.done") {
+            continue;
+        }
+        const json & data = event.at("data");
+        const json & item = data.at("item");
+        if (item.at("type") != "function_call") {
+            continue;
+        }
+        const auto & call = result.oaicompat_msg.tool_calls.at(count);
+        const size_t index = 2 + count; // Reasoning and text already occupy two output slots.
+        // The index is in the whole response, not just the list of tool calls.
+        t.assert_equal("index", index, data.at("output_index").get<size_t>());
+        // Associate each call with its own item and argument payload, in call order.
+        t.assert_true("item id", item.at("id") == "fc_" + call.id);
+        t.assert_true("arguments", item.at("arguments") == call.arguments);
+        // The event and terminal response must describe the same item at that index.
+        t.assert_true("same final item", item == output.at(index));
+        const bool call_completed = count < expected_arguments_done;
+        t.assert_true("tool item status", item.at("status") == (call_completed ? "completed" : "incomplete"));
+        const bool has_arguments_done = i > 0 && events.at(i - 1).at("event") == "response.function_call_arguments.done";
+        if (call_completed && t.assert_true("arguments done before item done", has_arguments_done)) {
+            const auto & args = events.at(i - 1).at("data");
+            t.assert_true("arguments event type", args.at("type") == "response.function_call_arguments.done");
+            t.assert_true("arguments item id", args.at("item_id") == item.at("id"));
+            t.assert_true("arguments output index", args.at("output_index") == data.at("output_index"));
+            t.assert_true("final arguments", args.at("arguments") == call.arguments);
+        }
+        ++count;
+    }
+    // A truncated call still has an output item, but no arguments.done event.
+    t.assert_equal("one done event per tool call", result.oaicompat_msg.tool_calls.size(), count);
+    t.assert_equal("one arguments done per completed call", expected_arguments_done, arguments_done);
+}
+
+static void test_responses_truncated_item_status(testing & t) {
+    for (const std::string last_type : {"reasoning", "message", "function_call"}) {
+        t.test(last_type, [&](testing & t) {
+            server_task_result_cmpl_final result{};
+            result.stop = STOP_TYPE_LIMIT_TOKEN;
+            result.oaicompat_msg.role = "assistant";
+            if (last_type == "reasoning" || last_type == "function_call") {
+                result.oaicompat_msg.reasoning_content = "Thinking.";
+            }
+            if (last_type != "reasoning") {
+                result.oaicompat_msg.content = "Checking.";
+            }
+            if (last_type == "function_call") {
+                result.oaicompat_msg.tool_calls = {{"clock", "{\"zone\":", "clock_id"}};
+            }
+
+            const auto response = result.to_json_oaicompat_resp();
+            const auto events = result.to_json_oaicompat_resp_stream();
+            const auto & terminal = events.back();
+            const auto & output = response.at("output");
+            const auto & streamed = terminal.at("data").at("response").at("output");
+            const std::vector<std::string> types = last_type == "function_call"
+                ? std::vector<std::string>{"reasoning", "message", "function_call"}
+                : std::vector<std::string>{last_type};
+            t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+            t.assert_true("SSE incomplete", terminal.at("event") == "response.incomplete");
+            t.assert_equal("JSON item count", types.size(), output.size());
+            t.assert_equal("SSE item count", types.size(), streamed.size());
+            for (size_t i = 0; i < types.size(); ++i) {
+                const char * status = i + 1 == types.size() ? "incomplete" : "completed";
+                t.assert_true("JSON item type", output.at(i).at("type") == types[i]);
+                t.assert_true("SSE item type", streamed.at(i).at("type") == types[i]);
+                t.assert_true("JSON item status", output.at(i).at("status") == status);
+                t.assert_true("SSE item status", streamed.at(i).at("status") == status);
+            }
+        });
+    }
+}
+
+static void test_responses_time_limit(testing & t) {
+    server_task_result_cmpl_final result{};
+    result.stop = STOP_TYPE_LIMIT_TIME;
+
+    // Verify the wire mapping without depending on a real-time deadline during generation.
+    const auto   response = result.to_json_oaicompat_resp();
+    const auto   events   = result.to_json_oaicompat_resp_stream();
+    const auto & terminal = events.back();
+    const auto & streamed = terminal.at("data").at("response");
+    t.assert_true("JSON incomplete", response.at("status") == "incomplete");
+    t.assert_true("JSON time limit", response.at("incomplete_details").at("reason") == "time_limit");
+    t.assert_true("SSE incomplete event", terminal.at("event") == "response.incomplete");
+    t.assert_true("SSE matching status", streamed.at("status") == response.at("status"));
+    t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -447,13 +730,21 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
-    t.test("server_tokens", test_server_tokens);
-    t.test("utf8",          test_utf8);
-    t.test("sse",           test_sse);
-    t.test("json_helpers",  test_json_helpers);
-    t.test("lora_helpers",  test_lora_helpers);
-    t.test("server_pipe",   test_server_pipe);
-    t.test("decision_escape", test_decision_escape);
+    t.test("server_tokens",                   test_server_tokens);
+    t.test("utf8",                            test_utf8);
+    t.test("sse",                             test_sse);
+    t.test("json_helpers",                    test_json_helpers);
+    t.test("lora_helpers",                    test_lora_helpers);
+    t.test("server_pipe",                     test_server_pipe);
+    t.test("server_response_terminate",       test_server_response_terminate);
+    t.test("decision_escape",                 test_decision_escape);
+    t.test("glob_match",                      test_glob_match);
+    t.test("dry_sequence_breakers",           test_dry_sequence_breakers);
+    t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
+    t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
+    t.test("responses_truncated_item_status", test_responses_truncated_item_status);
+    t.test("responses_time_limit",            test_responses_time_limit);
 
     return t.summary();
 }

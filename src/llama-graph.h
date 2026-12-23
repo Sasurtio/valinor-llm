@@ -1017,6 +1017,8 @@ public:
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
 
+    std::vector<ggml_tensor *> t_sampling_all;
+
     std::vector<llm_graph_input_ptr> inputs;
     // LLAMA_UBATCH_TIMING_1 diagnostic: per-input host time of 1-token ubatches
     std::vector<double> t1_acc;

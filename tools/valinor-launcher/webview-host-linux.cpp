@@ -2,12 +2,15 @@
 
 #include "webview-host.h"
 #include "platform-dialogs.h"
+#include "updater.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <filesystem>
+#include <string>
 #include <thread>
 
 namespace {
@@ -21,6 +24,8 @@ struct GtkWebKitApi {
     int    (*gtk_init_check)(int *, char ***) = nullptr;
     void * (*gtk_window_new)(int) = nullptr;
     void   (*gtk_window_set_title)(void *, const char *) = nullptr;
+    void   (*gtk_window_set_icon_name)(void *, const char *) = nullptr;
+    int    (*gtk_window_set_icon_from_file)(void *, const char *, void **) = nullptr;
     void   (*gtk_window_set_default_size)(void *, int, int) = nullptr;
     void   (*gtk_widget_set_size_request)(void *, int, int) = nullptr;
     void   (*gtk_container_add)(void *, void *) = nullptr;
@@ -45,6 +50,8 @@ struct GtkWebKitApi {
         gtk_init_check               = (decltype(gtk_init_check))               dlsym(h_gtk, "gtk_init_check");
         gtk_window_new               = (decltype(gtk_window_new))               dlsym(h_gtk, "gtk_window_new");
         gtk_window_set_title         = (decltype(gtk_window_set_title))         dlsym(h_gtk, "gtk_window_set_title");
+        gtk_window_set_icon_name     = (decltype(gtk_window_set_icon_name))     dlsym(h_gtk, "gtk_window_set_icon_name");
+        gtk_window_set_icon_from_file= (decltype(gtk_window_set_icon_from_file))dlsym(h_gtk, "gtk_window_set_icon_from_file");
         gtk_window_set_default_size  = (decltype(gtk_window_set_default_size))  dlsym(h_gtk, "gtk_window_set_default_size");
         gtk_widget_set_size_request  = (decltype(gtk_widget_set_size_request))  dlsym(h_gtk, "gtk_widget_set_size_request");
         gtk_container_add            = (decltype(gtk_container_add))            dlsym(h_gtk, "gtk_container_add");
@@ -97,6 +104,16 @@ int valinor_run_webview_window(const ValinorWindowOptions & opts, std::atomic<bo
         if (api.load() && api.gtk_init_check(&argc, &argv)) {
             void * win = api.gtk_window_new(0); // GTK_WINDOW_TOPLEVEL
             api.gtk_window_set_title(win, opts.title.c_str());
+            if (api.gtk_window_set_icon_name) {
+                api.gtk_window_set_icon_name(win, "valinor");
+            }
+            if (api.gtk_window_set_icon_from_file) {
+                std::error_code ec;
+                std::filesystem::path svg = std::filesystem::path(valinor_get_exe_dir()) / "valinor.svg";
+                if (std::filesystem::is_regular_file(svg, ec)) {
+                    api.gtk_window_set_icon_from_file(win, svg.c_str(), nullptr);
+                }
+            }
             api.gtk_window_set_default_size(win, opts.width, opts.height);
             if (api.gtk_widget_set_size_request) {
                 api.gtk_widget_set_size_request(win, opts.min_width, opts.min_height);

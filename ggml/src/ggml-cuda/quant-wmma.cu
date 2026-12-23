@@ -2325,9 +2325,12 @@ void ggml_cuda_quant_wmma_prepare(ggml_backend_cuda_context & ctx, const ggml_cg
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = n->src[s];
             if (!src || !src->data || !qwmma_planar_supported_constexpr(src->type)) continue;
+            const ggml_prec acc_p = (ggml_prec) ggml_get_op_params_i32(n, 0);
+            const ggml_prec src_p = (ggml_prec) ggml_get_op_params_i32(n, 3);
             const bool is_standard_mm_w = (n->op == GGML_OP_MUL_MAT && s == 0 &&
                 n->src[1] && n->src[1]->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 &&
-                ggml_get_op_params_i32(n, 3) == GGML_PREC_DEFAULT &&
+                (acc_p == GGML_PREC_DEFAULT || acc_p == GGML_PREC_F16) &&
+                (src_p == GGML_PREC_DEFAULT || src_p == GGML_PREC_F16) &&
                 src->ne[2] == 1 && src->ne[3] == 1 &&
                 n->src[1]->ne[2] == 1 && n->src[1]->ne[3] == 1);
             if (!is_standard_mm_w) {
@@ -2435,6 +2438,10 @@ bool ggml_cuda_quant_wmma_decode_applies(
         const int cc, const int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     if (!ggml_cuda_quant_wmma_enabled() || !qwmma_arch_supported(cc)) return false;
     if (!src0 || !src1 || !dst || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    const ggml_prec acc_p = (ggml_prec) ggml_get_op_params_i32(dst, 0);
+    const ggml_prec src_p = (ggml_prec) ggml_get_op_params_i32(dst, 3);
+    if ((acc_p != GGML_PREC_DEFAULT && acc_p != GGML_PREC_F16) ||
+        (src_p != GGML_PREC_DEFAULT && src_p != GGML_PREC_F16)) return false;
     if (src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) return false;
     if (src1->ne[1] < 1 || src1->ne[1] > 16 || src1->ne[0] != src0->ne[0]) return false;
     if (src1->nb[0] != sizeof(float) || (src1->nb[1] % 16) != 0 || (src1->data && ((uintptr_t) src1->data % 16) != 0)) return false;
@@ -2666,6 +2673,10 @@ bool ggml_cuda_quant_wmma_prefill_applies(
     GGML_DEV_ENV_BOOL(pf_on, "GGML_CUDA_QUANT_WMMA_PREFILL", true);
     if (!pf_on || !ggml_cuda_quant_wmma_enabled() || !qwmma_arch_supported(cc)) return false;
     if (!src0 || !src1 || !dst || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    const ggml_prec acc_p = (ggml_prec) ggml_get_op_params_i32(dst, 0);
+    const ggml_prec src_p = (ggml_prec) ggml_get_op_params_i32(dst, 3);
+    if ((acc_p != GGML_PREC_DEFAULT && acc_p != GGML_PREC_F16) ||
+        (src_p != GGML_PREC_DEFAULT && src_p != GGML_PREC_F16)) return false;
     if (src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) return false;
     if (src1->ne[1] < 17 || src1->ne[0] != src0->ne[0]) return false;
     if (src1->nb[0] != sizeof(float) || (src1->nb[1] % 16) != 0 || (src1->data && ((uintptr_t) src1->data % 16) != 0)) return false;

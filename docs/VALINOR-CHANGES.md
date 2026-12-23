@@ -6,6 +6,18 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-23 — Respect `GGML_PREC_BF16`/`GGML_PREC_F32` in RDNA3/4 FP16 WMMA Kernels (Pixtral / Muse-Glimmer Vision `NaN` Fix)
+
+- **FP16-Activation WMMA Precision Guard (`ggml/src/ggml-cuda/dense-f16.cu`, `ggml/src/ggml-cuda/q4k-planar.cu`, `ggml/src/ggml-cuda/quant-wmma.cu`):**
+  - `ggml_cuda_dense_f16_applies` (default-on `GGML_CUDA_DENSE_F16=1`), `ggml_cuda_dense_f16_image_applies`, `ggml_cuda_router_f16_pair_applies`, `ggml_cuda_q8_planar_{prepare,prefill_applies}`, `ggml_cuda_q4k_planar_{prepare,decode_applies,prefill_applies}`, and `ggml_cuda_quant_wmma_{prepare,decode_applies,prefill_applies}` previously ignored `op_params[0]` (`ggml_prec_set_acc`: `GGML_PREC_BF16` / `GGML_PREC_F32`) and (for `dense_f16*` / `router_f16_pair`) `op_params[3]` (`ggml_prec_set_src`).
+  - On RDNA3/4, this caused Pixtral (`tools/mtmd/models/pixtral.cpp`) and Muse-Glimmer (`tools/mtmd/models/muse-glimmer.cpp`) `Q8_0` mmproj linear layers—explicitly marked `GGML_PREC_BF16`—to bypass MMQ (`block_q8_1`, range `±8.32M`) into unclamped FP16-activation WMMA (`±65,504`). High-contrast images whose SwiGLU activations exceeded `65,504` (isolated to `v.blk.29.ffn_down.weight` on `ffn_swiglu-29`, `max = 68,523.6`) overflowed to `±Inf` → `NaN` patch embeddings → `NaN` LLM logits → runaway `<unk>` generation with `0%` speculative draft acceptance until client timeout.
+  - All RDNA3/4 FP16-activation WMMA dispatchers and planar repacking passes now require `(acc == GGML_PREC_DEFAULT || acc == GGML_PREC_F16) && (src == GGML_PREC_DEFAULT || src == GGML_PREC_F16)`, keeping `GGML_PREC_BF16`/`GGML_PREC_F32` `Q8_0` vision layers on MMQ (and `BF16` weights on native BF16 hipBLAS) with zero impact on LLM decode/prefill (`GGML_PREC_DEFAULT`).
+- **Verified Live on CT121 (`NemoChonk-Nano-95B MXFP4_MOE` + `mmproj Q8_0` + DFlash2, 2× RX 7900 XT TP=2):**
+  - Standalone `mmproj` probe on failing 1685×1824 screenshot (`2,859` tokens): `9,216` `NaN`s (3 tokens from `tok=656`) → **`0` `NaN` / `0` `Inf`**, bit-for-bit identical between `GGML_CUDA_DENSE_F16=1` and `=0` (`5.25 s` vs `5.26 s`).
+  - Live `llama-server` end-to-end on the exact failing prompt: **595.6 s timeout (`45,087` tok, `0 / 45,071` draft acceptance, `NaN` logprobs)** → **`17.17 s` clean `finish_reason=stop`** (`4.12 s` prefill at `707.9 t/s`, `1,743` tok at `135.4 t/s`, `823 / 1,843` = **`44.7%`** draft acceptance, `0` `NaN` logprobs).
+
+---
+
 ## 2026-12-22 — Mixed Prefill+Decode Concurrency Fix & Batched Fragmented KV Park/Restore
 
 - **Hosted-MoE Decode-Deadline Scheduler (`src/llama-ext.h`, `src/llama-context.{h,cpp}`, `tools/server/server-context.cpp`):**

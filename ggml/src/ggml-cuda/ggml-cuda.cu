@@ -12853,15 +12853,20 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // raw gate while writing the new residual, the normalized streams and the inject: kept alive until its last node,
         // so that ggml-alloc does not give their memory to those outputs (it did at most boundaries of the second prompt
         // batch with LLAMA_MOE_DOWN_SUM, refusing the fusion)
-        // only tensors computed by this graph's nodes: an input (the first boundary's residual, the MTP draft's states
-        // from the main model) is the scheduler's to copy and keep
+        // only tensors computed by this graph's nodes or by an earlier split's, not yet placed: an input (the first
+        // boundary's residual, the MTP draft's states from the main model, a copy from another backend) is the
+        // scheduler's to copy and keep. The graph is optimized split by split: the residual of a split's first boundary
+        // is the previous split's last combine, placed by the same ggml-alloc, which gave its memory to the inject at the
+        // 8k prompt of Qwen4 UD-Q3_K_XL (RTX 3090, 22 Dec.: hc_combine-38 under hc_inject-39, the fusion refused, the
+        // normalized streams reserved at half computed whole outside the buffer, out of memory)
         std::unordered_set<const ggml_tensor *> computed;
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             computed.insert(cgraph->nodes[i]);
         }
         const auto keep = [&](ggml_tensor * t, ggml_tensor * until) {
             const ggml_tensor * base = t->view_src ? t->view_src : t;
-            if (computed.count(base)) {
+            if (computed.count(base) || (base->op != GGML_OP_NONE && base->buffer == nullptr && base->data == nullptr &&
+                                         !(base->flags & GGML_TENSOR_FLAG_INPUT))) {
                 params->add_alloc_dep(params->user_data, t, until);
             }
         };

@@ -66,6 +66,7 @@ void ggml_cuda_nemochonk_sparse_w2_col_mxfp4(
 // WP 4.3: LLAMA_NEMOCHONK_PREFILL_HOIST=1 (pre-mixer routing hoist + async D2H of ids)
 bool   ggml_cuda_nemochonk_prefill_f16_enabled();
 bool   ggml_cuda_nemochonk_prefill_ring_enabled();
+bool   ggml_cuda_nemochonk_prefill_nvme_overlap_enabled();
 int    ggml_cuda_nemochonk_prefill_chunk_experts();
 size_t ggml_cuda_nemochonk_prefill_zone_bytes(int cc, const struct ggml_tensor * up_w, const struct ggml_tensor * down_w);
 
@@ -85,9 +86,28 @@ void ggml_cuda_nemochonk_prefill_hoist_notify(
         const struct ggml_tensor * latent_opt);
 
 // Called after routing, before any H2D copies. Only nonresident experts with rows need I/O.
+// When begin/wait_range/finish are non-null and GGML_CUDA_NEMOCHONK_PREFILL_NVME_OVERLAP!=0,
+// prefill_exec submits O_DIRECT reads asynchronously while immediately running resident and
+// already-in-RAM-arena experts.
 struct ggml_cuda_nc_arena_sources {
     void * context;
     void (*acquire)(void *, const std::vector<int32_t> &, const void **, const void **);
+    int  (*begin)(void *,
+                  const std::vector<int32_t> &,
+                  const void **,
+                  const void **,
+                  std::vector<int32_t> * ready_out,
+                  std::vector<int32_t> * pending_out,
+                  std::vector<int32_t> * mapping_out);
+    void (*wait_range)(void *,
+                       const int32_t * experts,
+                       int count,
+                       const void **,
+                       const void **);
+    void (*finish)(void *,
+                   const std::vector<int32_t> &,
+                   const void **,
+                   const void **);
 };
 
 // Executes the 7-node ungated NemoChonk prefill block at cgraph->nodes[i] using RDNA3 FP16 WMMA:

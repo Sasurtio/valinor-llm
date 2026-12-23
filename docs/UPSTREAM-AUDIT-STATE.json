@@ -124,7 +124,9 @@
       "avalon 9caf3ee2b, 35c9544ad, 3576ab260, 0dc8e9635: NVIDIA Ampere perf (low priority for AMD-primary Valinor)",
       "llama.cpp upstream moe-cache & --kv-offload-dir: superseded by Valinor moe-cache.cu & --kv-host-sparse",
       "llama.cpp non-AMD/NVIDIA backends (343 commits): out of scope",
-      "llama.cpp 5ce06fc71f (#31296, NVFP4 MMQ gate/up GLU fusion): depends on NVIDIA Turing+ only #29948/#31188 interleaved MMQ GLU fusion (~650 LOC) and does not activate on AMD RDNA3/4"
+      "llama.cpp 5ce06fc71f (#31296, NVFP4 MMQ gate/up GLU fusion): depends on NVIDIA Turing+ only #29948/#31188 interleaved MMQ GLU fusion (~650 LOC) and does not activate on AMD RDNA3/4",
+      "avalon 79655bb89 (MOE4 K-quant decode-once + Q6_K in MOE4): REVERTED/BLOCKED (revert c0d443eef) due to freriadoc/Avalon#192 bisected gfx1100 SQC GPU page fault (PERMISSION_FAULTS); do not re-port until upstream root-causes and passes 10+ warm-cache soak rounds",
+      "avalon 6dbc434b4 (Q4_K experts fused gu_down): REVERTED/BLOCKED (revert 2190018ce) alongside 79655bb89 due to freriadoc/Avalon#192 Comment 2 Q4_K_M host-spill crash; keep Q4_K on proven two-launch hosted path until #192 is resolved"
     ]
   },
   "implemented": [
@@ -519,10 +521,11 @@
       "upstream_sha": "79655bb891b0d18006462ecbb3bf6677ed8ec216",
       "pr": "",
       "local_sha": "0066bb49f87a31c619622e7635472e810329af5b",
+      "revert_sha": "c0d443eef2a2e4bc0f4a627b5d54d3a35c9d297b",
       "subject": "ggml-cuda : MOE4 decodes each K-quant weight block once for every token, Q6_K in MOE4",
       "mode": "cherry-pick",
-      "status": "implemented",
-      "notes": ""
+      "status": "reverted_blocked",
+      "notes": "Reverted in c0d443eef due to freriadoc/Avalon#192 (bisected gfx1100 SQC PERMISSION_FAULTS GPU page fault on Q6_K/K-quant hosted MOE4 under warm-cache eviction stress)"
     },
     {
       "batch": "Batch 2",
@@ -530,10 +533,11 @@
       "upstream_sha": "6dbc434b435877d3b78ff15b15ce2e65ab8efe8b",
       "pr": "",
       "local_sha": "c47decd9f1f54b23b97d6000270b24ac7ade6087",
+      "revert_sha": "2190018cef3203f4b4a463a2e4c8cab29625da86",
       "subject": "ggml-cuda : Q4_K experts take the fused gate-up + down kernel",
       "mode": "cherry-pick",
-      "status": "implemented",
-      "notes": ""
+      "status": "reverted_blocked",
+      "notes": "Reverted in 2190018ce alongside 79655bb89 (Option A) due to freriadoc/Avalon#192 Comment 2 Q4_K_M host-spill crash; Q4_K remains on proven two-launch hosted path until #192 is root-caused"
     },
     {
       "batch": "Batch 2",
@@ -934,7 +938,8 @@
       "Batch 3"
     ],
     "counts": {
-      "implemented": 69,
+      "implemented": 67,
+      "reverted_blocked": 2,
       "already_covered": 2,
       "deferred": 1
     },

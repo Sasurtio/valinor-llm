@@ -1,5 +1,6 @@
 #include "testing.h"
 
+#include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-queue.h"

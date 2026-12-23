@@ -159,7 +159,7 @@ def main():
     upload_files.append(manifest_path)
     print(f"==> Wrote {manifest_path}")
 
-    release_title = f"Valinor ({args.channel} · {short_commit})"
+    release_title = f"Valinor ({args.channel} - {short_commit})"
     release_body = (
         f"### Valinor Build `{short_commit}` ({args.channel})\n\n"
         f"- **GPU Support:** AMD RDNA2 + RDNA3 + RDNA4 (`gfx10-3-generic`, `gfx11-generic`, `gfx12-generic`)\n"
@@ -169,6 +169,8 @@ def main():
         f"- **Windows:** Run `Valinor-Setup-win-x64.exe` (per-user install, no admin required for updates)\n"
         f"- **Linux:** Run `chmod +x Valinor-Installer-linux-x64.run && ./Valinor-Installer-linux-x64.run` (or `curl -fsSL {base_dl}/install.sh | bash`)\n"
     )
+    notes_file = dist_dir / "RELEASE_NOTES.md"
+    notes_file.write_text(release_body, encoding="utf-8")
 
     if args.dry_run:
         print("==> --dry-run enabled; skipping gh release upload.")
@@ -176,18 +178,18 @@ def main():
         return 0
 
     gh_exe = args.gh or find_gh()
-    # Ensure rolling tag exists / points to current commit, then create or update release
+    # Use --notes-file (never inline multi-line --notes) so Windows .cmd wrappers cannot truncate args on newlines/pipes
     check = subprocess.run([gh_exe, "release", "view", args.tag, "--repo", args.repo], capture_output=True)
     if check.returncode == 0:
         print(f"==> Updating existing GitHub Release {args.tag} on {args.repo}...")
         run_cmd([gh_exe, "release", "edit", args.tag, "--repo", args.repo,
-                 "--title", release_title, "--notes", release_body,
+                 "--title", release_title, "--notes-file", str(notes_file),
                  "--target", commit] + (["--prerelease"] if args.channel == "main" else []))
         run_cmd([gh_exe, "release", "upload", args.tag, "--repo", args.repo, "--clobber"] + [str(f) for f in upload_files])
     else:
         print(f"==> Creating GitHub Release {args.tag} on {args.repo}...")
         cmd = [gh_exe, "release", "create", args.tag, "--repo", args.repo,
-               "--title", release_title, "--notes", release_body,
+               "--title", release_title, "--notes-file", str(notes_file),
                "--target", commit]
         if args.channel == "main":
             cmd.append("--prerelease")

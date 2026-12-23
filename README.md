@@ -12,86 +12,41 @@ It adds native **2-GPU Tensor Parallel (`LLAMA_TP=1`)**, **automatic hardware & 
 
 ## Quick Start
 
-### Linux (ROCm — Primary, Tested)
+The fastest way to run Valinor is to download the pre-built **Valinor Launcher** from [**GitHub Releases**](https://github.com/chaples55/valinor-llm/releases/latest). Every release bundles both the desktop **Valinor Launcher GUI** and `llama-server`, pre-compiled for AMD **RDNA2, RDNA3, and RDNA4** GPUs (`gfx10-3-generic`, `gfx11-generic`, `gfx12-generic`).
 
-#### 1. Build `llama-server`
+### Windows
 
-Tested on AMD RDNA3 (`gfx1100`: RX 7900 XT / XTX) with **ROCm 10.2** (recommended) and **ROCm 7.2**. ROCm 10.2 does not require root — just unpack the tarball and build:
+1. Download **`Valinor-Setup-win-x64.exe`** from the [**Latest Release**](https://github.com/chaples55/valinor-llm/releases/latest) (per-user install to `%LOCALAPPDATA%\Valinor\app`, no admin required for updates) — or grab **`valinor-win-x64-hip.zip`** for a portable folder.
+2. Launch **Valinor Launcher**, click to install/configure the **AMD ROCm 10.2** runtime if prompted, point it at your GGUF folder, select a model, and hit **Start Server**.
 
-```bash
-# Unpack ROCm 10.2 (gfx110X = RDNA3; use gfx120X-all for RDNA4 or gfx103X-all for RDNA2)
-mkdir -p ~/rocm-10.2
-curl -fL https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx110X-all-10.2.0.tar.gz \
-  | tar -xz -C ~/rocm-10.2
-export ROCM_PATH=~/rocm-10.2   # or /opt/rocm if using a system ROCm 7.x install
+> **Verified on Windows 11 + RX 9070 XT (`gfx1201`, 16 GiB):** Full RDNA4 `gfx12` WMMA + Mamba-2 SSD + Native GPU DFlash2 (`545 MiB`) kernels achieve **`181.0 t/s`** BetterBench weighted decode (**`240.3 t/s`** peak JSON, `5,777 t/s` 32k prefill) on `Cascade-3-30B-A3B-Q3_M + DFlash2`, **`148.6 t/s`** on `IQ4_NL_M + DFlash2`, and **`146.4 t/s`** combined decode median on `Qwen4-35B-A3B-UD-Q4_K_XL + DFlash2` with Autopilot ON.
 
-# Clone and build Valinor
-git clone https://github.com/chaples55/valinor-llm && cd valinor-llm
-cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1100 -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH=$ROCM_PATH \
-  -DCMAKE_C_COMPILER=$ROCM_PATH/bin/amdclang \
-  -DCMAKE_CXX_COMPILER=$ROCM_PATH/bin/amdclang++ \
-  -DCMAKE_HIP_COMPILER=$ROCM_PATH/lib/llvm/bin/clang++ \
-  -DCMAKE_HIP_FLAGS="-isystem $ROCM_PATH/include"
-cmake --build build -j$(nproc) --target llama-server
-```
+### Linux
 
-#### 2. Launch with Auto-Configuration (Autopilot)
+1. Download **`Valinor-Installer-linux-x64.run`** from the [**Latest Release**](https://github.com/chaples55/valinor-llm/releases/latest) and run it (no root required):
+   ```bash
+   chmod +x Valinor-Installer-linux-x64.run
+   ./Valinor-Installer-linux-x64.run
+   ```
+   Or install the rolling `main-latest` build in one line:
+   ```bash
+   curl -fsSL https://github.com/chaples55/valinor-llm/releases/download/main-latest/install.sh | bash
+   ```
+   *(Add `--systemd` to `./Valinor-Installer-linux-x64.run --systemd` — or `| bash -s -- --systemd` — to also enable a user systemd service for the headless LAN web UI on port `18479`, or extract **`valinor-linux-x64-hip.tar.gz`** for a portable install.)*
+2. Open **Valinor Launcher** from your application menu (or run `valinor-launcher`), let it set up **ROCm 10.2** automatically if needed, pick your model folder, and click **Start Server**.
 
-On Linux, Valinor automatically detects your AMD GPUs, free VRAM, available system/cgroup RAM, and GGUF model/drafter headers before ROCm starts. In most cases you only need:
+### What's Included in the Valinor Launcher
 
-```bash
-# Start OpenAI-compatible server on http://127.0.0.1:8080 (auto-configures 1 GPU or 2-GPU TP)
-./build/bin/llama-server -m /path/to/model.gguf
+- **Zero-config AMD setup & Autopilot:** Built-in one-click **ROCm 10.2** runtime installer + **Valinor Autopilot**, which automatically detects 1× or 2× AMD GPUs (symmetric or mixed VRAM like 7900 XT + XTX, enabling `LLAMA_TP=1` automatically), free VRAM, system RAM (`16–256+ GB`), GGUF models, drafters (`DFlash2` / `DSpine` / `DSpine2` / `MTP`), draft vocabularies, vision projectors (`--mmproj`), and 512K–1M long-context VRAM reclamation (`--kv-host-sparse`, `--ubatch-fit-nkv`, `--spec-prefill-evict`, `--mmproj-lazy-gpu`).
+- **Live telemetry & management:** Real-time GPU/VRAM/RAM/Allocated Arena/Disk-wear monitoring, live in-progress & recent request tracking (with Vision badges), sub-second **Hot Reload** (`/dev/reconfigure`), saved config profiles, plain-English tooltips, and live-synced named **API Keys**.
+- **Built-in self-updater:** Tracks `stable` or `main-latest` GitHub Releases with SHA-256 verification and one-click rollback.
 
-# Same, with a speculative drafter (DFlash2, DSpine, DSpine2, or MTP — auto-detected)
-./build/bin/llama-server -m /path/to/model.gguf -md /path/to/draft.gguf
+See [tools/valinor-launcher/README.md](tools/valinor-launcher/README.md) for launcher details and [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) for the full GPU/RAM matrix, Linux host tuning (`ulimit -l`, `vm.compact_unevictable_allowed=0`), and every override flag.
 
-# Preview what Autopilot will pick for your machine without loading the model (~20 ms)
-./build/bin/llama-server --valinor-auto-dry-run -m /path/to/model.gguf [-md /path/to/draft.gguf]
-```
+### Running Headless, Without the GUI, or Building From Source
 
-**What Autopilot does for you:**
-- **1 GPU vs 2-GPU TP:** Automatically enables **2-GPU Tensor Parallel (`LLAMA_TP=1`)** when two free compatible AMD GPUs are present, and falls back cleanly to single-GPU mode when only one GPU is free (including inside 1-GPU LXC containers).
-- **Symmetric & mixed VRAM cards:** Works on 1× or 2× **RX 7900 XT**, **RX 7900 XTX**, or mixed **7900 XT + 7900 XTX** (places the larger-VRAM card on rank 0 and balances the expert cache split automatically).
-- **RAM-safe sizing (16 GB – 256+ GB, including 24 / 48 / 80 / 96 / 192 GB):** Continuously scales host expert arena margins, PLE RAM vs disk residency (`LLAMA_PLE_RAM`), and `--cache-ram` automatically so unusual or smaller RAM capacities never starve the expert cache or thrash SSD.
-- **512K–1M Long Context & Dynamic Prefill VRAM Reclamation:** Automatically enables GPU-mapped pinned host sparse KV (`--kv-host-sparse`), live `n_kv` bucket micro-batch sizing (`--ubatch-fit-nkv`), zero-leak native DFlash2/DSpine prefill eviction (`--spec-prefill-evict 16384` + `--spec-skip-prefill-taps`), and RAM-resident lazy-GPU `--mmproj` (`--mmproj-lazy-gpu`) when VRAM benefits and host RAM comfortably fits — reclaiming up to `3.9 GiB` of hot `moe-cache` VRAM on 16–20 GiB GPUs (both Linux and Windows).
-- **Model & drafter detection:** Auto-configures `Nemotron-Labs-Cascade-3-30B-A3B` (all Xylolabs & community quants), `Qwen3.8-Flash-Next`, `Agnes`, `Qwen4-35B-A3B`, `NemoChonk-Nano-95B`, and `Muse-Glimmer-1.5-30B` (all quants including `NVFP4`, `UD-Q*`, `UD-IQ*`, `Q8_0`, `BF16`), detects DFlash2 / DSpine / DSpine2 / MTP drafters, and picks up companion `moe-cache-ranking*.bin` and `nemochonk-en65k.bin` files in the model folder.
-- **Easy overrides:** Any explicit CLI flag or environment variable takes precedence over Autopilot (`CLI > env > Autopilot > default`). Pass `--valinor-auto off` (or `VALINOR_AUTO=0`) to disable it completely, or `LLAMA_TP=0` / `HIP_VISIBLE_DEVICES=0` to force single-GPU mode.
-
-See [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) for the full GPU/RAM matrix, Linux host tuning tips (`ulimit -l`, `vm.compact_unevictable_allowed=0`), and every override flag.
-
----
-
-### Windows (ROCm / HIP — RDNA4 Optimized & Verified)
-
-> **Note:** Verified on Windows 11 with **RX 9070 XT (`gfx1201`, 16 GiB)** using ROCm 10.2 (TheRock wheels): full RDNA4 `gfx12` WMMA + Mamba-2 SSD + Native GPU DFlash2 (`545 MiB`) kernels achieve **`181.0 t/s`** BetterBench weighted decode (**`240.3 t/s`** peak JSON, `5,777 t/s` 32k prefill) on `Cascade-3-30B-A3B-Q3_M + DFlash2`, **`148.6 t/s`** on `IQ4_NL_M + DFlash2` (`114.6 t/s` on `Q4_K_M + DFlash2`, or `125.3 t/s` / `6,887 t/s` 16k PP / **`367.0 t/s`** `S=8` conc no-draft; `7,486 t/s` 8k / `7,192 t/s` 32k PP on `Q3_M` no-draft), and **`146.4 t/s`** BetterBench combined decode median (`179.8 t/s` math, `162.0 t/s` JSON, `157.7 t/s` code; up to `4,300 t/s` warm PP8K / `3,293 t/s` end-to-end BetterBench 32K prefill) on `Qwen4-35B-A3B-UD-Q4_K_XL` + DFlash2 with Autopilot ON. **Valinor Autopilot works on Windows** via pre-HIP `DXGI` + `D3DKMT` + `GlobalMemoryStatusEx` probing, and `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` enables single-GPU dual-rank TP validation. Windows uses the OS page cache rather than Linux's `O_DIRECT` expert arena; multi-GPU physical Windows TP remains untested.
-
-#### 1. Build `llama-server`
-
-From an **x64 Native Tools Command Prompt for Visual Studio** with **ROCm / HIP SDK** (or TheRock ROCm Python wheels) and **Ninja** installed:
-
-```bat
-git clone https://github.com/chaples55/valinor-llm
-cd valinor-llm
-set ROCM_PATH=C:\path\to\rocm
-set PATH=%ROCM_PATH%\bin;%ROCM_PATH%\lib\llvm\bin;%PATH%
-cmake -S . -B build -G Ninja -DGGML_HIP=ON -DGPU_TARGETS=gfx1201 ^
-  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ ^
-  -DCMAKE_PREFIX_PATH=%ROCM_PATH% -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target llama-server
-```
-
-*(Use `-DGPU_TARGETS=gfx1100` for RX 7900 XT/XTX or `gfx1201` for RX 9070 XT / R9700.)*
-
-#### 2. Launch with Autopilot
-
-```bat
-build\bin\llama-server.exe --valinor-auto-dry-run -m C:\models\model.gguf
-build\bin\llama-server.exe -m C:\models\model.gguf [-md C:\models\draft.gguf]
-```
-
-*(Explicit CLI flags or env vars always override Autopilot; pass `--valinor-auto off` to configure manually.)*
+- **No-build headless options:** Every release already includes the standalone `llama-server` CLI binary (`valinor-server -m /path/to/model.gguf` on Linux, `llama-server.exe` on Windows), and `valinor-launcher --headless --ui-host 0.0.0.0 --ui-port 18479` serves the Launcher UI in any browser on headless Linux servers.
+- **Build from source:** Want to compile `llama-server` yourself, run strictly CLI-only without the GUI, target a single GPU architecture, or build with CUDA? Follow [**Build It Yourself (`docs/BUILD-IT-YOURSELF.md`)**](docs/BUILD-IT-YOURSELF.md).
 
 ---
 
@@ -128,6 +83,8 @@ Valinor is tuned for five model families (other models still run via standard `l
 
 | Guide | What's Inside |
 |---|---|
+| [docs/BUILD-IT-YOURSELF.md](docs/BUILD-IT-YOURSELF.md) | Building `llama-server` from source (Linux ROCm/CUDA & Windows HIP) and running headless without the GUI |
+| [tools/valinor-launcher/README.md](tools/valinor-launcher/README.md) | Valinor Launcher desktop GUI, `--headless` web UI mode, CLI updater, and architecture |
 | [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) | Auto-configuration hardware/RAM matrix, dry-run usage, Linux host tuning, and all overrides |
 | [docs/DETAILED-BENCHMARKS.md](docs/DETAILED-BENCHMARKS.md) | Full BetterBench `--quick` tables, 1× vs 2× TP long-context numbers, 24-task evals, and `vtopk` results |
 | [docs/HARDWARE-REPORTS.md](docs/HARDWARE-REPORTS.md) | Cross-hardware performance report tables per model family (GPU, RAM, PCIe Gen, CPU, quants, decode & prefill) |

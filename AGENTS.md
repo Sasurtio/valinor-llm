@@ -10,7 +10,8 @@ Binary: `build/bin/llama-server` (OpenAI-compatible API, default `:8080`).
 
 | File | Contents |
 |---|---|
-| [README.md](README.md) | Overview, BetterBench cards, Linux & Windows Quick Start |
+| [README.md](README.md) | Overview, BetterBench cards, pre-built GUI Releases Quick Start |
+| [docs/BUILD-IT-YOURSELF.md](docs/BUILD-IT-YOURSELF.md) | Source builds (Linux ROCm/CUDA, Windows HIP) & headless CLI-only setup |
 | [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) | GPU/RAM fit matrix, mixed XT+XTX ordering, Linux host tuning, overrides |
 | [docs/VALINOR-FLAGS-REFERENCE.md](docs/VALINOR-FLAGS-REFERENCE.md) | All Valinor CLI flags & env vars with C++ defaults vs Autopilot defaults |
 | [docs/VALINOR-FEATURES.md](docs/VALINOR-FEATURES.md) | TP, DFlash2/DSpine/DSpine2, NemoChonk, RAM cache, `IQ4_KS`, manual launch recipes, CUDA build |

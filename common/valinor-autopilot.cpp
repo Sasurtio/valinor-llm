@@ -717,12 +717,17 @@ valinor_hw_snapshot valinor_probe_hw() {
     hw.probed     = true;
     hw.is_windows = true;
 
-    // 1. Host RAM via Win32 GlobalMemoryStatusEx (zero HIP init)
+    // 1. Host RAM via Win32 GlobalMemoryStatusEx (zero HIP init).
+    //    Clamp available physical RAM by available commit charge so arena sizing never exceeds pagefile/commit headroom.
     MEMORYSTATUSEX ms = {};
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
         hw.ram_total_mib = (uint64_t) (ms.ullTotalPhys / VALINOR_MIB);
-        hw.ram_avail_mib = (uint64_t) (ms.ullAvailPhys / VALINOR_MIB);
+        uint64_t avail_bytes = (uint64_t) ms.ullAvailPhys;
+        if (ms.ullAvailPageFile > 0) {
+            avail_bytes = std::min<uint64_t>(avail_bytes, (uint64_t) ms.ullAvailPageFile);
+        }
+        hw.ram_avail_mib = avail_bytes / VALINOR_MIB;
     }
 
     // 2. AMD GPUs via DXGI + D3DKMT WDDM local segment statistics (zero HIP init;
@@ -1188,6 +1193,7 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
         ov.margin_env_explicit = true;
         ov.margin_env_value    = std::atoll(std::getenv("GGML_CUDA_MOE_ARENA_MARGIN_MB"));
     }
+    ov.arena_mb_env_explicit = env_is_set("GGML_CUDA_MOE_ARENA_MB");
     if (env_is_set("LLAMA_PLE_RAM")) {
         ov.ple_ram_env_explicit = true;
         ov.ple_ram_env_value    = (std::atoi(std::getenv("LLAMA_PLE_RAM")) != 0);
@@ -1691,16 +1697,20 @@ valinor_plan valinor_compute_plan(
     const int64_t avail_mib     = raw_avail_mib > reserved_host_mib ? (raw_avail_mib - reserved_host_mib) : 0;
 
     int64_t margin_mib = 4096;
-    if (!hw.is_windows && ov.margin_env_explicit && ov.margin_env_value >= 0) {
+    if (ov.margin_env_explicit && ov.margin_env_value >= 0) {
         margin_mib            = ov.margin_env_value;
         plan.margin_from_user = true;
     } else if (avail_mib > 0) {
-        // Proportional OS/runtime safety margin (8.5% Linux, 10% Windows) rounded to 512 MiB,
-        // avoiding brittle 32/64/128 GB step cliffs on 24, 48, 80, 96, 192, or 256 GB systems.
-        const int64_t pct   = hw.is_windows ? 100 : 85; // per-mille
-        const int64_t min_m = hw.is_windows
+        // Proportional OS/runtime safety margin sized from CURRENTLY FREE/AVAILABLE RAM
+        // (8.5% Linux, 10% Windows) rounded to 512 MiB, avoiding brittle 32/64/128 GB step cliffs
+        // and gracefully scaling down on low-free-RAM hosts instead of starving the arena.
+        const int64_t pct = hw.is_windows ? 100 : 85; // per-mille
+        int64_t min_m = hw.is_windows
             ? (avail_mib < 24576 ? 2048 : 3072)
             : (avail_mib < 20480 ? 1536 : 2048);
+        if (avail_mib < (hw.is_windows ? 8192 : 6144)) {
+            min_m = std::min<int64_t>(min_m, std::max<int64_t>(1024, round_down_512(avail_mib / 3)));
+        }
         const int64_t max_m = 10240;
         margin_mib = std::clamp<int64_t>(round_down_512((avail_mib * pct) / 1000), min_m, max_m);
 
@@ -1717,22 +1727,34 @@ valinor_plan valinor_compute_plan(
             }
         }
 
-        // Under Linux PARTIAL_ARENA the arena consumes RAM right up to (avail - margin) with zero
-        // spare expert headroom left over for mmap'd PLE, KFD page tables, long-prompt scratch, or
-        // desktop memory spikes. Raise the proportional margin to 11% (and >= 6144 MiB on 48+ GiB
-        // systems) only when experts still do not fit after the PIN_ALL rescue nudge above.
-        // Under dual-GPU TP=2, each rank allocates its own post-arena host buffers (CPU sched,
-        // moe_hosted/ring mapped buffers, ROCm/KFD tables) while bypassing moe-ram-budget.h's
-        // multi-card reserve (each TP rank sees n_devices=1), so add +2048 MiB for the second card.
+        // Under SSD streaming (Linux PARTIAL_ARENA / Windows WIN_ARENA), the host arena greedily
+        // consumes RAM right up to (live_avail - margin) with zero spare expert headroom left over
+        // for disk-backed PLE, KFD/WDDM page tables, long-prompt scratch, or active desktop apps.
+        // Raise the streaming margin proportionally to currently free RAM (11% Linux, 15% Windows),
+        // and add a smooth active-pressure cushion when >25% of total RAM is already occupied by
+        // other running processes (capped at 20% Linux / 25% Windows of currently free RAM so
+        // low-free-RAM hosts still keep 75-80% of free RAM for the expert arena).
         const int64_t check_room = avail_mib > margin_mib ? (avail_mib - margin_mib) : 0;
         const bool will_be_partial = (expert_mib > 0 && expert_mib > check_room);
-        if (!hw.is_windows && !gpu0.is_unified && will_be_partial) {
-            int64_t partial_m = std::clamp<int64_t>(round_down_512((avail_mib * 110) / 1000), min_m, max_m);
+        if (!gpu0.is_unified && will_be_partial) {
+            const int64_t stream_pct = hw.is_windows ? 150 : 110;
+            const int64_t stream_cap = hw.is_windows ? 12288 : 10240;
+            int64_t partial_m = std::clamp<int64_t>(round_down_512((avail_mib * stream_pct) / 1000), min_m, stream_cap);
             if (avail_mib >= 48 * 1024) {
-                partial_m = std::max<int64_t>(partial_m, 6144);
+                partial_m = std::max<int64_t>(partial_m, hw.is_windows ? 7168 : 6144);
+            }
+            if (hw.ram_total_mib > 0 && (uint64_t) raw_avail_mib < hw.ram_total_mib) {
+                const int64_t in_use_mib = (int64_t) (hw.ram_total_mib - (uint64_t) raw_avail_mib);
+                const int64_t quiet_in_use = (int64_t) (hw.ram_total_mib / 4);
+                if (in_use_mib > quiet_in_use) {
+                    const int64_t pressure_add = std::min<int64_t>(2048, round_down_512((in_use_mib - quiet_in_use) / 16));
+                    const int64_t avail_share_cap = std::max<int64_t>(
+                            min_m, round_down_512((avail_mib * (hw.is_windows ? 250 : 200)) / 1000));
+                    partial_m = std::min<int64_t>(stream_cap, std::min<int64_t>(avail_share_cap, partial_m + pressure_add));
+                }
             }
             if (plan.use_tp && !plan.same_gpu_tp) {
-                partial_m = std::min<int64_t>(partial_m + 2048, 12288);
+                partial_m = std::min<int64_t>(partial_m + 2048, hw.is_windows ? 14336 : 12288);
             }
             margin_mib = std::max<int64_t>(margin_mib, partial_m);
         }
@@ -1745,7 +1767,7 @@ valinor_plan valinor_compute_plan(
     if (is_muse_glimmer) {
         plan.host_tier_desc = muse_partial_offload ? "DENSE_PARTIAL" : "DENSE_VRAM";
     } else if (hw.is_windows) {
-        plan.host_tier_desc = plan.partial_arena_expected ? "WIN_PAGING" : "WIN_PAGE_CACHE";
+        plan.host_tier_desc = plan.partial_arena_expected ? "WIN_ARENA" : "WIN_PAGE_CACHE";
     } else {
         plan.host_tier_desc = plan.partial_arena_expected ? "PARTIAL_ARENA" : "PIN_ALL";
     }
@@ -1833,11 +1855,11 @@ valinor_plan valinor_compute_plan(
     }
 
     if (plan.partial_arena_expected) {
-        char buf[256];
+        char buf[320];
         if (hw.is_windows) {
             std::snprintf(buf, sizeof(buf),
                     "experts (%.1f GiB) exceed available RAM room (%.1f GiB after %lld MiB margin): "
-                    "setting --cache-ram 0 (cold experts page via Windows file cache / SSD)",
+                    "using bounded Windows Direct-I/O host arena with --cache-ram 0 (cold experts stream from SSD)",
                     (double) expert_mib / 1024.0, (double) ram_room_mib / 1024.0, (long long) margin_mib);
         } else {
             std::snprintf(buf, sizeof(buf),
@@ -1846,6 +1868,13 @@ valinor_plan valinor_compute_plan(
                     (double) expert_mib / 1024.0, (double) ram_room_mib / 1024.0, (long long) margin_mib);
         }
         plan.warnings.push_back(buf);
+        if (ram_room_mib <= 2048) {
+            std::snprintf(buf, sizeof(buf),
+                    "currently free host RAM room is very low (%.1f GiB after %lld MiB margin): "
+                    "close other applications or lower GGML_CUDA_MOE_ARENA_MARGIN_MB for faster SSD streaming",
+                    (double) ram_room_mib / 1024.0, (long long) margin_mib);
+            plan.warnings.push_back(buf);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2192,8 +2221,11 @@ valinor_plan valinor_compute_plan(
         }
     }
 
-    if (!is_muse_glimmer && !hw.is_windows && !ov.margin_env_explicit) {
+    if (!is_muse_glimmer && !ov.margin_env_explicit) {
         add_env("GGML_CUDA_MOE_ARENA_MARGIN_MB", std::to_string(plan.arena_margin_mib));
+    }
+    if (!is_muse_glimmer && hw.is_windows && plan.partial_arena_expected && !ov.arena_mb_env_explicit) {
+        add_env("GGML_CUDA_MOE_ARENA_MB", "auto");
     }
     if (plan.emit_ple_ram_env && !ov.ple_ram_env_explicit) {
         add_env("LLAMA_PLE_RAM", "0");
@@ -2390,7 +2422,12 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
         ++shown;
     }
     oss << " | RAM avail: " << (plan.hw.ram_avail_mib / 1024) << "."
-        << ((plan.hw.ram_avail_mib % 1024) * 10 / 1024) << " GiB\n";
+        << ((plan.hw.ram_avail_mib % 1024) * 10 / 1024);
+    if (plan.hw.ram_total_mib > 0) {
+        oss << "/" << (plan.hw.ram_total_mib / 1024) << "."
+            << ((plan.hw.ram_total_mib % 1024) * 10 / 1024);
+    }
+    oss << " GiB\n";
 
     // Line 2: detected model & draft
     const uint64_t exp_mib   = plan.model.expert_bytes / VALINOR_MIB;

@@ -37,7 +37,7 @@ cmake --build build -j$(nproc) --target llama-server
 ```
 
 - `-isystem $ROCM_PATH/include` is required when distro headers exist in `/usr/include/hip` (avoids `__ocml_exp10_f32` errors).
-- Windows HIP (ROCm 10.2 TheRock wheels or HIP SDK): builds & runs on `gfx1201` (RX 9070 XT) with Autopilot enabled (pre-HIP `DXGI` + `D3DKMT` + `GlobalMemoryStatusEx`). Linux `O_DIRECT` arena is disabled on Windows (`WIN_PAGE_CACHE` / `WIN_PAGING`).
+- Windows HIP (ROCm 10.2 TheRock wheels or HIP SDK): builds & runs on `gfx1201` (RX 9070 XT) with Autopilot enabled (pre-HIP `DXGI` + `D3DKMT` + `GlobalMemoryStatusEx`). Uses `WIN_PAGE_CACHE` when experts fit in free RAM and a bounded Direct-I/O host arena (`WIN_ARENA`, `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`) + Windows working-set release for copied dense tensors and disk-backed PLE when streaming from SSD.
 - CUDA: `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<sm>` (builds, not primary-tuned).
 
 ---
@@ -79,7 +79,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 
 ## Continuous RAM Sizing & Linux Host Tuning
 
-- **Smooth proportional RAM sizing (16 GB – 256+ GB, incl. 24/48/80/96/192 GB):** `margin = clamp(avail * 8.5% Linux / 10% Win, min_m, 10240)` with generalized `-1024 MiB` `PIN_ALL` rescue nudge; `--cache-ram` scales continuously at 45% (Linux) / 40% (Win) of excess headroom above 4 GiB up to `32768 MiB` (`0` whenever `PARTIAL_ARENA` / `WIN_PAGING` or headroom `< 6 GiB`). Auto-enables `--kv-host-sparse`, `--mmproj-lazy-gpu`, and `--spec-prefill-evict 16384` only when host RAM comfortably fits without pushing experts into `PARTIAL_ARENA`/`WIN_PAGING` (kept off on Strix Halo unified APUs and dense `muse-glimmer`).
+- **Smooth free-RAM-aware sizing (16 GB – 256+ GB, incl. 24/48/80/96/192 GB):** `margin` scales off **currently free/available RAM** (`avail * 8.5% Linux / 10% Win`, rising to `11% Linux / 15% Win` + active-pressure cushion under `PARTIAL_ARENA` / `WIN_ARENA` SSD streaming, with generalized `-1024 MiB` `PIN_ALL` rescue nudge); `--cache-ram` scales continuously at 45% (Linux) / 40% (Win) of excess headroom above 4 GiB up to `32768 MiB` (`0` whenever `PARTIAL_ARENA` / `WIN_ARENA` or headroom `< 6 GiB`). Auto-enables `--kv-host-sparse`, `--mmproj-lazy-gpu`, and `--spec-prefill-evict 16384` only when host RAM comfortably fits without pushing experts into `PARTIAL_ARENA`/`WIN_ARENA` (kept off on Strix Halo unified APUs and dense `muse-glimmer`).
 - **Host sysctl/limits (recommended):**
   - `ulimit -l unlimited` (or `LimitMEMLOCK=infinity` in systemd)
   - `sysctl -w vm.compact_unevictable_allowed=0`

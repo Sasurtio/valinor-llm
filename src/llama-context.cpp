@@ -1595,6 +1595,26 @@ void llama_context::synchronize() {
         has_evaluated_once = true;
     }
 
+#if defined(_WIN32)
+    // Release faulted pages of disk-backed lazy tensors (e.g., 35.7 GiB PLE table) from the active
+    // Windows working set back onto the Standby list so long sessions never starve ullAvailPhys while
+    // keeping warm rows available for fast soft-fault reuse when physical RAM is free.
+    if (!model.can_prefetch.empty() && n_queued_tokens > 0) {
+        static const bool keep_ws = getenv("LLAMA_WIN_KEEP_WS") && atoi(getenv("LLAMA_WIN_KEEP_WS")) != 0;
+        if (!keep_ws) {
+            win_lazy_ws_tokens += n_queued_tokens;
+            if (n_queued_tokens >= 32 || win_lazy_ws_tokens >= 256) {
+                win_lazy_ws_tokens = 0;
+                for (const ggml_tensor * t : model.can_prefetch) {
+                    if (t && t->data) {
+                        llama_release_mapped_working_set(t->data, ggml_nbytes(t));
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     n_queued_tokens = 0;
     t_compute_start_us = 0;
     is_synced = true;

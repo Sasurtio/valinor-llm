@@ -6,6 +6,27 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-22 — Bounded-RAM SSD Streaming (`WIN_ARENA`) & Free-RAM-Aware Autopilot Margin
+
+- **Windows Bounded Direct-I/O Host Expert Arena (`ggml/src/ggml-cuda/moe-cache.cu`):**
+  - Ported the Linux bounded `moe_expert_arena` to Windows (`GGML_CUDA_MOE_ARENA_MB=auto` default on both Linux and Windows) so RAM-limited hosts streaming 100+ GiB MoE models (e.g., `Agnes-3.0-Qwen` `101.8 GiB` on 32–64 GB RAM) never starve system RAM through unbounded `MapViewOfFile` page faults.
+  - Resolves mapped GGUF backing files via `VirtualQuery` + `K32GetMappedFileNameW` (`\\?\GLOBALROOT...`) and reads 4096-aligned expert spans concurrently across 8 reader threads using `CreateFileW(..., FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS)` + per-thread `OVERLAPPED` events — zero Windows page-cache or working-set bloat.
+  - Allocates per-shape `VirtualAlloc(MEM_RESERVE)` spans committed in 1 GiB pieces with a live free-RAM & WDDM commit guard (`min(ullAvailPhys, ullAvailPageFile - upcoming_vram_bytes)`), registering pieces with `hipHostRegister` up to a safe WDDM GART ceiling (`48% RAM - 2 GiB`, overrideable via `GGML_CUDA_MOE_ARENA_PIN=0` / `GGML_CUDA_MOE_ARENA_PIN_MAX_MB`) and automatically routing any unregistered arena tail through the pinned staging/bounce buffer.
+  - Hardened arena slot allocation on **both Linux and Windows** so `sum(n_of[k] * slot)` is strictly clamped `<= want` even when `want < sum(floor_of[k] * slot)` on very low free-RAM hosts or multi-shape models; fixed Windows `moe_cache_pin_experts` cap to respect `min(0.72 * TotalPhys - 1 GiB, live_avail - margin)`; added optional `GGML_CUDA_MOE_ARENA_SEED=0` opt-out.
+- **Windows Working-Set Protection for Dense Weights & Disk-Backed PLE (`src/llama-mmap.{h,cpp}`, `src/llama-model-loader.cpp`, `src/llama-context.{h,cpp}`):**
+  - `llama_model_loader::init_mappings` now excludes `_exps` and `_chexps` tensors from Windows `PrefetchVirtualMemory` whenever experts exceed currently free RAM less margin (or an explicit arena is requested), preventing 60+ GiB SSD prefetch storms at model load.
+  - Added `llama_release_mapped_working_set()` (inward page-aligned `VirtualUnlock` on Windows) to move faulted `MapViewOfFile` pages out of the active process working set onto Windows's reclaimable Standby list (preserving warm soft-fault reuse without draining `ullAvailPhys`): called on copied GPU-offloaded dense tensors (`~5.0 GiB` on Agnes) after `load_all_data` and on disk-backed lazy tensors (`per_layer_token_embd`, `35.7 GiB` on Agnes) after prefill batches / every 256 decode tokens (`LLAMA_WIN_KEEP_WS=1` diagnostic opt-out).
+- **Free-RAM-Aware Autopilot Margin Sizing (`common/valinor-autopilot.{h,cpp}`, `tests/test-valinor-autopilot.cpp`):**
+  - Sized `GGML_CUDA_MOE_ARENA_MARGIN_MB` strictly from **currently free/available RAM** (Linux `MemAvailable`/cgroup v2; Windows `min(ullAvailPhys, ullAvailPageFile)`), now emitted and overrideable on **both Linux and Windows** (replacing `WIN_PAGING` with `WIN_ARENA` + `GGML_CUDA_MOE_ARENA_MB=auto` and printing `RAM avail: X.X/Y.Y GiB`).
+  - Under SSD streaming (`PARTIAL_ARENA` / `WIN_ARENA`), raised the proportional free-RAM margin to `11%` Linux / `15%` Windows (`6144` / `7168 MiB` floor at `>= 48 GiB` free, `+2048 MiB` TP=2) and added a smooth active-pressure cushion when `> 25%` of total RAM is already occupied by running apps (capped at `20%` Linux / `25%` Windows of currently free RAM, and scaling `min_m` down to `avail / 3` on `< 8 GiB` free hosts so tight systems stay usable).
+- **Verified Live on RX 9070 XT (16 GiB, 64 GB Windows ROCm 10.2) & Unit Tests:**
+  - `test-valinor-autopilot`: all checks PASS (including 6 new free-RAM margin & `WIN_ARENA` scenarios).
+  - **`avalon-agnes-iq4xs-packed.gguf` (`101.8 GiB`, zero-flag Autopilot, `ctx=131072`):** Previously starved Windows down to `host avail 317 MiB` after 2 short prompts; now loads dense in `3.8 s` (`4,975 MiB` dense WS released), commits & pins a `22.0 GiB` (`8,800`-slot) Direct-I/O host arena (`2.07 GB/s` seed), completes `52,861` Direct-I/O SSD reads (`0` failed, `0` refused, `fill avg 159 us` vs old `582 us`, `69.2 t/s` prefill / `14.6 t/s` decode) while keeping **`18.7 GiB` physical RAM free (`19,152 MiB`)** and **`5.0–6.1 GiB` commit headroom (`5,061–6,207 MiB`)** rock-flat across all prompts (`WS` drift only `78 MiB`).
+  - **Tight RAM-limited cap (`GGML_CUDA_MOE_ARENA_MB=12288`):** `12.0 GiB` pinned arena, `60,941` Direct-I/O reads (`0` failed), `28.4 GiB` physical RAM free and flat (`WS` `14,384 → 14,563 MiB`), `59.7 t/s` prefill / `11.7 t/s` decode.
+  - **Fits-in-RAM regression (`Cascade-3-30B-A3B-IQ4_NL_M` + `DFlash2`):** `WIN_PAGE_CACHE` preserved cleanly (`12.3 s` load, `2,257 MiB` dense WS released, `78.9 t/s` decode).
+
+---
+
 ## 2026-12-22 — Elided-Rescue OOM/Leak Fixes & Safer Autopilot Reserve/Spare Defaults (#5)
 
 - **Fix monotonic VRAM leak in eager elided-node rescues (`ggml/src/ggml-cuda/{common.cuh,ggml-cuda.cu}`):**

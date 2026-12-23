@@ -679,6 +679,9 @@ private:
 
     bool has_evaluated_once = false;
     bool is_synced          = true;
+#if defined(_WIN32)
+    uint32_t win_lazy_ws_tokens = 0;
+#endif
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

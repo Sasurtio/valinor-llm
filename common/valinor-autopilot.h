@@ -136,6 +136,7 @@ struct valinor_user_overrides {
     int         pct0_env_value          = 50;
     bool        margin_env_explicit     = false;
     int64_t     margin_env_value        = 0;
+    bool        arena_mb_env_explicit   = false;
     bool        ple_ram_env_explicit    = false;
     bool        ple_ram_env_value       = false;
     bool        reserve_env_explicit    = false;

@@ -122,9 +122,13 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `GGML_CUDA_OOM_SPARE_MB` | `512` (`LLAMA_TP=1`), `0` (1-GPU) | `512` (≥14 GiB free MoE, 1× & 2× TP), `256` (<14 GiB free or same-GPU TP) | Reusable emergency VRAM spare (split `1/8, 1/8, 3/4`, held back before `moe-cache` sizing; intact blocks returned after eager elided rescues). |
 | `GGML_CUDA_MOE_CACHE_PRELOAD` | unset | Auto-discovers `moe-cache-ranking*.bin` in model dir | Path to expert heat-ranking `.bin` file used to prefill the GPU cache and host arena. |
 | `GGML_CUDA_MOE_CACHE_RANKING_PRELOAD` | unset | unset | Alias for `GGML_CUDA_MOE_CACHE_PRELOAD`. |
-| `GGML_CUDA_MOE_ARENA_MARGIN_MB` | `4096` | `10240` (128 GB), `4096` (64 GB), `2048` (32 GB) | System RAM (MiB) left free when auto-sizing the host expert arena. |
-| `GGML_CUDA_MOE_ARENA_MB` | auto | auto | Fix the host expert arena to an exact size in MiB (`0` disables the arena and uses OS page cache). |
-| `LLAMA_PLE_RAM` | auto (`host + ple + 2×margin ≤ room`) | auto (emits `0` when PLE doesn't fit alongside experts + requested `--cache-ram`) | Load `per_layer_token_embd` n-gram table into RAM (`1` = force RAM, `0` = keep mmap'd in OS page cache). |
+| `GGML_CUDA_MOE_ARENA_MARGIN_MB` | `4096` | Free-RAM proportional (`8.5%` Linux / `10%` Win; `11%` / `15%` + active-pressure cushion under SSD streaming) | System RAM (MiB) left free outside the host expert arena on Linux & Windows (sized from currently free RAM). |
+| `GGML_CUDA_MOE_ARENA_MB` | `auto` (Linux & Windows) | `auto` (emitted explicitly on Windows `WIN_ARENA`) | Fix the host expert arena to an exact size in MiB (`auto` uses `O_DIRECT` / Win `FILE_FLAG_NO_BUFFERING` arena when experts exceed free RAM; `0` disables the arena and uses OS page cache). |
+| `GGML_CUDA_MOE_ARENA_PIN` | `1` | `1` | Windows arena: register committed arena pieces with `hipHostRegister` up to safe WDDM GART cap (`0` uses staged `VirtualAlloc` only). |
+| `GGML_CUDA_MOE_ARENA_PIN_MAX_MB` | `~48% RAM - 2 GiB` | unset | Windows arena: cap on pinned (`hipHostRegister`) arena MiB; any committed arena slots above this cap stay in RAM and stage through the pinned bounce buffer. |
+| `GGML_CUDA_MOE_ARENA_SEED` | `1` | `1` | Pre-fill host arena slots from SSD at startup (`0` skips startup seed and populates lazily on demand). |
+| `LLAMA_PLE_RAM` | auto (`host + ple + 2×margin ≤ room`) | auto (emits `0` when PLE doesn't fit alongside experts + requested `--cache-ram`) | Load `per_layer_token_embd` n-gram table into RAM (`1` = force RAM, `0` = keep mmap'd in OS page cache / Windows Standby). |
+| `LLAMA_WIN_KEEP_WS` | `0` | `0` | Windows diagnostic: set `1` to keep faulted disk-backed lazy tensor (PLE) pages in the active process working set instead of releasing them to Standby via `VirtualUnlock`. |
 | `GGML_CUDA_MOE_MLOCK` | `1` | `1` | Lock host-arena experts in RAM (`mlock`) so Linux compaction cannot move them (`0` disables). |
 | `GGML_CUDA_MOE_PIN` | `1` | `1` | Register host expert memory with the GPU driver for zero-copy DMA (`0` disables). |
 | `GGML_CUDA_MOE_GPU_FAST` | `1` under `LLAMA_TP=1`, `0` on 1-GPU | `1` (TP=2 & NemoChonk) | Enable GPU-direct fast-path MoE execution when all active experts are cache hits. |

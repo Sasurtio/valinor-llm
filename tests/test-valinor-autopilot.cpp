@@ -565,7 +565,8 @@ static void test_windows_9070xt_with_igpu() {
     CHECK(plan.device_name == "ROCm0");
     CHECK(plan.n_ctx == 131072);
     CHECK(plan.host_tier_desc == "WIN_PAGE_CACHE");
-    CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
+    CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == std::to_string(plan.arena_margin_mib));
+    CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MB").empty());
     CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
     CHECK(valinor_format_plan_summary(plan, false).find("RDNA4(gfx1201,") != std::string::npos);
 
@@ -713,7 +714,7 @@ static void test_unusual_ram_capacities_linux_and_windows() {
         CHECK(plan.n_batch == 32768);
         CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
     }
-    // 4) 24 GB Windows (18 GiB avail) + Qwen4-35B 18.5 GiB -> WIN_PAGING, cache_ram=0, warning emitted
+    // 4) 24 GB Windows (18 GiB avail) + Qwen4-35B 18.5 GiB -> WIN_ARENA, cache_ram=0, warning emitted
     {
         valinor_hw_snapshot hw;
         hw.probed        = true;
@@ -724,7 +725,9 @@ static void test_unusual_ram_capacities_linux_and_windows() {
         const auto plan = valinor_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
         CHECK(plan.active);
         CHECK(plan.partial_arena_expected);
-        CHECK(plan.host_tier_desc == "WIN_PAGING");
+        CHECK(plan.host_tier_desc == "WIN_ARENA");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MB") == "auto");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == std::to_string(plan.arena_margin_mib));
         CHECK(plan.cache_ram_mib == 0);
         CHECK(plan.n_batch == 8192);
         CHECK(!plan.warnings.empty());
@@ -2367,6 +2370,145 @@ static void test_reserve_and_oom_spare_safety_policy() {
     }
 }
 
+static void test_free_ram_margin_and_ssd_streaming() {
+    constexpr uint64_t AGNES_EXP_MIB   = 62406; // ~60.9 GiB packed experts
+    constexpr uint64_t AGNES_PLE_MIB   = 36621; // ~35.7 GiB PLE table
+    constexpr uint64_t AGNES_DENSE_MIB = 5120;  // ~5.0 GiB dense weights
+    const auto m_agnes = make_qwen38(AGNES_EXP_MIB, AGNES_DENSE_MIB, VALINOR_DRAFT_NONE, 0, AGNES_PLE_MIB);
+
+    // 1) Windows 64 GiB host (61.7 GiB usable, 43.4 GiB currently free) + RX 9070 XT + Agnes 101.8 GiB:
+    //    Selects WIN_ARENA with Direct-I/O host arena, enforces 15% free-RAM margin (6656 MiB), PLE on disk.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 63200; // ~61.7 GiB
+        hw.ram_avail_mib = 44490; // ~43.4 GiB
+        hw.gpus.push_back(make_gpu(0, 0, 100306, 2021, 1500));
+        hw.gpus.push_back(make_gpu(1, 1, 120001, 16191, 200));
+
+        const auto plan = valinor_compute_plan(hw, m_agnes, {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "WIN_ARENA");
+        CHECK(plan.arena_margin_mib == 6656); // 15% of 43.4 GiB rounded down to 512 MiB
+        CHECK(!plan.ple_in_ram && plan.emit_ple_ram_env);
+        CHECK(plan.cache_ram_mib == 0);
+        CHECK(plan.ctx_checkpoints == 4);
+        CHECK(find_env(plan, "LLAMA_PLE_RAM") == "0");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MB") == "auto");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "6656");
+        const std::string s = valinor_format_plan_summary(plan, false);
+        CHECK(s.find("WIN_ARENA (margin 6656 MiB)") != std::string::npos);
+        CHECK(s.find("RAM avail: 43.4/61.7 GiB") != std::string::npos);
+    }
+
+    // 2) Same 64 GiB Windows host under heavy desktop load vs idle 24 GiB host with the SAME 20 GiB free:
+    //    Margin adapts strictly to currently free RAM (not total RAM), AND adds an active-pressure cushion
+    //    when >25% of total RAM is occupied by other apps (capped so >= 75% of free RAM stays for the arena).
+    {
+        valinor_hw_snapshot hw_busy64;
+        hw_busy64.probed        = true;
+        hw_busy64.is_windows    = true;
+        hw_busy64.ram_total_mib = 64 * 1024;
+        hw_busy64.ram_avail_mib = 20 * 1024; // 44 GiB actively in use by other apps!
+        hw_busy64.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+        const auto p_busy64 = valinor_compute_plan(hw_busy64, m_agnes, {});
+        CHECK(p_busy64.active && p_busy64.partial_arena_expected);
+        CHECK(p_busy64.host_tier_desc == "WIN_ARENA");
+        CHECK(p_busy64.arena_margin_mib == 4608); // 3072 (15%) + 1536 pressure cushion <= 5120 (25% cap)
+        CHECK(p_busy64.ctx_checkpoints == 2);     // < 36 GiB avail -> tighter checkpoints
+
+        valinor_hw_snapshot hw_idle24 = hw_busy64;
+        hw_idle24.ram_total_mib = 24 * 1024;
+        hw_idle24.ram_avail_mib = 20 * 1024; // only 4 GiB in use (17% <= 25%)
+        const auto p_idle24 = valinor_compute_plan(hw_idle24, m_agnes, {});
+        CHECK(p_idle24.active && p_idle24.partial_arena_expected);
+        CHECK(p_idle24.arena_margin_mib == 3072); // pure 15% of 20 GiB free, no active-pressure boost
+        CHECK(p_busy64.arena_margin_mib > p_idle24.arena_margin_mib);
+
+        // Same 64 GiB host with only 10 GiB free: scales down so arena still keeps ~8 GiB (never frozen at 6+ GiB!)
+        valinor_hw_snapshot hw_low64 = hw_busy64;
+        hw_low64.ram_avail_mib = 10 * 1024;
+        const auto p_low64 = valinor_compute_plan(hw_low64, m_agnes, {});
+        CHECK(p_low64.active && p_low64.partial_arena_expected);
+        CHECK(p_low64.arena_margin_mib == 2560); // 25% cap of 10 GiB free -> leaves 7.5 GiB for arena
+        CHECK(p_low64.arena_margin_mib < p_busy64.arena_margin_mib);
+    }
+
+    // 3) RAM-limited 32 GiB Windows host (22 GiB free and 12 GiB free) streaming Agnes 101.8 GiB
+    {
+        valinor_hw_snapshot hw32;
+        hw32.probed        = true;
+        hw32.is_windows    = true;
+        hw32.ram_total_mib = 32 * 1024;
+        hw32.ram_avail_mib = 22 * 1024;
+        hw32.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+        const auto p22 = valinor_compute_plan(hw32, m_agnes, {});
+        CHECK(p22.active && p22.host_tier_desc == "WIN_ARENA");
+        CHECK(p22.arena_margin_mib == 3072); // 15% of 22 GiB = 3379 -> 3072 (in_use=10G, excess=2G -> +0)
+        CHECK(find_env(p22, "GGML_CUDA_MOE_ARENA_MB") == "auto");
+        CHECK(find_env(p22, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "3072");
+
+        hw32.ram_avail_mib = 12 * 1024; // 20 GiB actively used
+        const auto p12 = valinor_compute_plan(hw32, m_agnes, {});
+        CHECK(p12.active && p12.host_tier_desc == "WIN_ARENA");
+        CHECK(p12.arena_margin_mib == 2560); // 2048 + 512 pressure cushion <= 3072 (25% cap)
+        CHECK(p12.arena_margin_mib < p22.arena_margin_mib);
+    }
+
+    // 4) Ultra-low currently-free RAM (3 GiB free on 16 GiB Windows): margin scales down below 2048 and warns
+    {
+        valinor_hw_snapshot hw_tiny;
+        hw_tiny.probed        = true;
+        hw_tiny.is_windows    = true;
+        hw_tiny.ram_total_mib = 16 * 1024;
+        hw_tiny.ram_avail_mib = 3 * 1024;
+        hw_tiny.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+        const auto p_tiny = valinor_compute_plan(hw_tiny, m_agnes, {});
+        CHECK(p_tiny.active && p_tiny.partial_arena_expected);
+        CHECK(p_tiny.arena_margin_mib == 1024); // avail/3 = 1024, never consumes 100% of free RAM
+        CHECK(p_tiny.warnings.size() >= 2);     // partial arena note + low free RAM warning
+    }
+
+    // 5) Explicit Windows user overrides for GGML_CUDA_MOE_ARENA_MARGIN_MB & GGML_CUDA_MOE_ARENA_MB are respected
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 42 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+
+        valinor_user_overrides ov;
+        ov.margin_env_explicit   = true;
+        ov.margin_env_value      = 8192;
+        ov.arena_mb_env_explicit = true;
+        const auto plan = valinor_compute_plan(hw, m_agnes, ov);
+        CHECK(plan.active && plan.partial_arena_expected);
+        CHECK(plan.arena_margin_mib == 8192 && plan.margin_from_user);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MB").empty());
+        CHECK(valinor_format_plan_summary(plan, false).find("margin 8192 MiB [user]") != std::string::npos);
+    }
+
+    // 6) Linux busy 64 GiB host (only 20 GiB free, 44 GiB in use) streaming Agnes: scales from currently free RAM
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = false;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 20 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+        const auto plan = valinor_compute_plan(hw, m_agnes, {});
+        CHECK(plan.active && plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "PARTIAL_ARENA");
+        CHECK(plan.arena_margin_mib == 3584); // 2048 (11% of 20G) + 1536 pressure cushion <= 4096 (20% cap)
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "3584");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2396,6 +2538,7 @@ int main() {
     test_concurrency_deadline_and_mmproj_ttl();
     test_nemotron_cascade3_matrix_and_tp();
     test_reserve_and_oom_spare_safety_policy();
+    test_free_ram_margin_and_ssd_streaming();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

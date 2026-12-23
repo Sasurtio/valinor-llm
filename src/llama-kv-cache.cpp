@@ -599,6 +599,11 @@ llama_kv_cache::llama_kv_cache(
 }
 
 void llama_kv_cache::clear(bool data) {
+    tree_active     = false;
+    tree_seq_id     = -1;
+    tree_n          = 0;
+    tree_n_recorded = 0;
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -1447,6 +1452,84 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 }
 
+void llama_kv_cache::record_tree_cells(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    if (other || !tree_active) {
+        return;
+    }
+
+    tree_n_recorded = 0;
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+            const uint32_t i = s*sinfo.size() + ii;
+            if (ubatch.n_seq_id[i] > 0 && ubatch.seq_id[i][0] == tree_seq_id && tree_n_recorded < tree_n) {
+                tree_cells[tree_n_recorded]      = sinfo.idxs[s][ii];
+                tree_ubatch_idx[tree_n_recorded] = i;
+                tree_n_recorded++;
+            }
+        }
+    }
+}
+
+bool llama_kv_cache::supports_tree() const {
+    return !other && hparams.n_pos_per_embd() == 1;
+}
+
+void llama_kv_cache::set_tree_mask(llama_seq_id seq_id, const uint32_t * anc_masks, int32_t n_nodes) {
+    if (other) {
+        return;
+    }
+
+    if (anc_masks == nullptr || n_nodes <= 0 || n_nodes > kMaxTreeNodes ||
+            seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        tree_active     = false;
+        tree_seq_id     = -1;
+        tree_n          = 0;
+        tree_n_recorded = 0;
+        return;
+    }
+
+    tree_active     = true;
+    tree_seq_id     = seq_id;
+    tree_n          = n_nodes;
+    tree_n_recorded = 0;
+    for (int32_t k = 0; k < n_nodes; ++k) {
+        tree_anc[k] = anc_masks[k];
+    }
+}
+
+bool llama_kv_cache::commit_tree(llama_seq_id seq_id, uint32_t keep_mask) {
+    if (other) {
+        return true;
+    }
+
+    if (!tree_active || seq_id != tree_seq_id) {
+        return false;
+    }
+
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+    auto & head  = v_heads[seq_to_stream[seq_id]];
+
+    uint32_t new_head = cells.size();
+    for (int32_t k = 0; k < tree_n_recorded; ++k) {
+        if ((keep_mask & (1u << k)) == 0) {
+            const uint32_t cell = tree_cells[k];
+            if (cells.seq_rm(cell, seq_id)) {
+                new_head = std::min(new_head, cell);
+            }
+        }
+    }
+
+    if (new_head != cells.size() && new_head < head) {
+        head = new_head;
+    }
+
+    tree_active     = false;
+    tree_seq_id     = -1;
+    tree_n          = 0;
+    tree_n_recorded = 0;
+    return true;
+}
+
 void llama_kv_cache::write_taken_kv_rows() {
     // the group of 16 cells at the end of the used ones is within the rows the graph reads, which are the KV's now
     if (kv_lent_from > 0) {
@@ -1982,6 +2065,13 @@ struct args_set_input_kq_mask {
     int64_t n_kv;
     int64_t n_stream;
     int64_t n_tps;
+
+    bool             tree_active;
+    llama_seq_id     tree_seq_id;
+    int32_t          tree_n;
+    const uint32_t * tree_anc;
+    const uint32_t * tree_cells;
+    const uint32_t * tree_ubatch_idx;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -2032,6 +2122,16 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
             const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
 
             const uint64_t idst = n_kv*i;
+
+            int32_t tree_q_node = -1;
+            if (args.tree_active && args.tree_n > 0 && seq_id == args.tree_seq_id) {
+                for (int32_t k = 0; k < args.tree_n; ++k) {
+                    if (args.tree_ubatch_idx[k] == i) {
+                        tree_q_node = k;
+                        break;
+                    }
+                }
+            }
 
             // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
             // the only cells that could change are the ones that are with similar positions as the
@@ -2098,6 +2198,18 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
                     // mask future tokens
                     if (p0 > p1) {
                         goto skip;
+                    }
+
+                    // speculative tree ancestor mask for active tree cells
+                    if (tree_q_node >= 0 && p0 >= seq_pos_min[seq_id]) {
+                        for (int32_t k = 0; k < args.tree_n; ++k) {
+                            if (args.tree_cells[k] == j) {
+                                if ((args.tree_anc[tree_q_node] & (1u << k)) == 0) {
+                                    goto skip;
+                                }
+                                break;
+                            }
+                        }
                     }
 
                     // M-RoPE causal mask
@@ -2205,6 +2317,12 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_kv             =*/ n_kv,
         /*.n_stream         =*/ n_stream,
         /*.n_tps            =*/ n_tps,
+        /*.tree_active      =*/ tree_active && tree_n_recorded > 0,
+        /*.tree_seq_id      =*/ tree_seq_id,
+        /*.tree_n           =*/ tree_n_recorded,
+        /*.tree_anc         =*/ tree_anc,
+        /*.tree_cells       =*/ tree_cells,
+        /*.tree_ubatch_idx  =*/ tree_ubatch_idx,
     };
 
     if (dst->type == GGML_TYPE_F16) {
@@ -3305,6 +3423,7 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->record_tree_cells(sinfos[i_cur], ubatches[i_cur]);
     n_kv = kv->get_n_kv(sinfos[i_cur]);
 
     return true;

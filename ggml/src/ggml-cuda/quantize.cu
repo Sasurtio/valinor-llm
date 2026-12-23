@@ -1,4 +1,7 @@
 #include "quantize.cuh"
+#include "q4k-planar.cuh"
+#include "q8-planar.cuh"
+#include "quant-wmma.cuh"
 #include "mmvq.cuh"
 #include <cstdint>
 #include <cstring>
@@ -807,8 +810,14 @@ void * ggml_cuda_q8_1_produce(ggml_backend_cuda_context & ctx, const ggml_cgraph
     // the first product that reads the output
     for (int k = out_idx + 1; k < cgraph->n_nodes; k++) {
         const ggml_tensor * n = cgraph->nodes[k];
-        // a product of float weights (an indexer's projection) reads the activation as it is
+        // a product of float weights (an indexer's projection) or planar Q4_K / Q8_0 reads the F32 activation directly
         if (n->op != GGML_OP_MUL_MAT || root(n->src[1]) != out || !ggml_is_quantized(n->src[0]->type)) {
+            continue;
+        }
+        if ((n->src[0]->type == GGML_TYPE_Q4_K && ggml_cuda_q4k_planar_lookup(ctx.device, n->src[0]->data, nullptr)) ||
+                (n->src[0]->type == GGML_TYPE_Q8_0 && ggml_cuda_q8_planar_lookup(ctx.device, n->src[0]->data, nullptr)) ||
+                ggml_cuda_quant_wmma_planar_lookup(ctx.device, n->src[0]->data, nullptr) ||
+                ggml_cuda_quant_wmma_decode_applies(ggml_cuda_info().devices[ctx.device].cc, ctx.device, n->src[0], n->src[1], n)) {
             continue;
         }
         const ggml_tensor * src1 = n->src[1];
@@ -848,6 +857,12 @@ void * ggml_cuda_q8_1_produce_out(ggml_backend_cuda_context & ctx, const ggml_cg
     for (int k = out_idx + 1; k < cgraph->n_nodes; k++) {
         const ggml_tensor * n = cgraph->nodes[k];
         if (n->op != GGML_OP_MUL_MAT || (n->src[1] != out && root(n->src[1]) != out) || !ggml_is_quantized(n->src[0]->type)) {
+            continue;
+        }
+        if ((n->src[0]->type == GGML_TYPE_Q4_K && ggml_cuda_q4k_planar_lookup(ctx.device, n->src[0]->data, nullptr)) ||
+                (n->src[0]->type == GGML_TYPE_Q8_0 && ggml_cuda_q8_planar_lookup(ctx.device, n->src[0]->data, nullptr)) ||
+                ggml_cuda_quant_wmma_planar_lookup(ctx.device, n->src[0]->data, nullptr) ||
+                ggml_cuda_quant_wmma_decode_applies(ggml_cuda_info().devices[ctx.device].cc, ctx.device, n->src[0], n->src[1], n)) {
             continue;
         }
         const ggml_tensor * src1 = n->src[1];

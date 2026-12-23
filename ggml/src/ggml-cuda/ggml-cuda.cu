@@ -41,6 +41,8 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/q8-planar.cuh"
+#include "ggml-cuda/q4k-planar.cuh"
+#include "ggml-cuda/quant-wmma.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/qwen4-hc.cuh"
 #include "ggml-cuda/mk.cuh"
@@ -1386,6 +1388,8 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     extern void ggml_cuda_router_f16_pair_release(int device, const void * base, size_t size);
     ggml_cuda_router_f16_pair_release(ctx->device, ctx->dev_ptr, buffer->size);
     ggml_cuda_q8_planar_release(ctx->device, ctx->dev_ptr, buffer->size);
+    ggml_cuda_q4k_planar_release(ctx->device, ctx->dev_ptr, buffer->size);
+    ggml_cuda_quant_wmma_release(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -3118,9 +3122,19 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
         }
     }
 
-    if (ffn_up->src[0]->type != ffn_gate->src[0]->type || !ggml_are_same_shape(ffn_up->src[0], ffn_gate->src[0]) ||
-        !ggml_are_same_stride(ffn_up->src[0], ffn_gate->src[0])) {
+    if (!ggml_are_same_shape(ffn_up->src[0], ffn_gate->src[0])) {
         return false;
+    }
+    const bool same_w_type = (ffn_up->src[0]->type == ffn_gate->src[0]->type) &&
+                             ggml_are_same_stride(ffn_up->src[0], ffn_gate->src[0]);
+    if (!same_w_type) {
+        // Allow heterogeneous dynamic-quant (gate, up) pairs when handled by Planar64 quant-wmma fused SwiGLU.
+        const int dev = ggml_cuda_get_device();
+        if (has_bias || has_scale || !is_mul_mat ||
+                !ggml_cuda_quant_wmma_glu_applies(ggml_cuda_info().devices[dev].cc, dev,
+                    ffn_gate->src[0], ffn_up->src[0], ffn_up->src[1], glu)) {
+            return false;
+        }
     }
 
     if (ffn_up->src[1] != ffn_gate->src[1]) {
@@ -3201,6 +3215,17 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
     if (tensor->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_Q8_0 &&
             ggml_cuda_q8_planar_lookup(ggml_cuda_get_device(), src0->data, nullptr)) {
+        return false;
+    }
+
+    if (tensor->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_Q4_K &&
+            ggml_cuda_q4k_planar_lookup(ggml_cuda_get_device(), src0->data, nullptr)) {
+        return false;
+    }
+
+    if (tensor->op == GGML_OP_MUL_MAT &&
+            (ggml_cuda_quant_wmma_planar_lookup(ggml_cuda_get_device(), src0->data, nullptr) ||
+             ggml_cuda_quant_wmma_decode_applies(cc, ggml_cuda_get_device(), src0, src1, dst))) {
         return false;
     }
 
@@ -3461,9 +3486,12 @@ static int ggml_cuda_f16_image_kind(const ggml_tensor * mm, const ggml_tensor * 
             return t == GGML_TYPE_F16 ? GGML_CUDA_IMG_F16 : t == GGML_TYPE_BF16 ? GGML_CUDA_IMG_BF16 : -1;
         }
         case GGML_CUDA_MM_MMQ: {
-            // the FP16 product (dense-f16.cu) or planar Q8_0 prefill reads the F32 activation itself: no image
+            // the FP16 product (dense-f16.cu), planar Q8_0 / Q4_K, or universal quant-wmma prefill reads the F32 activation itself: no image
             if (ggml_cuda_dense_f16_applies(cc, src0, src1, mm) ||
-                    (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_q8_planar_lookup(device, src0->data, nullptr))) {
+                    (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_q8_planar_lookup(device, src0->data, nullptr)) ||
+                    (src0->type == GGML_TYPE_Q4_K && ggml_cuda_q4k_planar_lookup(device, src0->data, nullptr)) ||
+                    ggml_cuda_quant_wmma_planar_lookup(device, src0->data, nullptr) ||
+                    ggml_cuda_quant_wmma_prefill_applies(cc, device, src0, src1, mm)) {
                 return -1;
             }
             int64_t key[GGML_CUDA_MMQ_SCRATCH_KEY];
@@ -3698,6 +3726,77 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ctx.mmq_scratch_last = nullptr;
         ggml_cuda_mul_mat(ctx, &w16_t, src1, dst);
         return;
+    }
+
+    // In-place 32-row tiled planar Q4_K FP16 WMMA decode (T <= 16) & on-the-fly LDS prefill (T >= 17).
+    ggml_cuda_q4k_planar_info q4p_info;
+    if (src0->type == GGML_TYPE_Q4_K && ggml_cuda_q4k_planar_lookup(ctx.device, src0->data, &q4p_info)) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (ne11 <= 16 && ggml_cuda_q4k_planar_decode_applies(cc, src0, src1, dst, q4p_info)) {
+            ggml_cuda_q4k_planar_decode_f32(ctx, src0, src1, dst, q4p_info);
+            return;
+        }
+        if (ne11 >= 17 && ggml_cuda_q4k_planar_prefill_applies(cc, src0, src1, dst, q4p_info)) {
+            ggml_cuda_q4k_planar_prefill_f16(ctx.stream(), src0, src1, dst, q4p_info);
+            return;
+        }
+        // Universal safe fallback: decode planar Q4_K -> F16 temp so no interleaved Q4_K kernel ever reads it.
+        ggml_cuda_pool_alloc<half> w16_buf(ctx.pool(), (size_t) ne00 * ne01);
+        ggml_cuda_q4k_planar_dequant_f16(ctx.stream(), src0->data, q4p_info, w16_buf.get());
+        ggml_tensor w16_t = *src0;
+        w16_t.type     = GGML_TYPE_F16;
+        w16_t.data     = w16_buf.get();
+        w16_t.buffer   = nullptr;
+        w16_t.view_src = nullptr;
+        w16_t.nb[0]    = sizeof(half);
+        w16_t.nb[1]    = (size_t) ne00 * sizeof(half);
+        w16_t.nb[2]    = (size_t) ne01 * w16_t.nb[1];
+        w16_t.nb[3]    = (size_t) ne02 * w16_t.nb[2];
+        ctx.mmq_scratch_last = nullptr;
+        ggml_cuda_mul_mat(ctx, &w16_t, src1, dst);
+        return;
+    }
+
+    // Universal 28-quant RDNA3/4 FP16 WMMA engine (GGML_CUDA_QUANT_WMMA=1):
+    // Tier 1 (25 quants): 64-row 128B-aligned in-place planar decode (T<=16), prefill (T>=17), & safe F16 fallback.
+    // Tier 2 (all 28 quants): zero-repack direct-to-WMMA fallback.
+    ggml_cuda_quant_wmma_planar_info qwp_info;
+    if (ggml_cuda_quant_wmma_planar_lookup(ctx.device, src0->data, &qwp_info)) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (ne11 <= 16 && ggml_cuda_quant_wmma_decode_applies(cc, ctx.device, src0, src1, dst)) {
+            ggml_cuda_quant_wmma_decode_f32(ctx, src0, src1, dst);
+            return;
+        }
+        if (ne11 >= 17 && ggml_cuda_quant_wmma_prefill_applies(cc, ctx.device, src0, src1, dst)) {
+            ggml_cuda_quant_wmma_prefill_f16(ctx.stream(), src0, src1, dst);
+            return;
+        }
+        // Universal safe fallback: decode Planar64 -> F16 temp so no interleaved kernel ever reads it.
+        ggml_cuda_pool_alloc<half> w16_buf(ctx.pool(), (size_t) ne00 * ne01);
+        ggml_cuda_quant_wmma_dequant_f16(ctx.stream(), src0->data, qwp_info, w16_buf.get());
+        ggml_tensor w16_t = *src0;
+        w16_t.type     = GGML_TYPE_F16;
+        w16_t.data     = w16_buf.get();
+        w16_t.buffer   = nullptr;
+        w16_t.view_src = nullptr;
+        w16_t.nb[0]    = sizeof(half);
+        w16_t.nb[1]    = (size_t) ne00 * sizeof(half);
+        w16_t.nb[2]    = (size_t) ne01 * w16_t.nb[1];
+        w16_t.nb[3]    = (size_t) ne02 * w16_t.nb[2];
+        ctx.mmq_scratch_last = nullptr;
+        ggml_cuda_mul_mat(ctx, &w16_t, src1, dst);
+        return;
+    }
+    if (ggml_cuda_quant_wmma_enabled()) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (ne11 <= 16 && ggml_cuda_quant_wmma_decode_applies(cc, ctx.device, src0, src1, dst)) {
+            ggml_cuda_quant_wmma_decode_f32(ctx, src0, src1, dst);
+            return;
+        }
+        if (ne11 >= 17 && ggml_cuda_quant_wmma_prefill_applies(cc, ctx.device, src0, src1, dst)) {
+            ggml_cuda_quant_wmma_prefill_f16(ctx.stream(), src0, src1, dst);
+            return;
+        }
     }
 
     // WP 5.2 (GGML_CUDA_ROUTER_F16_PAIR=1): RDNA3/4 FP16-pair WMMA for FP32 MoE router gates during prefill.
@@ -9845,6 +9944,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
+                if (!with_bias && !ids && gate_n->src[1] == src1 &&
+                        ggml_cuda_quant_wmma_glu_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, cuda_ctx->device,
+                            gate_n->src[0], src0, src1, glu)) {
+                    ggml_cuda_quant_wmma_glu_f32(*cuda_ctx, gate_n->src[0], src0, src1, cgraph->nodes[glu_idx], gate_scale, up_scale);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = n_ops;
+                    break;
+                }
+
                 if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
@@ -9938,6 +10046,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fusion_data.gate_scale = gate_scale;
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+
+                if (!with_bias && !ids && gate_n->src[1] == src1 &&
+                        ggml_cuda_quant_wmma_glu_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, cuda_ctx->device,
+                            gate_n->src[0], src0, src1, glu)) {
+                    ggml_cuda_quant_wmma_glu_f32(*cuda_ctx, gate_n->src[0], src0, src1, cgraph->nodes[glu_idx], gate_scale, up_scale);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = n_ops;
+                    break;
+                }
 
                 if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
@@ -10043,6 +10160,23 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
+            if (!ids && op == GGML_OP_MUL_MAT && gate->src[1] == src1 &&
+                    ggml_cuda_q4k_planar_glu_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, gate->src[0], src0, src1, glu)) {
+                ggml_cuda_q4k_planar_glu_f32(*cuda_ctx, gate->src[0], src0, src1, glu);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (!ids && op == GGML_OP_MUL_MAT && gate->src[1] == src1 &&
+                    ggml_cuda_quant_wmma_glu_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, cuda_ctx->device,
+                        gate->src[0], src0, src1, glu)) {
+                ggml_cuda_quant_wmma_glu_f32(*cuda_ctx, gate->src[0], src0, src1, glu);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
@@ -10143,6 +10277,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_cuda_mm_fusion_args_host fusion_data{};
             fusion_data.x_bias  = bias;
             fusion_data.x_scale = scale;
+
+            if (!with_bias && op == GGML_OP_MUL_MAT && !ids && ggml_cuda_quant_wmma_enabled()) {
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                if (ggml_cuda_quant_wmma_decode_applies(cc, cuda_ctx->device, src0, src1, out_node)) {
+                    ggml_cuda_quant_wmma_decode_f32(*cuda_ctx, src0, src1, out_node, scale);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = n_ops;
+                    break;
+                }
+                if (ggml_cuda_quant_wmma_prefill_applies(cc, cuda_ctx->device, src0, src1, out_node)) {
+                    ggml_cuda_quant_wmma_prefill_f16(cuda_ctx->stream(), src0, src1, out_node, scale);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = n_ops;
+                    break;
+                }
+            }
 
             if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, out_node, &fusion_data);
@@ -10844,14 +10994,35 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const ggml_tensor * src1 = node->src[1];
         const bool first_planar = node->src[0]->type == GGML_TYPE_Q8_0 &&
                 ggml_cuda_q8_planar_lookup(cuda_ctx->device, node->src[0]->data, nullptr);
+        const bool first_q4k_planar = node->src[0]->type == GGML_TYPE_Q4_K &&
+                (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
+                ggml_cuda_q4k_planar_lookup(cuda_ctx->device, node->src[0]->data, nullptr);
+        const bool first_qwmma = !first_planar && !first_q4k_planar &&
+                ggml_cuda_quant_wmma_decode_applies(cc, cuda_ctx->device, node->src[0], src1, node);
+        const bool first_qwmma_planar = first_qwmma &&
+                ggml_cuda_quant_wmma_planar_lookup(cuda_ctx->device, node->src[0]->data, nullptr);
         const auto member = [&](const ggml_tensor * mm) {
             const ggml_tensor * w = mm->src[0];
             const ggml_tensor * a = mm->src[1];
+            if (first_qwmma) {
+                const bool is_p64 = ggml_cuda_quant_wmma_planar_lookup(cuda_ctx->device, w->data, nullptr);
+                return mm->op == GGML_OP_MUL_MAT &&
+                       is_p64 == first_qwmma_planar &&
+                       (first_qwmma_planar ? ((w->ne[1] % 64) == 0 && (node->src[0]->ne[1] % 64) == 0) : (w->type == node->src[0]->type)) &&
+                       w->ne[0] == node->src[0]->ne[0] &&
+                       (a == src1 || (a->data == src1->data && ggml_are_same_shape(a, src1) && ggml_are_same_stride(a, src1))) &&
+                       ggml_is_contiguous(mm) &&
+                       !ggml_cuda_op_mul_mat_use_fwht(mm) &&
+                       ggml_cuda_quant_wmma_decode_applies(cc, cuda_ctx->device, w, a, mm);
+            }
             const bool is_planar = w->type == GGML_TYPE_Q8_0 &&
                     ggml_cuda_q8_planar_lookup(cuda_ctx->device, w->data, nullptr);
+            const bool is_q4k_planar = w->type == GGML_TYPE_Q4_K &&
+                    ggml_cuda_q4k_planar_lookup(cuda_ctx->device, w->data, nullptr);
             return mm->op == GGML_OP_MUL_MAT && w->type == node->src[0]->type && ggml_is_quantized(w->type) &&
-                   is_planar == first_planar &&
+                   is_planar == first_planar && is_q4k_planar == first_q4k_planar &&
                    (!first_planar || (a->ne[1] <= 8 && (a->nb[1] % 16) == 0 && ((uintptr_t) a->data % 16) == 0)) &&
+                   (!first_q4k_planar || (a->ne[1] >= 1 && a->ne[1] <= 16 && (a->nb[1] % 16) == 0 && ((uintptr_t) a->data % 16) == 0)) &&
                    w->ne[0] == node->src[0]->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) &&
                    w->buffer && ggml_backend_buft_is_cuda(w->buffer->buft) &&
                    // a compute-buffer matrix would need its padding cleared first, as ggml_cuda_mul_mat_vec_q does
@@ -10861,7 +11032,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                    mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) &&
                    !ggml_cuda_op_mul_mat_use_fwht(mm) &&
                    !ggml_cuda_should_use_mmvf(w->type, cc, ggml_cuda_info().devices[cuda_ctx->device].warp_size, w->ne, w->nb, a->ne[1]) &&
-                   ggml_cuda_should_use_mmvq(w->type, cc, a->ne[1]);
+                   (first_q4k_planar || ggml_cuda_should_use_mmvq(w->type, cc, a->ne[1]));
         };
         // a member whose result an existing fusion takes next (bias add, glu) is left alone.
         // Exception: OP_ADD followed by SOFTPLUS is gdn_gates (alpha_proj + ssm_dt_b), not bias-add fusion.
@@ -10917,7 +11088,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     }
                 }
                 if (ok) {
-                    if (first_planar) {
+                    if (first_q4k_planar) {
+                        ggml_cuda_q4k_planar_multi_f32(*cuda_ctx, w, d, n, src1);
+                    } else if (first_qwmma) {
+                        ggml_cuda_quant_wmma_multi_f32(*cuda_ctx, w, d, n, src1);
+                    } else if (first_planar) {
                         ggml_cuda_q8_planar_multi_f32(*cuda_ctx, w, d, n, src1);
                     } else {
                         ggml_cuda_mul_mat_vec_q_multi(*cuda_ctx, w, d, n, src1);
@@ -12446,6 +12621,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (!use_cuda_graph || cuda_graph_update_required) {
         ggml_cuda_qwen4_hc_prepare_repack(*cuda_ctx, cgraph);
         ggml_cuda_q8_planar_prepare(*cuda_ctx, cgraph);
+        ggml_cuda_q4k_planar_prepare(*cuda_ctx, cgraph);
+        ggml_cuda_quant_wmma_prepare(*cuda_ctx, cgraph);
     }
 
     if (use_cuda_graph && cuda_graph_update_required) {
@@ -12516,6 +12693,14 @@ static size_t ggml_cuda_mul_mat_scratch_size(const ggml_tensor * dst, int device
         return ggml_cuda_mmq_scratch_size(dst, cc, key);
     }
     if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_q8_planar_lookup(device, src0->data, nullptr)) {
+        return 0;
+    }
+    if (src0->type == GGML_TYPE_Q4_K && ggml_cuda_q4k_planar_lookup(device, src0->data, nullptr)) {
+        return 0;
+    }
+    if (ggml_cuda_quant_wmma_planar_lookup(device, src0->data, nullptr) ||
+            ggml_cuda_quant_wmma_decode_applies(cc, device, src0, src1, dst) ||
+            ggml_cuda_quant_wmma_prefill_applies(cc, device, src0, src1, dst)) {
         return 0;
     }
     switch (ggml_cuda_mul_mat_get_path(src0, src1, dst, device)) {
@@ -15673,6 +15858,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             { "ggml_backend_cuda_dflash2_ptrs_local",      (void *) ggml_backend_cuda_dflash2_ptrs_local },
             { "ggml_backend_cuda_dflash2_context_dev",     (void *) ggml_backend_cuda_dflash2_context_dev },
             { "ggml_backend_cuda_dflash2_context_dev_slot", (void *) ggml_backend_cuda_dflash2_context_dev_slot },
+            { "ggml_backend_cuda_dflash2_context_dev_rows_slot", (void *) ggml_backend_cuda_dflash2_context_dev_rows_slot },
             { "ggml_backend_cuda_dflash2_draft",           (void *) ggml_backend_cuda_dflash2_draft },
             { "ggml_backend_cuda_dflash2_draft_batch",     (void *) ggml_backend_cuda_dflash2_draft_batch },
             { "ggml_backend_cuda_dflash2_read_dev_taps",   (void *) ggml_backend_cuda_dflash2_read_dev_taps },

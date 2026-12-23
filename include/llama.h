@@ -882,6 +882,25 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Check if the memory supports speculative tree attention masks and selective tree commits
+    LLAMA_API bool llama_memory_supports_tree(llama_memory_t mem);
+
+    // Configure an ancestor bitmask for the next tree-speculative decode batch of seq_id.
+    // anc_masks[i] has bit k set iff tree node i (0..n_nodes-1) may attend to tree node k (0..n_nodes-1).
+    // Passing n_nodes <= 0 or anc_masks == NULL clears any active tree mask.
+    LLAMA_API void llama_memory_set_tree_mask(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+          const uint32_t * anc_masks,
+                   int32_t n_nodes);
+
+    // Commit an active speculative tree batch for seq_id, keeping only nodes whose bit is set in keep_mask
+    // and removing all rejected sibling/descendant KV cells. Clears the active tree mask.
+    LLAMA_API bool llama_memory_commit_tree(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                  uint32_t keep_mask);
+
     //
     // State / sessions
     //

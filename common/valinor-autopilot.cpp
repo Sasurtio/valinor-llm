@@ -220,7 +220,49 @@ static bool is_expert_tensor_name(const char * name) {
            std::strstr(name, "ffn_exps_packed") != nullptr;
 }
 
-static void accumulate_shard_tensors(const gguf_context * ctx, uint64_t & expert_bytes, uint64_t & ple_bytes, uint64_t & dense_bytes) {
+static bool is_qwmma_supported_ggml_type(const ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_IQ3_KS:
+        case GGML_TYPE_IQ4_KS:
+        case GGML_TYPE_IQ3_K:
+        case GGML_TYPE_IQ4_K:
+        case GGML_TYPE_IQ5_K:
+        case GGML_TYPE_IQ6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void accumulate_shard_tensors(
+        const gguf_context * ctx,
+        uint64_t & expert_bytes,
+        uint64_t & ple_bytes,
+        uint64_t & dense_bytes,
+        uint64_t & q4k_dense_bytes,
+        uint64_t & qwmma_dense_bytes) {
     const int64_t nt = gguf_get_n_tensors(ctx);
     for (int64_t i = 0; i < nt; ++i) {
         const char * name = gguf_get_tensor_name(ctx, i);
@@ -231,6 +273,15 @@ static void accumulate_shard_tensors(const gguf_context * ctx, uint64_t & expert
             expert_bytes += sz;
         } else {
             dense_bytes += sz;
+            if (name == nullptr || std::strstr(name, "token_embd") == nullptr) {
+                const ggml_type tt = gguf_get_tensor_type(ctx, i);
+                if (tt == GGML_TYPE_Q4_K) {
+                    q4k_dense_bytes += sz;
+                }
+                if (is_qwmma_supported_ggml_type(tt)) {
+                    qwmma_dense_bytes += sz;
+                }
+            }
         }
     }
 }
@@ -951,7 +1002,7 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
         m.split_count = (uint32_t) val;
     }
 
-    accumulate_shard_tensors(ctx, m.expert_bytes, m.ple_bytes, m.dense_bytes);
+    accumulate_shard_tensors(ctx, m.expert_bytes, m.ple_bytes, m.dense_bytes, m.q4k_dense_bytes, m.qwmma_dense_bytes);
     gguf_free(ctx);
 
     // For sharded GGUF files, peek remaining shard headers (no_alloc, header-only).
@@ -965,7 +1016,7 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
             if (!sctx) {
                 continue;
             }
-            accumulate_shard_tensors(sctx, m.expert_bytes, m.ple_bytes, m.dense_bytes);
+            accumulate_shard_tensors(sctx, m.expert_bytes, m.ple_bytes, m.dense_bytes, m.q4k_dense_bytes, m.qwmma_dense_bytes);
             gguf_free(sctx);
         }
     }
@@ -1211,6 +1262,9 @@ valinor_user_overrides valinor_parse_overrides(int argc, char ** argv) {
     ov.dflash_env_explicit       = env_is_set("LLAMA_DFLASH_NT") || env_is_set("LLAMA_DFLASH_HEAD_Q4") ||
                                    env_is_set("LLAMA_DFLASH_CONF") || env_is_set("LLAMA_DFLASH_FULL_WINDOW");
     ov.dflash_native_off         = env_is_set("LLAMA_DFLASH_NATIVE") && std::atoi(std::getenv("LLAMA_DFLASH_NATIVE")) == 0;
+    ov.dflash_tree_off           = env_is_set("LLAMA_DFLASH_TREE") && std::atoi(std::getenv("LLAMA_DFLASH_TREE")) == 0;
+    ov.q4k_planar_off            = env_is_set("GGML_CUDA_Q4K_PLANAR") && std::atoi(std::getenv("GGML_CUDA_Q4K_PLANAR")) == 0;
+    ov.quant_wmma_off            = env_is_set("GGML_CUDA_QUANT_WMMA") && std::atoi(std::getenv("GGML_CUDA_QUANT_WMMA")) == 0;
     ov.tp_vocab_split_env_explicit = env_is_set("LLAMA_TP_VOCAB_SPLIT");
     if (flag_in_argv(argc, argv, { "--kv-host-sparse" })) {
         ov.kv_host_sparse_explicit = true;
@@ -1448,6 +1502,7 @@ valinor_plan valinor_compute_plan(
     }
 
     const valinor_gpu_arch active_arch = gpu0.arch;
+    const bool is_rdna3_or_4 = (active_arch == VALINOR_GPU_RDNA3 || active_arch == VALINOR_GPU_RDNA4);
     const uint64_t min_free_vram_mib = plan.same_gpu_tp
         ? (gpu0.vram_free_mib / 2)
         : (has_gpu1 ? std::min(gpu0.vram_free_mib, gpu1.vram_free_mib) : gpu0.vram_free_mib);
@@ -2077,6 +2132,18 @@ valinor_plan valinor_compute_plan(
         }
     }
 
+    const bool muse_q4k_planar =
+        is_muse_glimmer && is_rdna3_or_4 && ov.nextgen_perf_enabled && !ov.q4k_planar_off &&
+        model.dense_bytes > 0 && (model.q4k_dense_bytes * 100ULL >= model.dense_bytes * 50ULL);
+    const bool muse_quant_wmma =
+        is_muse_glimmer && is_rdna3_or_4 && ov.nextgen_perf_enabled && !ov.quant_wmma_off &&
+        model.dense_bytes > 0 && (model.qwmma_dense_bytes * 100ULL >= model.dense_bytes * 50ULL);
+    const bool muse_fast_wmma = muse_q4k_planar || muse_quant_wmma;
+    const bool muse_tree_dflash =
+        is_muse_glimmer && ov.nextgen_perf_enabled && !ov.dflash_native_off && !ov.dflash_tree_off &&
+        model.draft_kind == VALINOR_DRAFT_DFLASH2 &&
+        !(ov.parallel_explicit && ov.parallel_value > 1);
+
     // Draft model auto-configuration (when -md is given and --spec-type was not explicitly set)
     if (model.draft_kind != VALINOR_DRAFT_NONE) {
         if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
@@ -2084,7 +2151,9 @@ valinor_plan valinor_compute_plan(
             plan.spec_type     = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
             plan.spec_p_min    = 0.0f;
             if (is_muse_glimmer) {
-                plan.spec_n_max  = 7;
+                // Planar Q4_K WMMA or Universal 28-Quant FP16 WMMA makes T=16 verify flat -> 15-node branching tree.
+                // Unaccelerated quants (e.g. BF16/F16 or RDNA2) peak at 4-node tree (T=5); multi-slot uses linear 7.
+                plan.spec_n_max  = muse_tree_dflash ? (muse_fast_wmma ? 15 : 4) : 7;
                 plan.spec_ubatch = 256;
                 plan.spec_kv_q8  = true;
             } else if (is_nemochonk) {
@@ -2243,6 +2312,15 @@ valinor_plan valinor_compute_plan(
     }
 
     if (is_muse_glimmer) {
+        if (muse_q4k_planar) {
+            // In-place 32-row tiled planar Q4_K RDNA3/4 FP16 WMMA engine (zero extra VRAM; enabled on Q4_K-majority models).
+            add_env("GGML_CUDA_Q4K_PLANAR", "1");
+        }
+        if (is_rdna3_or_4 && ov.nextgen_perf_enabled && !ov.quant_wmma_off) {
+            // Universal 28-quant FP16 WMMA engine (accelerates IQ3_S/IQ3_XXS/Q3_K/IQ4_XS/Q2_K/NVFP4/Q6_K/Q8_0/etc.,
+            // automatically skipping tensors already repacked by GGML_CUDA_Q4K_PLANAR).
+            add_env("GGML_CUDA_QUANT_WMMA", "1");
+        }
         if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_NT", "1");
             if (muse_draft_head_q4) {
@@ -2251,9 +2329,24 @@ valinor_plan valinor_compute_plan(
             if (muse_draft_weight_q4) {
                 add_env("LLAMA_DFLASH_WEIGHT_Q4", "1");
             }
-            if (plan.use_tp && !plan.same_gpu_tp && ov.nextgen_perf_enabled) {
-                // Calibrated dense 2x TP verification curve (~0.8 ms/extra draft vs 125B MoE +2.5 ms/draft).
-                add_env("LLAMA_DFLASH_G", "22.0,22.8,23.6,24.4,25.2,26.0,26.8,27.6");
+            if (muse_tree_dflash) {
+                add_env("LLAMA_DFLASH_TREE", "1");
+                add_env("LLAMA_DFLASH_TREE_ALPHA", "0.7");
+                add_env("LLAMA_DFLASH_TREE_MINP", "0.0");
+            }
+            if (ov.nextgen_perf_enabled) {
+                add_env("LLAMA_DFLASH_LOOKUP_CHAIN", muse_fast_wmma ? "15" : "7");
+                add_env("LLAMA_DFLASH_COPY_SKIP", "6");
+                if (plan.use_tp && !plan.same_gpu_tp) {
+                    // Calibrated dense 2x TP verification curve (used for multi-slot linear fallback or LLAMA_DFLASH_TREE=0).
+                    add_env("LLAMA_DFLASH_G", muse_fast_wmma
+                        ? "24.5,24.7,24.9,25.1,25.3,25.5,25.7,25.9"
+                        : "19.0,20.5,22.0,23.5,25.0,26.5,28.0,29.5");
+                } else if (!plan.use_tp) {
+                    add_env("LLAMA_DFLASH_G", muse_fast_wmma
+                        ? "34.5,34.7,34.9,35.1,35.3,35.5,35.7,35.9"
+                        : "27.0,29.0,31.0,33.0,35.5,38.0,41.0,44.0");
+                }
             }
         }
     } else if (is_nemochonk) {
@@ -2315,7 +2408,6 @@ valinor_plan valinor_compute_plan(
         if (hw.is_windows) {
             add_env("GGML_CPU_WIN_PIN", "1");
         }
-        const bool is_rdna3_or_4 = (active_arch == VALINOR_GPU_RDNA3 || active_arch == VALINOR_GPU_RDNA4);
         if (is_rdna3_or_4) {
             add_env("GGML_CUDA_EMBED_MAPPED_HOST", "1");
             if (!is_muse_glimmer) {

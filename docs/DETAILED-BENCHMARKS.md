@@ -130,18 +130,21 @@ Measured Dec 21, 2026 with Valinor Autopilot (Auto `PRELOAD_ALL` ALL-RESIDENT on
 
 ## Muse-Glimmer-1.5-30B (BetterBench `--quick`)
 
-<p align="center"><img src="../media/muse-glimmer-betterbench-card.png" alt="Muse-Glimmer-1.5-30B (UD-Q4_K_XL &amp; NVFP4) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
+<p align="center"><img src="../media/muse-glimmer-betterbench-card.png" alt="Muse-Glimmer-1.5-30B (UD-Q4_K_XL &amp; GSQ-RCO IQ3_S) on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>
 
-Measured Dec 21, 2026 with Valinor Autopilot (30B Dense Hybrid SWA/Full-Attn, `262k` context, `-ctk q8_0 -ctv q4_0`, Direct HIP P2P + Fused TP Post-Add-Pre-Norm + K32 Fused SwiGLU + NVFP4 Decode-Once + Q4_0 Native GPU DFlash2 `2,290 MiB` VRAM + calibrated dense verification curve, `n_max=7`):
+Measured Dec 22, 2026 with Valinor Autopilot (30B Dense Hybrid SWA/Full-Attn, `-ctk q8_0 -ctv q4_0`, Direct HIP P2P + Fused TP Post-Add-Pre-Norm + 15-Node Branching Tree Native GPU DFlash2 `LLAMA_DFLASH_TREE=1` `2,290 MiB` VRAM + In-Place 32-Row Planar `Q4_K` FP16 WMMA `GGML_CUDA_Q4K_PLANAR=1` + Universal 28-Quant / 25-Quant In-Place Planar64 FP16 WMMA `GGML_CUDA_QUANT_WMMA=1` with 625-pair fused SwiGLU and heterogeneous multi-mat fusion). Historical Dec 21 `NVFP4` rows (pre-tree15 / pre-Planar64) are retained below for reference:
 
-| Config (262k ctx, Q4 DFlash2) | Weighted Decode | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | TTFT p50 | Prefill (`2k` / `8k` / `16k` / `32k`) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **2× TP · `UD-Q4_K_XL`** (`14.6 GB`) | **121.6 t/s** *(+42% vs 1×)* | **148.1** | 130.9 | 125.7 | 118.9 | 140.3 | 91.2 | 114.4 | 124.0 | 325 ms | **1,372 / 1,410 / 1,430 / 1,438 t/s** |
-| **1× GPU · `UD-Q4_K_XL`** (`14.6 GB`) | **85.6 t/s** | 97.8 | **98.3** | 79.7 | 84.5 | 95.3 | 70.1 | 78.8 | 79.6 | 386 ms | **885 / 910 / 951 / 955 t/s** |
-| **2× TP · `NVFP4`** (`15.2 GB`) | **119.9 t/s** *(+42% vs 1×)* | 132.7 | 132.9 | 135.3 | 113.7 | **154.9** | 99.8 | 110.7 | 137.0 | 399 ms | **1,116 / 1,169 / 1,180 / 1,188 t/s** |
-| **1× GPU · `NVFP4`** (`15.2 GB`) | **84.2 t/s** | 97.2 | 93.2 | 90.9 | 83.1 | **106.0** | 61.5 | 77.8 | 80.3 | 494 ms | **657 / 734 / 762 / 709 t/s** |
+| Config (Q4 DFlash2, Pure Autopilot) | Weighted Decode | tok/upd | step p50 | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | TTFT p50 | Prefill (`2k` / `8k` / `16k` / `32k`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **2× TP · `UD-Q4_K_XL`** (`14.6 GB`, `262k` ctx, tree15) | **174.8 t/s** *(+33% vs 1×, +43.8% vs Dec 21)* | **5.17** | 28.5 ms | 182.6 | **198.6** | **178.0** | **170.9** | **270.0** | **125.1** | **152.7** | 176.0 | 304 ms | **1,587 / 1,701 / 1,741 / 1,757 t/s** |
+| **1× GPU · `UD-Q4_K_XL`** (`14.6 GB`, `131k` ctx, tree15) | **131.2 t/s** *(+53.2% vs Dec 21)* | **5.38** | 39.8 ms | **145.0** | **160.6** | 144.9 | **134.5** | 179.6 | 85.7 | 111.1 | **136.2** | 379 ms | **1,095 / 1,139 / 1,154 / 1,129 t/s** |
+| **2× TP · [`GSQ-RCO IQ3_S`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)** (`12.5 GiB`, `262k` ctx, tree15) | **166.3 t/s** *(+28% vs 1×, +36.4% vs pre-Planar64)* | 4.97 | **27.9 ms** | **191.8** | 197.7 | 166.4 | 162.2 | 216.9 | 123.4 | 144.8 | **179.6** | **279 ms** | **1,637 / 1,698 / 1,722 / 1,730 t/s** |
+| **1× GPU · [`GSQ-RCO IQ3_S`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)** (`12.5 GiB`, **`262k` ctx**, tree15) | **129.5 t/s** *(+65.0% vs pre-Planar64)* | 4.95 | **37.9 ms** | 134.6 | 155.8 | **145.9** | 122.1 | **181.8** | **103.1** | **117.2** | 134.5 | **360 ms** | **1,117 / 1,138 / 1,123 / 1,115 t/s** |
+| **2× TP · `NVFP4`** *(Dec 21, `262k` ctx, linear `n_max=7`)* | 119.9 t/s *(+42% vs 1×)* | 3.30 | — | 132.7 | 132.9 | 135.3 | 113.7 | 154.9 | 99.8 | 110.7 | 137.0 | 399 ms | 1,116 / 1,169 / 1,180 / 1,188 t/s |
+| **1× GPU · `NVFP4`** *(Dec 21, `262k` ctx, linear `n_max=7`)* | 84.2 t/s | 3.47 | — | 97.2 | 93.2 | 90.9 | 83.1 | 106.0 | 61.5 | 77.8 | 80.3 | 494 ms | 657 / 734 / 762 / 709 t/s |
 
-- **Dense kernel & TP speedup:** Fused `mul_mat_vec_q_k32_swiglu` + NVFP4 decode-once + Pass 3F fused TP Post/Pre-Norm + Autopilot Q4 DFlash2 weights/head (`4,345 → 2,290 MiB`, `-3.34 ms/step`) + dense `LLAMA_DFLASH_G` curve lifted 2× TP decode by **+29.2%** on `UD-Q4_K_XL` (`94.1 → 121.6 t/s`) and **+34.6%** on `NVFP4` (`89.1 → 119.9 t/s`), and 1× GPU decode by **+16.3% / +18.6%** (`73.6 → 85.6 t/s`, `71.0 → 84.2 t/s`).
+- **15-Node Tree DFlash2 + Planar `Q4_K` FP16 WMMA (`UD-Q4_K_XL`):** Adding 15-node branching tree verification (`LLAMA_DFLASH_TREE=1`, lifting median `tok/upd` from `3.29 → 5.38` on 1× and `3.22 → 5.17` on 2×) and zero-extra-VRAM in-place 32-row planar `Q4_K` FP16 WMMA (`GGML_CUDA_Q4K_PLANAR=1`, eliminating `quantize_q8_1` and hitting `650+ GB/s`) lifted weighted decode by **+53.2%** on 1× GPU (`85.6 → 131.2 t/s`) and **+43.8%** on 2× TP (`121.6 → 174.8 t/s`, **`270.0 t/s`** Summary peak) while raising 32k prefill by **+18.2%** (`955 → 1,129 t/s`) and **+22.2%** (`1,438 → 1,757 t/s`).
+- **Universal 28-Quant / 25-Quant Planar64 FP16 WMMA (`GSQ-RCO IQ3_S`):** `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` (`12.51 GiB`) mixes **13 distinct GGUF quant types** across its 417 weight tensors (`IQ3_S`, `IQ3_XXS`, `Q3_K`, `IQ4_XS`, `Q2_K`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `Q8_0`, `Q4_K`, `NVFP4`, `IQ1_S`, `IQ1_M`). Without dedicated quant WMMA kernels it ran at `78.5 t/s` (1×) / `121.9 t/s` (2×). With Planar64 v8.1 (in-place 64-row 128B-aligned repacking across 25 quant types, pre-swizzled sign-apply, pipelined 625-pair fused SwiGLU, heterogeneous multi-mat Q/K/V/gate fusion, and cached-header `BM=128, BN=256` prefill), `IQ3_S` jumps **+65.0%** on 1× (`78.5 → 129.5 t/s`) and **+36.4%** on 2× (`121.9 → 166.3 t/s`) — running **faster per verify step** (`37.9 vs 39.8 ms` on 1×, `27.9 vs 28.5 ms` on 2×) and **lower TTFT** (`360 vs 379 ms`, `279 vs 304 ms`) than `UD-Q4_K_XL` while fitting **full `262k` context** on a single 20 GiB card (vs `131k` on `UD-Q4_K_XL`). Its slight weighted-decode delta vs `UD-Q4_K_XL` (`-1.3%` 1× / `-4.9%` 2×) comes solely from slightly lower `Q4_K_M` draft acceptance on the 3-bit target (`4.95–4.97` vs `5.17–5.38 tok/upd`).
 
 ---
 
@@ -157,8 +160,8 @@ Measured Dec 22, 2026 on 2× RX 7900 XT (20+20 GiB, `LLAMA_TP=1`, 120 GiB RAM, R
 | **Cascade-3-30B-A3B `IQ4_NL_M`** *(All-Resident)* | `-np 8` · DFlash2 | `ctx=4096` | `212.8 t/s` | `240.4 / 249.9 t/s` | `193.0 / 343.1 t/s` | **`137.0 / 551.7 t/s`** | **2.59×** | `336.5 ms` |
 | **Cascade-3-30B-A3B `IQ4_NL_M`** *(All-Resident)* | `-np 8` · No-Draft | `ctx=0` | `190.2 t/s` | `308.6 / 307.7 t/s` | `486.8 / 485.4 t/s` | **`698.1 / 696.5 t/s`** | **3.66×** | **`21.1 ms`** |
 | **Cascade-3-30B-A3B `IQ4_NL_M`** *(All-Resident)* | `-np 8` · No-Draft | `ctx=4096` | `186.7 t/s` | `274.3 / 279.5 t/s` | `361.2 / 435.2 t/s` | **`164.7 / 585.0 t/s`** | **3.13×** | `232.8 ms` |
-| **Muse-Glimmer-1.5-30B `UD-Q4_K_XL`** | `-np 8` · DFlash2 | `ctx=0` | `113.5 t/s` *(solo `134.8`)* | `148.9 / 158.5 t/s` | `160.8 / 195.7 t/s` | **`298.2 / 313.3 t/s`** | **2.76×** *(100.2% no-draft)* | `42.7 ms` |
-| **Muse-Glimmer-1.5-30B `UD-Q4_K_XL`** | `-np 8` · No-Draft | `ctx=0` | `60.4 t/s` | `118.4 / 117.7 t/s` | `212.8 / 211.3 t/s` | **`311.3 / 312.7 t/s`** | **5.18×** | `41.4 ms` |
+| **Muse-Glimmer-1.5-30B `UD-Q4_K_XL`** *(Tree15 + Planar `Q4_K`)* | `-np 8` · DFlash2 | `ctx=0` | `248.9 t/s` *(tree15)* | `176.3 / 233.1 t/s` | `216.7 / 314.1 t/s` | **`340.4 / 365.3 t/s`** | **1.47×** *(99.3% no-draft)* | **`37.0 ms`** |
+| **Muse-Glimmer-1.5-30B `UD-Q4_K_XL`** *(Planar `Q4_K`)* | `-np 8` · No-Draft | `ctx=0` | `56.7 t/s` | `110.9 / 110.3 t/s` | `207.1 / 205.7 t/s` | **`366.4 / 367.9 t/s`** | **6.49×** | **`36.8 ms`** |
 | **Qwen4-35B-A3B `IQ4K`** *(All-Resident)* | `-np 4` · DFlash2 | `ctx=0` | `144.3 t/s` | `185.0 / 198.1 t/s` | **`270.7 / 303.4 t/s`** | — | **2.10×** | `144.5 ms` |
 | **Qwen4-35B-A3B `IQ4K`** *(All-Resident)* | `-np 4` · DFlash2 | `ctx=4096` | `161.0 t/s` | `210.1 / 233.5 t/s` | **`275.6 / 324.8 t/s`** | — | **2.02×** | `86.6 ms` |
 | **NemoChonk-Nano-95B `MXFP4_MOE`** | `-np 4` · DFlash2 | `ctx=0` | `86.1 t/s` | `174.5 / 179.7 t/s` | **`245.1 / 262.2 t/s`** | — | **3.05×** | `78.6 ms` |

@@ -1528,6 +1528,52 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return result;
 }
 
+std::vector<llama_token> common_sampler_sample_and_accept_tree(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        const std::vector<int>     & idxs,
+        const llama_tokens         & draft,
+        const std::vector<int32_t> & parent,
+        std::vector<int32_t>       & out_accepted_rows,
+        bool grammar_first) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    GGML_ASSERT(parent.size() == draft.size() && "parent.size() must equal draft.size()");
+
+    std::vector<llama_token> result;
+    out_accepted_rows.clear();
+    result.reserve(idxs.size());
+    out_accepted_rows.reserve(idxs.size());
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    int32_t cur_node = 0;
+    while (true) {
+        out_accepted_rows.push_back(cur_node);
+
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[cur_node], grammar_first);
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+
+        if (llama_vocab_is_eog(vocab, id)) {
+            break;
+        }
+
+        int32_t next_node = -1;
+        for (size_t j = 0; j < draft.size(); ++j) {
+            if (parent[j] == cur_node && draft[j] == id) {
+                next_node = (int32_t) (j + 1);
+                break;
+            }
+        }
+        if (next_node < 0) {
+            break;
+        }
+        cur_node = next_node;
+    }
+
+    return result;
+}
+
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
     for (size_t k = 0; k < n; ++k) {
         if (data[k].id == id) {

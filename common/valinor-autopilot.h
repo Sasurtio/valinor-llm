@@ -68,6 +68,8 @@ struct valinor_model_snapshot {
     uint64_t          expert_bytes = 0;
     uint64_t          ple_bytes    = 0; // per_layer_token_embd (n-gram hash table, e.g. ~35.8 GiB on Qwen3.8)
     uint64_t          dense_bytes  = 0;
+    uint64_t          q4k_dense_bytes = 0;
+    uint64_t          qwmma_dense_bytes = 0;
 
     std::string       draft_path;
     valinor_draft_kind draft_kind   = VALINOR_DRAFT_NONE;
@@ -147,6 +149,9 @@ struct valinor_user_overrides {
     bool        hw_queues_env_explicit  = false;
     bool        dflash_env_explicit     = false;
     bool        dflash_native_off       = false;
+    bool        dflash_tree_off         = false;
+    bool        q4k_planar_off          = false;
+    bool        quant_wmma_off          = false;
     bool        tp_vocab_split_env_explicit = false;
     bool        kv_host_sparse_explicit = false;
     bool        kv_host_sparse_value    = false;

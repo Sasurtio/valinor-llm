@@ -223,10 +223,14 @@ private:
     // Live hardware monitor & telemetry history
     ValinorHwMonitor            hw_mon_;
     ValinorHwTelemetry          hw_telem_;
+    uint64_t                    engine_ram_mib_ = 0;
     std::deque<double>          hist_cpu_;
     std::deque<double>          hist_ram_;
+    std::deque<double>          hist_arena_;
     std::deque<double>          hist_vram_;
     std::deque<double>          hist_gpu_;
+    std::deque<double>          hist_disk_r_;
+    std::deque<double>          hist_disk_w_;
     std::thread                 telem_thread_;
     std::atomic<bool>           stop_bg_{ false };
 

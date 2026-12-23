@@ -18,6 +18,13 @@ const big = n => !num(n) ? '–' : Math.abs(n) >= 1e9 ? (n / 1e9).toFixed(n >= 1
 const dur = s => !num(s) ? '–' : s < 3600 ? Math.round(s / 60) + ' min' : s < 86400 * 2 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' days';
 const viaText = o => o && o.via ? 'Via proxy ' + o.via + (o.site ? ' for ' + o.site : '') + (o.country ? ', ' + o.country : '') : '';
 const viaTag = o => o && o.via ? '<span class="tag via" title="' + esc(viaText(o)) + '">' + esc(o.country || 'proxy') + '</span> ' : '';
+const VISION_ICO_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2"/><circle cx="5.7" cy="6.6" r="1" fill="currentColor" stroke="none"/><path d="M2.5 11.5l3.2-3.1 2.4 2.3 2-1.9 3.4 2.7"/></svg>';
+const visionTag = o => {
+  const n = o && num(o.vision_images) ? o.vision_images : (o && o.has_vision ? 1 : 0);
+  if (!n) return '';
+  const tip = n > 1 ? 'Vision request (' + n + ' images)' : 'Vision request (1 image)';
+  return '<span class="tag vision" title="' + esc(tip) + '">' + VISION_ICO_SVG + 'Vision' + (n > 1 ? ' ×' + n : '') + '</span>';
+};
 const client = (ip, name) => ip ? (name ? esc(name) + ' <span class="m">' + esc(ip) + '</span>' : esc(ip)) : '<span class="m">Unknown</span>';
 
 /* ---- API key storage (browser localStorage only) ---- */

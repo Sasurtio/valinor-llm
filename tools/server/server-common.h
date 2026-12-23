@@ -238,6 +238,8 @@ public:
 
     bool empty() const { return tokens.empty(); }
 
+    size_t count_image_chunks() const;
+
     void clear() {
         map_idx_to_media.clear();
         tokens.clear();

@@ -13,6 +13,7 @@
 .now{display:flex;flex-direction:column;gap:18px;justify-content:space-between}
 .phase{display:flex;justify-content:space-between;align-items:center;gap:10px;color:var(--mute);font-size:.95rem}
 .phase b{color:var(--ink);font-weight:650}
+#task{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
 .big{font-size:clamp(54px,4.5vw + 16px,98px);font-weight:800;line-height:1;letter-spacing:-.03em;white-space:nowrap}
 .big small{font-size:clamp(16px,.5vw + 13px,22px);font-weight:500;color:var(--mute);letter-spacing:0;margin-left:8px}
 .big.pre{color:var(--pre)}.big.dec{color:var(--dec-hi)}.big.off{color:var(--mute)}
@@ -151,8 +152,9 @@ function bar(done, total, gen) {
 function live(d) {
   const c = d.current, L = d.last, p = d.phase, bigEl = $('big'), active = d.active_slots || [];
   if (c && (p === 'prefill' || p === 'decode')) {
-    const multi = active.length > 1 ? '<span class="tag gold" style="margin-right:6px">' + active.length + ' active slots</span>' : '';
-    $('task').innerHTML = multi + 'task <b>' + esc(c.task) + '</b>';
+    const multi = active.length > 1 ? '<span class="tag gold">' + active.length + ' active slots</span>' : '';
+    const vtag = visionTag(c);
+    $('task').innerHTML = multi + vtag + '<span>task <b>' + esc(c.task) + '</b></span>';
     $('lr').textContent = fmt(c.cached);
     $('el').textContent = secs(c.elapsed_s);
     if (p === 'prefill') {
@@ -183,7 +185,7 @@ function live(d) {
     }
     return;
   }
-  $('task').textContent = '';
+  $('task').innerHTML = (p === 'idle' && L) ? visionTag(L) : '';
   $('kv2l').firstChild.textContent = 'Draft acceptance';
   if (p === 'loading' || p === 'offline' || p === 'unknown' || !L) {
     $('ph').textContent = p === 'loading' ? 'Loading model…' : p === 'offline' ? 'Disconnected' : 'Waiting for a request';
@@ -257,7 +259,9 @@ function rowHtml(r) {
   const st = r.gen_n == null && r.prompt_n == null
     ? '<span class="tag m" title="Released before completion: client cancelled">Cancelled</span>'
     : r.truncated ? '<span class="tag warn">Truncated</span>' : '<span class="tag">Done</span>';
-  return '<tr><td>' + hm(r.t_start) + '</td><td>' + st + '</td><td title="' + esc((r.client || '') + (r.via ? ' · ' + viaText(r) : '')) + '">' +
+  const vt = visionTag(r);
+  const stCell = vt ? '<span class="tag-row">' + st + vt + '</span>' : st;
+  return '<tr><td>' + hm(r.t_start) + '</td><td>' + stCell + '</td><td title="' + esc((r.client || '') + (r.via ? ' · ' + viaText(r) : '')) + '">' +
     (r.client ? viaTag(r) + esc(r.client_name || r.client) : '<span class="m">–</span>') + '</td><td>' + fmt(r.prompt_total) + '</td><td>' + fmt(r.reused) +
     '</td><td>' + fmt(r.prompt_n) + '</td><td>' + fmt(r.gen_n) + '</td><td>' + fmt(r.prefill_tps) + '</td><td>' + f1(r.decode_tps) +
     '</td><td>' + pc0(r.draft_acceptance) + '</td><td>' + pc(r.expert_hit_ratio) + '</td><td>' + (num(r.prompt_ms) ? secs(r.prompt_ms / 1000) : '–') +
@@ -270,8 +274,11 @@ function runRowsHtml(d) {
     if (p !== 'prefill' && p !== 'decode') return '';
     const pre = p === 'prefill';
     const cl = c.client ? viaTag(c) + esc(c.client_name || c.client) : '<span class="m">–</span>';
-    return '<tr class="run ' + p + '"><td>' + hm(c.t_start) + '</td><td><span class="tag ' + p + '">' + (pre ? 'Prefill' : 'Decode') +
-      '</span></td><td>' + cl + '</td><td>' + (c.new_total ? fmt(c.cached + c.new_total) : '<span class="m">…</span>') + '</td><td>' + fmt(c.cached) +
+    const st = '<span class="tag ' + p + '">' + (pre ? 'Prefill' : 'Decode') + '</span>';
+    const vt = visionTag(c);
+    const stCell = vt ? '<span class="tag-row">' + st + vt + '</span>' : st;
+    return '<tr class="run ' + p + '"><td>' + hm(c.t_start) + '</td><td>' + stCell +
+      '</td><td>' + cl + '</td><td>' + (c.new_total ? fmt(c.cached + c.new_total) : '<span class="m">…</span>') + '</td><td>' + fmt(c.cached) +
       '</td><td>' + fmt(pre ? c.new_done_est : c.new_total) + '</td><td>' + fmt(c.decoded) + '</td><td>' + fmt(c.prefill_rate) +
       (c.prefill_rate_measured || !num(c.prefill_rate) ? '' : ' <span class="m">est.</span>') + '</td><td>' + (pre ? '<span class="m">–</span>' : f1(c.decode_rate)) +
       '</td><td class="m">–</td><td class="m">–</td><td>' + (num(c.ttft_s) ? secs(c.ttft_s) : '<span class="m">…</span>') + '</td><td>' + secs(c.elapsed_s) + '</td></tr>';
@@ -318,8 +325,8 @@ async function loadSummary() {
 }
 
 /* ---- internals ---- */
-function meter(label, val, pct, bg) {
-  return '<div class="row"><div class="lab"><span>' + label + '</span><b>' + val + '</b></div>' +
+function meter(label, val, pct, bg, valCls) {
+  return '<div class="row"><div class="lab"><span>' + label + '</span><b' + (valCls ? ' class="' + valCls + '"' : '') + '>' + val + '</b></div>' +
     (num(pct) ? '<div class="bar"><span style="width:' + Math.max(0, Math.min(100, pct)) + '%;background:' + bg + '"></span></div>' : '') + '</div>';
 }
 function internals(d) {
@@ -356,8 +363,10 @@ function internals(d) {
 const stat = (label, val, cls) => '<div>' + label + '<b class="' + (cls || '') + '">' + val + '</b></div>';
 const deg = v => num(v) ? Math.round(v) + ' °C' : '–';
 const heat = (v, warm, hot) => num(v) ? (v >= hot ? 'hot' : v >= warm ? 'warm' : '') : '';
+const DISK_WRITE_WARN_BPS = 20e6;
+const DISK_WRITE_HIGH_BPS = 50e6;
 const mbs = b => num(b) ? (b / 1e6).toFixed(b < 1e7 ? 1 : 0) + ' MB/s' : '–';
-function hardware(h) {
+function hardware(h, metrics) {
   const show = !!(h && ((h.gpus && h.gpus.length) || h.cpu));
   $('hwpanel').hidden = !show;
   $('lower').classList.toggle('solo', !show);
@@ -388,23 +397,58 @@ function hardware(h) {
   }).join('');
 
   const c = h.cpu || {}, m = h.mem || {}, d = h.disk;
+  const arena = (metrics && metrics.arena) || {};
+  const arenaAlloc = num(arena.allocated_bytes) ? arena.allocated_bytes : 0;
+  const arenaUsed  = num(arena.used_bytes) ? arena.used_bytes : 0;
+  const engineRam  = num(m.engine_ram_bytes) ? m.engine_ram_bytes : 0;
+  const hasArena   = arenaAlloc > 0;
+  const arenaBarBytes = hasArena ? arenaAlloc : engineRam;
+  const arenaPct   = arenaBarBytes > 0 && num(m.total) && m.total > 0 ? arenaBarBytes / m.total * 100 : 0;
+  const arenaLabel = hasArena
+    ? 'Allocated Arena'
+    : 'Engine RAM <span class="m">· No Arena Cap</span>';
+  const arenaVal   = hasArena
+    ? gb(arenaAlloc) + (arenaUsed > 0 ? ' <span class="m">(' + gb(arenaUsed) + ' used)</span>' : '')
+    : (engineRam > 0 ? gb(engineRam) : '<span class="m">No Arena Cap</span>');
   const cpuMeta = [num(c.threads) ? c.threads + ' threads' : null, c.container ? 'container' : null].filter(Boolean).join(' · ');
   let host = '<div class="card"><h3>' + esc(c.model || 'CPU') + (cpuMeta ? '<span>' + esc(cpuMeta) + '</span>' : '') + '</h3>' +
     meter('CPU', num(c.util_pct) ? c.util_pct.toFixed(0) + '%' : '–', c.util_pct, 'var(--pre-g)') +
     meter('RAM', num(m.total) ? gb(m.total - m.available) + ' / ' + gb(m.total) : '–', num(m.total) ? (m.total - m.available) / m.total * 100 : null, 'var(--aqua-g)') +
+    meter(arenaLabel, arenaVal, arenaBarBytes > 0 ? arenaPct : 0, 'var(--dec-g)') +
     '<div class="stats">' + stat(esc(c.temp_label || 'Temp'), deg(c.temp_c), heat(c.temp_c, 80, 90)) +
-    stat('Available', gb(m.available)) + stat('Threads', fmt(c.threads)) + '</div></div>';
+    stat('Available', gb(m.available)) + stat('Arena', hasArena ? gb(arenaAlloc) : 'No Arena Cap') + '</div></div>';
 
   if (d) {
-    if (num(d.read_bps)) peakDiskBps = Math.max(peakDiskBps, d.read_bps);
-    if (num(d.write_bps)) peakDiskBps = Math.max(peakDiskBps, d.write_bps);
-    const hasIo = num(d.read_bps) || num(d.write_bps);
+    const rdBps = num(d.read_bps) ? d.read_bps : (num(d.total_read_bps) ? d.total_read_bps : null);
+    const volWrBps = num(d.write_bps) ? d.write_bps : null;
+    const totWrBps = num(d.total_write_bps) ? d.total_write_bps : null;
+    const wrBps = volWrBps != null ? volWrBps : totWrBps;
+    // Detect high writes on either the model volume OR another system drive (e.g. C: pagefile/swap)
+    const otherHot = num(d.max_write_bps) && d.max_write_bps >= DISK_WRITE_HIGH_BPS &&
+                     d.max_write_dev && d.max_write_dev !== d.device &&
+                     (!num(volWrBps) || d.max_write_bps > volWrBps);
+    const effWrBps = otherHot ? d.max_write_bps : (num(totWrBps) && (!num(wrBps) || totWrBps > wrBps) && totWrBps >= DISK_WRITE_HIGH_BPS ? totWrBps : wrBps);
+    const wrHigh = num(effWrBps) && effWrBps >= DISK_WRITE_HIGH_BPS;
+    const wrWarm = !wrHigh && num(effWrBps) && effWrBps >= DISK_WRITE_WARN_BPS;
+
+    if (num(rdBps)) peakDiskBps = Math.max(peakDiskBps, rdBps);
+    if (num(effWrBps)) peakDiskBps = Math.max(peakDiskBps, effWrBps);
+    const hasIo = num(rdBps) || num(effWrBps);
     const diskUsedPct = num(d.used) && num(d.size) && d.size > 0 ? d.used / d.size * 100 : null;
     const volMeta = (d.device && d.mount && d.mount.startsWith(d.device)) ? esc(d.mount) : [d.device, d.mount].filter(Boolean).map(esc).join(' · ');
+
+    const wrLabel = wrHigh
+      ? 'Disk Write<span class="wear-alert" title="High disk writes (≥ 50 MB/s) may indicate swap/pagefile thrashing and SSD wear">⚠ High write · SSD wear' + (otherHot ? ' (' + esc(d.max_write_dev) + ')' : '') + '</span>'
+      : 'Disk Write';
+    const wrVal = mbs(effWrBps) + (otherHot ? ' <span class="m">(' + esc(d.max_write_dev) + ')</span>' : '');
+    const wrBarBg = wrHigh ? 'var(--hot)' : wrWarm ? 'var(--warm)' : 'var(--dec-g)';
+    const wrValCls = wrHigh ? 'hot' : wrWarm ? 'warm' : '';
+    const wrScale = Math.max(100e6, peakDiskBps);
+
     host += '<div class="card"><h3>Model volume<span>' + volMeta + '</span></h3>' +
       (hasIo
-        ? meter('Read', mbs(d.read_bps), num(d.read_bps) ? d.read_bps / peakDiskBps * 100 : null, 'var(--aqua-g)') +
-          meter('Write', mbs(d.write_bps), num(d.write_bps) ? d.write_bps / peakDiskBps * 100 : null, 'var(--dec-g)')
+        ? meter('Disk Read', mbs(rdBps), num(rdBps) ? rdBps / peakDiskBps * 100 : 0, 'var(--aqua-g)') +
+          meter(wrLabel, wrVal, num(effWrBps) ? Math.min(100, effWrBps / wrScale * 100) : 0, wrBarBg, wrValCls)
         : meter('Capacity', num(d.used) && num(d.size) ? Math.round(d.used / 1e9) + ' / ' + Math.round(d.size / 1e9) + ' GB' : '–', diskUsedPct, 'var(--aqua-g)')) +
       '<div class="stats">' + stat('Used', num(d.used) ? Math.round(d.used / 1e9) + ' GB' : '–') +
       stat('Size', num(d.size) ? Math.round(d.size / 1e9) + ' GB' : '–') +
@@ -423,7 +467,7 @@ function apply(d) {
   authLocked = false;
   S = d;
   lastMsg = Date.now();
-  header(d); live(d); kpis(d); internals(d); hardware(d.hardware); renderReqs();
+  header(d); live(d); kpis(d); internals(d); hardware(d.hardware, d.metrics); renderReqs();
   const key = d.last ? d.last.pid + ':' + d.last.task : '';
   if (key !== lastKey) { lastKey = key; loadRequests(); loadSummary(); }
 }

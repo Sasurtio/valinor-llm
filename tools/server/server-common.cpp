@@ -545,6 +545,19 @@ std::pair<const mtmd::input_chunk_ptr *, size_t> server_tokens::find_next_media_
     return { nullptr, 0 };
 }
 
+size_t server_tokens::count_image_chunks() const {
+    if (!has_mtmd || map_idx_to_media.empty()) {
+        return 0;
+    }
+    size_t count = 0;
+    for (const auto & kv : map_idx_to_media) {
+        if (kv.second && mtmd_input_chunk_get_type(kv.second.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 void server_tokens::push_back(llama_token tok) {
     if (tok == LLAMA_TOKEN_NULL) {
         throw std::runtime_error("Invalid token");

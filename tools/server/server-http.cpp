@@ -8,13 +8,28 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 //
 // HTTP implementation using cpp-httplib
@@ -351,12 +366,136 @@ bool server_http_context::init_listener(const common_params & params) {
         return endpoints;
     }();
 
-    auto middleware_validate_api_key = [api_keys = params.api_keys](const httplib::Request & req, httplib::Response & res) {
-        // If API key is not set, skip validation
-        if (api_keys.empty()) {
-            return true;
+    struct live_api_key_store {
+        struct file_stamp {
+            bool     exists = false;
+            uint64_t a      = 0; // mtime / ftLastWriteTime
+            uint64_t b      = 0; // ctime / ftCreationTime
+            uint64_t c      = 0; // inode / size
+            uint64_t d      = 0; // size
+            bool operator!=(const file_stamp & o) const {
+                return exists != o.exists || a != o.a || b != o.b || c != o.c || d != o.d;
+            }
+        };
+
+        std::vector<std::string> static_keys;
+        std::vector<std::string> key_files;
+        std::vector<file_stamp>  stamps;
+        std::vector<std::string> active_keys;
+        std::mutex               mtx;
+
+        static file_stamp probe_stamp(const std::string & path) {
+            file_stamp st;
+#if defined(_WIN32)
+            std::error_code ec;
+            auto wp = std::filesystem::u8path(path).wstring();
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(wp.c_str(), GetFileExInfoStandard, &fad)) {
+                st.exists = true;
+                st.a = ((uint64_t) fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+                st.b = ((uint64_t) fad.ftCreationTime.dwHighDateTime  << 32) | fad.ftCreationTime.dwLowDateTime;
+                st.c = ((uint64_t) fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+                st.d = st.c;
+            }
+#else
+            struct stat sb{};
+            if (stat(path.c_str(), &sb) == 0) {
+                st.exists = true;
+#if defined(__APPLE__)
+                st.a = (uint64_t) sb.st_mtimespec.tv_sec * 1000000000ull + (uint64_t) sb.st_mtimespec.tv_nsec;
+                st.b = (uint64_t) sb.st_ctimespec.tv_sec * 1000000000ull + (uint64_t) sb.st_ctimespec.tv_nsec;
+#else
+                st.a = (uint64_t) sb.st_mtim.tv_sec * 1000000000ull + (uint64_t) sb.st_mtim.tv_nsec;
+                st.b = (uint64_t) sb.st_ctim.tv_sec * 1000000000ull + (uint64_t) sb.st_ctim.tv_nsec;
+#endif
+                st.c = (uint64_t) sb.st_ino;
+                st.d = (uint64_t) sb.st_size;
+            }
+#endif
+            return st;
         }
 
+        void init(const common_params & p) {
+            static_keys = p.api_keys_cli;
+            key_files   = p.api_key_files;
+            active_keys = p.api_keys;
+            if (key_files.empty() && static_keys.empty() && !active_keys.empty()) {
+                // fallback if api_keys was populated programmatically without api_keys_cli
+                static_keys = active_keys;
+            }
+            stamps.resize(key_files.size());
+            for (size_t i = 0; i < key_files.size(); ++i) {
+                stamps[i] = probe_stamp(key_files[i]);
+            }
+        }
+
+        void reload_if_changed_locked() {
+            if (key_files.empty()) {
+                return;
+            }
+            bool any_changed = false;
+            std::vector<file_stamp> cur_stamps(key_files.size());
+            for (size_t i = 0; i < key_files.size(); ++i) {
+                cur_stamps[i] = probe_stamp(key_files[i]);
+                if (cur_stamps[i] != stamps[i]) {
+                    any_changed = true;
+                }
+            }
+            if (!any_changed) {
+                return;
+            }
+
+            std::vector<std::string> next_keys = static_keys;
+            for (size_t i = 0; i < key_files.size(); ++i) {
+                if (!cur_stamps[i].exists) {
+                    continue;
+                }
+                std::ifstream kf;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    kf.open(std::filesystem::u8path(key_files[i]));
+                    if (kf.is_open()) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                if (!kf.is_open()) {
+                    // Transient sharing error during atomic replace: keep previous key set and retry next request
+                    return;
+                }
+                std::string line;
+                while (std::getline(kf, line)) {
+                    if (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
+                    if (!line.empty() && line[0] != '#') {
+                        next_keys.push_back(line);
+                    }
+                }
+            }
+
+            stamps = std::move(cur_stamps);
+            if (next_keys != active_keys) {
+                active_keys = std::move(next_keys);
+                SRV_INF("api_keys: live-reloaded %zu active key(s) from --api-key-file\n", active_keys.size());
+            }
+        }
+
+        bool is_authorized(const std::string & req_api_key, bool & auth_required) {
+            if (key_files.empty()) {
+                auth_required = !active_keys.empty();
+                if (!auth_required) return true;
+                return std::find(active_keys.begin(), active_keys.end(), req_api_key) != active_keys.end();
+            }
+            std::lock_guard<std::mutex> lk(mtx);
+            reload_if_changed_locked();
+            auth_required = !active_keys.empty();
+            if (!auth_required) return true;
+            return std::find(active_keys.begin(), active_keys.end(), req_api_key) != active_keys.end();
+        }
+    };
+
+    auto api_key_store = std::make_shared<live_api_key_store>();
+    api_key_store->init(params);
+
+    auto middleware_validate_api_key = [api_key_store](const httplib::Request & req, httplib::Response & res) {
         // If path is public or a UI asset, skip validation
         if (get_public_endpoints.count(req.path)) {
             return true;
@@ -370,14 +509,15 @@ bool server_http_context::init_listener(const common_params & params) {
         }
 
         // remove the "Bearer " prefix if needed
-        static std::string prefix = "Bearer ";
-        if (req_api_key.substr(0, prefix.size()) == prefix) {
+        static const std::string prefix = "Bearer ";
+        if (req_api_key.size() >= prefix.size() && req_api_key.compare(0, prefix.size(), prefix) == 0) {
             req_api_key = req_api_key.substr(prefix.size());
         }
 
-        // validate the API key
-        if (std::find(api_keys.begin(), api_keys.end(), req_api_key) != api_keys.end()) {
-            return true; // API key is valid
+        // validate the API key (reloads --api-key-file live if changed on disk)
+        bool auth_required = false;
+        if (api_key_store->is_authorized(req_api_key, auth_required)) {
+            return true;
         }
 
         // API key is invalid or not provided

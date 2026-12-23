@@ -798,6 +798,13 @@ struct server_slot {
                 "   graphs reused = %10d\n",
                 llama_perf_context(ctx_tgt).n_reused);
 
+        const size_t n_vision_images = task ? task->tokens.count_image_chunks() : 0;
+        if (n_vision_images > 0) {
+            SLT_INF(*this,
+                    "   vision images = %10zu\n",
+                    n_vision_images);
+        }
+
         const int32_t n_draft_total       = stats.n_draft_tokens;
         const int32_t n_draft_accepted    = stats.n_draft_accepted;
         const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
@@ -1118,6 +1125,7 @@ public:
         ev.prompt_processed = (int32_t) slot.stats.n_prompt_processed;
         ev.n_decoded        = (int32_t) slot.stats.n_gen;
         ev.kv_used          = slot.prompt.n_tokens();
+        ev.vision_images    = (int32_t) slot.task->tokens.count_image_chunks();
         monitor->on_slot_progress(ev);
     }
 
@@ -1742,6 +1750,7 @@ private:
                     ev.draft_generated   = (int32_t) slot.stats.n_draft_tokens;
                     ev.draft_accepted    = (int32_t) slot.stats.n_draft_accepted;
                     ev.n_tokens          = slot.prompt.n_tokens();
+                    ev.vision_images     = (int32_t) slot.task->tokens.count_image_chunks();
                     ev.truncated         = slot.truncated;
                     ev.cancelled         = (slot.stats.n_gen == 0 && slot.stats.n_prompt_processed == 0);
                     monitor_get_moe_totals(ev.moe_hits_now, ev.moe_probes_now);
@@ -2408,7 +2417,12 @@ private:
         // reset server kill-switch counter
         n_empty_consecutive = 0;
 
-        SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
+        const size_t n_vision_images = slot.task->tokens.count_image_chunks();
+        if (n_vision_images > 0) {
+            SLT_INF(slot, "processing task, is_child = %d, vision_images = %zu\n", slot.task->is_child(), n_vision_images);
+        } else {
+            SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
+        }
         return true;
     }
 
@@ -4929,6 +4943,7 @@ private:
                             ev.task_id        = slot.task->id;
                             ev.prompt_total   = slot.task->n_tokens();
                             ev.cached_tokens  = n_past;
+                            ev.vision_images  = (int32_t) slot.task->tokens.count_image_chunks();
                             ev.client.client  = slot.task->client_ip;
                             ev.client.via     = slot.task->client_via;
                             ev.client.site    = slot.task->client_site;
@@ -6142,6 +6157,7 @@ private:
                 ev.kv_used          = slot.prompt.n_tokens();
                 ev.chunk_rate_tps   = slot.stats.n_prompt_tps();
                 ev.chunk_completed  = (ev.chunk_rate_tps > 0.0);
+                ev.vision_images    = (int32_t) slot.task->tokens.count_image_chunks();
                 monitor->on_slot_progress(ev);
             }
             monitor_push_metrics(false);

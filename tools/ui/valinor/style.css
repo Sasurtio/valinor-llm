@@ -699,9 +699,12 @@ th:first-child,td:first-child{text-align:left}
 .tag{display:inline-block;padding:2px 9px;border-radius:7px;font-size:.82rem;font-weight:650;background:var(--sunk);border:1px solid var(--line)}
 .tag.prefill{color:var(--pre);border-color:var(--line-gold)}
 .tag.decode{color:var(--dec);border-color:var(--tag-dec-line)}
-.tag.warn{color:var(--hot);border-color:var(--tag-warn-line)}
+.tag.warn{color:var(--hot);border-color:var(--tag-warn-line);background:var(--danger-bg)}
 .tag.via{padding:1px 6px;font-size:.76rem;color:var(--aqua-ink);vertical-align:1px}
 .tag.gold{color:var(--pre);border-color:var(--line-gold);background:var(--tag-gold-bg)}
+.tag.vision{display:inline-flex;align-items:center;gap:4px;color:var(--aqua-ink);border-color:color-mix(in oklab,var(--aqua) 42%,var(--line));background:color-mix(in oklab,var(--aqua) 12%,var(--sunk));vertical-align:middle}
+.tag.vision svg{width:12px;height:12px;flex-shrink:0;display:block}
+.tag-row{display:inline-flex;align-items:center;gap:6px;flex-wrap:nowrap}
 td .m,.m{color:var(--mute)}
 .foot{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;color:var(--mute);font-size:.9rem;margin-top:14px}
 button{
@@ -732,6 +735,14 @@ button[disabled]:hover{border-color:var(--line);filter:none}
 svg text{font:500 14.5px var(--sans);fill:var(--mute);paint-order:stroke;stroke:var(--panel);stroke-width:4px}
 .hot{color:var(--hot)!important}
 .warm{color:var(--warm)!important}
+.wear-alert{
+  display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:6px;
+  font-size:.76rem;font-weight:700;color:var(--danger-ink);background:var(--danger-bg);
+  border:1px solid var(--danger-line);margin-left:6px;vertical-align:middle;
+}
+@media(forced-colors:active){
+  .wear-alert{color:CanvasText;border-color:CanvasText;background:Canvas}
+}
 
 /* API key modal (shown automatically when server returns 401) */
 .auth-backdrop{
@@ -754,4 +765,5 @@ svg text{font:500 14.5px var(--sans);fill:var(--mute);paint-order:stroke;stroke:
 .auth-box .auth-act{display:flex;justify-content:flex-end;gap:10px}
 
 @media(max-width:600px){table{font-size:.85rem}th,td{padding:8px 6px}.theme-menu{right:auto;left:0}}
+@media(forced-colors:active){.tag.vision{color:CanvasText;border-color:CanvasText;background:Canvas}}
 @media(prefers-reduced-motion:reduce){.bar span,.theme-btn,.theme-opt,.theme-card{transition:none}}

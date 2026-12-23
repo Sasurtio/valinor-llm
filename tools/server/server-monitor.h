@@ -27,6 +27,7 @@ struct server_monitor_slot_start {
     int         task_id       = 0;
     int32_t     prompt_total  = 0;
     int32_t     cached_tokens = 0;
+    int32_t     vision_images = 0;
     uint64_t    moe_hits      = 0;
     uint64_t    moe_probes    = 0;
     server_monitor_client_info client;
@@ -44,6 +45,7 @@ struct server_monitor_slot_progress {
     int32_t kv_used          = 0;
     double  chunk_rate_tps   = 0.0; // > 0 when a chunk measurement just completed
     bool    chunk_completed  = false;
+    int32_t vision_images    = 0;
 };
 
 struct server_monitor_slot_finish {
@@ -62,6 +64,7 @@ struct server_monitor_slot_finish {
     uint64_t moe_hits_now     = 0;
     uint64_t moe_probes_now   = 0;
     int32_t n_tokens          = 0;
+    int32_t vision_images     = 0;
     bool    truncated         = false;
     bool    cancelled         = false;
 };

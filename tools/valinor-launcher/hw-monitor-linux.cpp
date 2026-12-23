@@ -3,11 +3,13 @@
 #include "hw-monitor.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -170,6 +172,9 @@ struct ValinorHwMonitor::Impl {
     bool                      has_prev_cpu      = false;
     uint64_t                  prev_cpu_idle     = 0;
     uint64_t                  prev_cpu_total    = 0;
+    bool                      has_prev_disk     = false;
+    std::chrono::steady_clock::time_point prev_disk_tp;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> prev_disk_secs;
     int                       preferred_amd_idx = -1;
     std::vector<LinuxDrmCard> cards;
 };
@@ -187,12 +192,100 @@ void ValinorHwMonitor::set_preferred_amd_index(int idx) {
     }
 }
 
+static void sample_linux_disk_io(
+        bool & has_prev,
+        std::chrono::steady_clock::time_point & prev_tp,
+        std::map<std::string, std::pair<uint64_t, uint64_t>> & prev_secs,
+        bool & has_disk,
+        double & read_bps,
+        double & write_bps,
+        std::string & hot_dev,
+        double & hot_bps) {
+    has_disk  = false;
+    read_bps  = 0.0;
+    write_bps = 0.0;
+    hot_dev.clear();
+    hot_bps   = 0.0;
+
+    std::ifstream ifs("/proc/diskstats");
+    if (!ifs.is_open()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = has_prev
+        ? std::chrono::duration<double>(now - prev_tp).count()
+        : 0.0;
+
+    std::map<std::string, std::pair<uint64_t, uint64_t>> cur;
+    std::string line;
+    double sum_r = 0.0, sum_w = 0.0;
+    double best_w = -1.0;
+    std::string best_dev;
+    bool any = false;
+
+    while (std::getline(ifs, line)) {
+        std::istringstream iss(line);
+        uint64_t maj = 0, min = 0;
+        std::string name;
+        if (!(iss >> maj >> min >> name)) continue;
+        if (name.rfind("loop", 0) == 0 || name.rfind("ram", 0) == 0 ||
+            name.rfind("zram", 0) == 0 || name.rfind("dm-", 0) == 0 ||
+            name.rfind("sr", 0) == 0   || name.rfind("fd", 0) == 0) {
+            continue;
+        }
+        std::error_code ec;
+        if (!fs::exists(fs::path("/sys/block") / name, ec)) {
+            continue;
+        }
+        uint64_t f3 = 0, f4 = 0, sec_r = 0, f6 = 0, f7 = 0, f8 = 0, sec_w = 0;
+        if (!(iss >> f3 >> f4 >> sec_r >> f6 >> f7 >> f8 >> sec_w)) continue;
+        cur[name] = { sec_r, sec_w };
+
+        if (dt > 0.0) {
+            auto pit = prev_secs.find(name);
+            if (pit != prev_secs.end()) {
+                const double r = (sec_r >= pit->second.first)
+                    ? (double) (sec_r - pit->second.first) * 512.0 / dt : 0.0;
+                const double w = (sec_w >= pit->second.second)
+                    ? (double) (sec_w - pit->second.second) * 512.0 / dt : 0.0;
+                sum_r += r;
+                sum_w += w;
+                any = true;
+                if (w > best_w) {
+                    best_w = w;
+                    best_dev = name;
+                }
+            }
+        }
+    }
+
+    if (!cur.empty()) {
+        prev_secs.swap(cur);
+        prev_tp  = now;
+        has_prev = true;
+    }
+    if (any) {
+        has_disk  = true;
+        read_bps  = sum_r;
+        write_bps = sum_w;
+        if (!best_dev.empty()) {
+            hot_dev = best_dev;
+            hot_bps = best_w;
+        }
+    }
+}
+
 void ValinorHwMonitor::init() {
     if (!impl_ || impl_->initialized) {
         return;
     }
     impl_->initialized = true;
     impl_->has_prev_cpu = read_cpu_times(impl_->prev_cpu_idle, impl_->prev_cpu_total);
+    bool dummy_has = false;
+    double dr = 0.0, dw = 0.0, dhb = 0.0;
+    std::string dhd;
+    sample_linux_disk_io(impl_->has_prev_disk, impl_->prev_disk_tp, impl_->prev_disk_secs,
+                         dummy_has, dr, dw, dhd, dhb);
     impl_->cards = discover_drm_cards();
 }
 
@@ -221,6 +314,11 @@ ValinorHwTelemetry ValinorHwMonitor::sample() {
 
     // 2. Host RAM
     read_mem_info(out.ram_total_mib, out.ram_avail_mib, out.ram_used_mib, out.ram_pct);
+
+    // 2b. Disk Read/Write I/O
+    sample_linux_disk_io(impl_->has_prev_disk, impl_->prev_disk_tp, impl_->prev_disk_secs,
+                         out.has_disk, out.disk_read_bps, out.disk_write_bps,
+                         out.disk_hot_write_dev, out.disk_hot_write_bps);
 
     // 3. AMD GPUs via DRM sysfs
     if (impl_->cards.empty()) {

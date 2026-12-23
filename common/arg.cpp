@@ -3718,20 +3718,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             for (const auto & key : parse_csv_row(value)) {
                 if (!key.empty()) {
                     params.api_keys.push_back(key);
+                    params.api_keys_cli.push_back(key);
                 }
             }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_API_KEY"));
     add_opt(common_arg(
         {"--api-key-file"}, "FNAME",
-        "path to file containing API keys, one per line; lines starting with a hash are treated as comments (default: none)",
+        "path to file containing API keys, one per line; lines starting with a hash are treated as comments; reloaded live on file change (default: none)",
         [](common_params & params, const std::string & value) {
             std::ifstream key_file(value);
             if (!key_file) {
                 throw std::runtime_error(string_format("error: failed to open file '%s'\n", value.c_str()));
             }
+            params.api_key_files.push_back(value);
             std::string key;
             while (std::getline(key_file, key)) {
+                if (!key.empty() && key.back() == '\r') {
+                    key.pop_back();
+                }
                 if (!key.empty() && key[0] != '#') {
                     params.api_keys.push_back(key);
                 }

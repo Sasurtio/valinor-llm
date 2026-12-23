@@ -13,6 +13,7 @@
 #include <dxgi1_4.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <psapi.h>
 #ifdef small
 #undef small
 #endif
@@ -334,6 +335,7 @@ struct RequestRow {
     int64_t     expert_hits       = 0;
     int64_t     expert_probes     = 0;
     int64_t     n_tokens          = 0;
+    int32_t     vision_images     = 0;
     bool        truncated         = false;
     bool        cancelled         = false;
     std::string client;
@@ -362,6 +364,7 @@ struct RequestRow {
             {"truncated", truncated ? 1 : 0},
             {"cancelled", cancelled ? 1 : 0},
         };
+        if (vision_images > 0) j["vision_images"] = vision_images;
         if (!client.empty())  j["client"]  = client;
         if (!via.empty())     j["via"]     = via;
         if (!site.empty())    j["site"]    = site;
@@ -396,6 +399,7 @@ struct RequestRow {
         r.expert_hits     = j.value("expert_hits", (int64_t) 0);
         r.expert_probes   = j.value("expert_probes", (int64_t) 0);
         r.n_tokens        = j.value("n_tokens", (int64_t) 0);
+        r.vision_images   = j.value("vision_images", (int32_t) 0);
         r.truncated       = j.value("truncated", 0) != 0;
         r.cancelled       = j.value("cancelled", 0) != 0 || (!r.has_prompt_timing && !r.has_gen_timing);
         if (j.contains("client") && j["client"].is_string())   r.client  = j["client"].get<std::string>();
@@ -423,6 +427,8 @@ struct RequestRow {
             {"expert_hits", expert_hits},
             {"expert_probes", expert_probes},
             {"n_tokens", n_tokens},
+            {"has_vision", vision_images > 0},
+            {"vision_images", vision_images},
             {"truncated", truncated ? 1 : 0},
             {"client", client.empty() ? json(nullptr) : json(client)},
             {"client_name", client_name.empty() ? json(nullptr) : json(client_name)},
@@ -822,6 +828,7 @@ public:
             energy_since_ = now;
         }
 
+        collect_pdh();
         json gpus = sample_gpus(dt, delta_energy_j);
         json cpu  = sample_cpu();
         json mem  = sample_mem();
@@ -873,8 +880,9 @@ private:
     std::string disk_dev_;
     bool     has_prev_disk_ = false;
     double   prev_disk_t_   = 0.0;
-    uint64_t prev_sec_r_    = 0;
-    uint64_t prev_sec_w_    = 0;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> prev_disk_secs_;
+
+    void collect_pdh() {}
 
     static bool read_str_file(const std::string & path, std::string & out) {
         std::ifstream f(path);
@@ -1015,6 +1023,7 @@ private:
         disk_mount_.clear();
         disk_dev_.clear();
         has_prev_disk_ = false;
+        prev_disk_secs_.clear();
 
         std::string target = !disk_override_.empty() ? disk_override_ : model_path_;
         if (target.empty()) {
@@ -1233,33 +1242,97 @@ private:
             }
         }
         if (total == 0) return json::object();
-        return {{"total", total}, {"available", avail}};
+        uint64_t engine_rss = 0;
+        {
+            std::ifstream sf("/proc/self/status");
+            std::string sl;
+            while (std::getline(sf, sl)) {
+                if (sl.rfind("VmRSS:", 0) == 0) {
+                    std::istringstream iss(sl.substr(6));
+                    uint64_t kb = 0;
+                    if (iss >> kb) engine_rss = kb * 1024ull;
+                    break;
+                }
+            }
+        }
+        return {
+            {"total", total},
+            {"available", avail},
+            {"engine_ram_bytes", engine_rss > 0 ? json(engine_rss) : json(nullptr)},
+        };
     }
 
     json sample_disk(double now) {
         if (disk_mount_.empty()) return nullptr;
         json rd_bps = nullptr, wr_bps = nullptr;
-        if (!disk_dev_.empty()) {
+        json tot_rd_bps = nullptr, tot_wr_bps = nullptr;
+        json max_wr_dev = nullptr, max_wr_bps = nullptr;
+        {
             std::ifstream f("/proc/diskstats");
             std::string line;
+            const double dt = (has_prev_disk_ && now > prev_disk_t_) ? (now - prev_disk_t_) : 0.0;
+            std::map<std::string, std::pair<uint64_t, uint64_t>> cur_secs;
+            double sum_r = 0.0, sum_w = 0.0;
+            bool any_tot = false;
+            std::string best_w_dev;
+            double best_w = -1.0;
+
             while (std::getline(f, line)) {
                 std::istringstream iss(line);
                 uint64_t maj = 0, min = 0;
                 std::string name;
-                if (!(iss >> maj >> min >> name) || name != disk_dev_) continue;
+                if (!(iss >> maj >> min >> name)) continue;
                 uint64_t f3 = 0, f4 = 0, sec_r = 0, f6 = 0, f7 = 0, f8 = 0, sec_w = 0;
-                if (iss >> f3 >> f4 >> sec_r >> f6 >> f7 >> f8 >> sec_w) {
-                    if (has_prev_disk_ && now > prev_disk_t_) {
-                        double dt = now - prev_disk_t_;
-                        if (sec_r >= prev_sec_r_) rd_bps = (int64_t) std::llround((double) (sec_r - prev_sec_r_) * 512.0 / dt);
-                        if (sec_w >= prev_sec_w_) wr_bps = (int64_t) std::llround((double) (sec_w - prev_sec_w_) * 512.0 / dt);
+                if (!(iss >> f3 >> f4 >> sec_r >> f6 >> f7 >> f8 >> sec_w)) continue;
+
+                const bool is_target = (!disk_dev_.empty() && name == disk_dev_);
+                const bool skip_virt =
+                    name.rfind("loop", 0) == 0 || name.rfind("ram", 0) == 0 ||
+                    name.rfind("zram", 0) == 0 || name.rfind("dm-", 0) == 0 ||
+                    name.rfind("sr", 0) == 0   || name.rfind("fd", 0) == 0;
+                std::error_code ec;
+                const bool is_whole_disk = !skip_virt && fs::exists(fs::path("/sys/block") / name, ec);
+
+                if (!is_target && !is_whole_disk) continue;
+                cur_secs[name] = { sec_r, sec_w };
+
+                if (dt > 0.0) {
+                    auto pit = prev_disk_secs_.find(name);
+                    if (pit != prev_disk_secs_.end()) {
+                        const double r = (sec_r >= pit->second.first)
+                            ? (double) (sec_r - pit->second.first) * 512.0 / dt : 0.0;
+                        const double w = (sec_w >= pit->second.second)
+                            ? (double) (sec_w - pit->second.second) * 512.0 / dt : 0.0;
+                        if (is_target) {
+                            rd_bps = (int64_t) std::llround(r);
+                            wr_bps = (int64_t) std::llround(w);
+                        }
+                        if (is_whole_disk) {
+                            sum_r += r;
+                            sum_w += w;
+                            any_tot = true;
+                            if (w > best_w) {
+                                best_w = w;
+                                best_w_dev = name;
+                            }
+                        }
                     }
-                    prev_disk_t_   = now;
-                    prev_sec_r_    = sec_r;
-                    prev_sec_w_    = sec_w;
-                    has_prev_disk_ = true;
                 }
-                break;
+            }
+            if (!cur_secs.empty()) {
+                prev_disk_secs_.swap(cur_secs);
+                prev_disk_t_   = now;
+                has_prev_disk_ = true;
+            }
+            if (any_tot) {
+                tot_rd_bps = (int64_t) std::llround(sum_r);
+                tot_wr_bps = (int64_t) std::llround(sum_w);
+                if (!best_w_dev.empty()) {
+                    max_wr_dev = best_w_dev;
+                    max_wr_bps = (int64_t) std::llround(best_w);
+                }
+                if (rd_bps.is_null()) rd_bps = tot_rd_bps;
+                if (wr_bps.is_null()) wr_bps = tot_wr_bps;
             }
         }
         json size_b = nullptr, used_b = nullptr;
@@ -1275,6 +1348,10 @@ private:
             {"mount", disk_mount_},
             {"read_bps", rd_bps},
             {"write_bps", wr_bps},
+            {"total_read_bps", tot_rd_bps},
+            {"total_write_bps", tot_wr_bps},
+            {"max_write_dev", max_wr_dev},
+            {"max_write_bps", max_wr_bps},
             {"size", size_b},
             {"used", used_b},
         };
@@ -1309,9 +1386,12 @@ private:
     PFN_PdhGetFormattedCounterArrayW fn_pdh_array   = nullptr;
     PFN_PdhCloseQuery                fn_pdh_close   = nullptr;
 
-    PDH_HQUERY   pdh_query   = nullptr;
-    PDH_HCOUNTER pdh_gpu_cnt = nullptr;
-    bool         pdh_primed  = false;
+    PDH_HQUERY   pdh_query       = nullptr;
+    PDH_HCOUNTER pdh_gpu_cnt     = nullptr;
+    PDH_HCOUNTER pdh_disk_rd_cnt = nullptr;
+    PDH_HCOUNTER pdh_disk_wr_cnt = nullptr;
+    bool         pdh_primed      = false;
+    bool         pdh_collected   = false;
 
     std::vector<WinAdapter> adapters_;
     bool     has_prev_cpu_ = false;
@@ -1414,7 +1494,17 @@ private:
                 fn_pdh_close   = (PFN_PdhCloseQuery)                GetProcAddress(h_pdh, "PdhCloseQuery");
                 if (fn_pdh_open && fn_pdh_add && fn_pdh_collect && fn_pdh_array && fn_pdh_close) {
                     if (fn_pdh_open(nullptr, 0, &pdh_query) == ERROR_SUCCESS) {
+                        bool any_cnt = false;
                         if (fn_pdh_add(pdh_query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &pdh_gpu_cnt) == ERROR_SUCCESS) {
+                            any_cnt = true;
+                        }
+                        if (fn_pdh_add(pdh_query, L"\\LogicalDisk(*)\\Disk Read Bytes/sec", 0, &pdh_disk_rd_cnt) == ERROR_SUCCESS) {
+                            any_cnt = true;
+                        }
+                        if (fn_pdh_add(pdh_query, L"\\LogicalDisk(*)\\Disk Write Bytes/sec", 0, &pdh_disk_wr_cnt) == ERROR_SUCCESS) {
+                            any_cnt = true;
+                        }
+                        if (any_cnt) {
                             fn_pdh_collect(pdh_query);
                             pdh_primed = true;
                         }
@@ -1465,11 +1555,45 @@ private:
         return used;
     }
 
+    void collect_pdh() {
+        pdh_collected = false;
+        if (pdh_primed && pdh_query && fn_pdh_collect) {
+            pdh_collected = (fn_pdh_collect(pdh_query) == ERROR_SUCCESS);
+        }
+    }
+
+    std::map<std::string, double> read_pdh_disk_map(PDH_HCOUNTER cnt) const {
+        std::map<std::string, double> out;
+        if (!pdh_collected || !cnt || !fn_pdh_array) return out;
+        DWORD buf_sz = 0, item_cnt = 0;
+        if (fn_pdh_array(cnt, PDH_FMT_DOUBLE, &buf_sz, &item_cnt, nullptr) != (PDH_STATUS) PDH_MORE_DATA || buf_sz == 0) {
+            return out;
+        }
+        std::vector<uint8_t> buf(buf_sz);
+        auto * items = reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(buf.data());
+        if (fn_pdh_array(cnt, PDH_FMT_DOUBLE, &buf_sz, &item_cnt, items) != ERROR_SUCCESS) {
+            return out;
+        }
+        for (DWORD i = 0; i < item_cnt; ++i) {
+            if ((items[i].FmtValue.CStatus != ERROR_SUCCESS &&
+                 items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA) || !items[i].szName) {
+                continue;
+            }
+            std::string nm = wide_to_utf8(items[i].szName);
+            for (char & ch : nm) ch = (char) std::toupper((unsigned char) ch);
+            double v = items[i].FmtValue.doubleValue;
+            if (std::isfinite(v) && v >= 0.0) {
+                out[nm] = v;
+            }
+        }
+        return out;
+    }
+
     json sample_gpus(double /*dt*/, double & /*delta_energy_j*/) {
         // Collect PDH GPU utilization by LUID
         std::map<std::wstring, double> util_by_luid;
-        if (pdh_primed && pdh_query && pdh_gpu_cnt && fn_pdh_collect && fn_pdh_array) {
-            if (fn_pdh_collect(pdh_query) == ERROR_SUCCESS) {
+        if (pdh_collected && pdh_gpu_cnt && fn_pdh_array) {
+            {
                 DWORD buf_sz = 0, item_cnt = 0;
                 if (fn_pdh_array(pdh_gpu_cnt, PDH_FMT_DOUBLE, &buf_sz, &item_cnt, nullptr) == (PDH_STATUS) PDH_MORE_DATA && buf_sz > 0) {
                     std::vector<uint8_t> buf(buf_sz);
@@ -1563,9 +1687,16 @@ private:
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
         if (!GlobalMemoryStatusEx(&ms)) return json::object();
+        uint64_t engine_rss = 0;
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc), sizeof(pmc))) {
+            engine_rss = pmc.WorkingSetSize > 0 ? (uint64_t) pmc.WorkingSetSize : (uint64_t) pmc.PrivateUsage;
+        }
         return {
             {"total", (uint64_t) ms.ullTotalPhys},
             {"available", (uint64_t) ms.ullAvailPhys},
+            {"engine_ram_bytes", engine_rss > 0 ? json(engine_rss) : json(nullptr)},
         };
     }
 
@@ -1575,16 +1706,63 @@ private:
         if (!GetDiskFreeSpaceExA(disk_root_.c_str(), &avail, &total, &free_b)) {
             return nullptr;
         }
+        std::string dev = disk_root_.substr(0, 2);
+        std::string dev_up = dev;
+        for (char & ch : dev_up) ch = (char) std::toupper((unsigned char) ch);
+
+        json rd_bps = nullptr, wr_bps = nullptr;
+        json tot_rd_bps = nullptr, tot_wr_bps = nullptr;
+        json max_wr_dev = nullptr, max_wr_bps = nullptr;
+
+        const auto rd_map = read_pdh_disk_map(pdh_disk_rd_cnt);
+        const auto wr_map = read_pdh_disk_map(pdh_disk_wr_cnt);
+
+        if (auto it = rd_map.find("_TOTAL"); it != rd_map.end()) {
+            tot_rd_bps = (int64_t) std::llround(it->second);
+        }
+        if (auto it = wr_map.find("_TOTAL"); it != wr_map.end()) {
+            tot_wr_bps = (int64_t) std::llround(it->second);
+        }
+        if (auto it = rd_map.find(dev_up); it != rd_map.end()) {
+            rd_bps = (int64_t) std::llround(it->second);
+        } else if (!tot_rd_bps.is_null()) {
+            rd_bps = tot_rd_bps;
+        }
+        if (auto it = wr_map.find(dev_up); it != wr_map.end()) {
+            wr_bps = (int64_t) std::llround(it->second);
+        } else if (!tot_wr_bps.is_null()) {
+            wr_bps = tot_wr_bps;
+        }
+
+        double best_w = -1.0;
+        std::string best_dev;
+        for (const auto & kv : wr_map) {
+            if (kv.first == "_TOTAL") continue;
+            if (kv.first.size() == 2 && kv.first[1] == ':' && kv.second > best_w) {
+                best_w   = kv.second;
+                best_dev = kv.first;
+            }
+        }
+        if (!best_dev.empty()) {
+            max_wr_dev = best_dev;
+            max_wr_bps = (int64_t) std::llround(best_w);
+        }
+
         return {
-            {"device", disk_root_.substr(0, 2)},
+            {"device", dev},
             {"mount", disk_root_},
-            {"read_bps", nullptr},
-            {"write_bps", nullptr},
+            {"read_bps", rd_bps},
+            {"write_bps", wr_bps},
+            {"total_read_bps", tot_rd_bps},
+            {"total_write_bps", tot_wr_bps},
+            {"max_write_dev", max_wr_dev},
+            {"max_write_bps", max_wr_bps},
             {"size", (uint64_t) total.QuadPart},
             {"used", (uint64_t) (total.QuadPart - free_b.QuadPart)},
         };
     }
 #else
+    void collect_pdh() {}
     void discover() {
         cpu_threads_ = (int) std::thread::hardware_concurrency();
     }
@@ -1619,6 +1797,7 @@ struct ActiveSlotState {
     int32_t     chunks_total    = 0;
     double      chunk_rate      = 0.0;
     int32_t     decoded         = 0;
+    int32_t     vision_images   = 0;
     bool        is_decode       = false;
     uint64_t    moe_hits_start  = 0;
     uint64_t    moe_probes_start = 0;
@@ -1990,6 +2169,8 @@ struct valinor_monitor::Impl {
             {"decoded", s.decoded},
             {"decode_rate", (s.is_decode && has_dec_rate) ? json(dec_rate) : json(nullptr)},
             {"ttft_s", s.ttft_s >= 0.0 ? json(round_nd(s.ttft_s, 3)) : json(nullptr)},
+            {"has_vision", s.vision_images > 0},
+            {"vision_images", s.vision_images},
             {"client", s.client.client.empty() ? json(nullptr) : json(s.client.client)},
             {"client_name", cname.empty() ? json(nullptr) : json(cname)},
             {"via", s.client.via.empty() ? json(nullptr) : json(s.client.via)},
@@ -2684,6 +2865,7 @@ void valinor_monitor::on_slot_start(const server_monitor_slot_start & ev) {
     s.prompt_total     = ev.prompt_total;
     s.cached           = ev.cached_tokens;
     s.new_total        = std::max<int32_t>(0, ev.prompt_total - ev.cached_tokens);
+    s.vision_images    = ev.vision_images;
     s.moe_hits_start   = ev.moe_hits;
     s.moe_probes_start = ev.moe_probes;
     s.client           = ev.client;
@@ -2703,9 +2885,11 @@ void valinor_monitor::on_slot_progress(const server_monitor_slot_progress & ev) 
         s.prompt_total = ev.prompt_total;
         s.cached       = ev.cached_tokens;
         s.new_total    = std::max<int32_t>(0, ev.prompt_total - ev.cached_tokens);
+        s.vision_images = ev.vision_images;
         it = impl->active_slots.emplace(ev.slot_id, std::move(s)).first;
     }
     auto & s = it->second;
+    if (ev.vision_images > 0) s.vision_images = ev.vision_images;
     if (ev.prompt_total > 0) s.prompt_total = ev.prompt_total;
     s.cached = ev.cached_tokens;
     if (s.prompt_total > 0) {
@@ -2766,6 +2950,7 @@ void valinor_monitor::on_slot_finish(const server_monitor_slot_finish & ev) {
             r.via     = s.client.via;
             r.site    = s.client.site;
             r.country = s.client.country;
+            r.vision_images = ev.vision_images > 0 ? ev.vision_images : s.vision_images;
             if (ev.moe_probes_now >= s.moe_probes_start && ev.moe_hits_now >= s.moe_hits_start) {
                 r.expert_hits   = (int64_t) (ev.moe_hits_now - s.moe_hits_start);
                 r.expert_probes = (int64_t) (ev.moe_probes_now - s.moe_probes_start);
@@ -2773,6 +2958,7 @@ void valinor_monitor::on_slot_finish(const server_monitor_slot_finish & ev) {
             impl->active_slots.erase(it);
         } else {
             r.t_start = now - (ev.prompt_ms + ev.gen_ms) / 1000.0;
+            r.vision_images = ev.vision_images;
             if (it != impl->active_slots.end()) {
                 impl->active_slots.erase(it);
             }
@@ -2829,6 +3015,8 @@ void valinor_monitor::update_metrics(
     }
 
     json moe = json::object();
+    uint64_t arena_alloc_bytes = 0;
+    uint64_t arena_used_bytes  = 0;
     for (int i = 0; i < report.moe.n_devices; ++i) {
         const auto & ds = report.moe.devices[i];
         std::string dev = monitor_device_name(ds.logical);
@@ -2838,6 +3026,10 @@ void valinor_monitor::update_metrics(
         json wait_ms = ds.wait.n > 0
             ? json(round_nd(((double) ds.wait.sum_us / (double) ds.wait.n) / 1000.0, 2))
             : json(nullptr);
+        if (!ds.host_shared) {
+            arena_alloc_bytes += ds.arena_bytes;
+            arena_used_bytes  += ds.arena_used_bytes;
+        }
         moe[dev] = {
             {"hit_ratio", hit_ratio},
             {"pool_used", ds.pool_used_slots},
@@ -2845,6 +3037,8 @@ void valinor_monitor::update_metrics(
             {"fills", ds.fills},
             {"evictions", ds.evictions},
             {"miss_wait_avg_ms", wait_ms},
+            {"arena_bytes", ds.arena_bytes},
+            {"arena_used_bytes", ds.arena_used_bytes},
         };
     }
 
@@ -2867,6 +3061,11 @@ void valinor_monitor::update_metrics(
 
     json out = {
         {"moe", moe},
+        {"arena", {
+            {"allocated_bytes", arena_alloc_bytes},
+            {"used_bytes", arena_used_bytes},
+            {"has_moe", report.has_moe},
+        }},
         {"memory", devices},
         {"host_available_bytes", report.host_available > 0 ? json(report.host_available) : json(nullptr)},
         {"prompt_cache", pcache},

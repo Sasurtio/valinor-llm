@@ -6,6 +6,47 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-23 — Live `--api-key-file` Reload, Engine RAM / Arena Sparkline, Immediate Stop Feedback & In-Progress Recent Requests
+
+- **In-Progress Requests in Valinor Launcher Recent Requests (`tools/valinor-launcher/{log-parser.{h,cpp},launcher-core.cpp,valinor-launcher.cpp,web/{index.html,style.css,app.js}}`):**
+  - Added per-task `active_requests` tracking in `ValinorLogState` (populated immediately on `launch_slot_`, updated on prefill/decode heartbeats, cleared on `release:` with multi-slot phase preservation) and live `/api/snapshot` enrichment while busy so short/mid requests display real-time prompt/decode token counts, tok/s, vision badges, and ticking elapsed seconds without idle polling overhead.
+  - Prepended highlighted `Prefill` / `Decode` live rows (paired with pulsing dot + text badge and Forced Colors / reduced-motion support) at the top of **Recent Requests** in the Valinor Launcher (matching the Valinor Web UI).
+- **Launcher UX Polish (`tools/valinor-launcher/{webview-host-win.cpp,valinor-launcher.cpp,launcher-core.{h,cpp},web/{index.html,style.css,app.js}}`):**
+  - Added a 1 Hz sparkline to the **Allocated Arena / Engine RAM** row, immediate **`■ Stopping…`** / **`▶ Starting…`** feedback on the Start/Stop Server button, and set the default Launcher window width to the 2-column minimum (`1048` CSS px client width, DPI-scaled).
+- **Live API Key File Reloading (`common/common.h`, `common/arg.cpp`, `tools/server/server-http.cpp`, `tools/valinor-launcher/{launcher-core.cpp,web/{index.html,app.js}}`):**
+  - Tracked CLI `--api-key` values (`api_keys_cli`) separately from `--api-key-file` paths (`api_key_files`) and replaced static middleware key capture with a thread-safe `live_api_key_store` in `server-http.cpp` that checks file metadata stamps (`GetFileAttributesExW` on Windows, `stat()` on POSIX) and atomically reloads keys whenever `--api-key-file` changes on disk — adding, enabling, disabling, deleting keys, or toggling auth on/off takes effect immediately on the next request without restarting `llama-server`.
+  - Updated `valinor-launcher` to always pass `--api-key-file <config_dir>/api-keys.active.txt` (writing a comment-only file when auth is disabled), removed `"API Keys"` from restart-required cold diff fields, kept internal `/dev/reconfigure` auth synced live, and updated the Settings → API Keys UI to show `⚡ Live Sync`.
+- **Host MoE Arena & Engine RAM Reporting (`tools/valinor-launcher/{log-parser.{h,cpp},launcher-core.{h,cpp},web/{index.html,app.js}}`, `tools/server/server-monitor.cpp`, `tools/ui/valinor/index.html`):**
+  - Sampled live `llama-server` process resident RAM (`K32GetProcessMemoryInfo` WorkingSet on Windows, `/proc/<pid>/status` `VmRSS` on Linux) and parsed live `[mem] gpu ... arena <used>/<alloc> MiB` telemetry.
+  - When no host arena is allocated (e.g., Qwen4-35B under `WIN_PAGE_CACHE`, `PIN_ALL`, or dense models), both hardware monitors display **`No Arena Cap`** alongside live **Engine RAM** usage (and % of total RAM bar), while active arenas continue showing allocated + used + pinned sizes.
+
+---
+
+## 2026-12-23 — Allocated Arena Size & Disk Read/Write Speed (with High-Write SSD Wear Alerts) in Hardware Monitors
+
+- **Server Monitor & Valinor Web UI (`tools/server/server-monitor.cpp`, `tools/ui/valinor/{index.html,style.css}`):**
+  - Exposed non-duplicated host MoE arena totals (`metrics.arena.{allocated_bytes,used_bytes}` and per-device `arena_bytes`/`arena_used_bytes`) from `llama_memory_report` in `/api/snapshot` and `/api/stream`, and added an **Allocated Arena** meter + stat to the Hardware host card.
+  - Enabled Windows disk read/write throughput sampling via PDH `\LogicalDisk(*)\Disk {Read,Write} Bytes/sec` (sharing the existing PDH query) and extended both Windows and Linux (`/proc/diskstats`) disk telemetry with `total_read_bps`, `total_write_bps`, `max_write_dev`, and `max_write_bps` so heavy pagefile/swap writes on any drive (e.g., `C:` when models live on `D:`) are caught.
+  - Highlighted disk writes in amber at `≥ 20 MB/s` and red with an inline `⚠ High write · SSD wear` alert badge at `≥ 50 MB/s` (accessible icon + text + Forced Colors Mode support).
+- **Valinor Launcher (`tools/valinor-launcher/{hw-monitor.{h,cpp},hw-monitor-linux.cpp,log-parser.{h,cpp},launcher-core.{h,cpp},valinor-launcher.cpp}`, `tools/valinor-launcher/web/{index.html,style.css,app.js}`):**
+  - Added cross-platform system disk read/write B/s sampling (Windows PDH `LogicalDisk` + Linux `/proc/diskstats`) with sparkline history and `[moe-cache]` arena allocation log parsing (both Windows Direct I/O committed/pinned and Linux registered formats, with self-test coverage in `valinor-launcher --self-test`).
+  - Added **Allocated Arena**, **Disk Read**, and **Disk Write** meters to **Live Inference & Hardware Telemetry**, turning the write readout, bar, and sparkline red with a `⚠ High write · Drive wear` badge at `≥ 50 MB/s`.
+
+---
+
+## 2026-12-23 — Vision Request Badges in Valinor Web UI & Launcher
+
+- **Per-Request Vision Detection & Monitor Persistence (`tools/server/server-common.{h,cpp}`, `tools/server/server-context.cpp`, `tools/server/server-monitor.{h,cpp}`):**
+  - Added `server_tokens::count_image_chunks()` to count actual `MTMD_INPUT_CHUNK_TYPE_IMAGE` chunks per request (so text-only requests with `--mmproj` loaded are not mislabeled as vision).
+  - Propagated `vision_images` through `on_slot_start`, `on_slot_progress`, and `on_slot_finish`, persisted `vision_images` on vision rows in `requests.jsonl` (omitted when `0` for backwards compatibility), and exposed `has_vision` + `vision_images` in `/api/snapshot`, `/api/stream` (`current`, `active_slots`, `last`), and `/api/requests`.
+  - Logged `vision_images = N` on `launch_slot_` and `vision images = N` in `print_timings()` only when `N > 0` (text-only log lines remain unchanged).
+- **Valinor Monitor Web UI (`tools/ui/valinor/{style.css,common.js,index.html}`):**
+  - Added an accessible `Vision` badge (inline SVG image icon + `Vision` / `Vision ×N` label + tooltip, styled with theme tokens across all 6 Valinor themes and Forced Colors Mode) next to Status in the **Recent requests** table (both active and completed rows) and in the **Live** panel header.
+- **Valinor Launcher (`tools/valinor-launcher/{log-parser.{h,cpp},launcher-core.cpp,valinor-launcher.cpp}`, `tools/valinor-launcher/web/{index.html,style.css,app.js}`):**
+  - Extended `ValinorLogState` and `/api/telemetry` to track per-request `has_vision` / `vision_images` (both live and in `recent_requests`), displaying the matching `Vision` badge next to timestamps in **Recent Requests** and in the **Live Inference & Hardware Telemetry** header during active vision requests, with self-test coverage in `valinor-launcher --self-test`.
+
+---
+
 ## 2026-12-23 — Fix TP=2 `s_mine[32]` LDS Overflow & Eager P2P GPU-Spin vs `module_mu` ABBA Deadlock
 
 - **TP=2 Direct P2P Decode & 1-Block Exchange Fixes (`ggml/src/ggml-cuda/tp-add-peer.cu`):**

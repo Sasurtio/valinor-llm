@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
@@ -93,10 +94,13 @@ struct ValinorHwMonitor::Impl {
     PFND3DKMT_QUERYADAPTERINFO    fn_query_info = nullptr;
     PFND3DKMT_QUERYSTATISTICS     fn_query_stat = nullptr;
 
-    // PDH query for GPU Engine Utilization Percentage
-    PDH_HQUERY   pdh_query   = nullptr;
-    PDH_HCOUNTER pdh_gpu_cnt = nullptr;
-    bool         pdh_primed  = false;
+    // PDH query for GPU Engine Utilization Percentage & LogicalDisk Read/Write Bytes/sec
+    PDH_HQUERY   pdh_query       = nullptr;
+    PDH_HCOUNTER pdh_gpu_cnt     = nullptr;
+    PDH_HCOUNTER pdh_disk_rd_cnt = nullptr;
+    PDH_HCOUNTER pdh_disk_wr_cnt = nullptr;
+    bool         pdh_primed      = false;
+    bool         pdh_collected   = false;
 
     std::vector<TrackedAdapter> adapters;
     int preferred_amd_index = 0;
@@ -223,14 +227,109 @@ struct ValinorHwMonitor::Impl {
             pdh_query = nullptr;
             return;
         }
-        if (PdhAddEnglishCounterW(pdh_query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &pdh_gpu_cnt) != ERROR_SUCCESS) {
-            PdhCloseQuery(pdh_query);
-            pdh_query   = nullptr;
+        bool any_cnt = false;
+        if (PdhAddEnglishCounterW(pdh_query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &pdh_gpu_cnt) == ERROR_SUCCESS) {
+            any_cnt = true;
+        } else {
             pdh_gpu_cnt = nullptr;
+        }
+        if (PdhAddEnglishCounterW(pdh_query, L"\\LogicalDisk(*)\\Disk Read Bytes/sec", 0, &pdh_disk_rd_cnt) == ERROR_SUCCESS) {
+            any_cnt = true;
+        } else {
+            pdh_disk_rd_cnt = nullptr;
+        }
+        if (PdhAddEnglishCounterW(pdh_query, L"\\LogicalDisk(*)\\Disk Write Bytes/sec", 0, &pdh_disk_wr_cnt) == ERROR_SUCCESS) {
+            any_cnt = true;
+        } else {
+            pdh_disk_wr_cnt = nullptr;
+        }
+        if (!any_cnt) {
+            PdhCloseQuery(pdh_query);
+            pdh_query = nullptr;
             return;
         }
         if (PdhCollectQueryData(pdh_query) == ERROR_SUCCESS) {
             pdh_primed = true;
+        }
+    }
+
+    void collect_pdh() {
+        pdh_collected = false;
+        if (!pdh_query) {
+            return;
+        }
+        if (PdhCollectQueryData(pdh_query) != ERROR_SUCCESS) {
+            return;
+        }
+        if (!pdh_primed) {
+            pdh_primed = true;
+            return;
+        }
+        pdh_collected = true;
+    }
+
+    std::map<std::string, double> read_pdh_disk_map(PDH_HCOUNTER cnt) const {
+        std::map<std::string, double> out;
+        if (!pdh_collected || !cnt) {
+            return out;
+        }
+        DWORD buf_size = 0;
+        DWORD item_cnt = 0;
+        PDH_STATUS st = PdhGetFormattedCounterArrayW(
+            cnt, PDH_FMT_DOUBLE, &buf_size, &item_cnt, nullptr);
+        if (st != (PDH_STATUS) PDH_MORE_DATA || buf_size == 0 || item_cnt == 0) {
+            return out;
+        }
+        std::vector<uint8_t> raw(buf_size);
+        auto * items = (PDH_FMT_COUNTERVALUE_ITEM_W *) raw.data();
+        st = PdhGetFormattedCounterArrayW(
+            cnt, PDH_FMT_DOUBLE, &buf_size, &item_cnt, items);
+        if (st != ERROR_SUCCESS) {
+            return out;
+        }
+        for (DWORD i = 0; i < item_cnt; ++i) {
+            if ((items[i].FmtValue.CStatus != ERROR_SUCCESS &&
+                 items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA) || !items[i].szName) {
+                continue;
+            }
+            std::string nm = wide_to_utf8(items[i].szName);
+            for (char & ch : nm) ch = (char) std::toupper((unsigned char) ch);
+            const double val = items[i].FmtValue.doubleValue;
+            if (std::isfinite(val) && val >= 0.0) {
+                out[nm] = val;
+            }
+        }
+        return out;
+    }
+
+    void query_disk_io(bool & has_disk, double & read_bps, double & write_bps,
+                       std::string & hot_dev, double & hot_bps) const {
+        has_disk  = false;
+        read_bps  = 0.0;
+        write_bps = 0.0;
+        hot_dev.clear();
+        hot_bps   = 0.0;
+        if (!pdh_collected) {
+            return;
+        }
+        const auto rd_map = read_pdh_disk_map(pdh_disk_rd_cnt);
+        const auto wr_map = read_pdh_disk_map(pdh_disk_wr_cnt);
+        if (auto it = rd_map.find("_TOTAL"); it != rd_map.end()) {
+            read_bps = it->second;
+            has_disk = true;
+        }
+        if (auto it = wr_map.find("_TOTAL"); it != wr_map.end()) {
+            write_bps = it->second;
+            has_disk  = true;
+        }
+        double best_w = -1.0;
+        for (const auto & kv : wr_map) {
+            if (kv.first == "_TOTAL") continue;
+            if (kv.first.size() == 2 && kv.first[1] == ':' && kv.second > best_w) {
+                best_w  = kv.second;
+                hot_dev = kv.first;
+                hot_bps = kv.second;
+            }
         }
     }
 
@@ -271,14 +370,7 @@ struct ValinorHwMonitor::Impl {
     // Returns map: lowercase luid tag -> max utilization across 3D/Compute engines (0..100)
     std::map<std::wstring, double> query_gpu_util_by_luid() {
         std::map<std::wstring, double> result;
-        if (!pdh_query || !pdh_gpu_cnt) {
-            return result;
-        }
-        if (PdhCollectQueryData(pdh_query) != ERROR_SUCCESS) {
-            return result;
-        }
-        if (!pdh_primed) {
-            pdh_primed = true;
+        if (!pdh_collected || !pdh_gpu_cnt) {
             return result;
         }
 
@@ -410,7 +502,12 @@ ValinorHwTelemetry ValinorHwMonitor::sample() {
         }
     }
 
-    // 3. GPU VRAM & Utilization
+    // 3. Collect PDH snapshot once for GPU utilization + LogicalDisk Read/Write
+    impl_->collect_pdh();
+    impl_->query_disk_io(out.has_disk, out.disk_read_bps, out.disk_write_bps,
+                         out.disk_hot_write_dev, out.disk_hot_write_bps);
+
+    // 4. GPU VRAM & Utilization
     const auto gpu_utils = impl_->query_gpu_util_by_luid();
 
     int best_idx = -1;

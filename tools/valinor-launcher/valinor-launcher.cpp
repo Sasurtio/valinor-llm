@@ -354,17 +354,70 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         auto r_keys  = cli.Get("/api/api-keys");
         std::string ak_report;
         bool ak_pass = ValinorLauncherCore::run_api_keys_self_test(ak_report);
+        // Verify vision-request detection in ValinorLogState (live + completed + text-only)
+        bool vis_pass = false;
+        {
+            ValinorLogState ls;
+            ls.reset_for_start();
+            ls.feed_line("slot launch_slot_: id  0 | task 10 | processing task, is_child = 0, vision_images = 2", "12:00:01");
+            const bool live_ok = ls.is_live_vision && ls.live_vision_images == 2 &&
+                                 ls.active_requests.size() == 1 &&
+                                 ls.active_requests[0].task_id == 10 &&
+                                 ls.active_requests[0].phase == "prefill" &&
+                                 ls.active_requests[0].has_vision &&
+                                 ls.active_requests[0].vision_images == 2;
+            ls.feed_line("slot print_timing: id  0 | task 10 | prompt processing, n_tokens =    128, progress = 0.50, t =   0.10 s / 1280.00 tokens per second", "12:00:01");
+            const bool prefill_hb_ok = ls.active_requests.size() == 1 &&
+                                       ls.active_requests[0].phase == "prefill" &&
+                                       ls.active_requests[0].prompt_tokens == 128 &&
+                                       ls.active_requests[0].pp_tps > 1200.0;
+            ls.feed_line("slot print_timing: id  0 | task 10 | n_gen =     25, tg =  98.50 t/s, tg_3s = 101.20 t/s", "12:00:02");
+            const bool decode_hb_ok = ls.active_requests.size() == 1 &&
+                                      ls.active_requests[0].phase == "decode" &&
+                                      ls.active_requests[0].gen_tokens == 25 &&
+                                      ls.active_requests[0].tg_tps > 100.0;
+            ls.feed_line("slot print_timing: id  0 | task 10 | prompt eval time =     120.00 ms /   256 tokens (    0.47 ms per token,  2133.33 tokens per second)", "12:00:02");
+            ls.feed_line("slot print_timing: id  0 | task 10 |        eval time =     500.00 ms /    50 tokens (   10.00 ms per token,   100.00 tokens per second)", "12:00:02");
+            ls.feed_line("slot print_timing: id  0 | task 10 |       total time =     620.00 ms /   306 tokens", "12:00:02");
+            ls.feed_line("slot print_timing: id  0 | task 10 |    vision images =          2", "12:00:02");
+            ls.feed_line("slot      release: id  0 | task 10 | stop processing: n_past = 306, truncated = 0", "12:00:02");
+            const bool cleared_ok = !ls.is_live_vision && ls.live_vision_images == 0 && ls.active_requests.empty();
+            ls.feed_line("slot launch_slot_: id  0 | task 11 | processing task, is_child = 0", "12:00:05");
+            const bool text_live_ok = !ls.is_live_vision && ls.live_vision_images == 0 &&
+                                      ls.active_requests.size() == 1 &&
+                                      ls.active_requests[0].task_id == 11;
+            ls.feed_line("slot print_timing: id  0 | task 11 | prompt eval time =      40.00 ms /    64 tokens (    0.62 ms per token,  1600.00 tokens per second)", "12:00:06");
+            ls.feed_line("slot print_timing: id  0 | task 11 |        eval time =     200.00 ms /    20 tokens (   10.00 ms per token,   100.00 tokens per second)", "12:00:06");
+            ls.feed_line("slot print_timing: id  0 | task 11 |       total time =     240.00 ms /    84 tokens", "12:00:06");
+            ls.feed_line("slot      release: id  0 | task 11 | stop processing: n_past = 84, truncated = 0", "12:00:06");
+            vis_pass = live_ok && prefill_hb_ok && decode_hb_ok && cleared_ok && text_live_ok &&
+                       ls.active_requests.empty() &&
+                       ls.recent_requests.size() == 2 &&
+                       !ls.recent_requests[0].has_vision && ls.recent_requests[0].vision_images == 0 &&
+                       ls.recent_requests[1].has_vision && ls.recent_requests[1].vision_images == 2;
+            // Verify allocated arena log parsing (Windows Direct I/O + Linux formats)
+            ls.feed_line("[moe-cache] CUDA0 arena (Win Direct I/O): 512 slots (24576 MiB committed, 16384 MiB pinned of 24576 asked, 64000 MiB hold every expert) in 1.20 s: 512 x 48 KiB", "12:00:07");
+            const bool win_arena_ok = ls.has_arena_info && ls.arena_alloc_mib == 24576 && ls.arena_pinned_mib == 16384 && ls.arena_slots == 512;
+            ls.feed_line("[moe-cache] CUDA0 arena: 600 slots (18000 MiB of 18000 asked, 64000 MiB hold every expert) registered in 0.90 s: 600 x 30 KiB", "12:00:08");
+            const bool lin_arena_ok = ls.has_arena_info && ls.arena_alloc_mib == 18000 && ls.arena_pinned_mib == 18000 && ls.arena_slots == 600;
+            ls.feed_line("0.10.422.954 I [mem] gpu ROCm0: free 1186 MiB, kv 776 MiB, pool 2321/5869 experts (11687 MiB), arena 9000/18000 MiB, hit 28.0% of 25576 probes", "12:00:09");
+            const bool mem_arena_ok = ls.arena_used_mib == 9000 && ls.arena_alloc_mib == 18000;
+            ls.feed_line("[valinor-auto] plan: single-GPU (ROCm0), host=WIN_PAGE_CACHE (margin 3584 MiB), ple=disk [user]", "12:00:10");
+            const bool mode_ok = ls.host_moe_mode == "WIN_PAGE_CACHE";
+            vis_pass = vis_pass && win_arena_ok && lin_arena_ok && mem_arena_ok && mode_ok;
+        }
         bool pass = r_html && r_html->status == 200 &&
                     r_state && r_state->status == 200 &&
                     r_telem && r_telem->status == 200 &&
                     r_cli && r_cli->status == 200 &&
                     r_keys && r_keys->status == 200 &&
-                    ak_pass;
-        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | state=%s\n",
+                    ak_pass && vis_pass;
+        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | vision_log=%s | state=%s\n",
             pass ? "PASS" : "FAIL",
             ui_url.c_str(),
             r_html ? (int) r_html->body.size() : -1,
             ak_report.c_str(),
+            vis_pass ? "PASS" : "FAIL",
             r_state ? r_state->body.substr(0, 320).c_str() : "ERR");
         svr.stop();
         if (http_thread.joinable()) http_thread.join();
@@ -386,7 +439,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
     ValinorWindowOptions wopts;
     wopts.title                    = "Valinor Launcher";
     wopts.url                      = ui_url;
-    wopts.width                    = 1360;
+    wopts.width                    = 1048; // minimum logical CSS viewport width for 2-column layout (> 1040px)
     wopts.height                   = 880;
     wopts.min_width                = 980;
     wopts.min_height               = 640;

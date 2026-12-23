@@ -303,8 +303,12 @@ static LRESULT CALLBACK host_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_GETMINMAXINFO:
             if (st) {
                 auto * mmi = reinterpret_cast<MINMAXINFO *>(lp);
-                mmi->ptMinTrackSize.x = st->min_w;
-                mmi->ptMinTrackSize.y = st->min_h;
+                UINT dpi = GetDpiForWindow(hwnd);
+                if (dpi == 0) dpi = 96;
+                RECT rc = { 0, 0, MulDiv(st->min_w, (int) dpi, 96), MulDiv(st->min_h, (int) dpi, 96) };
+                AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+                mmi->ptMinTrackSize.x = rc.right - rc.left;
+                mmi->ptMinTrackSize.y = rc.bottom - rc.top;
                 return 0;
             }
             break;
@@ -372,12 +376,21 @@ int valinor_run_webview_window(const ValinorWindowOptions & opts, std::atomic<bo
     wc.lpszClassName = L"ValinorWebViewHost";
     RegisterClassExW(&wc);
 
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int sh = GetSystemMetrics(SM_CYSCREEN);
-    int w  = std::min(opts.width,  std::max(800, sw - 60));
-    int h  = std::min(opts.height, std::max(600, sh - 80));
-    int x  = std::max(0, (sw - w) / 2);
-    int y  = std::max(0, (sh - h) / 2);
+    // Convert requested logical CSS client dimensions (DIPs) to DPI-scaled outer window pixels
+    // so the WebView2 viewport opens cleanly at the exact 2-column width on 100%..200% Windows scaling.
+    UINT dpi = GetDpiForSystem();
+    if (dpi == 0) dpi = 96;
+    RECT wa = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    const int wa_w = std::max(640, (int) (wa.right - wa.left));
+    const int wa_h = std::max(480, (int) (wa.bottom - wa.top));
+
+    RECT rc = { 0, 0, MulDiv(opts.width, (int) dpi, 96), MulDiv(opts.height, (int) dpi, 96) };
+    AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+    int w = std::min((int) (rc.right - rc.left), std::max(640, wa_w - 24));
+    int h = std::min((int) (rc.bottom - rc.top), std::max(480, wa_h - 24));
+    int x = wa.left + std::max(0, (wa_w - w) / 2);
+    int y = wa.top  + std::max(0, (wa_h - h) / 2);
 
     std::wstring wtitle = utf8_to_w(opts.title);
     HWND hwnd = CreateWindowExW(

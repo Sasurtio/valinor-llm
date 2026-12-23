@@ -10,6 +10,24 @@
     return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + u[i];
   };
   const fmtTps = v => (typeof v === 'number' && v > 0) ? v.toFixed(1) + ' t/s' : '—';
+  const DISK_WRITE_WARN_BPS = 20e6;
+  const DISK_WRITE_HIGH_BPS = 50e6;
+  const fmtMbs = bps => {
+    if (typeof bps !== 'number' || !isFinite(bps) || bps < 0) return '—';
+    const mb = bps / 1e6;
+    return (mb < 10 ? mb.toFixed(1) : mb.toFixed(0)) + ' MB/s';
+  };
+  const VISION_ICO_SVG =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="2" y="3" width="12" height="10" rx="2"/>' +
+    '<circle cx="5.7" cy="6.6" r="1" fill="currentColor" stroke="none"/>' +
+    '<path d="M2.5 11.5l3.2-3.1 2.4 2.3 2-1.9 3.4 2.7"/></svg>';
+  const visionTag = (hasVision, imgCount) => {
+    const n = (typeof imgCount === 'number' && imgCount > 0) ? imgCount : (hasVision ? 1 : 0);
+    if (!n) return '';
+    const tip = n > 1 ? 'Vision request (' + n + ' images)' : 'Vision request (1 image)';
+    return '<span class="tag vision" title="' + esc(tip) + '">' + VISION_ICO_SVG + 'Vision' + (n > 1 ? ' ×' + n : '') + '</span>';
+  };
 
   const THEMES = [
     { id:'classic',         name:'Valinor Classic',         desc:'Obsidian forest · emerald · antique gold', swatches:['#060d09','#0b1a12','#34d399','#5eead4','#f3d27a'] },
@@ -40,6 +58,9 @@
   let lastModelsRev = -1;
   let bannerDismissed = false;
   let toastTimer = null;
+  let serverTransition = '';
+  let peakDiskReadMbs = 200;
+  let peakDiskWriteMbs = 100;
 
   const HAS_BASE_SELECT = !!(window.CSS && CSS.supports && CSS.supports('appearance', 'base-select'));
   const SELECT_BTN_HTML = HAS_BASE_SELECT ? '<button type="button"><selectedcontent></selectedcontent></button>' : '';
@@ -309,6 +330,28 @@
     el.value = s;
   }
 
+  function updateStartStopButton(running, rocmOk) {
+    const btnSS = $('btn-start-stop');
+    if (!btnSS) return;
+    if (serverTransition === 'stopping') {
+      btnSS.textContent = '■ Stopping…';
+      btnSS.className = 'danger';
+      btnSS.disabled = true;
+    } else if (serverTransition === 'starting') {
+      btnSS.textContent = '▶ Starting…';
+      btnSS.className = 'primary';
+      btnSS.disabled = true;
+    } else if (running) {
+      btnSS.textContent = '■ Stop Server';
+      btnSS.className = 'danger';
+      btnSS.disabled = false;
+    } else {
+      btnSS.textContent = '▶ Start Server';
+      btnSS.className = 'primary';
+      btnSS.disabled = !rocmOk;
+    }
+  }
+
   /* ---- Render Full Launcher State ---- */
   function renderState() {
     if (!STATE) return;
@@ -316,19 +359,14 @@
     const running = STATE.server_running;
     const rocmOk = STATE.rocm && STATE.rocm.available;
 
-    const phase = !rocmOk ? 'Missing' : (STATE.phase || 'Stopped');
-    $('status-pill').className = 'pill ' + phase;
+    const phase = !rocmOk ? 'Missing' : (serverTransition === 'stopping' ? 'Stopping…' : (STATE.phase || 'Stopped'));
+    $('status-pill').className = 'pill ' + (serverTransition === 'stopping' ? 'Loading' : phase);
     $('status-text').textContent = !rocmOk ? 'ROCm Missing' : phase;
     $('hw-banner').textContent = STATE.hw_banner || '';
 
-    const btnSS = $('btn-start-stop');
-    if (running) {
-      btnSS.textContent = '■ Stop Server'; btnSS.className = 'danger'; btnSS.disabled = false;
-    } else {
-      btnSS.textContent = '▶ Start Server'; btnSS.className = 'primary'; btnSS.disabled = !rocmOk;
-    }
+    updateStartStopButton(running, rocmOk);
 
-    const webUiReady = running && (phase === 'Ready' || phase === 'Prefilling' || phase === 'Decoding' || !!STATE.listening_url);
+    const webUiReady = running && serverTransition !== 'stopping' && (phase === 'Ready' || phase === 'Prefilling' || phase === 'Decoding' || !!STATE.listening_url);
     $('btn-open-webui').disabled = !webUiReady;
 
     // API Keys tab badge inside Settings
@@ -515,6 +553,19 @@
     }).join(' ');
     svg.innerHTML = '<polyline fill="none" stroke="var(' + colorVar + ')" stroke-width="1.6" points="' + pts + '"/>';
   }
+  function renderSparkScaled(svgId, arr, minMax, colorVar) {
+    const svg = $(svgId);
+    if (!svg || !arr || arr.length < 2) return;
+    const w = 84, h = 20;
+    const maxV = Math.max(minMax, ...arr.map(v => (typeof v === 'number' && isFinite(v) && v > 0) ? v : 0));
+    const pts = arr.map((v, i) => {
+      const x = (i / Math.max(1, arr.length - 1)) * w;
+      const clamped = Math.max(0, Math.min(maxV, (typeof v === 'number' && isFinite(v)) ? v : 0));
+      const y = h - 2 - (clamped / maxV) * (h - 4);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    svg.innerHTML = '<polyline fill="none" stroke="var(' + colorVar + ')" stroke-width="1.6" points="' + pts + '"/>';
+  }
 
   async function pollTelemetry() {
     try {
@@ -533,19 +584,30 @@
       }
 
       const rocmOk = STATE && STATE.rocm && STATE.rocm.available;
-      const phase = !rocmOk ? 'Missing' : (d.phase || 'Stopped');
-      $('status-pill').className = 'pill ' + phase;
+      if (serverTransition === 'stopping' && !d.server_running) {
+        serverTransition = '';
+      }
+      const phase = !rocmOk ? 'Missing' : (serverTransition === 'stopping' ? 'Stopping…' : (d.phase || 'Stopped'));
+      $('status-pill').className = 'pill ' + (serverTransition === 'stopping' ? 'Loading' : phase);
       $('status-text').textContent = !rocmOk ? 'ROCm Missing' : phase;
 
-      const btnSS = $('btn-start-stop');
-      if (d.server_running) {
-        btnSS.textContent = '■ Stop Server'; btnSS.className = 'danger'; btnSS.disabled = false;
-      } else {
-        btnSS.textContent = '▶ Start Server'; btnSS.className = 'primary'; btnSS.disabled = !rocmOk;
-      }
-      $('btn-open-webui').disabled = !(d.server_running && (phase === 'Ready' || phase === 'Prefilling' || phase === 'Decoding' || !!d.listening_url));
+      updateStartStopButton(d.server_running, rocmOk);
+      $('btn-open-webui').disabled = !(d.server_running && serverTransition !== 'stopping' && (phase === 'Ready' || phase === 'Prefilling' || phase === 'Decoding' || !!d.listening_url));
 
       const inf = d.inference || {};
+      const liveVis = $('live-vision-badge');
+      if (liveVis) {
+        const liveVisN = (inf.is_live_pp || inf.is_live_tg)
+          ? ((typeof inf.live_vision_images === 'number' && inf.live_vision_images > 0) ? inf.live_vision_images : (inf.is_live_vision ? 1 : 0))
+          : 0;
+        if (liveVisN > 0) {
+          liveVis.hidden = false;
+          liveVis.title = liveVisN > 1 ? 'Vision request (' + liveVisN + ' images)' : 'Vision request (1 image)';
+          liveVis.innerHTML = VISION_ICO_SVG + 'Vision' + (liveVisN > 1 ? ' ×' + liveVisN : '');
+        } else {
+          liveVis.hidden = true;
+        }
+      }
       $('kpi-tg').textContent = fmtTps(inf.current_tg_tps);
       $('kpi-tg-sub').textContent = inf.is_live_tg ? (inf.live_gen_tokens + ' tok live') : (inf.current_tg_tps > 0 ? 'Last request' : 'Idle');
       $('kpi-pp').textContent = fmtTps(inf.current_pp_tps);
@@ -563,9 +625,77 @@
       $('m-ram-val').textContent = ramUsedG.toFixed(1) + ' / ' + ramTotG.toFixed(1) + ' GiB (' + (hw.ram_pct || 0).toFixed(0) + '%)';
       $('m-ram-bar').style.width = Math.min(100, hw.ram_pct || 0) + '%';
 
+      // Allocated Host Arena (or Engine RAM with "No Arena Cap" when no arena is used)
+      const arenaMib = (d.server_running && inf.arena_alloc_mib > 0) ? inf.arena_alloc_mib : 0;
+      const arenaUsedMib = (d.server_running && inf.arena_used_mib > 0) ? inf.arena_used_mib : 0;
+      const arenaPinMib = (d.server_running && inf.arena_pinned_mib > 0) ? inf.arena_pinned_mib : 0;
+      const engineRamMib = (d.server_running && hw.engine_ram_mib > 0) ? hw.engine_ram_mib : 0;
+      const arenaLblEl = $('m-arena-lbl');
+      let arenaPct = 0;
+      if (arenaMib > 0) {
+        if (arenaLblEl) arenaLblEl.textContent = 'Allocated Arena';
+        arenaPct = hw.ram_total_mib > 0 ? Math.min(100, (arenaMib / hw.ram_total_mib) * 100) : 0;
+        let txt = (arenaMib / 1024).toFixed(1) + ' GiB';
+        const parts = [];
+        if (hw.ram_total_mib > 0) parts.push(arenaPct.toFixed(0) + '% RAM');
+        if (arenaUsedMib > 0) parts.push((arenaUsedMib / 1024).toFixed(1) + ' GiB used');
+        if (arenaPinMib > 0 && arenaPinMib < arenaMib) parts.push((arenaPinMib / 1024).toFixed(1) + ' GiB pinned');
+        if (inf.arena_slots > 0) parts.push(inf.arena_slots + ' slots');
+        if (parts.length) txt += ' (' + parts.join(' · ') + ')';
+        $('m-arena-val').textContent = txt;
+      } else if (!d.server_running) {
+        if (arenaLblEl) arenaLblEl.textContent = 'Allocated Arena';
+        $('m-arena-val').textContent = '0 GiB (Stopped)';
+      } else {
+        if (arenaLblEl) arenaLblEl.textContent = 'Engine RAM (No Arena Cap)';
+        arenaPct = (engineRamMib > 0 && hw.ram_total_mib > 0) ? Math.min(100, (engineRamMib / hw.ram_total_mib) * 100) : 0;
+        $('m-arena-val').textContent = engineRamMib > 0
+          ? (engineRamMib / 1024).toFixed(1) + ' GiB' + (hw.ram_total_mib > 0 ? ' (' + arenaPct.toFixed(0) + '% RAM)' : '')
+          : 'No Arena Cap';
+      }
+      $('m-arena-bar').style.width = arenaPct + '%';
+
+      // Disk Read / Write + High-Write SSD Wear Alert
+      const hasDisk = !!hw.has_disk;
+      const diskRdBps = hasDisk ? (hw.disk_read_bps || 0) : null;
+      const diskWrBps = hasDisk ? (hw.disk_write_bps || 0) : null;
+      const hotWrBps  = hasDisk ? (hw.disk_hot_write_bps || 0) : 0;
+      const hotWrDev  = (hw.disk_hot_write_dev || '');
+      const effWrBps  = hasDisk ? Math.max(diskWrBps || 0, hotWrBps) : null;
+      const wrHigh    = hasDisk && effWrBps >= DISK_WRITE_HIGH_BPS;
+      const wrWarm    = hasDisk && !wrHigh && effWrBps >= DISK_WRITE_WARN_BPS;
+
+      if (hasDisk) {
+        peakDiskReadMbs  = Math.max(peakDiskReadMbs,  (diskRdBps || 0) / 1e6);
+        peakDiskWriteMbs = Math.max(peakDiskWriteMbs, (effWrBps  || 0) / 1e6);
+      }
+      $('m-disk-r-val').textContent = hasDisk ? fmtMbs(diskRdBps) : '—';
+      $('m-disk-r-bar').style.width = hasDisk ? Math.min(100, ((diskRdBps || 0) / 1e6) / peakDiskReadMbs * 100) + '%' : '0%';
+
+      const wrValEl = $('m-disk-w-val');
+      wrValEl.textContent = hasDisk ? fmtMbs(effWrBps) : '—';
+      wrValEl.className = wrHigh ? 'hot' : (wrWarm ? 'warm' : '');
+      const wrBarWrap = $('bar-disk-w');
+      wrBarWrap.className = 'bar disk-w' + (wrHigh ? ' hot' : (wrWarm ? ' warm' : ''));
+      $('m-disk-w-bar').style.width = hasDisk ? Math.min(100, ((effWrBps || 0) / 1e6) / peakDiskWriteMbs * 100) + '%' : '0%';
+
+      const wearBadge = $('disk-wear-badge');
+      if (wearBadge) {
+        if (wrHigh) {
+          wearBadge.hidden = false;
+          wearBadge.textContent = '⚠ High write · Drive wear' + (hotWrDev ? ' (' + hotWrDev + ')' : '');
+          wearBadge.title = 'High disk writes (≥ 50 MB/s) may indicate swap/pagefile thrashing and SSD wear';
+        } else {
+          wearBadge.hidden = true;
+        }
+      }
+
       const hist = hw.history || {};
       renderSpark('sp-cpu', hist.cpu, '--aqua');
       renderSpark('sp-ram', hist.ram, '--pre');
+      renderSpark('sp-arena', hist.arena, '--dec');
+      renderSparkScaled('sp-disk-r', hist.disk_r, 100, '--aqua');
+      renderSparkScaled('sp-disk-w', hist.disk_w, 100, wrHigh ? '--hot' : (wrWarm ? '--warm' : '--dec'));
 
       const allGpus = hw.gpus || [];
       const discrete = allGpus.filter(g => g.is_discrete);
@@ -586,17 +716,58 @@
       renderSpark('sp-vram', hist.vram, '--dec');
       renderSpark('sp-gpu', hist.gpu, '--pre');
 
+      const activeReqs = d.server_running ? (d.active_requests || []) : [];
       const reqs = d.recent_requests || [];
-      $('req-count').textContent = reqs.length + ' request' + (reqs.length === 1 ? '' : 's');
-      if (reqs.length === 0) {
-        $('req-tbody').innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--mute);padding:20px">No completed requests yet.</td></tr>';
+      if (activeReqs.length > 0 && reqs.length > 0) {
+        $('req-count').textContent = activeReqs.length + ' active · ' + reqs.length + ' recent';
+      } else if (activeReqs.length > 0) {
+        $('req-count').textContent = activeReqs.length + ' active';
       } else {
-        $('req-tbody').innerHTML = reqs.map(r =>
-          '<tr><td>' + esc(r.timestamp) + '</td><td>' + r.prompt_tokens + '</td><td>' + r.pp_tps.toFixed(1) + '</td>' +
-          '<td>' + r.gen_tokens + '</td><td style="color:var(--dec-hi);font-weight:700">' + r.tg_tps.toFixed(1) + '</td>' +
-          '<td>' + (r.has_draft ? r.draft_acc_pct.toFixed(0) + '% (' + r.draft_mean_len.toFixed(1) + ')' : '—') + '</td>' +
-          '<td>' + (r.total_ms / 1000).toFixed(1) + 's</td></tr>'
-        ).join('');
+        $('req-count').textContent = reqs.length + ' request' + (reqs.length === 1 ? '' : 's');
+      }
+      if (activeReqs.length === 0 && reqs.length === 0) {
+        $('req-tbody').innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--mute);padding:20px">No requests yet.</td></tr>';
+      } else {
+        const liveRows = activeReqs.map(r => {
+          const isPre = (r.phase !== 'decode');
+          const phaseTag = '<span class="tag ' + (isPre ? 'pre' : 'dec') + '" title="In-progress request">' +
+            '<span class="live-dot" aria-hidden="true"></span>' + (isPre ? 'Prefill' : 'Decode') + '</span>';
+          const vt = visionTag(r.has_vision, r.vision_images);
+          const timeCell = '<span class="req-time-cell">' + esc(r.timestamp || '—') + phaseTag + vt + '</span>';
+          let promptCell = '<span class="req-mute">…</span>';
+          if (isPre) {
+            if (r.prompt_total > 0) {
+              promptCell = (r.prompt_tokens > 0 ? r.prompt_tokens : 0) + ' / ' + r.prompt_total;
+            } else if (r.prompt_tokens > 0) {
+              const pct = r.prompt_progress > 0 ? ' (' + Math.round(r.prompt_progress * 100) + '%)' : '';
+              promptCell = r.prompt_tokens + pct;
+            }
+          } else {
+            const ptok = r.prompt_tokens > 0 ? r.prompt_tokens : r.prompt_total;
+            promptCell = ptok > 0 ? String(ptok) : '<span class="req-mute">—</span>';
+          }
+          const ppCell = r.pp_tps > 0
+            ? r.pp_tps.toFixed(1) + (r.pp_tps_est ? ' <span class="req-mute">est.</span>' : '')
+            : '<span class="req-mute">' + (isPre ? '…' : '—') + '</span>';
+          const genCell = isPre
+            ? '<span class="req-mute">0</span>'
+            : (r.gen_tokens > 0 ? String(r.gen_tokens) : '<span class="req-mute">…</span>');
+          const tgCell = isPre
+            ? '<span class="req-mute">—</span>'
+            : (r.tg_tps > 0 ? '<span style="color:var(--dec-hi);font-weight:700">' + r.tg_tps.toFixed(1) + '</span>' : '<span class="req-mute">…</span>');
+          const elapsedS = (typeof r.elapsed_ms === 'number' && r.elapsed_ms >= 0) ? (r.elapsed_ms / 1000).toFixed(1) + 's' : '…';
+          return '<tr class="req-live ' + (isPre ? 'prefill' : 'decode') + '"><td>' + timeCell + '</td><td>' + promptCell + '</td><td>' + ppCell + '</td>' +
+            '<td>' + genCell + '</td><td>' + tgCell + '</td><td><span class="req-mute">—</span></td><td>' + elapsedS + '</td></tr>';
+        });
+        const doneRows = reqs.map(r => {
+          const vt = visionTag(r.has_vision, r.vision_images);
+          const timeCell = vt ? '<span class="req-time-cell">' + esc(r.timestamp) + vt + '</span>' : esc(r.timestamp);
+          return '<tr><td>' + timeCell + '</td><td>' + r.prompt_tokens + '</td><td>' + r.pp_tps.toFixed(1) + '</td>' +
+            '<td>' + r.gen_tokens + '</td><td style="color:var(--dec-hi);font-weight:700">' + r.tg_tps.toFixed(1) + '</td>' +
+            '<td>' + (r.has_draft ? r.draft_acc_pct.toFixed(0) + '% (' + r.draft_mean_len.toFixed(1) + ')' : '—') + '</td>' +
+            '<td>' + (r.total_ms / 1000).toFixed(1) + 's</td></tr>';
+        });
+        $('req-tbody').innerHTML = liveRows.concat(doneRows).join('');
       }
     } catch (_) {}
   }
@@ -729,8 +900,13 @@
       stTag.textContent = 'Open Access (Auth Off)';
     }
 
-    const needRestart = !!(STATE && STATE.server_running && STATE.diff && (STATE.diff.cold_fields || []).includes('API Keys'));
-    $('ak-restart-tag').hidden = !needRestart;
+    const liveSync = !!(STATE && STATE.server_running);
+    const liveTag = $('ak-restart-tag');
+    if (liveTag) {
+      liveTag.hidden = !liveSync;
+      liveTag.textContent = '⚡ Live Sync';
+      liveTag.title = 'Changes to API keys take effect immediately without restarting the server';
+    }
 
     const keys = ak.keys || [];
     $('ak-count-tag').textContent = keys.length + (keys.length === 1 ? ' key' : ' keys');
@@ -812,15 +988,38 @@
   /* ---- Wire All Event Listeners ---- */
   function bindEvents() {
     $('btn-start-stop').addEventListener('click', async () => {
+      if (serverTransition) return;
+      const rocmOk = !!(STATE && STATE.rocm && STATE.rocm.available);
       if (STATE && STATE.server_running) {
-        const r = await api('/api/server/stop', 'POST');
-        if (!r.ok) showToast(r.error || 'Stop failed', true);
+        serverTransition = 'stopping';
+        updateStartStopButton(true, rocmOk);
+        $('status-pill').className = 'pill Loading';
+        $('status-text').textContent = 'Stopping…';
+        $('btn-open-webui').disabled = true;
+        try {
+          const r = await api('/api/server/stop', 'POST');
+          if (!r.ok) showToast(r.error || 'Stop failed', true);
+        } catch (_) {
+          showToast('Stop request failed', true);
+        } finally {
+          serverTransition = '';
+        }
       } else {
-        const r = await api('/api/server/start', 'POST');
-        if (!r.ok) showToast(r.error || 'Start failed', true);
+        serverTransition = 'starting';
+        updateStartStopButton(false, rocmOk);
+        try {
+          const r = await api('/api/server/start', 'POST');
+          if (!r.ok) showToast(r.error || 'Start failed', true);
+        } catch (_) {
+          showToast('Start request failed', true);
+        } finally {
+          serverTransition = '';
+        }
       }
-      STATE = await api('/api/state');
-      renderState();
+      try {
+        STATE = await api('/api/state');
+        renderState();
+      } catch (_) {}
     });
 
     $('btn-hot-reload').addEventListener('click', async () => {
@@ -856,7 +1055,7 @@
       if (r.api_keys) API_KEYS = r.api_keys;
       if (r.state) { STATE = r.state; renderState(); }
       renderApiKeysModal();
-      const suffix = (STATE && STATE.server_running) ? ' — restart server to apply' : '';
+      const suffix = (STATE && STATE.server_running) ? ' — applied live' : '';
       showToast((e.target.checked ? 'API key auth enabled' : 'API key auth disabled') + suffix, !r.ok);
     });
 
@@ -886,7 +1085,7 @@
       $('ak-new-name').value = '';
       await refreshGeneratedApiKey();
       $('ak-new-name').focus();
-      const suffix = (STATE && STATE.server_running) ? ' (restart server to apply)' : '';
+      const suffix = (STATE && STATE.server_running) ? ' (active immediately)' : '';
       showToast('Added "' + name + '" & copied key to clipboard' + suffix);
     });
 
@@ -940,7 +1139,7 @@
         API_KEYS = r.api_keys;
         if (r.state) { STATE = r.state; renderState(); }
         renderApiKeysModal();
-        const suffix = (STATE && STATE.server_running) ? ' — restart server to apply' : '';
+        const suffix = (STATE && STATE.server_running) ? ' — applied live' : '';
         showToast((cur.enabled ? 'Disabled' : 'Enabled') + ' key for "' + cur.name + '"' + suffix);
         return;
       }
@@ -952,7 +1151,7 @@
         if (!cur) return;
         pendingDeleteKey = cur;
         $('confirm-del-key-msg').textContent =
-          'Delete API key for "' + cur.name + '"? Clients using this key will lose access once the server restarts.';
+          'Delete API key for "' + cur.name + '"? Clients using this key will immediately lose access.';
         delDialog.showModal();
       }
     });
@@ -983,7 +1182,7 @@
       API_KEYS = r.api_keys;
       if (r.state) { STATE = r.state; renderState(); }
       renderApiKeysModal();
-      const suffix = (STATE && STATE.server_running) ? ' — restart server to apply' : '';
+      const suffix = (STATE && STATE.server_running) ? ' — revoked immediately' : '';
       showToast('Deleted key for "' + target.name + '"' + suffix);
     });
 

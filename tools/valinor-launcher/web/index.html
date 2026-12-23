@@ -289,7 +289,7 @@
   <div class="col">
     <section class="panel featured">
       <div class="panel-hdr">
-        <h2>Live Inference &amp; Hardware Telemetry</h2>
+        <h2>Live Inference &amp; Hardware Telemetry <span class="tag vision" id="live-vision-badge" hidden></span></h2>
         <small id="telem-sub">1 Hz monitor</small>
       </div>
 
@@ -331,6 +331,27 @@
             <svg class="spark" id="sp-ram" viewBox="0 0 84 20"></svg>
           </div>
         </div>
+        <div class="meter-row">
+          <div class="meter-head"><span id="m-arena-lbl">Allocated Arena</span><b id="m-arena-val">0 GiB (Stopped)</b></div>
+          <div class="bar-wrap">
+            <div class="bar arena"><span id="m-arena-bar" style="width:0%"></span></div>
+            <svg class="spark" id="sp-arena" viewBox="0 0 84 20"></svg>
+          </div>
+        </div>
+        <div class="meter-row">
+          <div class="meter-head"><span>Disk Read</span><b id="m-disk-r-val">0.0 MB/s</b></div>
+          <div class="bar-wrap">
+            <div class="bar disk-r"><span id="m-disk-r-bar" style="width:0%"></span></div>
+            <svg class="spark" id="sp-disk-r" viewBox="0 0 84 20"></svg>
+          </div>
+        </div>
+        <div class="meter-row">
+          <div class="meter-head"><span>Disk Write <span class="tag danger-tag" id="disk-wear-badge" hidden></span></span><b id="m-disk-w-val">0.0 MB/s</b></div>
+          <div class="bar-wrap">
+            <div class="bar disk-w" id="bar-disk-w"><span id="m-disk-w-bar" style="width:0%"></span></div>
+            <svg class="spark" id="sp-disk-w" viewBox="0 0 84 20"></svg>
+          </div>
+        </div>
         <div id="gpu-meters" style="display:flex;flex-direction:column;gap:9px"></div>
       </div>
     </section>
@@ -346,7 +367,7 @@
             <tr><th>Time</th><th>Prompt</th><th>PP t/s</th><th>Gen</th><th>Decode t/s</th><th>Draft</th><th>Total</th></tr>
           </thead>
           <tbody id="req-tbody">
-            <tr><td colspan="7" style="text-align:center;color:var(--mute);padding:20px">No completed requests yet.</td></tr>
+            <tr><td colspan="7" style="text-align:center;color:var(--mute);padding:20px">No requests yet.</td></tr>
           </tbody>
         </table>
       </div>
@@ -644,12 +665,12 @@
         <div class="ak-top-bar">
           <label class="check-lbl">
             <input type="checkbox" id="ak-require-auth">
-            <span>Require API key authentication on server start</span>
+            <span>Require API key authentication</span>
             <span class="tip-q" data-tip="api_keys_require" tabindex="0">?</span>
           </label>
           <div class="ak-top-tags">
             <span class="tag" id="ak-status-tag">Open Access</span>
-            <span class="tag changed" id="ak-restart-tag" hidden>Restart required</span>
+            <span class="tag dec" id="ak-restart-tag" hidden>⚡ Live Sync</span>
           </div>
         </div>
 
@@ -701,7 +722,7 @@
               </tbody>
             </table>
           </div>
-          <small style="color:var(--mute)">Passed via <code>--api-key-file</code> so raw secrets never appear on the CLI or in server logs.</small>
+          <small style="color:var(--mute)">Passed via <code>--api-key-file</code> — changes take effect immediately without restarting the server, and raw secrets never appear on the CLI or in logs.</small>
         </div>
       </div>
 

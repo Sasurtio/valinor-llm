@@ -451,8 +451,23 @@ input.mono{font-family:var(--mono);font-size:12px}
   font-size:10.5px;font-weight:700;background:var(--sunk);border:1px solid var(--line);color:var(--mute);
 }
 .tag.hot-tag{color:var(--pre);border-color:var(--line-gold);background:var(--tag-gold-bg)}
-.tag.dec{color:var(--dec);border-color:var(--tag-dec-line)}
+.tag.pre{color:var(--pre);border-color:var(--line-gold);background:var(--tag-gold-bg);letter-spacing:0}
+.tag.dec{color:var(--dec-hi);border-color:var(--tag-dec-line);background:color-mix(in oklab,var(--dec) 12%,var(--sunk));letter-spacing:0}
 .tag.aqua{color:var(--aqua-ink);border-color:color-mix(in srgb,var(--aqua) 40%,transparent)}
+.live-dot{
+  width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0;
+  animation:valinor-live-pulse 1.4s ease-in-out infinite;
+}
+@keyframes valinor-live-pulse{
+  0%,100%{opacity:1}
+  50%{opacity:.3}
+}
+@media(prefers-reduced-motion:reduce){
+  .live-dot{animation:none}
+}
+.tag.vision{color:var(--aqua-ink);border-color:color-mix(in oklab,var(--aqua) 42%,var(--line));background:color-mix(in oklab,var(--aqua) 12%,var(--sunk));letter-spacing:0}
+.tag.vision svg{width:11px;height:11px;flex-shrink:0;display:block}
+.tag.danger-tag{color:var(--danger-ink);border-color:var(--danger-line);background:var(--danger-bg);letter-spacing:0}
 .tag.changed{color:var(--pre);border-color:var(--line-gold);background:var(--tag-gold-bg)}
 
 /* Thinking & Reasoning dynamic box */
@@ -495,13 +510,21 @@ input.mono{font-family:var(--mono);font-size:12px}
 
 .hw-meters{display:flex;flex-direction:column;gap:9px}
 .meter-row{display:flex;flex-direction:column;gap:4px}
-.meter-head{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;color:var(--mute)}
+.meter-head{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;color:var(--mute);gap:8px}
+.meter-head > span{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
 .meter-head b{color:var(--ink);font-weight:650}
+.meter-head b.hot{color:var(--hot)}
+.meter-head b.warm{color:var(--warm)}
 .bar-wrap{display:flex;align-items:center;gap:8px}
 .bar{flex:1;height:10px;border-radius:6px;overflow:hidden;background:var(--sunk);border:1px solid var(--line)}
 .bar > span{display:block;height:100%;transition:width .25s ease;border-radius:5px}
 .bar.cpu > span{background:var(--aqua-g)}
 .bar.ram > span{background:var(--pre-g)}
+.bar.arena > span{background:var(--dec-g)}
+.bar.disk-r > span{background:var(--aqua-g)}
+.bar.disk-w > span{background:var(--dec-g)}
+.bar.disk-w.warm > span{background:var(--warm)}
+.bar.disk-w.hot > span{background:var(--hot)}
 .bar.vram > span{background:var(--dec-g)}
 .bar.gpu > span{background:linear-gradient(90deg,var(--pre-lo),var(--dec))}
 .spark{width:84px;height:20px;flex-shrink:0}
@@ -512,6 +535,10 @@ table{width:100%;border-collapse:collapse;font-size:12px}
 th{font-weight:650;color:var(--mute);text-align:right;padding:6px 7px;border-bottom:1px solid var(--line);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap;position:sticky;top:0;background:var(--panel)}
 td{text-align:right;padding:6px 7px;border-bottom:1px solid var(--line-soft);white-space:nowrap}
 th:first-child,td:first-child{text-align:left}
+.req-time-cell{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.req-mute{color:var(--mute)}
+tr.req-live.prefill td{background:color-mix(in oklab,var(--pre) 8%,transparent)}
+tr.req-live.decode td{background:color-mix(in oklab,var(--dec) 9%,transparent)}
 
 /* Independent Collapsible Server Output Log Card */
 .log-dock{
@@ -678,4 +705,7 @@ dialog.modal-dialog::backdrop{
 @media(max-width:1040px){
   .workspace{grid-template-columns:minmax(0,1fr)}
   .kpi-row{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(forced-colors:active){
+  .tag.vision,.tag.danger-tag,.tag.pre,.tag.dec{color:CanvasText;border-color:CanvasText;background:Canvas}
 }

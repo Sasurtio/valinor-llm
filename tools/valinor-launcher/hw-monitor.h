@@ -25,6 +25,13 @@ struct ValinorHwTelemetry {
     uint64_t ram_avail_mib  = 0;
     double   ram_pct        = 0.0;
 
+    // System disk read/write throughput (bytes/sec)
+    bool        has_disk           = false;
+    double      disk_read_bps      = 0.0;
+    double      disk_write_bps     = 0.0;
+    std::string disk_hot_write_dev;
+    double      disk_hot_write_bps = 0.0;
+
     // Primary monitored GPU (first discrete AMD GPU, or largest free GPU)
     bool               has_gpu = false;
     ValinorGpuTelemetry primary_gpu;

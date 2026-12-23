@@ -949,6 +949,15 @@
       "Batch 3": 30
     },
     "test_plan": "C:\\Users\\Chris\\Documents\\LLM Output\\Gemini Avalon\\reports\\VALINOR-UPSTREAM-PORT-TEST-PLAN-2026-12-22.md",
+    "stacked_valinor_prs": [
+      {
+        "pr": "chaples55/valinor-llm#6",
+        "author": "calebrio02",
+        "pr_sha": "2f246328258699b5d1f8da3d8578fa9763f3ef5b",
+        "local_sha": "e13d9d3096ecd6a5f35b3c77eee72d8f7f3323ae",
+        "subject": "cuda/hip: overlap NVMe reads with H2D and GPU compute in NemoChonk PARTIAL_ARENA prefill"
+      }
+    ],
     "validation_status": "pending_user_green_light"
   }
 }

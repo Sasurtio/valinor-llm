@@ -6,6 +6,14 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-23 — NemoChonk `PARTIAL_ARENA` Async NVMe Prefill Overlap (PR #6, `@calebrio02`)
+
+- **Intra-Layer NVMe / H2D / GPU Compute Overlap (`ggml/src/ggml-cuda/{moe-cache-nemochonk.{cuh,cu},moe-cache.cu}`):**
+  - Added non-blocking priority submission (`moe_arena_readers::submit_priority`) and async `begin` / `wait_range` / `finish` callbacks on `ggml_cuda_nc_arena_sources` so NemoChonk `PARTIAL_ARENA` prefills on Linux 1× AMD GPU (`GGML_CUDA_NEMOCHONK_PREFILL_ARENA=1`) immediately execute VRAM-resident and RAM-arena experts while cold `O_DIRECT` NVMe reads stream in the background and commit chunk-by-chunk (~13–15% faster TTFT on medium 65–8,191-token batches below the `ring_ahead` threshold).
+  - Zero-overhead fast path when `n_pending_nvme == 0` (e.g., `ring_ahead`-covered `>= 8K` prefills), RAII `source_context` cleanup aborting uncommitted transit slots on early exit, and live-reloadable kill switch `GGML_CUDA_NEMOCHONK_PREFILL_NVME_OVERLAP=0` (default `1`). No-op on Windows, TP=2, `PIN_ALL`, or non-MXFP4 ungated models.
+
+---
+
 ## 2026-12-22 — Upstream Sync (`freriadoc/Avalon` through `f5b355f0a` & `ggml-org/llama.cpp` through `cbe12fcef`, synced with `main` `b67e08cab`)
 
 Selective 3-batch cherry-pick / surgical port of 67 active upstream commits (plus 2 reverted/blocked by `freriadoc/Avalon#192`, 2 verified already-covered, 1 NVIDIA-only deferred) in worktree branch `feat/upstream-audit-2026-12-22` (tracked in `docs/UPSTREAM-AUDIT-STATE.json`), merged cleanly with `main` (`b67e08cab`):

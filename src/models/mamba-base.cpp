@@ -1,6 +1,7 @@
 #include "models.h"
 
 #include "llama-memory-recurrent.h"
+#include "../llama-tp.h"
 
 #include <algorithm>
 
@@ -297,6 +298,9 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
 
         // {d_inner, n_embd} @ {d_inner, n_tokens} => {n_embd, n_tokens}
         cur = build_lora_mm(model.layers[il].ssm_out, y, model.layers[il].ssm_out_s);
+        if (model.arch == LLM_ARCH_NEMOTRON_H_MOE) {
+            cur = llama_tp_wrap(ctx0, cur, n_seq_tokens * n_seqs);
+        }
     }
 
     cb(cur, "mamba_out", il);

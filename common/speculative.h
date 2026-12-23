@@ -82,6 +82,10 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple and draft-mtp sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
+    // optional branching tree topology: if non-null and populated by the drafter, result_parent->size() == result->size()
+    // where (*result_parent)[j] in [0..j] is the parent node index of draft node (j + 1) (node 0 is id_last), in BFS order
+    std::vector<int32_t> * result_parent = nullptr;
+
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
@@ -126,6 +130,9 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// informs the speculative context that a tree path of node indices (starting with 0) was accepted by the target model
+void common_speculative_accept_tree(common_speculative * spec, llama_seq_id seq_id, const std::vector<int32_t> & accepted_rows);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

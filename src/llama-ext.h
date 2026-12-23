@@ -332,3 +332,7 @@ LLAMA_API bool llama_get_dspine2_gdn_layer(struct llama_context * ctx, int32_t i
 // clear cached CUDA/HIP graphs and ggml_cgraph reuse results so updated env flags take effect immediately.
 // Returns total captured GPU graphs cleared. Safe only when no decode is in flight.
 LLAMA_API int llama_dev_reset_graphs(struct llama_context * ctx);
+
+// True when this context has host-backed MoE experts that do not all fit in GPU moe-cache pools
+// (prefill streams non-resident experts over PCIe and requires larger prefill chunk amortization).
+LLAMA_API bool llama_has_streamed_moe_experts(const struct llama_context * ctx);

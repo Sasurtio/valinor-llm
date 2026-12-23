@@ -310,6 +310,8 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    // branching tree parent indices for spec_draft (empty = linear chain)
+    std::vector<int32_t> spec_draft_parent;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -363,6 +365,8 @@ struct server_slot {
             return false;
         }
 
+        const int64_t t_park0 = ggml_time_us();
+
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
@@ -376,6 +380,7 @@ struct server_slot {
             return false;
         }
 
+        const int64_t t_save0 = ggml_time_us();
         llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         if (ctx_dft) {
             llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -383,6 +388,10 @@ struct server_slot {
         if (spec) {
             common_speculative_get_state(spec, id, cur->data.spec);
         }
+        const int64_t t_save1 = ggml_time_us();
+        SRV_INF("prompt cache: saved %zu tok (%.1f MiB, alloc %.1f ms, copy %.1f ms)\n",
+                prompt.tokens.size(), cur_size / (1024.0 * 1024.0),
+                (t_save0 - t_park0) / 1000.0, (t_save1 - t_save0) / 1000.0);
 
         return true;
     }
@@ -450,7 +459,11 @@ struct server_slot {
         n_sent_text    = 0;
 
         if (can_speculate()) {
+            if (!spec_draft_parent.empty() && ctx_tgt) {
+                llama_memory_set_tree_mask(llama_get_memory(ctx_tgt), id, nullptr, 0);
+            }
             spec_draft.clear();
+            spec_draft_parent.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -635,9 +648,26 @@ struct server_slot {
 
             auto pos0 = prompt.tokens.pos_next();
 
-            add_ok &= batch.add(id, sampled, pos0++, true, false);
-            for (auto token : spec_draft) {
-                add_ok &= batch.add(this->id, token, pos0++, true, false);
+            if (!spec_draft_parent.empty()) {
+                GGML_ASSERT(spec_draft_parent.size() == spec_draft.size());
+                const size_t n_nodes = spec_draft.size() + 1;
+                std::vector<int32_t>  depth(n_nodes, 0);
+                std::vector<uint32_t> anc(n_nodes, 0u);
+                anc[0] = 1u;
+                add_ok &= batch.add(id, sampled, pos0, true, false);
+                for (size_t i = 0; i < spec_draft.size(); ++i) {
+                    const int32_t p = spec_draft_parent[i];
+                    GGML_ASSERT(p >= 0 && (size_t) p <= i);
+                    depth[i + 1] = depth[(size_t) p] + 1;
+                    anc[i + 1]   = anc[(size_t) p] | (1u << (i + 1));
+                    add_ok &= batch.add(this->id, spec_draft[i], pos0 + depth[i + 1], true, false);
+                }
+                llama_memory_set_tree_mask(llama_get_memory(ctx_tgt), id, anc.data(), (int32_t) n_nodes);
+            } else {
+                add_ok &= batch.add(id, sampled, pos0++, true, false);
+                for (auto token : spec_draft) {
+                    add_ok &= batch.add(this->id, token, pos0++, true, false);
+                }
             }
         }
 
@@ -1215,9 +1245,11 @@ private:
     uint64_t n_prompt_queued = 0;
 
     // Decode-deadline concurrency scheduler state (Phase 4.1)
-    double  pp_tok_per_ms_ema      = 0.0; // EMA of prompt prefill speed (tok/ms)
-    int32_t n_decode_since_prefill = 0;   // consecutive decode-only turns while prompts are waiting
-    int64_t t_decode_burst_us      = 0;   // cumulative decode duration since last prefill chunk
+    double  pp_tok_per_ms_ema       = 0.0; // EMA of prompt prefill speed (tok/ms)
+    int32_t n_decode_since_prefill  = 0;   // consecutive decode-only turns while prompts are waiting
+    int64_t t_decode_burst_start_us = 0;   // wall clock when current decode burst started
+    int64_t last_prefill_us         = 0;   // wall duration of the most recent prefill chunk (incl. spec/ckpt)
+    int64_t t_prefill_turn_start_us = 0;   // wall clock when current prefill turn started
 
     json json_ui_settings = json::object();
 
@@ -2949,7 +2981,7 @@ private:
         // one (the batch stops at the last user message: the checkpoint there is due again before the next batch), and
         // the checkpoint a request was restored from is due again before its first batch. It becomes this task's
         for (auto & c : slot.prompt.checkpoints) {
-            if (c.n_tokens == slot.prompt.n_tokens() - n_tokens_cur && !c.data_tgt.empty()) {
+            if (c.n_tokens == slot.prompt.n_tokens() - n_tokens_cur && !c.empty()) {
                 SLT_TRC(slot, "context checkpoint at n_tokens = %" PRId64 " already made\n", c.n_tokens);
                 c.id_task = id_task;
                 return;
@@ -2967,7 +2999,7 @@ private:
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
 
-                ckpt_spare.recycle(it->data_tgt);
+                it->recycle_tgt(ckpt_spare);
                 it = slot.prompt.checkpoints.erase(it);
                 continue;
             }
@@ -2983,7 +3015,7 @@ private:
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            ckpt_spare.recycle(slot.prompt.checkpoints.front().data_tgt);
+            slot.prompt.checkpoints.front().recycle_tgt(ckpt_spare);
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
@@ -2993,7 +3025,7 @@ private:
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if (it->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
-                    ckpt_spare.recycle(it->data_tgt);
+                    it->recycle_tgt(ckpt_spare);
                     it = slot.prompt.checkpoints.erase(it);
                 } else {
                     ++it;
@@ -3012,7 +3044,7 @@ private:
 
         size_t n_captured = 0;
         if (data_tgt) {
-            cur.data_tgt = std::move(*data_tgt);
+            cur.set_tgt(std::move(*data_tgt));
         } else if ((n_captured = llama_state_seq_capture(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) > 0) {
             ckpt_pending = &cur;   // copied after the decode that follows (checkpoint_finish)
             ckpt_pending_size = n_captured;
@@ -3090,9 +3122,9 @@ private:
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
-            ckpt_write_buf(ofs, cur.data_dft,  n_written);
-            ckpt_write_buf(ofs, cur.data_spec, n_written);
+            ckpt_write_buf(ofs, cur.tgt_data(), n_written);
+            ckpt_write_buf(ofs, cur.data_dft,   n_written);
+            ckpt_write_buf(ofs, cur.data_spec,  n_written);
         }
         ofs.flush();
         if (!ofs) {
@@ -3128,20 +3160,22 @@ private:
         for (uint32_t i = 0; i < count; ++i) {
             common_prompt_checkpoint cur;
             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
+            std::vector<uint8_t> tmp_tgt;
             if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
                 !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
                 !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
-                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
+                !ckpt_read_buf(ifs, tmp_tgt,       n_avail, n_read) ||
                 !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
                 !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
             // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
-            if (cur.data_tgt.empty()) {
+            if (tmp_tgt.empty()) {
                 SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
+            cur.set_tgt(std::move(tmp_tgt));
             checkpoints.push_back(std::move(cur));
             if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
                 checkpoints.pop_front();
@@ -3710,7 +3744,7 @@ private:
 
                     bool prompt_cache_cleared = false;
                     if (cfg.clear_prompt_cache && prompt_cache) {
-                        prompt_cache->states.clear();
+                        prompt_cache->clear();
                         prompt_cache_cleared = true;
                     }
 
@@ -4018,13 +4052,18 @@ private:
         // When --decode-deadline-ms > 0 (auto-enabled as 200 ms by Autopilot when --parallel > 1),
         // interleave pure decode-only turns (preserving fixed-shape HIP graphs + DFlash2 multi-slot verify)
         // with bounded prefill turns ordered shortest-remaining-first.
+        // On hosted-MoE models that stream non-resident experts over PCIe during prefill, enforce a
+        // MoE-amortizing minimum prefill chunk floor (default 2048 tok, preventing the 128-tok PCIe DMA
+        // death spiral) and scale the decode burst proportionally to actual prefill duration so both
+        // prefill and decode stay near the hardware Pareto frontier.
         int32_t decode_deadline_ms = params_base.decode_deadline_ms;
         if (const char * ev = getenv("LLAMA_DECODE_DEADLINE_MS"); ev && ev[0]) {
             decode_deadline_ms = std::max(0, atoi(ev));
         }
-        bool    run_generating    = true;
-        bool    run_prompts       = true;
-        int32_t prefill_chunk_cap = 0;
+        bool    run_generating        = true;
+        bool    run_prompts           = true;
+        int32_t prefill_chunk_cap     = 0;
+        const bool has_streamed_moe   = ctx_tgt && llama_has_streamed_moe_experts(ctx_tgt);
         std::vector<std::pair<int32_t, server_slot *>> prompt_order;
         if (decode_deadline_ms > 0) {
             int32_t n_gen_ready     = 0;
@@ -4050,29 +4089,55 @@ private:
                         [](const auto & a, const auto & b) { return a.first < b.first; });
             }
             if (n_gen_ready > 0 && !prompt_order.empty()) {
-                const int64_t burst_budget_us = std::max<int64_t>(40000, (int64_t) decode_deadline_ms * 400);
-                const bool    is_short        = best_prompt_rem <= 256;
+                int32_t moe_min_chunk = has_streamed_moe ? 5120 : 128;
+                if (const char * ev = getenv("LLAMA_DECODE_DEADLINE_MIN_CHUNK"); ev && ev[0]) {
+                    moe_min_chunk = std::max(64, (atoi(ev) / 64) * 64);
+                }
+                int32_t decode_share_pct = has_streamed_moe ? 45 : 30;
+                if (const char * ev = getenv("LLAMA_DECODE_DEADLINE_SHARE_PCT"); ev && ev[0]) {
+                    decode_share_pct = std::clamp(atoi(ev), 5, 85);
+                }
+                const int64_t now_us        = ggml_time_us();
+                const int64_t base_burst_us = std::max<int64_t>(40000, (int64_t) decode_deadline_ms * 400);
+                // Match decode burst wall-clock time proportionally to the actual last prefill turn
+                // duration (including DFlash2 draft/verify and checkpoints) so fast decode steps
+                // receive their exact configured share behind MoE prefill chunks.
+                const int64_t prop_burst_us = last_prefill_us > 0
+                    ? (int64_t) ((double) last_prefill_us * (double) decode_share_pct / (double) (100 - decode_share_pct))
+                    : 0;
+                const int64_t burst_budget_us  = std::min<int64_t>(4000000, std::max(base_burst_us, prop_burst_us));
+                const int64_t burst_elapsed_us = t_decode_burst_start_us > 0 ? std::max<int64_t>(0, now_us - t_decode_burst_start_us) : 0;
+                // On streamed MoE, only <= 64 tok stays on the fast small-pass path without full expert streaming.
+                const int32_t short_thresh = has_streamed_moe ? 64 : 256;
+                const bool    is_short     = best_prompt_rem <= short_thresh;
                 const bool    do_prefill_turn =
                     (n_decode_since_prefill >= (is_short ? 1 : 2)) &&
-                    (is_short || t_decode_burst_us >= burst_budget_us || n_decode_since_prefill >= 4);
+                    (is_short || burst_elapsed_us >= burst_budget_us || n_decode_since_prefill >= 512);
                 if (!do_prefill_turn) {
                     run_generating = true;
                     run_prompts    = false;
+                    if (t_decode_burst_start_us == 0) {
+                        t_decode_burst_start_us = now_us;
+                    }
                     ++n_decode_since_prefill;
                 } else {
-                    run_generating         = false;
-                    run_prompts            = true;
-                    n_decode_since_prefill = 0;
-                    t_decode_burst_us      = 0;
+                    run_generating          = false;
+                    run_prompts             = true;
+                    n_decode_since_prefill  = 0;
+                    t_decode_burst_start_us = 0;
+                    t_prefill_turn_start_us = now_us;
                     const double rate = pp_tok_per_ms_ema > 0.05 ? pp_tok_per_ms_ema : 2.0;
                     int32_t cap = (int32_t) (rate * (double) decode_deadline_ms);
                     cap = (cap / 64) * 64;
                     const int32_t max_cap = std::max<int32_t>(128, (int32_t) std::min(llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt)));
-                    prefill_chunk_cap = std::clamp<int32_t>(cap, 128, max_cap);
+                    const int32_t min_cap = std::min<int32_t>(moe_min_chunk, max_cap);
+                    prefill_chunk_cap = std::clamp<int32_t>(cap, min_cap, max_cap);
                 }
             } else {
-                n_decode_since_prefill = 0;
-                t_decode_burst_us      = 0;
+                n_decode_since_prefill  = 0;
+                t_decode_burst_start_us = 0;
+                last_prefill_us         = 0;
+                t_prefill_turn_start_us = 0;
             }
         }
 
@@ -4107,6 +4172,7 @@ private:
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
+                    slot.spec_draft_parent.clear();
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -4134,17 +4200,21 @@ private:
                         }
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        const bool allow_tree = llama_memory_supports_tree(llama_get_memory(ctx_tgt)) &&
+                                                slot.warm_k < 0 && !slot.spec_is_replay &&
+                                                common_speculative_get_synth_probs(spec.get()).empty();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .drafting      = */ true,
+                            /* .n_max         = */ n_draft_max,
+                            /* .pos0          = */ slot.prompt.tokens.pos_next(),
+                            /* .id_last       = */ slot.sampled,
+                            /* .prompt        = */ &slot.spec_prompt,
+                            /* .result        = */ &slot.spec_draft,
+                            /* .result_q      = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .result_parent = */ allow_tree ? &slot.spec_draft_parent : nullptr,
+                            /* .temp          = */ slot.task->params.sampling.temp,
+                            /* .seed          = */ slot.task->params.sampling.seed,
                         };
                         common_speculative_get_draft_params(spec.get(), slot.id).fixed = slot.warm_k >= 0;
 
@@ -4674,7 +4744,7 @@ private:
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
-                                        ckpt_spare.recycle(it->data_tgt);
+                                        it->recycle_tgt(ckpt_spare);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
                                         ++it;
@@ -4970,7 +5040,14 @@ private:
                             n_batch_cur = std::min<int32_t>(n_batch, (int32_t) batch.size() + r);
                         }
                         if (prefill_chunk_cap > 0 && slot.can_split()) {
-                            n_batch_cur = std::min<int32_t>(n_batch_cur, prefill_chunk_cap);
+                            int32_t eff_cap = prefill_chunk_cap;
+                            // On streamed MoE, coalesce a small remainder (<= 25% of cap) into the current
+                            // chunk so it doesn't pay another full PCIe expert-streaming sweep while keeping
+                            // max single-chunk pause tightly bounded.
+                            if (has_streamed_moe && r > eff_cap && r <= eff_cap + eff_cap / 4) {
+                                eff_cap = std::min<int32_t>(g, r);
+                            }
+                            n_batch_cur = std::min<int32_t>(n_batch_cur, (int32_t) batch.size() + eff_cap);
                         }
                     }
 
@@ -5066,7 +5143,14 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    // When prefill_chunk_cap bounds chunks below n_ubatch (e.g. 128..4096 vs n_ubatch=16384),
+                    // checking `< slot.prompt.n_tokens() + n_ubatch` would fire near_prompt_end on every chunk
+                    // in the final n_ubatch tokens and bypass checkpoint_min_step, thrashing 110+ MiB checkpoints.
+                    // Restrict near_prompt_end to the actual tail checkpoint boundaries when chunk-capped.
+                    const bool near_prompt_end = (prefill_chunk_cap > 0 && slot.can_split())
+                        ? (slot.task->n_tokens() <= slot.prompt.n_tokens() + 4 ||
+                           n_tokens_start == slot.task->n_tokens() - std::min(n_batch, 4 + n_ckpt_tail))
+                        : (slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch);
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
@@ -5314,7 +5398,7 @@ private:
             }
             dw1 = ggml_time_us();
         });
-        if (g_spec_timing.on && batch.view.size() <= 8) g_spec_timing.add(1, dt0, dw0, dw1);
+        if (g_spec_timing.on && batch.view.size() <= 16) g_spec_timing.add(1, dt0, dw0, dw1);
 
         if (ret != 0) {
             snap_reqs.clear();
@@ -5371,10 +5455,9 @@ private:
 
             // Update decode-deadline scheduler telemetry (Phase 4.1)
             const int64_t dec_us = std::max<int64_t>(0, dw1 - dw0);
-            if (batch.view.size() > 0) {
-                if (!batch.tokens[off].is_prompt) {
-                    t_decode_burst_us += dec_us;
-                } else if (batch.view.size() >= 64 && dec_us > 0) {
+            if (batch.view.size() > 0 && batch.tokens[off].is_prompt && dec_us > 0) {
+                const int32_t min_ema_toks = (ctx_tgt && llama_has_streamed_moe_experts(ctx_tgt)) ? 512 : 64;
+                if (batch.view.size() >= min_ema_toks) {
                     const double cur_rate = std::clamp((double) batch.view.size() / ((double) dec_us / 1000.0), 0.1, 100.0);
                     pp_tok_per_ms_ema = pp_tok_per_ms_ema > 0.0
                         ? (0.7 * pp_tok_per_ms_ema + 0.3 * cur_rate)
@@ -5428,6 +5511,15 @@ private:
                 }
             }
             snap_reqs.clear();
+        }
+
+        // Capture full prefill turn wall duration (including spec process + snapshot checkpoints)
+        // and mark start of the subsequent decode burst for exact proportional time-sharing.
+        if (t_prefill_turn_start_us > 0 && batch.view.size() > 0 && batch.tokens[off].is_prompt) {
+            const int64_t now_us = ggml_time_us();
+            last_prefill_us         = std::max<int64_t>(1, now_us - t_prefill_turn_start_us);
+            t_prefill_turn_start_us = 0;
+            t_decode_burst_start_us = now_us;
         }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
@@ -5610,6 +5702,8 @@ private:
             GGML_ASSERT(n_draft > 0);
 
             // verify and try to accept the draft
+            const bool used_tree = !slot.spec_draft_parent.empty();
+            uint32_t tree_keep_mask = 0u;
             const int64_t at0 = ggml_time_us();
             {
                 // the sampler is restored only with the target's checkpoint, which a draft no longer than the recurrent
@@ -5623,10 +5717,20 @@ private:
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
                 // drafters that fill no distribution fall back here
-                const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+                const bool use_rejection = !used_tree && slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (slot.warm_k >= 0) {
+                std::vector<int32_t>     tree_accepted_rows;
+                if (used_tree) {
+                    const int64_t sa0 = ggml_time_us();
+                    accepted = common_sampler_sample_and_accept_tree(
+                            slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
+                            slot.spec_draft_parent, tree_accepted_rows);
+                    if (g_spec_timing.on) g_spec_timing.add_x(4, sa0);
+                    for (int32_t r : tree_accepted_rows) {
+                        tree_keep_mask |= (1u << r);
+                    }
+                } else if (slot.warm_k >= 0) {
                     // the warm-up: every draft accepted, so that the injection of k + 1 tokens follows the verification
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
@@ -5647,6 +5751,7 @@ private:
                     if (g_spec_timing.on) g_spec_timing.add_x(4, sa0);
                 }
                 slot.spec_i_batch.clear();
+                slot.spec_draft_parent.clear();
 
                 GGML_ASSERT(accepted.size() >= 1);
 
@@ -5693,7 +5798,11 @@ private:
                 }
 
                 const int64_t ca0 = ggml_time_us();
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                if (used_tree) {
+                    common_speculative_accept_tree(spec.get(), slot.id, tree_accepted_rows);
+                } else {
+                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                }
                 if (g_spec_timing.on) g_spec_timing.add_x(5, ca0);
 
                 slot.spec_draft = std::move(accepted);
@@ -5730,7 +5839,11 @@ private:
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             const int64_t rt0 = ggml_time_us();
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            if (used_tree) {
+                GGML_ASSERT(llama_memory_commit_tree(llama_get_memory(slot.ctx_tgt), slot.id, tree_keep_mask));
+            } else {
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
             if (g_spec_timing.on) g_spec_timing.add_x(2, rt0);
 
             const int64_t ot0 = ggml_time_us();

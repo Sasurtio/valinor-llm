@@ -65,6 +65,10 @@ public:
 
     bool get_can_shift() const override;
 
+    bool supports_tree() const override;
+    void set_tree_mask(llama_seq_id seq_id, const uint32_t * anc_masks, int32_t n_nodes) override;
+    bool commit_tree(llama_seq_id seq_id, uint32_t keep_mask) override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;

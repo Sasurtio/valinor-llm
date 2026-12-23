@@ -1365,20 +1365,26 @@ private:
 };
 
 struct common_prompt_checkpoint {
-    int64_t n_tokens;
+    int64_t n_tokens = 0;
 
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
 
-    llama_pos pos_min;
-    llama_pos pos_max;
+    llama_pos pos_min = 0;
+    llama_pos pos_max = 0;
 
-    std::vector<uint8_t> data_tgt;
+    // Copy-on-write shared storage so parking/restoring a prompt in server_prompt_cache
+    // shares 100+ MiB recurrent checkpoints in O(1) without deep-copying on the server thread.
+    std::shared_ptr<std::vector<uint8_t>> data_tgt_ptr;
     std::vector<uint8_t> data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
+
+    const std::vector<uint8_t> & tgt_data() const;
+    void set_tgt(std::vector<uint8_t> && data);
+    void recycle_tgt(common_checkpoint_spare & spare);
 
     size_t size() const;
 

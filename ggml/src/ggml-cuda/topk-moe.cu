@@ -237,8 +237,9 @@ bool ggml_cuda_topk_moe_defer(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool mode_sigbias = args.sigmoid && args.prob_bias && bias != nullptr &&
                               bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
                               ggml_nelements(bias) == n_expert;
+    const bool n_expert_ok = (n_expert == TOPK_MOE_HOSTED_N_EXPERT) || (mode_sigbias && n_expert == 128);
     if ((!mode_softmax && !mode_sigbias) || args.sqrt_softplus || args.delayed_softmax || clamp == nullptr ||
-            n_expert != TOPK_MOE_HOSTED_N_EXPERT || ids->nb[1] != (size_t) n_expert * sizeof(int32_t) ||
+            !n_expert_ok || ids->nb[1] != (size_t) n_expert * sizeof(int32_t) ||
             logits->ne[1] * WARP_SIZE > 256) {   // a warp per token in one block of the entry kernel
         return false;
     }

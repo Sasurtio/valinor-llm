@@ -79,6 +79,20 @@ static valinor_model_snapshot make_qwen38(uint64_t exp_mib, uint64_t dense_mib, 
     return m;
 }
 
+static valinor_model_snapshot make_cascade3(uint64_t exp_mib = 15758, uint64_t dense_mib = 2257) {
+    valinor_model_snapshot m;
+    m.probed       = true;
+    m.path         = "/models/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M.gguf";
+    m.arch         = "nemotron_h_moe";
+    m.block_count  = 52;
+    m.expert_count = 128;
+    m.split_count  = 1;
+    m.expert_bytes = exp_mib * 1024ull * 1024ull;
+    m.dense_bytes  = dense_mib * 1024ull * 1024ull;
+    m.total_bytes  = m.expert_bytes + m.dense_bytes;
+    return m;
+}
+
 static std::string find_env(const valinor_plan & plan, const std::string & key) {
     for (const auto & kv : plan.env_vars) {
         if (kv.first == key) {
@@ -107,7 +121,10 @@ static void test_single_7900xt_64gb_nemochonk_iq3() {
     CHECK(plan.n_ctx == 262144);
     CHECK(plan.n_batch == 16384);
     CHECK(plan.add_cpu_moe);
-    CHECK(plan.cache_reserve_mib == 768);
+    CHECK(plan.cache_reserve_mib == 1024);
+    CHECK(plan.oom_spare_mib == 512);
+    CHECK(find_env(plan, "GGML_CUDA_MOE_CACHE_RESERVE_MB") == "1024");
+    CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "512");
     CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
     CHECK(plan.spec_n_max == 7);
     CHECK(plan.spec_vocab_path == "/models/nemochonk-en65k.bin");
@@ -139,6 +156,10 @@ static void test_dual_7900xt_128gb_qwen38_dflash2() {
     CHECK(plan.cache_ram_mib == 12288); // smooth 45% of ~27.6 GiB excess headroom
     CHECK(plan.n_ctx == 262144);
     CHECK(plan.n_batch == 32768);
+    CHECK(plan.cache_reserve_mib == 1024);
+    CHECK(plan.oom_spare_mib == 512);
+    CHECK(find_env(plan, "GGML_CUDA_MOE_CACHE_RESERVE_MB") == "1024");
+    CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "512");
     CHECK(plan.n_ubatch == 32768);
     CHECK(plan.moe_tail_skip == 5);
     CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
@@ -544,7 +565,8 @@ static void test_windows_9070xt_with_igpu() {
     CHECK(plan.device_name == "ROCm0");
     CHECK(plan.n_ctx == 131072);
     CHECK(plan.host_tier_desc == "WIN_PAGE_CACHE");
-    CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
+    CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == std::to_string(plan.arena_margin_mib));
+    CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MB").empty());
     CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
     CHECK(valinor_format_plan_summary(plan, false).find("RDNA4(gfx1201,") != std::string::npos);
 
@@ -692,7 +714,7 @@ static void test_unusual_ram_capacities_linux_and_windows() {
         CHECK(plan.n_batch == 32768);
         CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
     }
-    // 4) 24 GB Windows (18 GiB avail) + Qwen4-35B 18.5 GiB -> WIN_PAGING, cache_ram=0, warning emitted
+    // 4) 24 GB Windows (18 GiB avail) + Qwen4-35B 18.5 GiB -> WIN_ARENA, cache_ram=0, warning emitted
     {
         valinor_hw_snapshot hw;
         hw.probed        = true;
@@ -703,7 +725,9 @@ static void test_unusual_ram_capacities_linux_and_windows() {
         const auto plan = valinor_compute_plan(hw, make_qwen4_35b(18500, 2250), {});
         CHECK(plan.active);
         CHECK(plan.partial_arena_expected);
-        CHECK(plan.host_tier_desc == "WIN_PAGING");
+        CHECK(plan.host_tier_desc == "WIN_ARENA");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MB") == "auto");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == std::to_string(plan.arena_margin_mib));
         CHECK(plan.cache_ram_mib == 0);
         CHECK(plan.n_batch == 8192);
         CHECK(!plan.warnings.empty());
@@ -928,6 +952,8 @@ static void test_user_override_reflection_and_partial_arena_margin() {
         ov.margin_env_value       = 8192;
         ov.reserve_env_explicit   = true;
         ov.reserve_env_value      = 2048;
+        ov.oom_spare_env_explicit = true;
+        ov.oom_spare_env_value    = 1024;
         ov.pct0_env_explicit      = true;
         ov.pct0_env_value         = 45;
         ov.ctx_explicit           = true;
@@ -946,6 +972,8 @@ static void test_user_override_reflection_and_partial_arena_margin() {
         CHECK(plan.margin_from_user);
         CHECK(plan.cache_reserve_mib == 2048);
         CHECK(plan.reserve_from_user);
+        CHECK(plan.oom_spare_mib == 1024);
+        CHECK(plan.oom_spare_from_user);
         CHECK(plan.tp_expert_pct0 == 45);
         CHECK(plan.pct0_from_user);
         CHECK(plan.n_ctx == 184320 && plan.ctx_from_user);
@@ -955,6 +983,7 @@ static void test_user_override_reflection_and_partial_arena_margin() {
         // User-set env vars must NOT be emitted into plan.env_vars
         CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_CACHE_RESERVE_MB").empty());
+        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB").empty());
         CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
         // Other Autopilot settings stay intact
         CHECK(find_env(plan, "LLAMA_TP") == "1");
@@ -967,12 +996,14 @@ static void test_user_override_reflection_and_partial_arena_margin() {
         CHECK(compact.find("ctx=184320 [user]") != std::string::npos);
         CHECK(compact.find("batch=4096/4096 [user]") != std::string::npos);
         CHECK(compact.find("reserve=2048 MiB [user]") != std::string::npos);
+        CHECK(compact.find("spare=1024 MiB [user]") != std::string::npos);
         CHECK(compact.find("tail_skip=7 [user]") != std::string::npos);
 
         const std::string verbose = valinor_format_plan_summary(plan, true);
         CHECK(verbose.find("GGML_TP_EXPERT_PCT0=45  [user env kept]") != std::string::npos);
         CHECK(verbose.find("GGML_CUDA_MOE_ARENA_MARGIN_MB=8192  [user env kept]") != std::string::npos);
         CHECK(verbose.find("GGML_CUDA_MOE_CACHE_RESERVE_MB=2048  [user env kept]") != std::string::npos);
+        CHECK(verbose.find("GGML_CUDA_OOM_SPARE_MB=1024  [user env kept]") != std::string::npos);
     }
 
     // 3) Explicit user margin feeds into cache_ram_mib headroom calculation
@@ -1096,7 +1127,9 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "GGML_TP_FUSE_WRES") == "1");
         CHECK(find_env(plan, "LLAMA_TP_SHEXP_SPLIT") == "1");
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_CPU_SPLIT").empty()); // 1x GPU only
-        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "256");
+        CHECK(plan.cache_reserve_mib == 1024);
+        CHECK(plan.oom_spare_mib == 512);
+        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "512");
     }
 
     // 4) Default promoted nextgen profile on Linux RDNA3 + Qwen3.8 + explicit --spec-type: no Windows or NemoChonk-only flags.
@@ -1127,24 +1160,28 @@ static void test_nextgen_perf_autopilot_profile() {
         CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN").empty());
         CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW") == "1");
-        CHECK(plan.cache_reserve_mib == 512);
+        CHECK(plan.cache_reserve_mib == 1024);
+        CHECK(plan.oom_spare_mib == 512);
+        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "512");
     }
 }
 
-static valinor_model_snapshot make_muse_glimmer(uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0, uint64_t mmproj_mib = 0) {
+static valinor_model_snapshot make_muse_glimmer(uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0, uint64_t mmproj_mib = 0, uint64_t q4k_dense_mib = 0, uint64_t qwmma_dense_mib = 0) {
     valinor_model_snapshot m;
-    m.probed       = true;
-    m.path         = "/models/Muse-Glimmer-1.5-30B.gguf";
-    m.arch         = "muse-glimmer";
-    m.block_count  = 52;
-    m.expert_count = 0;
-    m.split_count  = 1;
-    m.expert_bytes = 0;
-    m.dense_bytes  = dense_mib * 1024ull * 1024ull;
-    m.total_bytes  = m.dense_bytes;
-    m.draft_kind   = draft;
-    m.draft_bytes  = draft_mib * 1024ull * 1024ull;
-    m.mmproj_bytes = mmproj_mib * 1024ull * 1024ull;
+    m.probed            = true;
+    m.path              = "/models/Muse-Glimmer-1.5-30B.gguf";
+    m.arch              = "muse-glimmer";
+    m.block_count       = 52;
+    m.expert_count      = 0;
+    m.split_count       = 1;
+    m.expert_bytes      = 0;
+    m.dense_bytes       = dense_mib * 1024ull * 1024ull;
+    m.q4k_dense_bytes   = q4k_dense_mib * 1024ull * 1024ull;
+    m.qwmma_dense_bytes = (qwmma_dense_mib > 0 ? qwmma_dense_mib : q4k_dense_mib) * 1024ull * 1024ull;
+    m.total_bytes       = m.dense_bytes;
+    m.draft_kind      = draft;
+    m.draft_bytes     = draft_mib * 1024ull * 1024ull;
+    m.mmproj_bytes    = mmproj_mib * 1024ull * 1024ull;
     if (draft != VALINOR_DRAFT_NONE) {
         m.draft_path = "/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
     }
@@ -1164,7 +1201,7 @@ static void test_muse_glimmer_quants_and_tp() {
         hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
         hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
 
-        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 1955), {});
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 1955, 14220), {});
         CHECK(plan.active);
         CHECK(plan.use_tp);
         CHECK(!plan.add_cpu_moe);
@@ -1173,17 +1210,68 @@ static void test_muse_glimmer_quants_and_tp() {
         CHECK(plan.n_ctx == 262144);
         CHECK(plan.n_batch == 4096);
         CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
-        CHECK(plan.spec_n_max == 7);
+        CHECK(plan.spec_n_max == 15);
         CHECK(find_env(plan, "LLAMA_TP") == "1");
         CHECK(find_env(plan, "GGML_TP_FP16") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_Q4K_PLANAR") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_QUANT_WMMA") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_HEAD_Q4") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_WEIGHT_Q4") == "1");
-        CHECK(find_env(plan, "LLAMA_DFLASH_G") == "22.0,22.8,23.6,24.4,25.2,26.0,26.8,27.6");
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE_ALPHA") == "0.7");
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE_MINP") == "0.0");
+        CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN") == "15");
+        CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP") == "6");
+        CHECK(find_env(plan, "LLAMA_DFLASH_G") == "24.5,24.7,24.9,25.1,25.3,25.5,25.7,25.9");
         CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
         CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
         CHECK(valinor_format_plan_summary(plan, false).find("TP=2 (dense)") != std::string::npos);
+    }
+    // 1b) Heterogeneous IQ3_S (12.5 GiB: ~10.0 GiB qwmma quants, ~1.4% Q4_K) + DFlash2 ->
+    //     Universal quant-wmma enabled (no Q4K planar repack), 15-node branching tree unlocked on both 1x and 2x TP!
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        const auto m_iq3 = make_muse_glimmer(12820, VALINOR_DRAFT_DFLASH2, 1792, 0, 180, 10237);
+        const auto p2 = valinor_compute_plan(hw, m_iq3, {});
+        CHECK(p2.active && p2.use_tp);
+        CHECK(p2.spec_n_max == 15);
+        CHECK(find_env(p2, "GGML_CUDA_Q4K_PLANAR").empty());
+        CHECK(find_env(p2, "GGML_CUDA_QUANT_WMMA") == "1");
+        CHECK(find_env(p2, "LLAMA_DFLASH_TREE") == "1");
+        CHECK(find_env(p2, "LLAMA_DFLASH_LOOKUP_CHAIN") == "15");
+        CHECK(find_env(p2, "LLAMA_DFLASH_G") == "24.5,24.7,24.9,25.1,25.3,25.5,25.7,25.9");
+
+        hw.gpus.resize(1);
+        const auto p1 = valinor_compute_plan(hw, m_iq3, {});
+        CHECK(p1.active && !p1.use_tp);
+        CHECK(p1.n_ctx == 262144);
+        CHECK(p1.spec_n_max == 15);
+        CHECK(find_env(p1, "GGML_CUDA_QUANT_WMMA") == "1");
+        CHECK(find_env(p1, "LLAMA_DFLASH_TREE") == "1");
+        CHECK(find_env(p1, "LLAMA_DFLASH_G") == "34.5,34.7,34.9,35.1,35.3,35.5,35.7,35.9");
+
+        // Disabling GGML_CUDA_QUANT_WMMA=0 drops back to 4-node tree + non-WMMA curve
+        valinor_user_overrides ov_noqwmma;
+        ov_noqwmma.quant_wmma_off = true;
+        const auto p1_noq = valinor_compute_plan(hw, m_iq3, ov_noqwmma);
+        CHECK(p1_noq.spec_n_max == 4);
+        CHECK(find_env(p1_noq, "GGML_CUDA_QUANT_WMMA").empty());
+        CHECK(find_env(p1_noq, "LLAMA_DFLASH_LOOKUP_CHAIN") == "7");
+
+        // User LLAMA_DFLASH_TREE=0 falls back cleanly to linear n_max=7
+        valinor_user_overrides ov_notree;
+        ov_notree.dflash_tree_off = true;
+        const auto p1_lin = valinor_compute_plan(hw, m_iq3, ov_notree);
+        CHECK(p1_lin.spec_n_max == 7);
+        CHECK(find_env(p1_lin, "LLAMA_DFLASH_TREE").empty());
     }
     // 2) Dual 7900 XT (20+20 GiB) + Q8_0 (27.6 GiB) + DFlash2 -> fits in TP=2, auto enables Q4 draft weights+head
     {
@@ -1278,9 +1366,12 @@ static void test_muse_glimmer_quants_and_tp() {
         valinor_user_overrides ov;
         ov.parallel_explicit = true;
         ov.parallel_value    = 2;
-        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1790), ov);
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1790, 0, 14220), ov);
         CHECK(plan.active);
         CHECK(plan.use_tp);
+        CHECK(plan.spec_n_max == 7);
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE").empty());
+        CHECK(find_env(plan, "GGML_CUDA_Q4K_PLANAR") == "1");
         CHECK(find_env(plan, "LLAMA_TP_VOCAB_SPLIT").empty());
 
         valinor_user_overrides ov_nonat = ov;
@@ -2076,6 +2167,404 @@ static void test_concurrency_deadline_and_mmproj_ttl() {
     }
 }
 
+static void test_nemotron_cascade3_matrix_and_tp() {
+    // 1) Windows 1x RX 9070 XT (16 GiB) + Ryzen 610M iGPU + 64 GiB RAM (IQ4_NL_M)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 48 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 100306, 512, 128));    // 610M iGPU
+        hw.gpus.push_back(make_gpu(1, 1, 120001, 16304, 1500)); // RX 9070 XT (14804 MiB free)
+
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, make_cascade3(15758, 2257), ov);
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.set_hip_visible);
+        CHECK(plan.hip_visible_value == "1");
+        CHECK(plan.device_name == "ROCm0");
+        CHECK(plan.add_cpu_moe);
+        CHECK(plan.n_ctx == 262144);
+        CHECK(plan.n_batch == 8192);
+        CHECK(plan.n_ubatch == 8192);
+        CHECK(plan.cache_reserve_mib == 768);
+        CHECK(!plan.kv_host_sparse);
+        CHECK(plan.host_tier_desc == "WIN_PAGE_CACHE");
+        CHECK(plan.cache_ram_mib > 0);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GGML_CUDA_SSM_SSD") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_SSM_CONV_BIAS_FUSE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_SSM_DT_FUSE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MAMBA2_POST_FUSE") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_NEMOCHONK_PREFILL_RING") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_MERGE_REDUCE") == "1");
+        CHECK(find_env(plan, "GGML_CPU_WIN_PIN") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SMOOTH_SWAP") == "1");
+    }
+
+    // 2) Linux 2x RX 7900 XT (20 GiB each) + 128 GiB RAM -> auto TP=2 with BAR1 P2P & 8192 L2-optimal batch
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, make_cascade3(15758, 2257), ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(!plan.same_gpu_tp);
+        CHECK(plan.device_name == "ROCm0");
+        CHECK(plan.tp_expert_pct0 == 50);
+        CHECK(plan.n_ctx == 262144);
+        CHECK(plan.n_batch == 8192);
+        CHECK(plan.n_ubatch == 8192);
+        CHECK(!plan.kv_host_sparse);
+        CHECK(plan.host_tier_desc == "PIN_ALL");
+        CHECK(find_env(plan, "LLAMA_TP") == "1");
+        CHECK(find_env(plan, "GGML_TP_FP16") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_PREFILL_P2P") == "1");
+        CHECK(find_env(plan, "LLAMA_TP_EXPERT_VRAM") == "0");
+        CHECK(find_env(plan, "GGML_CUDA_SSM_SSD") == "1");
+    }
+
+    // 2b) Cascade-3 + DFlash2 on 2x RX 7900 XT -> Q4_0 drafter + calibrated LLAMA_DFLASH_G + n_max=7
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        auto m = make_cascade3(15758, 2257);
+        m.draft_kind  = VALINOR_DRAFT_DFLASH2;
+        m.draft_bytes = 544ULL * 1024ULL * 1024ULL;
+        const auto plan = valinor_compute_plan(hw, m, {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+        CHECK(plan.spec_n_max == 7);
+        CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_HEAD_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_WEIGHT_Q4") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_G") == "5.2,5.4,5.6,5.8,6.0,6.2,6.4,6.6");
+    }
+
+    // 3) Mixed 7900 XT (20 GiB) + 7900 XTX (24 GiB) -> auto-reorder XTX to rank 0, pct0 > 50
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 118 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 128));
+
+        valinor_user_overrides ov;
+        const auto plan = valinor_compute_plan(hw, make_cascade3(18200, 5120), ov); // Q4_K_M
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.set_hip_visible);
+        CHECK(plan.hip_visible_value == "1,0");
+        CHECK(plan.tp_expert_pct0 >= 54 && plan.tp_expert_pct0 <= 58);
+    }
+
+    // 4) Tight 12 GiB & 8 GiB cards + tight 24 GiB RAM (PARTIAL_ARENA -> cache_ram=0)
+    {
+        valinor_hw_snapshot hw12;
+        hw12.probed        = true;
+        hw12.ram_total_mib = 24 * 1024;
+        hw12.ram_avail_mib = 17 * 1024; // 17408 MiB avail, experts=18200 -> PARTIAL_ARENA
+        hw12.gpus.push_back(make_gpu(0, 0, 110001, 12288, 1200)); // 11088 MiB free
+        const auto p12 = valinor_compute_plan(hw12, make_cascade3(18200, 5120), {});
+        CHECK(p12.active);
+        CHECK(p12.n_ctx == 131072);
+        CHECK(p12.n_batch == 4096);
+        CHECK(p12.partial_arena_expected);
+        CHECK(p12.cache_ram_mib == 0);
+
+        valinor_hw_snapshot hw8;
+        hw8.probed        = true;
+        hw8.ram_total_mib = 32 * 1024;
+        hw8.ram_avail_mib = 28 * 1024;
+        hw8.gpus.push_back(make_gpu(0, 0, 110002, 8192, 600)); // 7592 MiB free
+        const auto p8 = valinor_compute_plan(hw8, make_cascade3(15758, 2257), {});
+        CHECK(p8.active);
+        CHECK(p8.n_ctx == 65536);
+        CHECK(p8.n_batch == 2048);
+    }
+
+    // 5) Multi-slot (--parallel 8) auto-enables --kv-unified and --decode-deadline-ms 200
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 48 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16304, 1500));
+
+        const char * argv_c[] = { "llama-server", "-m", "/tmp/cascade3.gguf", "--parallel", "8" };
+        std::vector<char *> argv_v(5);
+        for (int i = 0; i < 5; ++i) argv_v[i] = const_cast<char *>(argv_c[i]);
+        const auto ov = valinor_parse_overrides(5, argv_v.data());
+
+        const auto plan = valinor_compute_plan(hw, make_cascade3(15758, 2257), ov);
+        CHECK(plan.active);
+        CHECK(plan.set_kv_unified);
+        CHECK(plan.decode_deadline_ms == 200);
+        CHECK(!plan.kv_host_sparse);
+    }
+}
+
+static void test_reserve_and_oom_spare_safety_policy() {
+    // 1) Issue #5 repro host: Linux 2x RX 7900 XTX (24 GiB each) + 64 GiB RAM + Qwen3.8 Q4_K_M + DFlash2
+    //    Option 3: keep 32768 prefill batch, restore safe 1024 MiB reserve + 512 MiB OOM spare.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 60 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 24560, 128));
+
+        auto m = make_qwen38(49460, 6144, VALINOR_DRAFT_DFLASH2, 1100);
+        m.ple_bytes = 35800ULL * 1024ULL * 1024ULL;
+        const auto plan = valinor_compute_plan(hw, m, {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.n_batch == 32768 && plan.n_ubatch == 32768);
+        CHECK(plan.cache_reserve_mib == 1024 && !plan.reserve_from_user);
+        CHECK(plan.oom_spare_mib == 512 && !plan.oom_spare_from_user);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_CACHE_RESERVE_MB") == "1024");
+        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "512");
+        const std::string compact = valinor_format_plan_summary(plan, false);
+        CHECK(compact.find("reserve=1024 MiB, spare=512 MiB") != std::string::npos);
+    }
+
+    // 2) Single-GPU 24 GiB Qwen3.8 also receives 512 MiB OOM spare (previously inherited C++ 0 on 1x GPU)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 128));
+
+        const auto plan = valinor_compute_plan(hw, make_qwen38(49460, 6144, VALINOR_DRAFT_DFLASH2, 1100), {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.cache_reserve_mib == 1024);
+        CHECK(plan.oom_spare_mib == 512);
+        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "512");
+    }
+
+    // 3) Tight < 14 GiB GPU (12 GiB RX 7700 XT) gets 256 MiB spare; bleeding-edge user override (512 / 0) wins
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110001, 12272, 256));
+
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b(32500, 2350), {});
+        CHECK(plan.active);
+        CHECK(plan.cache_reserve_mib == 1024);
+        CHECK(plan.oom_spare_mib == 256);
+        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB") == "256");
+
+        valinor_user_overrides ov_tune;
+        ov_tune.reserve_env_explicit   = true;
+        ov_tune.reserve_env_value      = 512;
+        ov_tune.oom_spare_env_explicit = true;
+        ov_tune.oom_spare_env_value    = 0;
+        const auto p_tune = valinor_compute_plan(hw, make_qwen4_35b(32500, 2350), ov_tune);
+        CHECK(p_tune.cache_reserve_mib == 512 && p_tune.reserve_from_user);
+        CHECK(p_tune.oom_spare_mib == 0 && p_tune.oom_spare_from_user);
+        CHECK(find_env(p_tune, "GGML_CUDA_MOE_CACHE_RESERVE_MB").empty());
+        CHECK(find_env(p_tune, "GGML_CUDA_OOM_SPARE_MB").empty());
+    }
+
+    // 4) Batch-aware reserve scaling: Cascade-3 stays 768 MiB at default ub=8192, scales to 1024 if user sets -ub 16384
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+
+        const auto p_def = valinor_compute_plan(hw, make_cascade3(15758, 2257), {});
+        CHECK(p_def.n_ubatch == 8192);
+        CHECK(p_def.cache_reserve_mib == 768);
+        CHECK(p_def.oom_spare_mib == 512);
+
+        valinor_user_overrides ov_big;
+        ov_big.ubatch_explicit = true;
+        ov_big.ubatch_value    = 16384;
+        const auto p_big = valinor_compute_plan(hw, make_cascade3(15758, 2257), ov_big);
+        CHECK(p_big.n_ubatch == 16384);
+        CHECK(p_big.cache_reserve_mib == 1024);
+        CHECK(p_big.oom_spare_mib == 512);
+    }
+
+    // 5) Dense muse-glimmer emits neither moe-cache reserve nor OOM spare
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+
+        const auto p_dense = valinor_compute_plan(hw, make_muse_glimmer(14960), {});
+        CHECK(p_dense.active);
+        CHECK(p_dense.oom_spare_mib == 0);
+        CHECK(find_env(p_dense, "GGML_CUDA_MOE_CACHE_RESERVE_MB").empty());
+        CHECK(find_env(p_dense, "GGML_CUDA_OOM_SPARE_MB").empty());
+    }
+}
+
+static void test_free_ram_margin_and_ssd_streaming() {
+    constexpr uint64_t AGNES_EXP_MIB   = 62406; // ~60.9 GiB packed experts
+    constexpr uint64_t AGNES_PLE_MIB   = 36621; // ~35.7 GiB PLE table
+    constexpr uint64_t AGNES_DENSE_MIB = 5120;  // ~5.0 GiB dense weights
+    const auto m_agnes = make_qwen38(AGNES_EXP_MIB, AGNES_DENSE_MIB, VALINOR_DRAFT_NONE, 0, AGNES_PLE_MIB);
+
+    // 1) Windows 64 GiB host (61.7 GiB usable, 43.4 GiB currently free) + RX 9070 XT + Agnes 101.8 GiB:
+    //    Selects WIN_ARENA with Direct-I/O host arena, enforces 15% free-RAM margin (6656 MiB), PLE on disk.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 63200; // ~61.7 GiB
+        hw.ram_avail_mib = 44490; // ~43.4 GiB
+        hw.gpus.push_back(make_gpu(0, 0, 100306, 2021, 1500));
+        hw.gpus.push_back(make_gpu(1, 1, 120001, 16191, 200));
+
+        const auto plan = valinor_compute_plan(hw, m_agnes, {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "WIN_ARENA");
+        CHECK(plan.arena_margin_mib == 6656); // 15% of 43.4 GiB rounded down to 512 MiB
+        CHECK(!plan.ple_in_ram && plan.emit_ple_ram_env);
+        CHECK(plan.cache_ram_mib == 0);
+        CHECK(plan.ctx_checkpoints == 4);
+        CHECK(find_env(plan, "LLAMA_PLE_RAM") == "0");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MB") == "auto");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "6656");
+        const std::string s = valinor_format_plan_summary(plan, false);
+        CHECK(s.find("WIN_ARENA (margin 6656 MiB)") != std::string::npos);
+        CHECK(s.find("RAM avail: 43.4/61.7 GiB") != std::string::npos);
+    }
+
+    // 2) Same 64 GiB Windows host under heavy desktop load vs idle 24 GiB host with the SAME 20 GiB free:
+    //    Margin adapts strictly to currently free RAM (not total RAM), AND adds an active-pressure cushion
+    //    when >25% of total RAM is occupied by other apps (capped so >= 75% of free RAM stays for the arena).
+    {
+        valinor_hw_snapshot hw_busy64;
+        hw_busy64.probed        = true;
+        hw_busy64.is_windows    = true;
+        hw_busy64.ram_total_mib = 64 * 1024;
+        hw_busy64.ram_avail_mib = 20 * 1024; // 44 GiB actively in use by other apps!
+        hw_busy64.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+        const auto p_busy64 = valinor_compute_plan(hw_busy64, m_agnes, {});
+        CHECK(p_busy64.active && p_busy64.partial_arena_expected);
+        CHECK(p_busy64.host_tier_desc == "WIN_ARENA");
+        CHECK(p_busy64.arena_margin_mib == 4608); // 3072 (15%) + 1536 pressure cushion <= 5120 (25% cap)
+        CHECK(p_busy64.ctx_checkpoints == 2);     // < 36 GiB avail -> tighter checkpoints
+
+        valinor_hw_snapshot hw_idle24 = hw_busy64;
+        hw_idle24.ram_total_mib = 24 * 1024;
+        hw_idle24.ram_avail_mib = 20 * 1024; // only 4 GiB in use (17% <= 25%)
+        const auto p_idle24 = valinor_compute_plan(hw_idle24, m_agnes, {});
+        CHECK(p_idle24.active && p_idle24.partial_arena_expected);
+        CHECK(p_idle24.arena_margin_mib == 3072); // pure 15% of 20 GiB free, no active-pressure boost
+        CHECK(p_busy64.arena_margin_mib > p_idle24.arena_margin_mib);
+
+        // Same 64 GiB host with only 10 GiB free: scales down so arena still keeps ~8 GiB (never frozen at 6+ GiB!)
+        valinor_hw_snapshot hw_low64 = hw_busy64;
+        hw_low64.ram_avail_mib = 10 * 1024;
+        const auto p_low64 = valinor_compute_plan(hw_low64, m_agnes, {});
+        CHECK(p_low64.active && p_low64.partial_arena_expected);
+        CHECK(p_low64.arena_margin_mib == 2560); // 25% cap of 10 GiB free -> leaves 7.5 GiB for arena
+        CHECK(p_low64.arena_margin_mib < p_busy64.arena_margin_mib);
+    }
+
+    // 3) RAM-limited 32 GiB Windows host (22 GiB free and 12 GiB free) streaming Agnes 101.8 GiB
+    {
+        valinor_hw_snapshot hw32;
+        hw32.probed        = true;
+        hw32.is_windows    = true;
+        hw32.ram_total_mib = 32 * 1024;
+        hw32.ram_avail_mib = 22 * 1024;
+        hw32.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+        const auto p22 = valinor_compute_plan(hw32, m_agnes, {});
+        CHECK(p22.active && p22.host_tier_desc == "WIN_ARENA");
+        CHECK(p22.arena_margin_mib == 3072); // 15% of 22 GiB = 3379 -> 3072 (in_use=10G, excess=2G -> +0)
+        CHECK(find_env(p22, "GGML_CUDA_MOE_ARENA_MB") == "auto");
+        CHECK(find_env(p22, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "3072");
+
+        hw32.ram_avail_mib = 12 * 1024; // 20 GiB actively used
+        const auto p12 = valinor_compute_plan(hw32, m_agnes, {});
+        CHECK(p12.active && p12.host_tier_desc == "WIN_ARENA");
+        CHECK(p12.arena_margin_mib == 2560); // 2048 + 512 pressure cushion <= 3072 (25% cap)
+        CHECK(p12.arena_margin_mib < p22.arena_margin_mib);
+    }
+
+    // 4) Ultra-low currently-free RAM (3 GiB free on 16 GiB Windows): margin scales down below 2048 and warns
+    {
+        valinor_hw_snapshot hw_tiny;
+        hw_tiny.probed        = true;
+        hw_tiny.is_windows    = true;
+        hw_tiny.ram_total_mib = 16 * 1024;
+        hw_tiny.ram_avail_mib = 3 * 1024;
+        hw_tiny.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+        const auto p_tiny = valinor_compute_plan(hw_tiny, m_agnes, {});
+        CHECK(p_tiny.active && p_tiny.partial_arena_expected);
+        CHECK(p_tiny.arena_margin_mib == 1024); // avail/3 = 1024, never consumes 100% of free RAM
+        CHECK(p_tiny.warnings.size() >= 2);     // partial arena note + low free RAM warning
+    }
+
+    // 5) Explicit Windows user overrides for GGML_CUDA_MOE_ARENA_MARGIN_MB & GGML_CUDA_MOE_ARENA_MB are respected
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 42 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 400));
+
+        valinor_user_overrides ov;
+        ov.margin_env_explicit   = true;
+        ov.margin_env_value      = 8192;
+        ov.arena_mb_env_explicit = true;
+        const auto plan = valinor_compute_plan(hw, m_agnes, ov);
+        CHECK(plan.active && plan.partial_arena_expected);
+        CHECK(plan.arena_margin_mib == 8192 && plan.margin_from_user);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MB").empty());
+        CHECK(valinor_format_plan_summary(plan, false).find("margin 8192 MiB [user]") != std::string::npos);
+    }
+
+    // 6) Linux busy 64 GiB host (only 20 GiB free, 44 GiB in use) streaming Agnes: scales from currently free RAM
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = false;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 20 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 24560, 256));
+        const auto plan = valinor_compute_plan(hw, m_agnes, {});
+        CHECK(plan.active && plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "PARTIAL_ARENA");
+        CHECK(plan.arena_margin_mib == 3584); // 2048 (11% of 20G) + 1536 pressure cushion <= 4096 (20% cap)
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB") == "3584");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2103,6 +2592,9 @@ int main() {
     test_dynamic_prefill_vram_autopilot_policy();
     test_multislot_auto_kv_unified();
     test_concurrency_deadline_and_mmproj_ttl();
+    test_nemotron_cascade3_matrix_and_tp();
+    test_reserve_and_oom_spare_safety_policy();
+    test_free_ram_margin_and_ssd_streaming();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

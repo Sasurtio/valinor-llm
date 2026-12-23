@@ -21,6 +21,7 @@
 #include <iomanip>
 #include <map>
 #include <cinttypes>
+#include <queue>
 #include <random>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -221,6 +222,11 @@ struct common_speculative_impl {
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+
+    virtual void accept_tree(llama_seq_id seq_id, const std::vector<int32_t> & accepted_rows, bool is_other) {
+        const uint16_t n_acc = accepted_rows.size() > 1 ? (uint16_t) (accepted_rows.size() - 1) : 0;
+        accept(seq_id, n_acc, is_other);
+    }
 
     // Called when this implementation did not draft for seq_id on this step (preempted or resting)
     // so stateful GPU drafters (e.g. DFlash2) can commit pending target tap rows before the next decode.
@@ -1440,6 +1446,12 @@ struct df2_c_draft_req {
     int32_t     * q_tok;
     float       * q_prob;
     int32_t     * out_top_k;
+    const int32_t * dev_row_idxs;
+    int32_t         want_tree;
+    int32_t       * tree_tok;
+    float         * tree_pair;
+    int32_t       * out_tree_rows;
+    int32_t       * out_tree_k;
 };
 
 struct df2_c_tensor_desc {
@@ -1866,7 +1878,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         }
     }
     if (N != llama_model_n_embd(model_tgt) || window <= 0 || window > 16384 || window_full <= 0 || window_full > 16384 ||
-        N < 512 || N > 8192 || N % 512 != 0 || I % 512 != 0 ||
+        N < 512 || N > 8192 || (is_dspine ? (N % 512 != 0) : (N % 128 != 0)) || I % 512 != 0 || (NH * HD) % 512 != 0 ||
         L < 1 || L > 8 || NKV < 1 || NH < NKV || NH % NKV != 0) {
         return nullptr;
     }
@@ -2659,6 +2671,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         bool (*ptrs_local)(const void *, const float * const *, int) = nullptr;
         bool (*ctx_dev)(void *, const float * const *, int, int64_t, int64_t, int64_t) = nullptr;
         bool (*ctx_dev_slot)(void *, int, const float * const *, int, int64_t, int64_t, int64_t) = nullptr;
+        bool (*ctx_dev_rows_slot)(void *, int, const float * const *, int, const int32_t *, int, int64_t) = nullptr;
         bool (*draft)(void *, const float * const *, int, int64_t, const float *, int, int64_t, int32_t, const float *, int32_t *, float *) = nullptr;
         bool (*draft_batch)(void *, const df2_c_draft_req *, int, const float * const *, int) = nullptr;
         bool (*read_dev_taps)(void *, const float * const *, int, int64_t, int, float *) = nullptr;
@@ -2765,6 +2778,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             int     pend_n        = 0;
             bool    pend_dev      = false; // in the target's last decode, on its device (else pend_host)
             int64_t pend_dev_row0 = 0;     // starting row offset inside target's layer_inp_dev buffers
+            bool    pend_has_rows = false; // true when pend_rows holds non-contiguous accepted tree row indices
+            std::vector<int32_t> pend_rows;
             std::vector<float> pend_host;
             int64_t ring_hi       = 0;     // one past the highest position committed into the ring
             bool    ring_stale    = false; // true if ctx commits were skipped while conc_cap == 0
@@ -2880,6 +2895,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         nat.ptrs_local      = (bool (*)(const void *, const float * const *, int)) df2_proc("ggml_backend_cuda_dflash2_ptrs_local");
         nat.ctx_dev         = (bool (*)(void *, const float * const *, int, int64_t, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_dev");
         nat.ctx_dev_slot    = (bool (*)(void *, int, const float * const *, int, int64_t, int64_t, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_dev_slot");
+        nat.ctx_dev_rows_slot = (bool (*)(void *, int, const float * const *, int, const int32_t *, int, int64_t)) df2_proc("ggml_backend_cuda_dflash2_context_dev_rows_slot");
         nat.draft           = (decltype(nat.draft)) df2_proc("ggml_backend_cuda_dflash2_draft");
         nat.draft_batch     = (decltype(nat.draft_batch)) df2_proc("ggml_backend_cuda_dflash2_draft_batch");
         nat.read_dev_taps   = (bool (*)(void *, const float * const *, int, int64_t, int, float *)) df2_proc("ggml_backend_cuda_dflash2_read_dev_taps");
@@ -3023,6 +3039,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 sl.pend_pos0     = -1;
                 sl.pend_dev      = false;
                 sl.pend_dev_row0 = 0;
+                sl.pend_has_rows = false;
+                sl.pend_rows.clear();
             }
             return true;
         }
@@ -3087,6 +3105,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         return slot == 0 && nat.ctx_dev && nat.ctx_dev(nat.d, layers, n_layers, row0, n_rows, pos0);
     }
 
+    bool nat_ctx_dev_rows_slot(int slot, const float * const * layers, int n_layers, const int32_t * row_idxs, int n_rows, int64_t pos0) {
+        if (nat.ctx_dev_rows_slot) {
+            return nat.ctx_dev_rows_slot(nat.d, slot, layers, n_layers, row_idxs, n_rows, pos0);
+        }
+        return false;
+    }
+
     bool nat_process(const common_batch & b) {
         const int32_t rem_after = prompt_rem_after;
         prompt_rem_after = 0;
@@ -3125,6 +3150,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 sl.pend_pos0     = -1;
                 sl.pend_dev      = false;
                 sl.pend_dev_row0 = 0;
+                sl.pend_has_rows = false;
+                sl.pend_rows.clear();
             }
         }
 
@@ -3187,6 +3214,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 sl.pend_pos0     = -1;
                 sl.pend_dev      = false;
                 sl.pend_dev_row0 = 0;
+                sl.pend_has_rows = false;
+                sl.pend_rows.clear();
             }
 
             // Sliding-window prefill optimization (single-prompt chunk where >= tail_window tokens remain after this batch)
@@ -3194,6 +3223,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 sl.pend_n        = 0;
                 sl.pend_dev      = false;
                 sl.pend_dev_row0 = 0;
+                sl.pend_has_rows = false;
+                sl.pend_rows.clear();
                 sl.ring_hi       = std::max<int64_t>(sl.ring_hi, (int64_t) b.tokens[r_end].pos[0] + 1);
                 continue;
             }
@@ -3206,6 +3237,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             sl.pend_n        = 0;
             sl.pend_dev      = false;
             sl.pend_dev_row0 = 0;
+            sl.pend_has_rows = false;
+            sl.pend_rows.clear();
 
             if (is_contig && seq_n <= block_size) {
                 if (!host_only && have_dev && dev_row0 <= r_beg && dev_row0 + dev_rows >= r_end + 1) {
@@ -3357,6 +3390,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     sl.pend_pos0     = -1;
                     sl.pend_dev      = false;
                     sl.pend_dev_row0 = 0;
+                    sl.pend_has_rows = false;
+                    sl.pend_rows.clear();
                     sl.ring_stale    = true;
                 }
             }
@@ -3396,6 +3431,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const char * v = getenv("LLAMA_DFLASH_TEMP_SCALE");
             return (v && v[0]) ? std::max(0.05f, (float) atof(v)) : 0.7f;
         }();
+        const bool tree_env_on = []() {
+            const char * v = getenv("LLAMA_DFLASH_TREE");
+            return v && atoi(v) != 0;
+        }();
+        const int tree_max_env = []() {
+            const char * v = getenv("LLAMA_DFLASH_TREE_MAX");
+            return (v && v[0]) ? std::max(0, atoi(v)) : 0;
+        }();
+        const float tree_alpha = []() {
+            const char * v = getenv("LLAMA_DFLASH_TREE_ALPHA");
+            return (v && v[0]) ? std::max(0.05f, (float) atof(v)) : 1.0f;
+        }();
+        const float tree_min_p = []() {
+            const char * v = getenv("LLAMA_DFLASH_TREE_MINP");
+            return (v && v[0]) ? std::max(0.0f, (float) atof(v)) : 0.005f;
+        }();
+        const bool is_dspine_dft = this->params.ctx_dft && llama_model_is_dspine(llama_get_model(this->params.ctx_dft));
 
         struct slot_draft_job {
             int     sid             = 0;
@@ -3405,11 +3457,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             int     n_cap           = 0;
             int32_t anchor_match    = -1;
             bool    want_q          = false;
+            bool    want_tree       = false;
             int32_t q_top_k         = 0;
+            int32_t tree_rows       = 0;
+            int32_t tree_k          = 0;
             int32_t drafts[16]      = {};
             float   probs[16]       = {};
             int32_t q_tok[16 * 32]  = {};
             float   q_prob[16 * 32] = {};
+            std::vector<int32_t> tree_tok;
+            std::vector<float>   tree_pair;
         };
 
         std::vector<slot_draft_job> jobs;
@@ -3466,12 +3523,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                     sl.pend_pos0 = -1;
                                     sl.pend_dev = false;
                                     sl.pend_dev_row0 = 0;
+                                    sl.pend_has_rows = false;
+                                    sl.pend_rows.clear();
                                 }
                             }
                             if (adapt_on && !dp.fixed) {
                                 adapt.begin(sid);
                             }
                             sl.stat_p.clear();
+                            if (dp.result_parent) {
+                                dp.result_parent->clear();
+                            }
                             const bool push_copy_q = reject_on && !dp.fixed && dp.result_q != nullptr && dp.temp > 0.0f;
                             for (int c = 0; c < n_copy; ++c) {
                                 const llama_token ctok = hist[(size_t) anchor_match + 1 + (size_t) c];
@@ -3525,7 +3587,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 anchor_embd_ptr = dst_e;
             }
 
-            const bool want_q_i = reject_on && !dp.fixed && dp.result_q != nullptr && dp.temp > 0.0f && nat.draft_batch != nullptr;
+            const bool want_tree_i = tree_env_on && n_active == 1 && !dp.fixed && dp.result_parent != nullptr &&
+                                     nat.draft_batch != nullptr && !is_dspine_dft && n_cap_i >= 2;
+            const bool want_q_i = !want_tree_i && reject_on && !dp.fixed && dp.result_q != nullptr && dp.temp > 0.0f && nat.draft_batch != nullptr;
             uint32_t round_seed = 0;
             if (want_q_i) {
                 if (!sl.rng_init || sl.rng_seed != dp.seed) {
@@ -3548,7 +3612,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             job.n_cap        = n_cap_i;
             job.anchor_match = anchor_match;
             job.want_q       = want_q_i;
-            jobs.push_back(job);
+            job.want_tree    = want_tree_i;
+            if (want_tree_i) {
+                const int max_k = std::max(16, selector_top_k > 0 ? selector_top_k : 16);
+                job.tree_tok.resize((size_t) 15 * (size_t) max_k);
+                job.tree_pair.resize((size_t) (1 + 14 * max_k) * (size_t) max_k);
+            }
+            jobs.push_back(std::move(job));
 
             df2_c_draft_req req = {};
             req.slot         = sid;
@@ -3556,6 +3626,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             req.row0         = (n_new > 0 && sl.pend_dev) ? sl.pend_dev_row0 : 0;
             req.taps_host    = (n_new > 0 && !sl.pend_dev) ? sl.pend_host.data() : nullptr;
             req.use_dev_taps = (n_new > 0 && sl.pend_dev) ? 1 : 0;
+            req.dev_row_idxs = (n_new > 0 && sl.pend_dev && sl.pend_has_rows && (int) sl.pend_rows.size() >= n_new) ? sl.pend_rows.data() : nullptr;
             req.pos0         = ctx_pos0;
             req.anchor       = dp.id_last;
             req.anchor_embd  = anchor_embd_ptr;
@@ -3564,6 +3635,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 req.temp     = dp.temp * temp_scale;
                 req.seed     = round_seed;
                 req.q_stride = 32;
+            }
+            if (want_tree_i) {
+                req.want_tree = 1;
             }
             if (req.use_dev_taps) {
                 any_dev_taps = true;
@@ -3579,6 +3653,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 reqs[i].q_tok     = jobs[i].q_tok;
                 reqs[i].q_prob    = jobs[i].q_prob;
                 reqs[i].out_top_k = &jobs[i].q_top_k;
+            }
+            if (jobs[i].want_tree) {
+                reqs[i].tree_tok      = jobs[i].tree_tok.data();
+                reqs[i].tree_pair     = jobs[i].tree_pair.data();
+                reqs[i].out_tree_rows = &jobs[i].tree_rows;
+                reqs[i].out_tree_k    = &jobs[i].tree_k;
             }
         }
 
@@ -3607,6 +3687,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 sl.pend_pos0     = -1;
                 sl.pend_dev      = false;
                 sl.pend_dev_row0 = 0;
+                sl.pend_has_rows = false;
+                sl.pend_rows.clear();
             }
         }
 
@@ -3642,6 +3724,128 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 adapt.begin(sid);
             }
             sl.stat_p.clear();
+            if (dp.result_parent) {
+                dp.result_parent->clear();
+            }
+
+            if (job.want_tree && job.tree_rows > 0 && job.tree_k > 0 && dp.result_parent != nullptr) {
+                const int t_max = std::min(15, tree_max_env > 0 ? std::min(tree_max_env, job.n_cap) : job.n_cap);
+                const int t_rows = job.tree_rows;
+                const int t_k    = job.tree_k;
+                const float eff_alpha = dp.temp > 0.0f ? (tree_alpha * temp_scale) : tree_alpha;
+
+                struct df2_tree_node {
+                    int32_t tok;
+                    int32_t parent;
+                    int32_t depth;
+                    int32_t cand_j;
+                    float   prob;
+                };
+                struct df2_tree_cand {
+                    float   prob;
+                    int32_t parent;
+                    int32_t depth;
+                    int32_t tok;
+                    int32_t cand_j;
+                    bool operator<(const df2_tree_cand & o) const {
+                        return prob < o.prob;
+                    }
+                };
+
+                std::vector<df2_tree_node> nodes;
+                nodes.reserve((size_t) t_max + 1);
+                nodes.push_back({ dp.id_last, -1, 0, -1, 1.0f });
+
+                std::priority_queue<df2_tree_cand> heap;
+                auto expand_node = [&](int32_t u) {
+                    const int d = nodes[(size_t) u].depth;
+                    if (d >= t_rows) {
+                        return;
+                    }
+                    const int b = (d == 0) ? 0 : (1 + (d - 1) * t_k + nodes[(size_t) u].cand_j);
+                    const float   * sc = job.tree_pair.data() + (size_t) b * (size_t) t_k;
+                    const int32_t * tk = job.tree_tok.data()  + (size_t) d * (size_t) t_k;
+
+                    float mx = sc[0];
+                    for (int j = 1; j < t_k; ++j) {
+                        if (sc[j] > mx) { mx = sc[j]; }
+                    }
+                    float z = 0.0f;
+                    float w[32];
+                    for (int j = 0; j < t_k; ++j) {
+                        w[j] = std::isfinite(sc[j]) ? std::exp((sc[j] - mx) * eff_alpha) : 0.0f;
+                        z += w[j];
+                    }
+                    if (!(z > 0.0f)) {
+                        return;
+                    }
+                    const float inv_z = 1.0f / z;
+                    for (int j = 0; j < t_k; ++j) {
+                        const int32_t tok = tk[j];
+                        bool dup = false;
+                        for (int p = 0; p < j; ++p) {
+                            if (tk[p] == tok) { dup = true; break; }
+                        }
+                        if (dup) { continue; }
+                        const float jp = nodes[(size_t) u].prob * (w[j] * inv_z);
+                        if (jp >= tree_min_p) {
+                            heap.push({ jp, u, d + 1, tok, j });
+                        }
+                    }
+                };
+
+                expand_node(0);
+                while (!heap.empty() && (int) nodes.size() - 1 < t_max) {
+                    const df2_tree_cand c = heap.top();
+                    heap.pop();
+                    const int32_t ni = (int32_t) nodes.size();
+                    nodes.push_back({ c.tok, c.parent, c.depth, c.cand_j, c.prob });
+                    expand_node(ni);
+                }
+
+                const int n_draft_nodes = (int) nodes.size() - 1;
+                if (n_draft_nodes >= std::max(1, this->params.n_min)) {
+                    // Sort draft nodes 1..n_draft_nodes into BFS (non-decreasing depth) order
+                    std::vector<int32_t> order((size_t) n_draft_nodes);
+                    for (int i = 0; i < n_draft_nodes; ++i) {
+                        order[(size_t) i] = i + 1;
+                    }
+                    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                        if (nodes[(size_t) a].depth != nodes[(size_t) b].depth) {
+                            return nodes[(size_t) a].depth < nodes[(size_t) b].depth;
+                        }
+                        if (nodes[(size_t) a].parent != nodes[(size_t) b].parent) {
+                            return nodes[(size_t) a].parent < nodes[(size_t) b].parent;
+                        }
+                        return nodes[(size_t) a].prob > nodes[(size_t) b].prob;
+                    });
+                    std::vector<int32_t> remap(nodes.size(), 0);
+                    remap[0] = 0;
+                    for (int i = 0; i < n_draft_nodes; ++i) {
+                        remap[(size_t) order[(size_t) i]] = i + 1;
+                    }
+                    result.clear();
+                    result.reserve((size_t) n_draft_nodes);
+                    dp.result_parent->clear();
+                    dp.result_parent->reserve((size_t) n_draft_nodes);
+                    if (dp.result_q) {
+                        dp.result_q->clear();
+                    }
+                    for (int i = 0; i < n_draft_nodes; ++i) {
+                        const auto & nd = nodes[(size_t) order[(size_t) i]];
+                        result.push_back(nd.tok);
+                        dp.result_parent->push_back(remap[(size_t) nd.parent]);
+                        sl.stat_p.push_back(nd.prob);
+                    }
+                    static bool logged_tree = false;
+                    if (!logged_tree) {
+                        logged_tree = true;
+                        fprintf(stderr, "[dflash2] branching tree speculation active (max=%d, rows=%d, top_k=%d, alpha=%.2f, min_p=%.4f)\n",
+                                t_max, t_rows, t_k, (double) tree_alpha, (double) tree_min_p);
+                    }
+                    continue;
+                }
+            }
 
             double conf_chain = 1.0;
             const double conf_j = fixed ? 0.0 : std::max(conf_dyn, spec_conf_at(job.apos));
@@ -4715,12 +4919,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             for (uint32_t k = 0; k < target_layer_ids_n && ok; ++k) {
                 int64_t r0 = 0, nr = 0;
                 layers[k] = llama_get_layer_inp_dev(ctx_tgt, (uint32_t) target_layer_ids[k], &r0, &nr);
-                if (!layers[k] || sl.pend_dev_row0 + sl.pend_n > nr) {
+                if (!layers[k]) {
+                    ok = false;
+                } else if (sl.pend_has_rows) {
+                    if ((int) sl.pend_rows.size() < sl.pend_n) {
+                        ok = false;
+                    } else {
+                        for (int ri = 0; ri < sl.pend_n; ++ri) {
+                            if (sl.pend_rows[(size_t) ri] < 0 || sl.pend_rows[(size_t) ri] >= nr) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                } else if (sl.pend_dev_row0 + sl.pend_n > nr) {
                     ok = false;
                 }
             }
             if (ok) {
-                nat_ctx_dev_slot(seq_id, layers, (int) target_layer_ids_n, sl.pend_dev_row0, sl.pend_n, sl.pend_pos0);
+                if (sl.pend_has_rows) {
+                    nat_ctx_dev_rows_slot(seq_id, layers, (int) target_layer_ids_n, sl.pend_rows.data(), sl.pend_n, sl.pend_pos0);
+                } else {
+                    nat_ctx_dev_slot(seq_id, layers, (int) target_layer_ids_n, sl.pend_dev_row0, sl.pend_n, sl.pend_pos0);
+                }
                 sl.ring_hi = std::max<int64_t>(sl.ring_hi, sl.pend_pos0 + sl.pend_n);
             }
         } else if (!sl.pend_host.empty()) {
@@ -4731,6 +4952,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         sl.pend_pos0     = -1;
         sl.pend_dev      = false;
         sl.pend_dev_row0 = 0;
+        sl.pend_has_rows = false;
+        sl.pend_rows.clear();
     }
 
     void on_draft_skipped(llama_seq_id seq_id) override {
@@ -4771,6 +4994,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             if (sl.pend_n > 0) {
                 sl.pend_n = std::min(sl.pend_n, (int) n_accepted + 1);
+                sl.pend_has_rows = false;
+                sl.pend_rows.clear();
                 if (is_other) {
                     // WP 2.1: commit accepted verification tap rows immediately when preempted by another
                     // drafter (e.g. ngram-adaptive) so the next target decode never overwrites t_layer_inp.
@@ -4807,6 +5032,53 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 adapt.accept(seq_id, n_accepted);
             }
         }
+    }
+
+    void accept_tree(llama_seq_id seq_id, const std::vector<int32_t> & accepted_rows, bool is_other) override {
+        const uint16_t n_accepted = accepted_rows.size() > 1 ? (uint16_t) (accepted_rows.size() - 1) : 0;
+        if (nat.d && seq_id >= 0 && seq_id < nat.n_slots) {
+            auto & sl = nat.slots[(size_t) seq_id];
+            if (!is_other) {
+                sl.lookup.last_was_copy = false;
+                if (sl.lookup.copy_cooldown > 0) {
+                    sl.lookup.copy_cooldown--;
+                }
+            }
+            if (sl.pend_n > 0 && !accepted_rows.empty()) {
+                if (sl.pend_dev) {
+                    sl.pend_rows.clear();
+                    sl.pend_rows.reserve(accepted_rows.size());
+                    for (int32_t r : accepted_rows) {
+                        sl.pend_rows.push_back((int32_t) (sl.pend_dev_row0 + r));
+                    }
+                    sl.pend_has_rows = true;
+                    sl.pend_n = (int) accepted_rows.size();
+                } else if (!sl.pend_host.empty()) {
+                    const size_t tn = (size_t) target_layer_ids_n * (size_t) n_embd_tgt;
+                    std::vector<float> compact(accepted_rows.size() * tn);
+                    for (size_t i = 0; i < accepted_rows.size(); ++i) {
+                        const int32_t r = accepted_rows[i];
+                        if (r >= 0 && (size_t) (r + 1) * tn <= sl.pend_host.size()) {
+                            std::memcpy(compact.data() + i * tn, sl.pend_host.data() + (size_t) r * tn, tn * sizeof(float));
+                        }
+                    }
+                    sl.pend_host = std::move(compact);
+                    sl.pend_has_rows = false;
+                    sl.pend_rows.clear();
+                    sl.pend_n = (int) accepted_rows.size();
+                }
+                if (is_other) {
+                    nat_commit_pending_now(seq_id);
+                }
+            }
+            if (!is_other) {
+                sl.stat_p.clear();
+            }
+        }
+        if (adapt_on && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            adapt.no_draft(seq_id);
+        }
+        GGML_UNUSED(n_accepted);
     }
 };
 
@@ -8206,6 +8478,47 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
             }
         }
         rs.t_last_accept_us = now_us;
+    }
+}
+
+void common_speculative_accept_tree(common_speculative * spec, llama_seq_id seq_id, const std::vector<int32_t> & accepted_rows) {
+    common_speculative_impl * impl = spec->impl_last[seq_id];
+    const uint16_t n_accepted = accepted_rows.size() > 1 ? (uint16_t) (accepted_rows.size() - 1) : 0;
+
+    if (impl == nullptr) {
+        GGML_ASSERT(n_accepted == 0);
+        return;
+    }
+
+    {
+        common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
+
+        if (impl->n_acc_tokens_per_pos.size() < n_accepted) {
+            impl->n_acc_tokens_per_pos.resize(n_accepted, 0);
+        }
+
+        for (size_t i = 0; i < n_accepted; ++i) {
+            impl->n_acc_tokens_per_pos[i]++;
+        }
+
+        if (n_accepted > 0) {
+            impl->n_acc_drafts++;
+            impl->n_acc_tokens += n_accepted;
+        }
+
+        impl->accept_tree(seq_id, accepted_rows, false);
+        impl->n_call_accept++;
+    }
+
+    for (auto & impl_other : spec->impls) {
+        if (impl_other.get() != impl) {
+            impl_other->accept_tree(seq_id, accepted_rows, true);
+        }
+    }
+
+    if (spec->adapt_rest && seq_id >= 0 && (size_t) seq_id < spec->rest.size()) {
+        auto & rs = spec->rest[seq_id];
+        rs.t_last_accept_us = ggml_time_us();
     }
 }
 

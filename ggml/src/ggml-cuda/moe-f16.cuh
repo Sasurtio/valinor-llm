@@ -26,6 +26,7 @@ void ggml_cuda_moe_ungated_f16_act(
         const float * x, int64_t x_stride, void * x16_d, int64_t n_tok, int64_t E, cudaStream_t stream);
 void ggml_cuda_moe_ungated_f16_run_tiles(
         ggml_type up_type, ggml_type dn_type,
+        int64_t E, int64_t F,
         const void * x16_d, void * h_base,
         const ggml_cuda_moe_f16_tile * tiles_d, int n_tiles,
         const int32_t * ids_d, int n_used,

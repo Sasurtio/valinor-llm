@@ -410,6 +410,162 @@ bool localize_muse_glimmer(llama_hparams & hp, int nr, std::string & err) {
     return true;
 }
 
+// Nemotron-H MoE (Cascade-3: Mamba-2 + NoPE GQA + Unclamped ReLU^2 MoE) tensor-parallel slicing:
+//  - Mamba-2 layers (is_recr): split 64 heads / 8 groups -> 32 heads / 4 groups per rank
+//    (ssm_in 5-range [z|x|B|C|dt], ssm_conv1d weight+bias 3-range [x|B|C], ssm_dt.bias, ssm_a, ssm_d, ssm_norm, ssm_out)
+//  - NoPE Attention layers (!is_recr && n_ff==0): split Q heads (32->16), KV heads (2->1), wo cols (4096->2048)
+//  - MoE FFN layers: split shared expert (3712->1856/rank); routed experts use disjoint moe-cache TP split
+std::vector<Range> ranges_for_nemotron_h_moe(
+        const std::string & name, int il, const llama_hparams & hp, int rank, int nr,
+        Mode & mode, int64_t & full_axis) {
+    mode = NONE; full_axis = 0;
+    if (hp.is_recr(il)) {
+        const int64_t d_inner = hp.ssm_d_inner;
+        const int64_t d_state = hp.ssm_d_state;
+        const int64_t n_head  = hp.ssm_dt_rank;
+        const int64_t n_group = hp.ssm_n_group;
+        const int64_t own_d   = d_inner / nr;
+        const int64_t own_h   = n_head  / nr;
+        const int64_t own_g   = n_group / nr;
+        const int64_t gd      = n_group * d_state;
+        const int64_t own_gd  = own_g   * d_state;
+
+        if (ends_with(name, "ssm_in.weight")) {
+            mode = ROWS;
+            full_axis = 2 * d_inner + 2 * gd + n_head;
+            return {
+                { rank * own_d,                              own_d  }, // z
+                { d_inner + rank * own_d,                    own_d  }, // x
+                { 2 * d_inner + rank * own_gd,               own_gd }, // B
+                { 2 * d_inner + gd + rank * own_gd,          own_gd }, // C
+                { 2 * d_inner + 2 * gd + rank * own_h,       own_h  }, // dt
+            };
+        }
+        if (ends_with(name, "ssm_conv1d.weight")) {
+            mode = ROWS;
+            full_axis = d_inner + 2 * gd;
+            return {
+                { rank * own_d,                     own_d  }, // x
+                { d_inner + rank * own_gd,          own_gd }, // B
+                { d_inner + gd + rank * own_gd,     own_gd }, // C
+            };
+        }
+        if (ends_with(name, "ssm_conv1d.bias")) {
+            mode = COLS;
+            full_axis = d_inner + 2 * gd;
+            return {
+                { rank * own_d,                     own_d  }, // x
+                { d_inner + rank * own_gd,          own_gd }, // B
+                { d_inner + gd + rank * own_gd,     own_gd }, // C
+            };
+        }
+        if (ends_with(name, "ssm_dt.bias")) {
+            mode = COLS; full_axis = n_head;
+            return { { rank * own_h, own_h } };
+        }
+        if (ends_with(name, "ssm_a") || ends_with(name, "ssm_d")) {
+            mode = ROWS; full_axis = n_head;
+            return { { rank * own_h, own_h } };
+        }
+        if (ends_with(name, "ssm_norm.weight")) {
+            mode = ROWS; full_axis = n_group;
+            return { { rank * own_g, own_g } };
+        }
+        if (ends_with(name, "ssm_out.weight")) {
+            mode = COLS; full_axis = d_inner;
+            return { { rank * own_d, own_d } };
+        }
+        return {};
+    }
+
+    if (hp.n_ff(il) == 0) {
+        const int64_t nh   = hp.n_head(il);
+        const int64_t nhkv = hp.n_head_kv(il);
+        const int64_t hd   = hp.n_embd_head_k(il);
+        if (ends_with(name, "attn_q.weight") && nh % nr == 0) {
+            const int64_t own = nh / nr;
+            mode = ROWS; full_axis = nh * hd;
+            return { { rank * own * hd, own * hd } };
+        }
+        if ((ends_with(name, "attn_k.weight") || ends_with(name, "attn_v.weight")) && nhkv > 0 && nhkv % nr == 0) {
+            const int64_t own = nhkv / nr;
+            mode = ROWS; full_axis = nhkv * hd;
+            return { { rank * own * hd, own * hd } };
+        }
+        if (ends_with(name, "attn_output.weight") && nh % nr == 0) {
+            const int64_t own = nh / nr;
+            mode = COLS; full_axis = nh * hd;
+            return { { rank * own * hd, own * hd } };
+        }
+        return {};
+    }
+
+    if (hp.n_expert > 0) {
+        if (hp.n_ff_shexp > 0 && hp.n_ff_shexp % nr == 0 && llama_tp_nemochonk_shexp_split_on()) {
+            const int64_t f   = hp.n_ff_shexp;
+            const int64_t own = f / nr;
+            if (ends_with(name, "ffn_up_shexp.weight")) {
+                mode = ROWS; full_axis = f;
+                return { { rank * own, own } };
+            }
+            if (ends_with(name, "ffn_down_shexp.weight")) {
+                mode = COLS; full_axis = f;
+                return { { rank * own, own } };
+            }
+        }
+    } else if (hp.n_ff(il) > 0 && hp.n_ff(il) % nr == 0) {
+        const int64_t ff  = hp.n_ff(il);
+        const int64_t own = ff / nr;
+        if (ends_with(name, "ffn_up.weight")) {
+            mode = ROWS; full_axis = ff;
+            return { { rank * own, own } };
+        }
+        if (ends_with(name, "ffn_down.weight")) {
+            mode = COLS; full_axis = ff;
+            return { { rank * own, own } };
+        }
+    }
+    return {};
+}
+
+bool localize_nemotron_h_moe(llama_hparams & hp, int nr, std::string & err) {
+    if (hp.ssm_n_group % nr || hp.ssm_dt_rank % nr || hp.ssm_d_inner % nr) {
+        err = "nemotron_h_moe tp: ssm dimensions do not divide by cards";
+        return false;
+    }
+    const uint32_t nl = hp.n_layer();
+    for (uint32_t il = 0; il < nl; ++il) {
+        if (hp.n_head_arr[il] > 0) {
+            if (hp.n_head_arr[il] % nr) {
+                err = "nemotron_h_moe tp: layer " + std::to_string(il) + " n_head does not divide by cards";
+                return false;
+            }
+            hp.n_head_arr[il] /= nr;
+        }
+        if (hp.n_head_kv_arr[il] > 0 && hp.n_head_kv_arr[il] % nr == 0) {
+            hp.n_head_kv_arr[il] /= nr;
+        }
+        if (hp.n_expert == 0 && hp.n_ff_arr[il] > 0) {
+            if (hp.n_ff_arr[il] % nr) {
+                err = "nemotron_h_moe tp: layer " + std::to_string(il) + " n_ff does not divide by cards";
+                return false;
+            }
+            hp.n_ff_arr[il] /= nr;
+        }
+    }
+    hp.ssm_n_group /= nr;
+    hp.ssm_dt_rank /= nr;
+    hp.ssm_d_inner /= nr;
+    if (hp.n_expert > 0 && hp.n_ff_shexp > 0 && llama_tp_nemochonk_shexp_split_on()) {
+        if (hp.n_ff_shexp % nr) {
+            err = "nemotron_h_moe tp: n_ff_shexp does not divide by cards";
+            return false;
+        }
+        hp.n_ff_shexp /= nr;
+    }
+    return true;
+}
+
 void fix_nb(ggml_tensor * t) {
     t->nb[0] = ggml_type_size(t->type);
     t->nb[1] = ggml_row_size(t->type, t->ne[0]);
@@ -945,6 +1101,11 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
                 continue;
             }
             ranges = ranges_for_nemochonk(name, il, hp, rank, nranks, mode, full_axis);
+        } else if (model.arch == LLM_ARCH_NEMOTRON_H_MOE) {
+            if (il < 0 || (uint32_t) il >= hp.n_layer()) {
+                continue;
+            }
+            ranges = ranges_for_nemotron_h_moe(name, il, hp, rank, nranks, mode, full_axis);
         } else {
             Geometry g;
             g.rank = rank; g.nr = nranks;
@@ -989,6 +1150,9 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
 
     if (model.arch == LLM_ARCH_NEMOCHONK) {
         return localize_nemochonk(hp, nranks, err);
+    }
+    if (model.arch == LLM_ARCH_NEMOTRON_H_MOE) {
+        return localize_nemotron_h_moe(hp, nranks, err);
     }
     return localize(hp, nranks, err);
 }

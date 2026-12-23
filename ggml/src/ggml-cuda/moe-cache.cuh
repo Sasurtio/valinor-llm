@@ -24,6 +24,11 @@ struct ggml_cgraph;
 // Holds the device's out-of-memory spare (ggml-cuda.cu), once; called before the cache reads the free memory
 void ggml_cuda_oom_spare_hold(int device);
 
+// Transiently borrow 'bytes' from any active MoE cache session owning logical 'device' (e.g. OOM fallback for an
+// eager elided-node rescue); caller must synchronize its stream first and return via give_back_transient at graph end.
+void * ggml_cuda_moe_cache_borrow_transient(int device, size_t bytes, void ** out_session);
+void   ggml_cuda_moe_cache_give_back_transient(void * session, int device, void * ptr);
+
 // MoE block (gate / up / swiglu / down) at node i whose weights are in host memory, left on the GPU
 // by the scheduler (default; GGML_MOE_GPU=0 turns it off): queues the block (resident rows on the GPU, the others on
 // the CPU through a host thread) and returns the nodes it covers after i (3), or -1 if node i does

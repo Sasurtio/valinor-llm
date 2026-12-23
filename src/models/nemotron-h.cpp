@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-tp.h"
 
 #include <algorithm> // std::max
 
@@ -242,6 +243,16 @@ llama_model_nemotron_h::graph::graph(const llama_model & model, const llm_graph_
         }
     }
 
+    // TP rank 1: rank 0 owns the head and logits unless vocab-split is active (rank 1 computes the upper half).
+    if (model.arch == LLM_ARCH_NEMOTRON_H_MOE && llama_tp_get_rank() == 1) {
+        const bool tp_rank1_vsplit = n_outputs > 0 &&
+            model.output != nullptr && model.output->ne[1] * 2 == (int64_t) model.vocab.n_tokens();
+        if (!tp_rank1_vsplit) {
+            ggml_build_forward_expand(gf, cur);
+            return;
+        }
+    }
+
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
 
     // seed for the MTP/NextN draft head
@@ -275,6 +286,9 @@ ggml_tensor * llama_model_nemotron_h::graph::build_attention_layer(ggml_tensor *
     cur = build_attn(inp_attn,
             model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+    if (model.arch == LLM_ARCH_NEMOTRON_H_MOE) {
+        cur = llama_tp_wrap(ctx0, cur, cur->ne[1]);
+    }
     cb(cur, "attn_out", il);
     return cur;
 }
@@ -287,6 +301,9 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
                 model.layers[il].ffn_down, model.layers[il].ffn_down_b, model.layers[il].ffn_down_s,
                 NULL,
                 LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+        if (model.arch == LLM_ARCH_NEMOTRON_H_MOE) {
+            cur = llama_tp_wrap(ctx0, cur, cur->ne[1]);
+        }
         cb(cur, "ffn_out", il);
     } else {
         ggml_tensor * inp_emb    = cur;
@@ -329,7 +346,21 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
                     LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        const bool tp_moe   = (model.arch == LLM_ARCH_NEMOTRON_H_MOE) && llama_tp_expert_split_on();
+        const bool tp_shexp = (model.arch == LLM_ARCH_NEMOTRON_H_MOE) && llama_tp_nemochonk_shexp_split_on();
+        if (tp_moe && tp_shexp) {
+            // Both routed MoE and shared expert are rank-local partial sums: sum first, single AllReduce.
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            cur = llama_tp_wrap(ctx0, cur, cur->ne[1]);
+        } else {
+            if (tp_moe) {
+                moe_out = llama_tp_wrap(ctx0, moe_out, moe_out->ne[1]);
+            }
+            if (tp_shexp) {
+                ffn_shexp = llama_tp_wrap(ctx0, ffn_shexp, ffn_shexp->ne[1]);
+            }
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        }
         cb(cur, "ffn_out", il);
     }
 

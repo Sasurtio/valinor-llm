@@ -1305,6 +1305,33 @@ void llama_prefetch(llama_memory_ranges mr) {
 #endif
 }
 
+void llama_release_mapped_working_set(const void * addr, size_t size) {
+#if defined(_WIN32)
+    if (!addr || size == 0) {
+        return;
+    }
+    static const size_t page = [] {
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        return info.dwPageSize > 0 ? (size_t) info.dwPageSize : (size_t) 4096;
+    }();
+    // Align strictly inward to whole pages so neighboring tensors sharing edge pages are never touched.
+    const uintptr_t raw_b = (uintptr_t) addr;
+    const uintptr_t raw_e = raw_b + size;
+    const uintptr_t first = (raw_b + page - 1) & ~(page - 1);
+    const uintptr_t last  = raw_e & ~(page - 1);
+    if (last <= first) {
+        return;
+    }
+    // Documented Win32 side-effect: VirtualUnlock on unlocked mapped pages moves them out of the process working set
+    // onto the Standby list (returning FALSE with ERROR_NOT_LOCKED).
+    (void) VirtualUnlock((LPVOID) first, (SIZE_T) (last - first));
+#else
+    GGML_UNUSED(addr);
+    GGML_UNUSED(size);
+#endif
+}
+
 size_t llama_path_max() {
     return PATH_MAX;
 }
@@ -1355,7 +1382,11 @@ size_t llama_host_room_bytes() {
     MEMORYSTATUSEX ms = {};
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
-        return (size_t) ms.ullAvailPhys;
+        size_t room = (size_t) ms.ullAvailPhys;
+        if (ms.ullAvailPageFile > 0) {
+            room = std::min(room, (size_t) ms.ullAvailPageFile);
+        }
+        return room;
     }
     return SIZE_MAX;
 #else

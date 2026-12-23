@@ -146,6 +146,10 @@ public:
 
     bool get_can_shift() const override;
 
+    bool supports_tree() const override;
+    void set_tree_mask(llama_seq_id seq_id, const uint32_t * anc_masks, int32_t n_nodes) override;
+    bool commit_tree(llama_seq_id seq_id, uint32_t keep_mask) override;
+
     uint32_t n_layers_in_host() const override;
     uint32_t get_n_kv_used() const override;
 
@@ -236,11 +240,15 @@ public:
 
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
+    // if from_start == true, search starting from cell 0 to find the lowest-index fit
     // return empty slot_info on failure
-    slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+    slot_info find_slot(const llama_ubatch & ubatch, bool cont, bool from_start = false) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+
+    // record the actual KV cell indices assigned to an active speculative tree ubatch (called from apply() only)
+    void record_tree_cells(const slot_info & sinfo, const llama_ubatch & ubatch);
 
     // zeroes the V rows of the free cells that hold earlier values in the group of 16 cells at the end of the used ones
     void zero_stale_v_tail(uint32_t strm);
@@ -376,6 +384,16 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // active speculative tree attention mask & placed cell tracking
+    static constexpr int32_t kMaxTreeNodes = 32;
+    bool         tree_active     = false;
+    llama_seq_id tree_seq_id     = -1;
+    int32_t      tree_n          = 0;
+    int32_t      tree_n_recorded = 0;
+    uint32_t     tree_anc[kMaxTreeNodes]        = {};
+    uint32_t     tree_cells[kMaxTreeNodes]      = {};
+    uint32_t     tree_ubatch_idx[kMaxTreeNodes] = {};
 
     size_t total_size() const;
 

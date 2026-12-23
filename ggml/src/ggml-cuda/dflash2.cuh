@@ -74,6 +74,13 @@ struct ggml_cuda_dflash2_draft_req {
     int32_t     * q_tok;         // optional output [max_drafts * q_stride]
     float       * q_prob;        // optional output [max_drafts * q_stride]
     int32_t     * out_top_k;     // optional: receives selector top_k (16 or 32) when q is exported
+    // Optional branching-tree speculation support (indirect accepted tap rows + selector lattice export):
+    const int32_t * dev_row_idxs;  // optional [n_new]: indirect accepted row indices in dev_layers (nullptr => row0 + i)
+    int32_t         want_tree;     // 1 => export toptok [ndraft*top_k] & pair_sc [(1+(ndraft-1)*top_k)*top_k]
+    int32_t       * tree_tok;      // optional output [max_drafts * top_k]
+    float         * tree_pair;     // optional output [(1 + (max_drafts - 1) * top_k) * top_k]
+    int32_t       * out_tree_rows; // optional: receives ndraft
+    int32_t       * out_tree_k;    // optional: receives top_k
 };
 
 struct ggml_cuda_dflash2_tensor_desc {
@@ -106,6 +113,7 @@ bool    ggml_backend_cuda_dflash2_context_host_slot(ggml_cuda_dflash2 * d, int s
 bool    ggml_backend_cuda_dflash2_ptrs_local(const ggml_cuda_dflash2 * d, const float * const * layers, int n_layers);
 bool    ggml_backend_cuda_dflash2_context_dev(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, int64_t n, int64_t pos0);
 bool    ggml_backend_cuda_dflash2_context_dev_slot(ggml_cuda_dflash2 * d, int slot, const float * const * layers, int n_layers, int64_t row0, int64_t n, int64_t pos0);
+bool    ggml_backend_cuda_dflash2_context_dev_rows_slot(ggml_cuda_dflash2 * d, int slot, const float * const * layers, int n_layers, const int32_t * row_idxs, int n, int64_t pos0);
 bool    ggml_backend_cuda_dflash2_draft(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, const float * taps_host,
                                         int n_new, int64_t pos0, int32_t anchor, const float * anchor_embd, int32_t * drafts, float * probs);
 bool    ggml_backend_cuda_dflash2_draft_batch(ggml_cuda_dflash2 * d, const ggml_cuda_dflash2_draft_req * reqs, int n_reqs,

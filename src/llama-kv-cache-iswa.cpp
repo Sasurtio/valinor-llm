@@ -110,6 +110,21 @@ void llama_kv_cache_iswa::clear(bool data) {
     kv_swa ->clear(data);
 }
 
+bool llama_kv_cache_iswa::supports_tree() const {
+    return kv_base->supports_tree() && kv_swa->supports_tree();
+}
+
+void llama_kv_cache_iswa::set_tree_mask(llama_seq_id seq_id, const uint32_t * anc_masks, int32_t n_nodes) {
+    kv_base->set_tree_mask(seq_id, anc_masks, n_nodes);
+    kv_swa ->set_tree_mask(seq_id, anc_masks, n_nodes);
+}
+
+bool llama_kv_cache_iswa::commit_tree(llama_seq_id seq_id, uint32_t keep_mask) {
+    const bool a = kv_base->commit_tree(seq_id, keep_mask);
+    const bool b = kv_swa ->commit_tree(seq_id, keep_mask);
+    return a && b;
+}
+
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     bool res = true;
 

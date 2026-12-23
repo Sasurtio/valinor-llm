@@ -727,6 +727,9 @@ struct server_prompt_cache {
     }
 
     std::list<server_prompt_cache_state> states;
+    // Small pool of pre-faulted main state buffers recycled from evicted/superseded parked prompts
+    // so repeated park/restore cycles avoid synchronous 200-650 MiB mmap/page-fault/munmap stalls.
+    std::vector<std::vector<uint8_t>> recycled_main;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -756,6 +759,10 @@ struct server_prompt_cache {
     bool has_better_match(const server_tokens & tokens_new, int lcp_live) const;
 
     server_prompt_cache_stats get_stats() const;
+
+    void retire_state(server_prompt_cache_state && st);
+
+    void clear();
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 

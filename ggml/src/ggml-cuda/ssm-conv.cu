@@ -482,13 +482,14 @@ static __global__ void ssm_conv_cached_long_f32(const ssm_conv_cached_args a) {
             rowp[c] = v;
         }
     };
+    const float bc = a.bias != nullptr ? a.bias[c] : 0.0f;
     for (int64_t t = 0; t < n; t++) {
         float sumf = 0.0f;
 #pragma unroll
         for (int k = 0; k < d_conv; k++) {
             sumf += win[t + k] * wc[k];
         }
-        sumf += 0.0f;   // the bias term of ssm_conv_f32, absent here: same rounding
+        sumf += bc;   // bias term (0.0f when absent: same rounding as ssm_conv_f32)
         const float y = a.apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
         if (!(qk && a.qk_dst_unused)) {
             const int64_t row = a.row_tail ? ggml_cuda_ssm_conv_out_row(t0 + t, n_t, max_t) : t0 + t;
@@ -555,7 +556,7 @@ void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float *
         const ggml_tensor * x, const ggml_tensor * w, float * dst, int64_t n_ch, int64_t n_t, int64_t n_s, bool apply_silu,
         const ggml_cuda_ssm_conv_slots & slots, float * qk_out, int64_t n_qk, float qk_eps, float qk_scale,
         bool qk_dst_unused, float * row_tail, bool qk_inplace, bool out_f16,
-        const ggml_tensor * x1, const ggml_tensor * x2) {
+        const ggml_tensor * x1, const ggml_tensor * x2, const ggml_tensor * bias) {
     GGML_ASSERT(w->ne[0] == 4 && (n_t <= GGML_CUDA_SSM_CONV_CACHED_MAX_T || n_s == 1));
     GGML_ASSERT(!out_f16 || (qk_inplace && n_ch % 128 == 0));
     const int threads = 128;
@@ -588,6 +589,7 @@ void ggml_cuda_op_ssm_conv_cached(ggml_backend_cuda_context & ctx, const float *
     a.row_tail = row_tail;
     a.qk_inplace = qk_inplace;
     a.out_f16    = out_f16;
+    a.bias       = bias ? (const float *) bias->data : nullptr;
     GGML_ASSERT(!qk_inplace || (row_tail != nullptr && qk_out == nullptr && qk_dst_unused && n_qk % threads == 0 && n_qk <= n_ch));
     GGML_ASSERT(row_tail == nullptr || n_t > GGML_CUDA_SSM_CONV_CACHED_MAX_T);
     if (n_t > GGML_CUDA_SSM_CONV_CACHED_MAX_T) {

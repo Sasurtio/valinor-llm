@@ -9,13 +9,13 @@
 static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
     const int64_t row = blockIdx.x;
 
-    float maxval = -FLT_MAX;
+    float maxval = -INFINITY;
     int   argmax = -1;
     const float * rowx = x + row * ncols;
 
     for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
         const float val = rowx[col];
-        if (val > maxval) {
+        if (val > maxval || (argmax < 0 && val == maxval)) {
             maxval = val;
             argmax = col;
         }
@@ -86,7 +86,7 @@ static __global__ void argmax_f32_split(const float * __restrict__ x, float * __
     const int64_t c0 = blockIdx.x * per, c1 = min(ncols, c0 + per);
     const float * rowx = x + row * ncols;
 
-    float maxval = -FLT_MAX;
+    float maxval = -INFINITY;
     int   argmax = INT_MAX;
     for (int64_t col = c0 + threadIdx.x; col < c1; col += blockDim.x) {
         argmax_pick(maxval, argmax, rowx[col], (int) col);
@@ -105,7 +105,7 @@ static __global__ void argmax_f32_split(const float * __restrict__ x, float * __
     }
     __syncthreads();
     if (warp_id == 0) {
-        maxval = lane_id < n_warps ? smax[lane_id] : -FLT_MAX;
+        maxval = lane_id < n_warps ? smax[lane_id] : -INFINITY;
         argmax = lane_id < n_warps ? sidx[lane_id] : INT_MAX;
 #pragma unroll
         for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
@@ -122,7 +122,7 @@ static __global__ void argmax_f32_split(const float * __restrict__ x, float * __
 static __global__ void argmax_f32_merge(const float * __restrict__ pval, const int * __restrict__ pidx, int32_t * __restrict__ dst,
         const int nsplit) {
     const int64_t row = blockIdx.x;
-    float maxval = -FLT_MAX;
+    float maxval = -INFINITY;
     int   argmax = INT_MAX;
     for (int i = threadIdx.x; i < nsplit; i += WARP_SIZE) {
         argmax_pick(maxval, argmax, pval[row * nsplit + i], pidx[row * nsplit + i]);

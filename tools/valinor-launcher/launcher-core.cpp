@@ -10,6 +10,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 #if defined(_WIN32)
@@ -20,12 +21,14 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <bcrypt.h>
 #include <shlobj.h>
 #else
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -63,6 +66,233 @@ static std::string current_hhmmss() {
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec);
     return buf;
+}
+
+static std::string current_datetime_str() {
+    std::time_t now = std::time(nullptr);
+    std::tm tm_val = {};
+#if defined(_WIN32)
+    localtime_s(&tm_val, &now);
+#else
+    localtime_r(&now, &tm_val);
+#endif
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
+        tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday, tm_val.tm_hour, tm_val.tm_min);
+    return buf;
+}
+
+static void fill_secure_random(unsigned char * buf, size_t len) {
+    bool ok = false;
+#if defined(_WIN32)
+    ok = (BCryptGenRandom(nullptr, buf, (ULONG) len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+#else
+    std::ifstream urand("/dev/urandom", std::ios::binary);
+    if (urand) {
+        urand.read(reinterpret_cast<char *>(buf), (std::streamsize) len);
+        ok = (urand.gcount() == (std::streamsize) len);
+    }
+#endif
+    if (!ok) {
+        std::random_device rd;
+        for (size_t i = 0; i < len; ++i) {
+            buf[i] = (unsigned char) (rd() & 0xFF);
+        }
+    }
+}
+
+static std::string generate_random_api_key() {
+    static constexpr char kAlpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    static constexpr size_t kAlphaLen = sizeof(kAlpha) - 1; // 62
+    static constexpr size_t kKeyChars = 36;
+
+    std::string out = "val_";
+    out.reserve(4 + kKeyChars);
+    unsigned char buf[64];
+    while (out.size() < 4 + kKeyChars) {
+        fill_secure_random(buf, sizeof(buf));
+        for (size_t i = 0; i < sizeof(buf) && out.size() < 4 + kKeyChars; ++i) {
+            if (buf[i] < 248) { // 62 * 4 = 248 (unbiased)
+                out.push_back(kAlpha[buf[i] % kAlphaLen]);
+            }
+        }
+    }
+    return out;
+}
+
+static std::string generate_api_key_id() {
+    static constexpr char kHex[] = "0123456789abcdef";
+    unsigned char raw[8];
+    fill_secure_random(raw, sizeof(raw));
+    std::string out = "k_";
+    out.reserve(18);
+    for (unsigned char b : raw) {
+        out.push_back(kHex[(b >> 4) & 0xF]);
+        out.push_back(kHex[b & 0xF]);
+    }
+    return out;
+}
+
+static std::string mask_api_key(const std::string & key) {
+    if (key.size() >= 12) {
+        return key.substr(0, 4) + "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2" + key.substr(key.size() - 4);
+    }
+    if (key.size() >= 6) {
+        return "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2" + key.substr(key.size() - 2);
+    }
+    return "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2";
+}
+
+static bool write_file_atomic_private(const fs::path & dst, const std::string & content) {
+    std::error_code ec;
+    if (!dst.parent_path().empty()) {
+        fs::create_directories(dst.parent_path(), ec);
+    }
+    fs::path tmp = dst;
+    tmp += ".tmp";
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) return false;
+        ofs.write(content.data(), (std::streamsize) content.size());
+        ofs.flush();
+        if (!ofs.good()) return false;
+    }
+#if defined(_WIN32)
+    if (!MoveFileExW(tmp.wstring().c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+#else
+    ::chmod(tmp.c_str(), 0600);
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    ::chmod(dst.c_str(), 0600);
+#endif
+    return true;
+}
+
+static bool validate_api_key_fields(
+    const std::string & raw_name,
+    const std::string & raw_key,
+    const std::vector<ApiKeyEntry> & existing,
+    const std::string & ignore_id,
+    std::string & err_out) {
+    const std::string name = trim_copy(raw_name);
+    const std::string key  = trim_copy(raw_key);
+    if (name.empty()) {
+        err_out = "Please enter a friendly name (e.g., \"Alice - Laptop\" or \"Home Assistant\").";
+        return false;
+    }
+    if (name.size() > 120) {
+        err_out = "Friendly name must be 120 characters or fewer.";
+        return false;
+    }
+    if (name.find('\r') != std::string::npos || name.find('\n') != std::string::npos) {
+        err_out = "Friendly name cannot contain line breaks.";
+        return false;
+    }
+    if (key.empty()) {
+        err_out = "API key cannot be empty.";
+        return false;
+    }
+    if (key.find('\r') != std::string::npos || key.find('\n') != std::string::npos) {
+        err_out = "API key cannot contain line breaks.";
+        return false;
+    }
+    if (key[0] == '#') {
+        err_out = "API key cannot start with '#' (reserved for comments in --api-key-file).";
+        return false;
+    }
+    for (const auto & e : existing) {
+        if (!ignore_id.empty() && e.id == ignore_id) continue;
+        if (e.key == key) {
+            err_out = "That API key already exists (assigned to \"" + e.name + "\").";
+            return false;
+        }
+    }
+    return true;
+}
+
+static void load_api_keys_from_file(const fs::path & json_path, bool & require_auth, std::vector<ApiKeyEntry> & keys) {
+    require_auth = false;
+    keys.clear();
+    std::ifstream ifs(json_path);
+    if (!ifs.is_open()) return;
+    try {
+        json root = json::parse(ifs);
+        if (!root.is_object()) return;
+        require_auth = root.value("require_auth", false);
+        if (root.contains("keys") && root["keys"].is_array()) {
+            for (const auto & item : root["keys"]) {
+                if (!item.is_object()) continue;
+                ApiKeyEntry e;
+                e.id         = trim_copy(item.value("id", ""));
+                e.name       = trim_copy(item.value("name", ""));
+                e.key        = trim_copy(item.value("key", ""));
+                e.enabled    = item.value("enabled", true);
+                e.created_at = trim_copy(item.value("created_at", ""));
+                if (e.key.empty() || e.key[0] == '#') continue;
+                if (e.id.empty()) e.id = generate_api_key_id();
+                if (e.name.empty()) e.name = "Key " + std::to_string(keys.size() + 1);
+                keys.push_back(std::move(e));
+            }
+        }
+    } catch (...) {
+    }
+}
+
+static bool save_api_keys_to_file(const fs::path & json_path, bool require_auth, const std::vector<ApiKeyEntry> & keys) {
+    json arr = json::array();
+    for (const auto & e : keys) {
+        arr.push_back({
+            { "id",         e.id },
+            { "name",       e.name },
+            { "key",        e.key },
+            { "enabled",    e.enabled },
+            { "created_at", e.created_at },
+        });
+    }
+    json root = {
+        { "schema",       1 },
+        { "require_auth", require_auth },
+        { "keys",         arr },
+    };
+    return write_file_atomic_private(json_path, root.dump(2) + "\n");
+}
+
+static bool sync_active_api_key_file_to_path(const fs::path & active_path, bool require_auth, const std::vector<ApiKeyEntry> & keys) {
+    size_t active_cnt = 0;
+    for (const auto & e : keys) {
+        if (e.enabled && !e.key.empty() && e.key[0] != '#') ++active_cnt;
+    }
+    std::error_code ec;
+    if (!require_auth || active_cnt == 0) {
+        fs::remove(active_path, ec);
+        return true;
+    }
+    std::ostringstream oss;
+    oss << "# Valinor Managed API Keys (auto-generated by valinor-launcher)\n";
+    for (const auto & e : keys) {
+        if (!e.enabled || e.key.empty() || e.key[0] == '#') continue;
+        std::string safe_name = e.name;
+        for (char & ch : safe_name) {
+            if (ch == '\r' || ch == '\n') ch = ' ';
+        }
+        oss << "# " << safe_name << "\n";
+        oss << e.key << "\n";
+    }
+    return write_file_atomic_private(active_path, oss.str());
+}
+
+static fs::path get_api_keys_json_path() {
+    return fs::u8path(valinor_get_config_dir()) / "api-keys.json";
+}
+
+static fs::path get_active_api_key_file_path() {
+    return fs::u8path(valinor_get_config_dir()) / "api-keys.active.txt";
 }
 
 static std::string quote_cli_arg(const std::string & arg) {
@@ -708,6 +938,8 @@ void ValinorLauncherCore::maybe_import_legacy_win_ini() {
 
 void ValinorLauncherCore::load_persisted_state() {
     maybe_import_legacy_win_ini();
+    load_api_keys_locked();
+    sync_active_api_key_file_locked();
     fs::path p = fs::u8path(valinor_get_config_dir()) / "launcher.json";
     std::ifstream ifs(p);
     if (!ifs.is_open()) return;
@@ -784,6 +1016,74 @@ void ValinorLauncherCore::save_persisted_state() {
     if (ofs.is_open()) {
         ofs << root.dump(2);
     }
+}
+
+void ValinorLauncherCore::load_api_keys_locked() {
+    load_api_keys_from_file(get_api_keys_json_path(), api_keys_require_auth_, api_keys_);
+}
+
+bool ValinorLauncherCore::save_api_keys_locked() const {
+    return save_api_keys_to_file(get_api_keys_json_path(), api_keys_require_auth_, api_keys_);
+}
+
+bool ValinorLauncherCore::sync_active_api_key_file_locked() const {
+    return sync_active_api_key_file_to_path(get_active_api_key_file_path(), api_keys_require_auth_, api_keys_);
+}
+
+size_t ValinorLauncherCore::count_active_api_keys_locked() const {
+    size_t n = 0;
+    for (const auto & e : api_keys_) {
+        if (e.enabled && !e.key.empty() && e.key[0] != '#') ++n;
+    }
+    return n;
+}
+
+bool ValinorLauncherCore::is_api_auth_active_locked() const {
+    return api_keys_require_auth_ && count_active_api_keys_locked() > 0;
+}
+
+std::string ValinorLauncherCore::api_keys_fingerprint_locked() const {
+    if (!is_api_auth_active_locked()) {
+        return "off";
+    }
+    std::vector<std::string> active;
+    for (const auto & e : api_keys_) {
+        if (e.enabled && !e.key.empty() && e.key[0] != '#') {
+            active.push_back(e.key);
+        }
+    }
+    std::sort(active.begin(), active.end());
+    std::string joined = "on:";
+    for (const auto & k : active) {
+        joined += k;
+        joined.push_back('\n');
+    }
+    return valinor_sha256_bytes(reinterpret_cast<const uint8_t *>(joined.data()), joined.size());
+}
+
+json ValinorLauncherCore::get_api_keys_json_unlocked() const {
+    json arr = json::array();
+    size_t active_cnt = 0;
+    for (const auto & e : api_keys_) {
+        if (e.enabled && !e.key.empty() && e.key[0] != '#') ++active_cnt;
+        arr.push_back({
+            { "id",         e.id },
+            { "name",       e.name },
+            { "key",        e.key },
+            { "masked_key", mask_api_key(e.key) },
+            { "enabled",    e.enabled },
+            { "created_at", e.created_at },
+        });
+    }
+    const bool auth_active = api_keys_require_auth_ && active_cnt > 0;
+    return json {
+        { "require_auth",     api_keys_require_auth_ },
+        { "auth_active",      auth_active },
+        { "active_count",     active_cnt },
+        { "total_count",      api_keys_.size() },
+        { "active_file_path", get_active_api_key_file_path().u8string() },
+        { "keys",             arr },
+    };
 }
 
 void ValinorLauncherCore::refresh_profile_list_locked() {
@@ -912,12 +1212,26 @@ std::string ValinorLauncherCore::format_plan_summary_locked() const {
         if (p.spec_prefill_evict_tokens > 0) oss << " | spec-evict";
         if (p.mmproj_lazy_gpu) oss << " | mmproj=lazy";
         if (!p.warnings.empty()) oss << " | WARN: " << p.warnings[0];
+        if (is_api_auth_active_locked()) {
+            const size_t n = count_active_api_keys_locked();
+            oss << " | API Auth: " << n << (n == 1 ? " key" : " keys");
+        }
         return oss.str();
     }
     if (cfg_.model_path.empty()) {
-        return "Select a local GGUF model (from dropdown or Browse) to compute hardware-safe defaults.";
+        std::string msg = "Select a local GGUF model (from dropdown or Browse) to compute hardware-safe defaults.";
+        if (is_api_auth_active_locked()) {
+            const size_t n = count_active_api_keys_locked();
+            msg += " | API Auth: " + std::to_string(n) + (n == 1 ? " key" : " keys");
+        }
+        return msg;
     }
-    return "Generic Plan: " + p.skip_reason;
+    std::string gp = "Generic Plan: " + p.skip_reason;
+    if (is_api_auth_active_locked()) {
+        const size_t n = count_active_api_keys_locked();
+        gp += " | API Auth: " + std::to_string(n) + (n == 1 ? " key" : " keys");
+    }
+    return gp;
 }
 
 std::string ValinorLauncherCore::format_hw_banner_locked() const {
@@ -1083,6 +1397,11 @@ LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & 
     spec.args.push_back("--port");
     spec.args.push_back(std::to_string(c.port > 0 ? c.port : 18480));
 
+    if (is_api_auth_active_locked()) {
+        spec.args.push_back("--api-key-file");
+        spec.args.push_back(get_active_api_key_file_path().u8string());
+    }
+
     if (!c.extra_args.empty()) {
         split_extra_args(c.extra_args, spec.args);
     }
@@ -1170,6 +1489,7 @@ ConfigDiffSummary ValinorLauncherCore::compute_diff_locked() const {
     chk_cold("CPU MoE",           a.cpu_moe != b.cpu_moe);
     chk_cold("mlock",             a.mlock != b.mlock);
     chk_cold("no-mmap",           a.no_mmap != b.no_mmap);
+    chk_cold("API Keys",          launched_api_keys_fingerprint_ != api_keys_fingerprint_locked());
 
     // Draft n_max: hot-reloadable when lowering/clamping <= boot n_max (or restoring Auto), cold if raised above boot n_max
     if (a.draft_nmax != b.draft_nmax) {
@@ -1248,6 +1568,10 @@ json ValinorLauncherCore::start_server() {
             return json { { "ok", false }, { "error", "Model file does not exist: " + cfg_.model_path } };
         }
 
+        if (!sync_active_api_key_file_locked()) {
+            return json { { "ok", false }, { "error", "Failed to write active API key file. Server start aborted to avoid running unauthenticated." } };
+        }
+
         spec = build_launch_spec_locked(cfg_);
         if (!fs::is_regular_file(fs::u8path(spec.server_exe), ec)) {
             return json { { "ok", false }, { "error", "llama-server binary not found at: " + spec.server_exe } };
@@ -1257,6 +1581,16 @@ json ValinorLauncherCore::start_server() {
         log_state_.reset_for_start();
         launched_cfg_ = cfg_;
         has_launched_cfg_ = true;
+        launched_api_keys_fingerprint_ = api_keys_fingerprint_locked();
+        launched_internal_api_key_.clear();
+        if (is_api_auth_active_locked()) {
+            for (const auto & e : api_keys_) {
+                if (e.enabled && !e.key.empty() && e.key[0] != '#') {
+                    launched_internal_api_key_ = e.key;
+                    break;
+                }
+            }
+        }
         if (cfg_.draft_path.empty()) {
             launched_boot_draft_nmax_ = 0;
         } else if (cfg_.draft_nmax != "Auto" && !cfg_.draft_nmax.empty()) {
@@ -1265,6 +1599,10 @@ json ValinorLauncherCore::start_server() {
             launched_boot_draft_nmax_ = current_plan_.spec_n_max > 0 ? current_plan_.spec_n_max : 7;
         }
 
+        if (is_api_auth_active_locked()) {
+            const size_t n = count_active_api_keys_locked();
+            append_log_locked("[launcher] API key authentication enabled (" + std::to_string(n) + (n == 1 ? " active key)." : " active keys)."));
+        }
         append_log_locked("[launcher] Starting " + spec.server_exe);
         save_persisted_state();
     }
@@ -1528,6 +1866,7 @@ json ValinorLauncherCore::restart_server() {
 json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_cache) {
     std::string host;
     int port = 18480;
+    std::string auth_key;
     json payload = json::object();
     LauncherConfig new_cfg;
     {
@@ -1541,6 +1880,7 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
         }
         host = launched_cfg_.host;
         port = launched_cfg_.port;
+        auth_key = launched_internal_api_key_;
         new_cfg = cfg_;
 
         payload["wait"]               = true;
@@ -1609,7 +1949,11 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
         }
     }
 
-    auto res = valinor_local_http_request("POST", host, port, "/dev/reconfigure", payload.dump(), 15);
+    std::map<std::string, std::string> req_headers;
+    if (!auth_key.empty()) {
+        req_headers["Authorization"] = "Bearer " + auth_key;
+    }
+    auto res = valinor_local_http_request("POST", host, port, "/dev/reconfigure", payload.dump(), 15, req_headers);
     if (!res.ok) {
         return json { { "ok", false }, { "error", res.error } };
     }
@@ -1870,6 +2214,206 @@ json ValinorLauncherCore::delete_profile(const std::string & raw_name) {
     return json { { "ok", deleted }, { "active_profile", active_profile_ }, { "profiles", profile_names_ } };
 }
 
+json ValinorLauncherCore::get_api_keys_json() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return get_api_keys_json_unlocked();
+}
+
+json ValinorLauncherCore::generate_api_key_json() {
+    return json { { "ok", true }, { "key", generate_random_api_key() } };
+}
+
+json ValinorLauncherCore::set_api_keys_require_auth(bool require_auth) {
+    std::lock_guard<std::mutex> lk(mu_);
+    api_keys_require_auth_ = require_auth;
+    const bool saved  = save_api_keys_locked();
+    const bool synced = sync_active_api_key_file_locked();
+    const std::string suffix = server_running_.load() ? " (restart server to apply)" : "";
+    append_log_locked(std::string("[launcher] API key authentication ") + (require_auth ? "enabled" : "disabled") + suffix + ".");
+    return json {
+        { "ok",       saved && synced },
+        { "error",    (saved && synced) ? "" : "Failed to save API key settings" },
+        { "api_keys", get_api_keys_json_unlocked() },
+        { "state",    get_full_state_json_unlocked() },
+    };
+}
+
+json ValinorLauncherCore::add_api_key(const std::string & raw_name, const std::string & raw_key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::string name = trim_copy(raw_name);
+    std::string key = trim_copy(raw_key);
+    if (key.empty()) {
+        key = generate_random_api_key();
+    }
+    std::string err;
+    if (!validate_api_key_fields(name, key, api_keys_, "", err)) {
+        return json { { "ok", false }, { "error", err } };
+    }
+
+    const bool was_empty = api_keys_.empty();
+    ApiKeyEntry entry;
+    entry.id         = generate_api_key_id();
+    entry.name       = name;
+    entry.key        = key;
+    entry.enabled    = true;
+    entry.created_at = current_datetime_str();
+    api_keys_.push_back(entry);
+    if (was_empty) {
+        api_keys_require_auth_ = true;
+    }
+
+    const bool saved  = save_api_keys_locked();
+    const bool synced = sync_active_api_key_file_locked();
+    const std::string suffix = server_running_.load() ? " (restart server to apply)" : "";
+    append_log_locked("[launcher] Added API key \"" + entry.name + "\"" + suffix + ".");
+    return json {
+        { "ok", saved && synced },
+        { "error", (saved && synced) ? "" : "Failed to persist API key file" },
+        { "entry", {
+            { "id",         entry.id },
+            { "name",       entry.name },
+            { "key",        entry.key },
+            { "masked_key", mask_api_key(entry.key) },
+            { "enabled",    entry.enabled },
+            { "created_at", entry.created_at },
+        } },
+        { "api_keys", get_api_keys_json_unlocked() },
+        { "state",    get_full_state_json_unlocked() },
+    };
+}
+
+json ValinorLauncherCore::update_api_key(const std::string & id, const json & patch) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto & e : api_keys_) {
+        if (e.id != id) continue;
+        std::string next_name = e.name;
+        bool next_enabled     = e.enabled;
+        if (patch.contains("name") && patch["name"].is_string()) {
+            next_name = trim_copy(patch["name"].get<std::string>());
+        }
+        if (patch.contains("enabled") && patch["enabled"].is_boolean()) {
+            next_enabled = patch["enabled"].get<bool>();
+        }
+        std::string err;
+        if (!validate_api_key_fields(next_name, e.key, api_keys_, e.id, err)) {
+            return json { { "ok", false }, { "error", err } };
+        }
+        const std::string old_name = e.name;
+        const bool old_enabled     = e.enabled;
+        e.name    = next_name;
+        e.enabled = next_enabled;
+
+        const bool saved  = save_api_keys_locked();
+        const bool synced = sync_active_api_key_file_locked();
+        const std::string suffix = server_running_.load() ? " (restart server to apply)" : "";
+        if (old_name != e.name) {
+            append_log_locked("[launcher] Renamed API key \"" + old_name + "\" -> \"" + e.name + "\".");
+        }
+        if (old_enabled != e.enabled) {
+            append_log_locked(std::string("[launcher] ") + (e.enabled ? "Enabled" : "Disabled") + " API key \"" + e.name + "\"" + suffix + ".");
+        }
+        return json {
+            { "ok",       saved && synced },
+            { "error",    (saved && synced) ? "" : "Failed to save API keys" },
+            { "api_keys", get_api_keys_json_unlocked() },
+            { "state",    get_full_state_json_unlocked() },
+        };
+    }
+    return json { { "ok", false }, { "error", "API key not found" } };
+}
+
+json ValinorLauncherCore::delete_api_key(const std::string & id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = api_keys_.begin(); it != api_keys_.end(); ++it) {
+        if (it->id != id) continue;
+        const std::string del_name = it->name;
+        api_keys_.erase(it);
+        const bool saved  = save_api_keys_locked();
+        const bool synced = sync_active_api_key_file_locked();
+        const std::string suffix = server_running_.load() ? " (restart server to apply)" : "";
+        append_log_locked("[launcher] Deleted API key \"" + del_name + "\"" + suffix + ".");
+        return json {
+            { "ok",       saved && synced },
+            { "error",    (saved && synced) ? "" : "Failed to save API keys" },
+            { "api_keys", get_api_keys_json_unlocked() },
+            { "state",    get_full_state_json_unlocked() },
+        };
+    }
+    return json { { "ok", false }, { "error", "API key not found" } };
+}
+
+json ValinorLauncherCore::get_api_key_secret(const std::string & id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto & e : api_keys_) {
+        if (e.id == id) {
+            return json { { "ok", true }, { "id", e.id }, { "name", e.name }, { "key", e.key } };
+        }
+    }
+    return json { { "ok", false }, { "error", "API key not found" } };
+}
+
+bool ValinorLauncherCore::run_api_keys_self_test(std::string & report_out) {
+    std::error_code ec;
+    fs::path tmp_dir = fs::temp_directory_path(ec) / "valinor-launcher-apikeys-selftest";
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const fs::path json_p   = tmp_dir / "api-keys.json";
+    const fs::path active_p = tmp_dir / "api-keys.active.txt";
+
+    const std::string k1 = generate_random_api_key();
+    const std::string k2 = generate_random_api_key();
+    bool ok = (k1.size() == 40 && k1.rfind("val_", 0) == 0)
+           && (k2.size() == 40 && k2.rfind("val_", 0) == 0)
+           && (k1 != k2);
+
+    const std::string m1 = mask_api_key(k1);
+    ok = ok && m1.rfind("val_", 0) == 0 && m1.size() < k1.size()
+      && m1.find(k1.substr(k1.size() - 4)) != std::string::npos;
+
+    std::vector<ApiKeyEntry> keys = {
+        { generate_api_key_id(), "Alice (Laptop)", k1, true,  "2026-12-23 01:50" },
+        { generate_api_key_id(), "Bob (Paused)",   k2, false, "2026-12-23 01:51" },
+        { generate_api_key_id(), "Home Assistant", "custom_ha_secret_42", true, "2026-12-23 01:52" },
+    };
+
+    std::string verr;
+    ok = ok && !validate_api_key_fields("", "valid_k", keys, "", verr);
+    ok = ok && !validate_api_key_fields("Dup", k1, keys, "", verr);
+    ok = ok && !validate_api_key_fields("Hash", "#bad_key", keys, "", verr);
+    ok = ok &&  validate_api_key_fields("Alice Renamed", k1, keys, keys[0].id, verr);
+
+    ok = ok && save_api_keys_to_file(json_p, true, keys);
+    bool loaded_req = false;
+    std::vector<ApiKeyEntry> loaded_keys;
+    load_api_keys_from_file(json_p, loaded_req, loaded_keys);
+    ok = ok && loaded_req && loaded_keys.size() == 3
+      && loaded_keys[0].name == "Alice (Laptop)" && loaded_keys[0].key == k1 && loaded_keys[0].enabled
+      && loaded_keys[1].name == "Bob (Paused)"   && loaded_keys[1].key == k2 && !loaded_keys[1].enabled
+      && loaded_keys[2].name == "Home Assistant" && loaded_keys[2].key == "custom_ha_secret_42" && loaded_keys[2].enabled;
+
+    ok = ok && sync_active_api_key_file_to_path(active_p, loaded_req, loaded_keys)
+      && fs::is_regular_file(active_p, ec);
+    if (ok) {
+        std::ifstream ifs(active_p);
+        std::vector<std::string> parsed;
+        std::string line;
+        bool saw_alice_comment = false;
+        while (std::getline(ifs, line)) {
+            if (line.find("Alice (Laptop)") != std::string::npos) saw_alice_comment = true;
+            if (!line.empty() && line[0] != '#') parsed.push_back(line);
+        }
+        ok = saw_alice_comment && parsed.size() == 2 && parsed[0] == k1 && parsed[1] == "custom_ha_secret_42";
+    }
+
+    // Disabling removes active file
+    ok = ok && sync_active_api_key_file_to_path(active_p, false, loaded_keys) && !fs::exists(active_p, ec);
+
+    fs::remove_all(tmp_dir, ec);
+    report_out = ok ? "PASS" : "FAIL";
+    return ok;
+}
+
 json ValinorLauncherCore::rescan_local_models() {
     std::vector<std::string> dirs;
     {
@@ -2103,6 +2647,13 @@ json ValinorLauncherCore::get_full_state_json_unlocked() const {
                                 ? discover_default_draft_vocab(current_plan_, cfg_.model_path, cfg_.draft_path) : "" },
         { "active_profile", active_profile_ },
         { "profiles",       profile_names_ },
+        { "api_keys", {
+            { "require_auth",     api_keys_require_auth_ },
+            { "auth_active",      is_api_auth_active_locked() },
+            { "active_count",     count_active_api_keys_locked() },
+            { "total_count",      api_keys_.size() },
+            { "active_file_path", get_active_api_key_file_path().u8string() },
+        } },
         { "diff", {
             { "has_changes",      diff.has_changes },
             { "can_hot_reload",   diff.can_hot_reload },

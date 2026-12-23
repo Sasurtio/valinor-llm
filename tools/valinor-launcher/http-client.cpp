@@ -165,7 +165,8 @@ ValinorHttpResult valinor_local_http_request(
     int port,
     const std::string & path,
     const std::string & json_body,
-    int timeout_sec) {
+    int timeout_sec,
+    const std::map<std::string, std::string> & headers) {
     ValinorHttpResult res;
     std::string target_host = host.empty() || host == "0.0.0.0" || host == "::" ? "127.0.0.1" : host;
     httplib::Client cli(target_host, port);
@@ -173,9 +174,14 @@ ValinorHttpResult valinor_local_http_request(
     cli.set_read_timeout(timeout_sec, 0);
     cli.set_write_timeout(timeout_sec, 0);
 
+    httplib::Headers hdrs;
+    for (const auto & kv : headers) {
+        hdrs.emplace(kv.first, kv.second);
+    }
+
     httplib::Result r = (method == "POST")
-        ? cli.Post(path, json_body, "application/json")
-        : cli.Get(path);
+        ? cli.Post(path, hdrs, json_body, "application/json")
+        : cli.Get(path, hdrs);
     if (!r) {
         res.ok    = false;
         res.error = "Connection failed to " + target_host + ":" + std::to_string(port) + path;

@@ -112,8 +112,18 @@ window.VALINOR_TOOLTIPS = {
   },
   extra_args: {
     title: "Extra CLI Arguments",
-    eli5: "A power-user escape hatch to pass any extra llama-server flags directly (e.g., --api-key mysecret or --temp 0.6).",
-    good: "Custom sampling defaults, API keys, or experimental Valinor flags not shown as dedicated buttons."
+    eli5: "A power-user escape hatch to pass any extra llama-server flags directly (e.g., --metrics or --slots). For API keys, use the API Keys tab in Settings.",
+    good: "Experimental Valinor flags or custom llama-server options not shown as dedicated controls."
+  },
+  api_keys_require: {
+    title: "Require API Key Authentication",
+    eli5: "Locks your Valinor API behind Bearer / X-Api-Key authentication so only people or apps with an active key can send requests.",
+    good: "Essential whenever you bind to 0.0.0.0 on a LAN or share your server with friends, coding agents, or Home Assistant."
+  },
+  api_keys_name: {
+    title: "Friendly Key Name",
+    eli5: "A human-readable label (like 'Alice - Laptop' or 'Cursor IDE') stored alongside the key so you can tell whose key is whose and disable or revoke just one person's access later.",
+    good: "Giving each friend, device, or app its own dedicated key instead of sharing one master password."
   },
   flash_attn: {
     title: "Flash Attention (-fa)",

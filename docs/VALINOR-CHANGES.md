@@ -6,6 +6,18 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-23 — Named API Key Management in Cross-Platform Valinor Launcher (`valinor-launcher`)
+
+- **Cross-Platform API Keys Backend (`tools/valinor-launcher/launcher-core.{h,cpp}`, `http-client.{h,cpp}`, `valinor-launcher.cpp`, `CMakeLists.txt`):**
+  - Added global named API key storage (`<config_dir>/api-keys.json`, atomic writes + `0600` permissions on Linux) with CSPRNG key generation (`BCryptGenRandom` on Windows, `/dev/urandom` on Linux; `val_` + 36 alphanumeric chars), validation (non-empty friendly name, rejects `#`-prefixed/newline/duplicate keys), and active-key export to `<config_dir>/api-keys.active.txt` (`# <friendly name>` comments + active keys only).
+  - Passes `--api-key-file <active_file>` to `llama-server` when authentication is enabled and at least one key is active (never exposing raw keys on the process CLI, Copy CLI preview, or logs). Fails closed if writing the active key file fails on server start.
+  - Wired `Authorization: Bearer <key>` into `valinor_local_http_request` / `trigger_hot_reload()` so **⚡ Hot Reload** (`/dev/reconfigure`) continues working seamlessly with API key auth enabled, and added an API key fingerprint check to `compute_diff_locked()` so editing active keys while running lights up **↻ Apply & Restart**.
+  - Exposed REST endpoints (`/api/api-keys`, `/api/api-keys/{generate,settings,add,update,delete,copy}`) and added isolated round-trip self-test coverage in `valinor-launcher --self-test`.
+- **Embedded Web UI (`tools/valinor-launcher/web/{index.html,style.css,app.js,tooltips.js}`, `tools/valinor-launcher/README.md`):**
+  - Added a **🔑 API Keys** tab inside **⚙ Settings** (with active key count badge, plus `API Auth: N key(s)` in the plan summary strip) across all 6 Valinor themes, with friendly-name creation, auto-generated or custom keys, copy-to-clipboard, inline rename, per-key **Active / Disabled** toggle, compact native `<dialog>` delete confirmation, masked/revealed display toggle, master **Require API key authentication on server start** toggle, and ELI5 tooltips.
+
+---
+
 ## 2026-12-23 — Respect `GGML_PREC_BF16`/`GGML_PREC_F32` in RDNA3/4 FP16 WMMA Kernels (Pixtral / Muse-Glimmer Vision `NaN` Fix)
 
 - **FP16-Activation WMMA Precision Guard (`ggml/src/ggml-cuda/dense-f16.cu`, `ggml/src/ggml-cuda/q4k-planar.cu`, `ggml/src/ggml-cuda/quant-wmma.cu`):**

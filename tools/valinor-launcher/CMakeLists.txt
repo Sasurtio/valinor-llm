@@ -109,6 +109,7 @@ if (WIN32)
         llama-common
         cpp-httplib
         vendor::nlohmann
+        bcrypt
         comctl32
         comdlg32
         dwmapi

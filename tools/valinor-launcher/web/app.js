@@ -32,6 +32,9 @@
   let MODELS = { models:[], drafters:[], mmprojs:[], vocabs:[] };
   let SETTINGS = null;
   let UPDATE = null;
+  let API_KEYS = { require_auth:false, auth_active:false, active_count:0, total_count:0, active_file_path:'', keys:[] };
+  let editingKeyId = null;
+  let pendingDeleteKey = null;
   let lastLogSeq = 0;
   let totalLogLines = 0;
   let lastModelsRev = -1;
@@ -60,12 +63,27 @@
     return await r.json();
   }
 
+  function showPopoverSafe(el) {
+    if (el && typeof el.showPopover === 'function') {
+      try { if (!el.matches(':popover-open')) el.showPopover(); } catch (_) {}
+    }
+  }
+  function hidePopoverSafe(el) {
+    if (el && typeof el.hidePopover === 'function') {
+      try { if (el.matches(':popover-open')) el.hidePopover(); } catch (_) {}
+    }
+  }
+
   function showToast(msg, isErr = false) {
     const el = $('toast');
     el.textContent = msg;
     el.className = 'toast show' + (isErr ? ' err' : '');
+    showPopoverSafe(el);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), 3600);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('show');
+      hidePopoverSafe(el);
+    }, 3600);
   }
 
   /* ---- Brand & 6-Theme Picker ---- */
@@ -155,6 +173,7 @@
         '<div class="tt-title">' + esc(d.title) + (d.hot ? ' <span class="tag hot-tag">⚡ Hot Reload</span>' : '') + '</div>' +
         '<div class="tt-eli5">' + esc(d.eli5) + '</div>' +
         '<div class="tt-good"><b>Good for:</b> ' + esc(d.good) + '</div>';
+      showPopoverSafe(tip);
       tip.classList.add('show');
       const r = el.getBoundingClientRect();
       const tw = tip.offsetWidth, th = tip.offsetHeight;
@@ -167,7 +186,7 @@
       tip.style.left = left + 'px';
       tip.style.top = top + 'px';
     }
-    function hideTip() { activeTarget = null; tip.classList.remove('show'); }
+    function hideTip() { activeTarget = null; tip.classList.remove('show'); hidePopoverSafe(tip); }
     document.addEventListener('mouseover', e => {
       const q = e.target.closest('.tip-q');
       if (q) showTip(q);
@@ -311,6 +330,23 @@
 
     const webUiReady = running && (phase === 'Ready' || phase === 'Prefilling' || phase === 'Decoding' || !!STATE.listening_url);
     $('btn-open-webui').disabled = !webUiReady;
+
+    // API Keys tab badge inside Settings
+    const akSum = STATE.api_keys || {};
+    const akBadge = $('ak-tab-badge');
+    if (akBadge) {
+      if (akSum.auth_active && akSum.active_count > 0) {
+        akBadge.hidden = false;
+        akBadge.className = 'tag dec';
+        akBadge.textContent = String(akSum.active_count);
+      } else if (akSum.total_count > 0) {
+        akBadge.hidden = false;
+        akBadge.className = 'tag';
+        akBadge.textContent = 'Off';
+      } else {
+        akBadge.hidden = true;
+      }
+    }
 
     // Hot Reload vs Apply & Restart buttons
     const diff = STATE.diff || {};
@@ -676,6 +712,103 @@
     $('settings-foot-info').textContent = 'Config: ' + (SETTINGS.config_dir || '');
   }
 
+  /* ---- API Keys Manager Modal ---- */
+  function renderApiKeysModal() {
+    const ak = API_KEYS || { require_auth:false, auth_active:false, active_count:0, total_count:0, keys:[] };
+    $('ak-require-auth').checked = !!ak.require_auth;
+
+    const stTag = $('ak-status-tag');
+    if (ak.auth_active) {
+      stTag.className = 'tag dec';
+      stTag.textContent = 'Auth Active · ' + ak.active_count + (ak.active_count === 1 ? ' key' : ' keys');
+    } else if (ak.require_auth && ak.active_count === 0) {
+      stTag.className = 'tag changed';
+      stTag.textContent = 'No active keys (open access)';
+    } else {
+      stTag.className = 'tag';
+      stTag.textContent = 'Open Access (Auth Off)';
+    }
+
+    const needRestart = !!(STATE && STATE.server_running && STATE.diff && (STATE.diff.cold_fields || []).includes('API Keys'));
+    $('ak-restart-tag').hidden = !needRestart;
+
+    const keys = ak.keys || [];
+    $('ak-count-tag').textContent = keys.length + (keys.length === 1 ? ' key' : ' keys');
+    const showFull = $('ak-show-keys').checked;
+    const tbody = $('ak-tbody');
+
+    if (keys.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="ak-empty">No API keys yet. Add a named key above to protect your server.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = keys.map(k => {
+      const isEditing = editingKeyId === k.id;
+      const nameCell = isEditing
+        ? '<div class="ak-rename-wrap">' +
+            '<input type="text" class="ak-rename-input" data-ak-rename-input="' + esc(k.id) + '" maxlength="120" value="' + esc(k.name) + '" aria-label="Friendly name">' +
+            '<button type="button" class="sm primary" data-ak-rename-save="' + esc(k.id) + '">Save</button>' +
+            '<button type="button" class="sm" data-ak-rename-cancel="1">Cancel</button>' +
+          '</div>'
+        : '<span class="ak-name-cell" title="' + esc(k.name) + '">' + esc(k.name) + '</span>';
+
+      const keyDisp = showFull ? k.key : k.masked_key;
+      const statusHtml = k.enabled
+        ? '<span class="tag dec">Active</span>'
+        : '<span class="tag">Disabled</span>';
+
+      return '<tr class="' + (k.enabled ? '' : 'ak-disabled') + '">' +
+        '<td>' + nameCell + '</td>' +
+        '<td><button type="button" class="ak-key-btn" data-ak-copy="' + esc(k.id) + '" title="Click to copy full API key">' + esc(keyDisp) + '</button></td>' +
+        '<td>' + statusHtml + '</td>' +
+        '<td style="color:var(--mute);font-size:11.5px">' + esc(k.created_at || '—') + '</td>' +
+        '<td><div class="ak-actions">' +
+          '<button type="button" class="sm" data-ak-copy="' + esc(k.id) + '">Copy</button>' +
+          '<button type="button" class="sm" data-ak-rename="' + esc(k.id) + '"' + (isEditing ? ' disabled' : '') + '>Rename</button>' +
+          '<button type="button" class="sm" data-ak-toggle="' + esc(k.id) + '">' + (k.enabled ? 'Disable' : 'Enable') + '</button>' +
+          '<button type="button" class="sm danger" data-ak-delete="' + esc(k.id) + '">Delete</button>' +
+        '</div></td>' +
+      '</tr>';
+    }).join('');
+
+    if (editingKeyId) {
+      const inp = tbody.querySelector('.ak-rename-input');
+      if (inp) { inp.focus(); inp.select(); }
+    }
+  }
+
+  async function refreshGeneratedApiKey() {
+    try {
+      const r = await api('/api/api-keys/generate', 'POST');
+      if (r.ok && r.key) $('ak-new-key').value = r.key;
+    } catch (_) {}
+  }
+
+  async function copyApiKeyById(id) {
+    const r = await api('/api/api-keys/copy', 'POST', { id });
+    if (!r.ok) {
+      showToast(r.error || 'Failed to copy API key', true);
+      return;
+    }
+    if (navigator.clipboard && r.key) {
+      navigator.clipboard.writeText(r.key).catch(() => {});
+    }
+    showToast('Copied API key for "' + r.name + '"');
+  }
+
+  function initDialogLightDismissFallback() {
+    if ('closedBy' in HTMLDialogElement.prototype) return;
+    const outside = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dialog.addEventListener('pointerdown', e => { pressedOutside = outside(e, dialog); });
+      dialog.addEventListener('pointerup', e => { if (pressedOutside && outside(e, dialog)) dialog.close(); });
+    }
+  }
+
   /* ---- Wire All Event Listeners ---- */
   function bindEvents() {
     $('btn-start-stop').addEventListener('click', async () => {
@@ -713,6 +846,145 @@
       const h = (c.host === '0.0.0.0' || c.host === '::') ? '127.0.0.1' : (c.host || '127.0.0.1');
       const url = STATE.listening_url || ('http://' + h + ':' + c.port + '/');
       await api('/api/open-url', 'POST', { url });
+    });
+
+    // API Keys Tab inside Settings Modal + Delete Confirmation <dialog>
+    const delDialog = $('modal-confirm-delete-key');
+
+    $('ak-require-auth').addEventListener('change', async e => {
+      const r = await api('/api/api-keys/settings', 'POST', { require_auth: e.target.checked });
+      if (r.api_keys) API_KEYS = r.api_keys;
+      if (r.state) { STATE = r.state; renderState(); }
+      renderApiKeysModal();
+      const suffix = (STATE && STATE.server_running) ? ' — restart server to apply' : '';
+      showToast((e.target.checked ? 'API key auth enabled' : 'API key auth disabled') + suffix, !r.ok);
+    });
+
+    $('ak-show-keys').addEventListener('change', () => renderApiKeysModal());
+    $('ak-btn-generate').addEventListener('click', async () => {
+      await refreshGeneratedApiKey();
+      showToast('Generated a new random API key');
+    });
+
+    $('ak-add-form').addEventListener('submit', async e => {
+      e.preventDefault();
+      const name = $('ak-new-name').value.trim();
+      const key  = $('ak-new-key').value.trim();
+      const r = await api('/api/api-keys/add', 'POST', { name, key });
+      if (!r.ok) {
+        showToast(r.error || 'Could not add API key', true);
+        if (!name) $('ak-new-name').focus();
+        else $('ak-new-key').focus();
+        return;
+      }
+      API_KEYS = r.api_keys;
+      if (r.state) { STATE = r.state; renderState(); }
+      renderApiKeysModal();
+      if (r.entry && r.entry.id) {
+        await copyApiKeyById(r.entry.id);
+      }
+      $('ak-new-name').value = '';
+      await refreshGeneratedApiKey();
+      $('ak-new-name').focus();
+      const suffix = (STATE && STATE.server_running) ? ' (restart server to apply)' : '';
+      showToast('Added "' + name + '" & copied key to clipboard' + suffix);
+    });
+
+    const saveInlineRename = async (id, inputEl) => {
+      const nextName = inputEl.value.trim();
+      const r = await api('/api/api-keys/update', 'POST', { id, name: nextName });
+      if (!r.ok) {
+        showToast(r.error || 'Rename failed', true);
+        inputEl.focus();
+        return;
+      }
+      editingKeyId = null;
+      API_KEYS = r.api_keys;
+      if (r.state) { STATE = r.state; renderState(); }
+      renderApiKeysModal();
+      showToast('Renamed API key to "' + nextName + '"');
+    };
+
+    $('ak-tbody').addEventListener('click', async e => {
+      const copyBtn = e.target.closest('[data-ak-copy]');
+      if (copyBtn) { await copyApiKeyById(copyBtn.dataset.akCopy); return; }
+
+      const renBtn = e.target.closest('[data-ak-rename]');
+      if (renBtn) {
+        editingKeyId = renBtn.dataset.akRename;
+        renderApiKeysModal();
+        return;
+      }
+
+      const saveBtn = e.target.closest('[data-ak-rename-save]');
+      if (saveBtn) {
+        const id = saveBtn.dataset.akRenameSave;
+        const inp = $('ak-tbody').querySelector('[data-ak-rename-input="' + CSS.escape(id) + '"]');
+        if (inp) await saveInlineRename(id, inp);
+        return;
+      }
+
+      if (e.target.closest('[data-ak-rename-cancel]')) {
+        editingKeyId = null;
+        renderApiKeysModal();
+        return;
+      }
+
+      const togBtn = e.target.closest('[data-ak-toggle]');
+      if (togBtn) {
+        const id = togBtn.dataset.akToggle;
+        const cur = (API_KEYS.keys || []).find(x => x.id === id);
+        if (!cur) return;
+        const r = await api('/api/api-keys/update', 'POST', { id, enabled: !cur.enabled });
+        if (!r.ok) { showToast(r.error || 'Update failed', true); return; }
+        API_KEYS = r.api_keys;
+        if (r.state) { STATE = r.state; renderState(); }
+        renderApiKeysModal();
+        const suffix = (STATE && STATE.server_running) ? ' — restart server to apply' : '';
+        showToast((cur.enabled ? 'Disabled' : 'Enabled') + ' key for "' + cur.name + '"' + suffix);
+        return;
+      }
+
+      const delBtn = e.target.closest('[data-ak-delete]');
+      if (delBtn) {
+        const id = delBtn.dataset.akDelete;
+        const cur = (API_KEYS.keys || []).find(x => x.id === id);
+        if (!cur) return;
+        pendingDeleteKey = cur;
+        $('confirm-del-key-msg').textContent =
+          'Delete API key for "' + cur.name + '"? Clients using this key will lose access once the server restarts.';
+        delDialog.showModal();
+      }
+    });
+
+    $('ak-tbody').addEventListener('keydown', async e => {
+      const inp = e.target.closest('.ak-rename-input');
+      if (!inp) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        await saveInlineRename(inp.dataset.akRenameInput, inp);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        editingKeyId = null;
+        renderApiKeysModal();
+      }
+    });
+
+    delDialog.addEventListener('close', async () => {
+      const choice = delDialog.returnValue;
+      delDialog.returnValue = '';
+      const target = pendingDeleteKey;
+      pendingDeleteKey = null;
+      if (choice !== 'delete' || !target) return;
+      const r = await api('/api/api-keys/delete', 'POST', { id: target.id });
+      if (!r.ok) { showToast(r.error || 'Delete failed', true); return; }
+      if (editingKeyId === target.id) editingKeyId = null;
+      API_KEYS = r.api_keys;
+      if (r.state) { STATE = r.state; renderState(); }
+      renderApiKeysModal();
+      const suffix = (STATE && STATE.server_running) ? ' — restart server to apply' : '';
+      showToast('Deleted key for "' + target.name + '"' + suffix);
     });
 
     // Profiles
@@ -906,29 +1178,58 @@
 
     // Modal Open / Close + Escape key
     document.querySelectorAll('[data-close-modal]').forEach(btn => {
-      btn.addEventListener('click', () => $(btn.dataset.closeModal).classList.remove('open'));
+      btn.addEventListener('click', () => {
+        if (btn.dataset.closeModal === 'modal-settings') editingKeyId = null;
+        $(btn.dataset.closeModal).classList.remove('open');
+      });
     });
     document.querySelectorAll('.modal-backdrop').forEach(bd => {
-      bd.addEventListener('click', e => { if (e.target === bd) bd.classList.remove('open'); });
+      bd.addEventListener('click', e => {
+        if (e.target === bd) {
+          if (bd.id === 'modal-settings') editingKeyId = null;
+          bd.classList.remove('open');
+        }
+      });
     });
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape') {
+        if ($('modal-confirm-delete-key') && $('modal-confirm-delete-key').open) return;
+        if (editingKeyId) {
+          editingKeyId = null;
+          renderApiKeysModal();
+          return;
+        }
         document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
       }
     });
 
     // Settings Modal & Tabs
     $('btn-open-settings').addEventListener('click', async () => {
-      SETTINGS = await api('/api/settings');
+      editingKeyId = null;
+      const [sets, keys] = await Promise.all([api('/api/settings'), api('/api/api-keys')]);
+      SETTINGS = sets;
+      API_KEYS = keys;
+      if (!$('ak-new-key').value.trim()) {
+        await refreshGeneratedApiKey();
+      }
       renderSettingsModal();
+      renderApiKeysModal();
       pollUpdateStatus();
       $('modal-settings').classList.add('open');
     });
-    $('settings-tabs').addEventListener('click', e => {
+    $('settings-tabs').addEventListener('click', async e => {
       const btn = e.target.closest('[data-stab]');
       if (!btn) return;
+      editingKeyId = null;
       $('settings-tabs').querySelectorAll('button').forEach(b => b.classList.toggle('active', b === btn));
       document.querySelectorAll('.stab-pane').forEach(p => p.hidden = p.id !== 'stab-' + btn.dataset.stab);
+      if (btn.dataset.stab === 'apikeys') {
+        API_KEYS = await api('/api/api-keys');
+        if (!$('ak-new-key').value.trim()) {
+          await refreshGeneratedApiKey();
+        }
+        renderApiKeysModal();
+      }
     });
 
     // Settings actions
@@ -1025,6 +1326,7 @@
   async function boot() {
     $('brand').innerHTML = BRAND_SVG + '<span class="word">Valinor</span><span class="submark">Launcher</span>';
     initCustomSelectButtons();
+    initDialogLightDismissFallback();
     initTooltips();
     bindEvents();
 

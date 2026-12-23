@@ -98,6 +98,14 @@ struct LauncherAppSettings {
     bool                     use_memd               = false;
 };
 
+struct ApiKeyEntry {
+    std::string id;
+    std::string name;
+    std::string key;
+    bool        enabled = true;
+    std::string created_at;
+};
+
 struct LaunchSpec {
     std::string server_exe;
     std::vector<std::string> args;
@@ -140,6 +148,18 @@ public:
     nlohmann::json save_profile(const std::string & name);
     nlohmann::json load_profile(const std::string & name);
     nlohmann::json delete_profile(const std::string & name);
+
+    // Managed Named API Keys
+    nlohmann::json get_api_keys_json();
+    nlohmann::json generate_api_key_json();
+    nlohmann::json set_api_keys_require_auth(bool require_auth);
+    nlohmann::json add_api_key(const std::string & name, const std::string & key);
+    nlohmann::json update_api_key(const std::string & id, const nlohmann::json & patch);
+    nlohmann::json delete_api_key(const std::string & id);
+    nlohmann::json get_api_key_secret(const std::string & id);
+
+    // Self-test helper (runs isolated in a temp directory without touching user config)
+    static bool run_api_keys_self_test(std::string & report_out);
 
     // Local GGUF auto-discovery
     nlohmann::json rescan_local_models();
@@ -189,6 +209,12 @@ private:
     std::string                active_profile_;
     std::vector<std::string>   profile_names_;
 
+    // Managed API keys (global across profiles; persisted in api-keys.json, exported to api-keys.active.txt)
+    bool                       api_keys_require_auth_ = false;
+    std::vector<ApiKeyEntry>   api_keys_;
+    std::string                launched_api_keys_fingerprint_;
+    std::string                launched_internal_api_key_;
+
     // Local GGUFs
     std::vector<ValinorLocalFileEntry> local_files_;
     uint64_t                           models_revision_ = 0;
@@ -237,6 +263,13 @@ private:
     // Helpers
     void load_persisted_state();
     void save_persisted_state();
+    void load_api_keys_locked();
+    bool save_api_keys_locked() const;
+    bool sync_active_api_key_file_locked() const;
+    size_t count_active_api_keys_locked() const;
+    bool is_api_auth_active_locked() const;
+    std::string api_keys_fingerprint_locked() const;
+    nlohmann::json get_api_keys_json_unlocked() const;
     void maybe_import_legacy_win_ini();
     void refresh_profile_list_locked();
     bool probe_rocm_locked(const std::string & manual_dir = "");

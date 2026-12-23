@@ -47,4 +47,5 @@ ValinorHttpResult valinor_local_http_request(
     int port,
     const std::string & path,
     const std::string & json_body = "",
-    int timeout_sec = 10);
+    int timeout_sec = 10,
+    const std::map<std::string, std::string> & headers = {});

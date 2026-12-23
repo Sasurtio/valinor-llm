@@ -77,6 +77,7 @@ static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
     svr.Get("/api/cli",       [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_cli_preview_json()); });
     svr.Get("/api/models",    [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_models_json()); });
     svr.Get("/api/profiles",  [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_profiles_json()); });
+    svr.Get("/api/api-keys",  [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_api_keys_json()); });
     svr.Get("/api/settings",  [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_settings_json()); });
     svr.Get("/api/update",    [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_update_json()); });
 
@@ -128,6 +129,42 @@ static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
     svr.Post("/api/profiles/delete", [&](const httplib::Request & req, httplib::Response & res) {
         json b = parse_body_or_empty(req);
         send_json(res, core.delete_profile(b.value("name", "")));
+    });
+
+    // Managed Named API Keys
+    svr.Post("/api/api-keys/generate", [&](const httplib::Request &, httplib::Response & res) {
+        send_json(res, core.generate_api_key_json());
+    });
+    svr.Post("/api/api-keys/settings", [&](const httplib::Request & req, httplib::Response & res) {
+        json b = parse_body_or_empty(req);
+        send_json(res, core.set_api_keys_require_auth(b.value("require_auth", false)));
+    });
+    svr.Post("/api/api-keys/add", [&](const httplib::Request & req, httplib::Response & res) {
+        json b = parse_body_or_empty(req);
+        send_json(res, core.add_api_key(b.value("name", ""), b.value("key", "")));
+    });
+    svr.Post("/api/api-keys/update", [&](const httplib::Request & req, httplib::Response & res) {
+        json b = parse_body_or_empty(req);
+        send_json(res, core.update_api_key(b.value("id", ""), b));
+    });
+    svr.Post("/api/api-keys/delete", [&](const httplib::Request & req, httplib::Response & res) {
+        json b = parse_body_or_empty(req);
+        send_json(res, core.delete_api_key(b.value("id", "")));
+    });
+    svr.Post("/api/api-keys/copy", [&](const httplib::Request & req, httplib::Response & res) {
+        json b = parse_body_or_empty(req);
+        json sec = core.get_api_key_secret(b.value("id", ""));
+        if (!sec.value("ok", false)) {
+            send_json(res, sec);
+            return;
+        }
+        bool copied = valinor_copy_to_clipboard(sec.value("key", ""));
+        send_json(res, {
+            { "ok", true },
+            { "copied_native", copied },
+            { "name", sec.value("name", "") },
+            { "key", sec.value("key", "") },
+        });
     });
 
     svr.Post("/api/settings", [&](const httplib::Request & req, httplib::Response & res) {
@@ -314,14 +351,20 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         auto r_state = cli.Get("/api/state");
         auto r_telem = cli.Get("/api/telemetry");
         auto r_cli   = cli.Get("/api/cli");
+        auto r_keys  = cli.Get("/api/api-keys");
+        std::string ak_report;
+        bool ak_pass = ValinorLauncherCore::run_api_keys_self_test(ak_report);
         bool pass = r_html && r_html->status == 200 &&
                     r_state && r_state->status == 200 &&
                     r_telem && r_telem->status == 200 &&
-                    r_cli && r_cli->status == 200;
-        std::printf("SELF-TEST %s | url=%s | html=%d bytes | state=%s\n",
+                    r_cli && r_cli->status == 200 &&
+                    r_keys && r_keys->status == 200 &&
+                    ak_pass;
+        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | state=%s\n",
             pass ? "PASS" : "FAIL",
             ui_url.c_str(),
             r_html ? (int) r_html->body.size() : -1,
+            ak_report.c_str(),
             r_state ? r_state->body.substr(0, 320).c_str() : "ERR");
         svr.stop();
         if (http_thread.joinable()) http_thread.join();

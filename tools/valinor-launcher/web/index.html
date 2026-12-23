@@ -584,7 +584,7 @@
           <h3>Extra CLI Arguments &amp; Command Preview</h3>
           <div class="cfg-field">
             <div class="field-lbl"><span class="name">Extra Args</span> <span class="tip-q" data-tip="extra_args" tabindex="0">?</span></div>
-            <input type="text" id="cfg-extra-args" class="mono" placeholder="e.g. --temp 0.6 --api-key mysecret">
+            <input type="text" id="cfg-extra-args" class="mono" placeholder="e.g. --metrics --slots">
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px">
             <small style="color:var(--mute);font-weight:600">Resolved Launch Command</small>
@@ -611,6 +611,7 @@
     <div class="modal-tabs" id="settings-tabs">
       <button type="button" class="active" data-stab="appearance">Appearance</button>
       <button type="button" data-stab="folders">Model Folders</button>
+      <button type="button" data-stab="apikeys">🔑 API Keys <span class="tag" id="ak-tab-badge" hidden>0</span></button>
       <button type="button" data-stab="updates">Updates (main)</button>
       <button type="button" data-stab="rocm">ROCm Runtime</button>
       <button type="button" data-stab="dev">Hot Reload &amp; Engine</button>
@@ -636,6 +637,71 @@
             <small style="color:var(--mute)">Folders are scanned recursively up to depth 4; multi-shard models are collapsed automatically.</small>
             <button type="button" id="btn-settings-rescan" class="sm">↻ Rescan Now</button>
           </div>
+        </div>
+      </div>
+
+      <div class="stab-pane" id="stab-apikeys" hidden>
+        <div class="ak-top-bar">
+          <label class="check-lbl">
+            <input type="checkbox" id="ak-require-auth">
+            <span>Require API key authentication on server start</span>
+            <span class="tip-q" data-tip="api_keys_require" tabindex="0">?</span>
+          </label>
+          <div class="ak-top-tags">
+            <span class="tag" id="ak-status-tag">Open Access</span>
+            <span class="tag changed" id="ak-restart-tag" hidden>Restart required</span>
+          </div>
+        </div>
+
+        <form class="modal-section" id="ak-add-form" novalidate>
+          <div class="ak-sec-hdr">
+            <h3>Add New API Key</h3>
+            <small style="color:var(--mute)">Give each key a friendly name so you remember who or what uses it.</small>
+          </div>
+          <div class="ak-add-grid">
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Friendly Name</span> <span class="tip-q" data-tip="api_keys_name" tabindex="0">?</span></div>
+              <input type="text" id="ak-new-name" maxlength="120" placeholder="e.g., Alice (Laptop), Cursor IDE, Home Assistant">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">API Key</span> <small style="color:var(--mute)">(auto-generated or custom)</small></div>
+              <div class="ak-key-input-row">
+                <input type="text" id="ak-new-key" class="mono" spellcheck="false" autocomplete="off" placeholder="val_…">
+                <button type="button" id="ak-btn-generate" class="sm" title="Generate a fresh random API key">↻ Generate</button>
+                <button type="submit" id="ak-btn-add" class="sm primary">+ Add Key</button>
+              </div>
+            </div>
+          </div>
+        </form>
+
+        <div class="modal-section ak-list-section">
+          <div class="ak-sec-hdr">
+            <div style="display:flex;align-items:center;gap:8px">
+              <h3>Saved Keys</h3>
+              <span class="tag" id="ak-count-tag">0 keys</span>
+            </div>
+            <label class="check-lbl" style="font-size:12px">
+              <input type="checkbox" id="ak-show-keys">
+              <span>Show full keys</span>
+            </label>
+          </div>
+          <div class="ak-table-wrap">
+            <table class="ak-table">
+              <thead>
+                <tr>
+                  <th>Friendly Name</th>
+                  <th>API Key</th>
+                  <th>Status</th>
+                  <th>Created</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="ak-tbody">
+                <tr><td colspan="5" class="ak-empty">No API keys yet. Add a named key above to protect your server.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <small style="color:var(--mute)">Passed via <code>--api-key-file</code> so raw secrets never appear on the CLI or in server logs.</small>
         </div>
       </div>
 
@@ -722,9 +788,23 @@
   </div>
 </div>
 
+<!-- CONFIRM DELETE API KEY MODAL (Native <dialog>) -->
+<dialog id="modal-confirm-delete-key" class="modal-dialog confirm-dialog" aria-labelledby="confirm-del-key-title">
+  <div class="modal-hdr">
+    <h1 id="confirm-del-key-title" class="modal-title">Delete API Key?</h1>
+  </div>
+  <div class="confirm-dialog-body">
+    <p id="confirm-del-key-msg"></p>
+  </div>
+  <form method="dialog" class="modal-foot" style="justify-content:flex-end">
+    <button type="submit" value="cancel" class="sm" autofocus>Cancel</button>
+    <button type="submit" value="delete" class="sm danger">Delete Key</button>
+  </form>
+</dialog>
+
 <!-- FLOATING TOOLTIP & TOAST -->
-<div id="valinor-tooltip" role="tooltip"></div>
-<div class="toast" id="toast"></div>
+<div id="valinor-tooltip" role="tooltip" popover="manual"></div>
+<div class="toast" id="toast" popover="manual" role="status" aria-live="polite"></div>
 
 <script src="/tooltips.js"></script>
 <script src="/app.js"></script>

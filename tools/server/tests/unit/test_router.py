@@ -895,7 +895,7 @@ def test_router_child_refuses_browser_requests(tmp_path):
     log_path = tmp_path / "router.log"
     server.log_path = str(log_path)
     server.start()
-    model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+    model_id = "ggml-org/tinygemma3-GGUF:Q8_0"
     _load_model_and_wait(model_id)
 
     pattern = rf"spawning server instance with name={re.escape(model_id)} on port (\d+)"

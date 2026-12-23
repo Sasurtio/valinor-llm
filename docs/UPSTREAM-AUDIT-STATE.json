@@ -930,8 +930,8 @@
     "worktree_path": "C:\\Users\\Chris\\Documents\\GitHub\\valinor-upstream-sync",
     "branch": "feat/upstream-audit-2026-12-22",
     "base_commit": "61c5755d34807158105087714f9692d1f11a33ec",
-    "merged_main_commit": "ab8a64d40",
-    "merged_main_subject": "docs(hardware-reports): add dual 7900 XTX Qwen3.8-Flash-Next NVMe offload report",
+    "merged_main_commit": "a3674a80a",
+    "merged_main_subject": "Merge pull request #6 from calebrio02/perf/nemochonk-prefill-nvme-overlap",
     "batches_completed": [
       "Batch 1",
       "Batch 2",
@@ -973,6 +973,42 @@
         "notes": "Cherry-picked cleanly with PR #6 ar_out adaptation at nc_prepare_misses plus 1-line review hardening commit 0849f8c2d setting inp->use_embd explicitly in qwen4exp::graph_mtp"
       }
     ],
-    "validation_status": "pending_user_green_light"
+    "validation_status": "passed",
+    "validation_date": "2026-12-23",
+    "validation_head_sha": "df3ffee23",
+    "validation_report": "C:\\Users\\Chris\\Documents\\LLM Output\\Gemini Avalon\\reports\\VALINOR-UPSTREAM-VALIDATION-RESULTS-2026-12-23.md",
+    "validation_fixes": [
+      {
+        "local_sha": "ff2c41c96",
+        "subject": "fix(server): define SERVER_ENV_ROUTER_PORT in server-common.h for #32120"
+      },
+      {
+        "local_sha": "39a6faac3",
+        "subject": "fix(tests): include server-chat.h in test-server-component.cpp for #33948"
+      },
+      {
+        "local_sha": "0019f4a25",
+        "subject": "fix(tests): guard optional muse-spark.jinja in test-chat.cpp"
+      },
+      {
+        "local_sha": "df3ffee23",
+        "subject": "fix(server): merge extra_params in /v1/responses and align server test fixtures"
+      }
+    ],
+    "betterbench_summary": {
+      "ct121_2x7900xt_tp2": {
+        "qwen4_35b_iq4k_df2": { "decode_tps": 296.9, "baseline_tps": 286.7, "delta_pct": 3.6 },
+        "qwen4_35b_iq4k_df2_1gpu": { "decode_tps": 225.8, "baseline_tps": 208.5, "delta_pct": 8.3 },
+        "nemochonk_95b_mxfp4_df2": { "decode_tps": 198.2, "baseline_tps": 185.3, "delta_pct": 7.0 },
+        "qwen38_125b_agnes_iq4xs_df2": { "decode_tps": 145.8, "baseline_tps": 153.1, "verdict": "0 SIG regressions (prose +8.68% SIG)" },
+        "muse_glimmer_30b_udq4kxl_tree15": { "decode_tps": 174.4, "baseline_tps": 174.8, "delta_pct": -0.2 },
+        "cascade3_30b_iq4nlm_df2": { "decode_tps": 298.9, "baseline_tps": 284.3, "delta_pct": 5.1 }
+      },
+      "windows_9070xt": {
+        "cascade3_30b_q3m_df2": { "decode_tps": 176.4, "baseline_tps": 181.0, "verdict": "8/8 noise; prefill +6.3% to +9.6%" },
+        "cascade3_30b_iq4nlm_df2": { "decode_tps": 170.5, "baseline_tps": 148.6, "delta_pct": 14.7 },
+        "qwen4_35b_udq4kxl_df2": { "decode_tps": 174.3, "baseline_tps": 146.4, "delta_pct": 19.1 }
+      }
+    }
   }
 }

@@ -6,6 +6,25 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-22 — 15-Node Tree DFlash2, In-Place Planar `Q4_K` WMMA, & Universal 28-Quant / 25-Quant Planar64 FP16 WMMA Engine
+
+- **Pillar 1 — 15-Node Branching Tree Speculation + Indirect Tap Gather (`LLAMA_DFLASH_TREE=1`, `ggml/src/ggml-cuda/{dflash2.cuh,dflash2-kernels.cu,dflash2.cu}`, `common/speculative.cpp`, `tools/server/server-context.cpp`):**
+  - Added single-slot 15-node branching tree speculation for native GPU DFlash2 (`LLAMA_DFLASH_TREE=1`, `LLAMA_DFLASH_TREE_ALPHA=0.7`, `LLAMA_DFLASH_TREE_MINP=0.0`): builds a beam-pruned verification tree directly on GPU, runs one `T=16` target verify step with tree causal attention mask, commits the longest accepted branch, and gathers accepted-path hidden taps indirectly (`df2_gather_taps_indirect_kernel`) in-graph.
+  - Fixed redundant per-thread `volatile` PCIe reads of host-mapped `m_ptrs[tap]` in `df2_gather_taps_indirect_kernel` and `df2_gather_taps_direct_kernel` by broadcasting once per block via `__shared__`, cutting 1k-prompt tap gather overhead from `33 ms` to `< 0.1 ms`.
+- **Pillar 2 — In-Place 32-Row Tiled Planar `Q4_K` RDNA3/RDNA4 FP16 WMMA (`GGML_CUDA_Q4K_PLANAR=1`, `ggml/src/ggml-cuda/{q4k-planar.cuh,q4k-planar.cu,ggml-cuda.cu,quantize.cu}`):**
+  - Repacks `Q4_K` weights in-place into 32-row × 256-col 128B-aligned tiles (`0` extra VRAM, `≤ 32 MiB` chunk scratch) with 2-wave Wave32 FP16 WMMA decode (`T = 1..16`, single, fused SwiGLU, and multi-mat), single-launch L2-coherent split-K, and on-the-fly `BM=128, BN=256, BK=64` prefill (`T >= 17`) — eliminating `quantize_q8_1` and sustaining `650+ GB/s`.
+- **Pillar 3 — Universal 28-Quant FP16 WMMA Engine & 25-Quant In-Place Planar64 (`GGML_CUDA_QUANT_WMMA=1`, `ggml/src/ggml-cuda/{quant-wmma.cuh,quant-wmma-planar-traits.cuh,quant-wmma.cu,ggml-cuda.cu,quantize.cu}`):**
+  - **Tier 1 (25-Quant In-Place 64-Row 128B-Aligned Planar64, zero extra VRAM):** `IQ3_S`, `IQ3_XXS`, `Q3_K`, `IQ4_XS`, `Q2_K`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `MXFP4`, `NVFP4`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_0`, `IQ1_S`, `IQ1_M`, `IQ4_KS`, `IQ4_K`, `IQ3_KS`. Uses 4 waves/WG (64 rows), 4.6 KiB `sX` LDS only, compact 40 KiB L1 FP16 LUTs, pre-swizzled 2-op full-rate sign-apply (`p64_signs_scale_swiz_h8` + `g_p64_ksigns_swiz`), software-pipelined `k_p64_decode_t` (with `N % 64 == 32` tail band for TP=2 `output.weight` `N=101,024`) and `k_p64_glu_t`, **all 625/625 homogeneous & heterogeneous SwiGLU pairs** (`k_p64_glu_t` + `k_p64_glu_dynamic`), **25-type heterogeneous multi-mat fusion** (`k_p64_multi_hetero`, fusing mixed-quant `attn_q + k + v + gate` into one launch), `n_sb/4` WGP-aware split-K (`GGML_CUDA_QUANT_WMMA_TWG=14`), cached-header `BM=128, BN=256` prefill (`N < 512` routed to fast `k_p64_dequant_f16_t` + rocBLAS), and universal `k_p64_dequant_f16_t` fallback.
+  - **Tier 2 (28-Quant Unrepacked Fallback):** Covers `IQ3_K`, `IQ5_K`, `IQ6_K` and non-planar shapes (`GGML_CUDA_QUANT_WMMA_PLANAR=0`).
+  - **Accuracy verified on CT121 (`gfx1100`):** 161/161 unit tests PASS (`25/25` Planar64 types × 6 modes = 150/150, plus 8 heterogeneous multi-mat and 3 dynamic GLU tests, `cos > 0.99998`, 0 failures) + end-to-end 30B `IQ3_S` greedy parity verified.
+- **Autopilot (`common/valinor-autopilot.{h,cpp}`, `tests/test-valinor-autopilot.cpp`):**
+  - Auto-enables `LLAMA_DFLASH_TREE=1` (`alpha=0.7, minp=0.0`), `GGML_CUDA_Q4K_PLANAR=1` (on `Q4_K`-majority `muse-glimmer`), and `GGML_CUDA_QUANT_WMMA=1` (on RDNA3/4 `muse-glimmer`, skipping tensors already repacked by `q4k-planar`) under `VALINOR_NEXTGEN_PERF=1`; every feature independently overrideable (`=0`). `test-valinor-autopilot` passes all checks.
+- **Verified BetterBench `--quick` & Concurrency on CT121 (1× and 2× RX 7900 XT, ROCm 10.2, Pure Autopilot):**
+  - **`Muse-Glimmer-1.5-30B UD-Q4_K_XL`:** 1× GPU **`131.2 t/s`** (`+53.2%` vs Dec 21 `85.6 t/s`, `131k` ctx, `5.38 tok/upd`, `1,095–1,154 t/s` prefill); 2× TP **`174.8 t/s`** (`+43.8%` vs Dec 21 `121.6 t/s`, `270.0 t/s` Summary peak, `1,587–1,757 t/s` prefill); `-np 8` `S=8` concurrency **`365.3 t/s`** ovlp (`340.4` span, `GapP99 37.0 ms`, `99.3%` of `367.9 t/s` no-draft).
+  - **`Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S` (`12.51 GiB`, 13 mixed quant types):** 1× GPU **`129.5 t/s`** (`+65.0%` vs `78.5 t/s` pre-Planar64, **`37.9 ms/step`** vs `39.8 ms` on `UD-Q4_K_XL`, `360 ms` TTFT, full **`262k` ctx** on 20 GiB, `1,115–1,138 t/s` prefill); 2× TP **`166.3 t/s`** (`+36.4%` vs `121.9 t/s`, **`27.9 ms/step`** vs `28.5 ms` on `UD-Q4_K_XL`, `279 ms` TTFT, `1,637–1,730 t/s` prefill).
+
+---
+
 ## 2026-12-22 — DFlash2 Lossless Speculative Rejection Sampling, `set_state` Reset Fix, & NemoChonk `CONF=0.20`
 
 - **DFlash2 Lossless Speculative Rejection Sampling (`ggml/src/ggml-cuda/{dflash2.cuh,dflash2-strata.cuh,dflash2-kernels.cu,dflash2.cu}`, `common/speculative.cpp`, `common/sampling.cpp`):**

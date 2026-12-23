@@ -64,24 +64,51 @@ __global__ void df2_gather_rows_kernel(const uint8_t * __restrict__ src, int64_t
 }
 
 // In-graph compute gather of n_new tap rows from target device pointers (replaces 5x SDMA cudaMemcpy2DAsync).
-// d_meta[35] = row0, d_meta[36] = use_dev_taps (0 => host taps already in landing).
+// d_meta[35] = row0, d_meta[36] = use_dev_taps (0 => host taps already in landing; 1 => contiguous row0+row; 2 => indirect d_meta[42+row]).
 __global__ void df2_gather_taps_indirect_kernel(const uint64_t * __restrict__ m_ptrs, const int32_t * __restrict__ d_meta,
                                                 int n_taps, int N, int n_new, float * __restrict__ landing) {
-    if (d_meta[36] == 0) {
+    const int mode = d_meta[36];
+    if (mode == 0) {
         return;
     }
     const int row  = blockIdx.y;
     const int tap  = blockIdx.z;
-    const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
-    const int N4   = N >> 2;
-    if (row >= n_new || tap >= n_taps || col4 >= N4) {
+    if (row >= n_new || tap >= n_taps) {
         return;
     }
-    const int row0 = d_meta[35];
-    const float * src = reinterpret_cast<const float *>(((const volatile uint64_t *) m_ptrs)[tap]);
-    const float4 v = reinterpret_cast<const float4 *>(src + (size_t) (row0 + row) * N)[col4];
+    __shared__ const float * s_src;
+    if (threadIdx.x == 0) {
+        s_src = reinterpret_cast<const float *>(((const volatile uint64_t *) m_ptrs)[tap]);
+    }
+    __syncthreads();
+    const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int N4   = N >> 2;
+    if (col4 >= N4) {
+        return;
+    }
+    const int src_row = (mode == 2) ? d_meta[42 + row] : (d_meta[35] + row);
+    const float4 v = reinterpret_cast<const float4 *>(s_src + (size_t) src_row * N)[col4];
     float4 * dst = reinterpret_cast<float4 *>(landing + ((size_t) row * n_taps + tap) * N);
     dst[col4] = v;
+}
+
+// Conditional in-graph export of selector top-K tokens & pairwise bigram scores for branching tree construction.
+// d_meta[41] = want_tree (0 => no-op).
+__global__ void df2_export_tree_kernel(const int32_t * __restrict__ d_meta,
+                                       const int32_t * __restrict__ toptok,
+                                       const float   * __restrict__ pair_sc,
+                                       int32_t       * __restrict__ m_tree_tok,
+                                       float         * __restrict__ m_tree_pair,
+                                       int n_tok, int n_pair) {
+    if (d_meta[41] == 0) {
+        return;
+    }
+    for (int i = threadIdx.x; i < n_tok; i += blockDim.x) {
+        m_tree_tok[i] = toptok[i];
+    }
+    for (int i = threadIdx.x; i < n_pair; i += blockDim.x) {
+        m_tree_pair[i] = pair_sc[i];
+    }
 }
 
 // Direct compute gather for prompt context_dev chunks (up to 64 rows per launch, zero host round-trip / zero SDMA).
@@ -89,13 +116,20 @@ __global__ void df2_gather_taps_direct_kernel(const uint64_t * __restrict__ m_pt
                                               float * __restrict__ dst_buf) {
     const int row  = blockIdx.y;
     const int tap  = blockIdx.z;
-    const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
-    const int N4   = N >> 2;
-    if (row >= n_rows || tap >= n_taps || col4 >= N4) {
+    if (row >= n_rows || tap >= n_taps) {
         return;
     }
-    const float * src = reinterpret_cast<const float *>(((const volatile uint64_t *) m_ptrs)[tap]);
-    const float4 v = reinterpret_cast<const float4 *>(src + (size_t) (row0 + row) * N)[col4];
+    __shared__ const float * s_src;
+    if (threadIdx.x == 0) {
+        s_src = reinterpret_cast<const float *>(((const volatile uint64_t *) m_ptrs)[tap]);
+    }
+    __syncthreads();
+    const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int N4   = N >> 2;
+    if (col4 >= N4) {
+        return;
+    }
+    const float4 v = reinterpret_cast<const float4 *>(s_src + (size_t) (row0 + row) * N)[col4];
     float4 * dst = reinterpret_cast<float4 *>(dst_buf + ((size_t) row * n_taps + tap) * N);
     dst[col4] = v;
 }
@@ -268,6 +302,8 @@ struct ggml_cuda_dflash2 {
     static constexpr int kMetaTempBits = 38;  // float bits of draft temperature (0 = greedy)
     static constexpr int kMetaSeed     = 39;  // uint32_t per-round PRNG seed
     static constexpr int kMetaWantQ    = 40;  // 1 = sample from softmax(sc / temp) & export top_k q
+    static constexpr int kMetaWantTree = 41;  // 1 = export toptok + pair_scratch for host tree construction
+    static constexpr int kMetaCtxRows  = 42;  // [42..57] indirect target layer_inp row indices when dev_taps == 2
     static constexpr int kMetaSize     = 64;
 
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
@@ -337,6 +373,8 @@ struct ggml_cuda_dflash2 {
     float    * out_prob = nullptr;
     int32_t  * h_out_q_tok = nullptr, * out_q_tok = nullptr;
     float    * h_out_q_prob = nullptr, * out_q_prob = nullptr;
+    int32_t  * h_tree_tok = nullptr, * m_tree_tok = nullptr;
+    float    * h_tree_pair = nullptr, * m_tree_pair = nullptr;
 
     float    * kring[8]   = {}, * vring[8]   = {};
     uint16_t * kring16[8] = {}, * vring16[8] = {};
@@ -526,6 +564,8 @@ struct ggml_cuda_dflash2 {
         if (h_out)              { cudaFreeHost(h_out); }
         if (h_out_q_tok)        { cudaFreeHost(h_out_q_tok); }
         if (h_out_q_prob)       { cudaFreeHost(h_out_q_prob); }
+        if (h_tree_tok)         { cudaFreeHost(h_tree_tok); }
+        if (h_tree_pair)        { cudaFreeHost(h_tree_pair); }
         if (h_batch_meta)       { cudaFreeHost(h_batch_meta); }
         if (h_embd_batch)       { cudaFreeHost(h_embd_batch); }
         if (h_out_batch)        { cudaFreeHost(h_out_batch); }
@@ -932,6 +972,11 @@ struct ggml_cuda_dflash2 {
         h_out_q_tok = (int32_t *) hd; out_q_tok = (int32_t *) dd;
         if (!mapped((size_t) kMaxRows * 32 * 4, &hd, &dd)) { err = "dflash2: mapped q_prob"; return false; }
         h_out_q_prob = (float *) hd; out_q_prob = (float *) dd;
+        if (!mapped((size_t) kMaxDrafts * 32 * 4, &hd, &dd)) { err = "dflash2: mapped tree_tok"; return false; }
+        h_tree_tok = (int32_t *) hd; m_tree_tok = (int32_t *) dd;
+        const size_t max_pair_n = (size_t) (1 + (kMaxDrafts - 1) * 32) * 32u;
+        if (!mapped(max_pair_n * 4, &hd, &dd)) { err = "dflash2: mapped tree_pair"; return false; }
+        h_tree_pair = (float *) hd; m_tree_pair = (float *) dd;
         if (max_batch > 1) {
             if (!mapped((size_t) batch_meta_ints * 4, &hd, &dd)) { err = "dflash2: mapped batch meta"; return false; }
             h_batch_meta = (int32_t *) hd; m_batch_meta = (int32_t *) dd;
@@ -1314,6 +1359,9 @@ struct ggml_cuda_dflash2 {
                        out_tok, out_prob, cs, cb_fmt, pair_scratch, top_k,
                        d_meta + kMetaTempBits, reinterpret_cast<const uint32_t *>(d_meta + kMetaSeed),
                        d_meta + kMetaWantQ, out_q_tok, out_q_prob);
+        const int tree_n_tok  = ndraft * top_k;
+        const int tree_n_pair = (1 + (ndraft - 1) * top_k) * top_k;
+        df2_export_tree_kernel<<<1, 256, 0, cs>>>(d_meta, toptok, pair_scratch, m_tree_tok, m_tree_pair, tree_n_tok, tree_n_pair);
     }
 
     void profile_round(int n_new, int slot = 0) {
@@ -1544,6 +1592,9 @@ struct ggml_cuda_dflash2 {
                        out_tok, out_prob, cs, cb_fmt, pair_scratch, top_k,
                        d_meta + kMetaTempBits, reinterpret_cast<const uint32_t *>(d_meta + kMetaSeed),
                        d_meta + kMetaWantQ, out_q_tok, out_q_prob);
+        const int tree_n_tok  = ndraft * top_k;
+        const int tree_n_pair = (1 + (ndraft - 1) * top_k) * top_k;
+        df2_export_tree_kernel<<<1, 256, 0, cs>>>(d_meta, toptok, pair_scratch, m_tree_tok, m_tree_pair, tree_n_tok, tree_n_pair);
         rec(ev_sel);
         cudaStreamSynchronize(cs);
 
@@ -2283,6 +2334,44 @@ bool ggml_backend_cuda_dflash2_context_dev(ggml_cuda_dflash2 * d, const float * 
     return ggml_backend_cuda_dflash2_context_dev_slot(d, 0, layers, n_layers, row0, n, pos0);
 }
 
+bool ggml_backend_cuda_dflash2_context_dev_rows_slot(ggml_cuda_dflash2 * d, int slot, const float * const * layers, int n_layers, const int32_t * row_idxs, int n, int64_t pos0) {
+    if (n <= 0) {
+        return true;
+    }
+    if (!d || !row_idxs || n > ggml_cuda_dflash2::kMaxRows || slot < 0 || slot >= d->n_slots) {
+        return false;
+    }
+    if (d->evicted && !ggml_backend_cuda_dflash2_restore_vram(d)) {
+        return false;
+    }
+    if (!layers || n_layers != (int) d->taps.size() || !ggml_backend_cuda_dflash2_ptrs_local(d, layers, n_layers)) {
+        return false;
+    }
+    df2_device_guard dg(d->device);
+    std::string err;
+    for (int t = 0; t < n_layers; ++t) {
+        d->h_tap_ptrs[t] = (uint64_t) (uintptr_t) layers[t];
+    }
+    d->h_meta[ggml_cuda_dflash2::kMetaEpoch]   = d->slot_epoch[(size_t) slot];
+    d->h_meta[ggml_cuda_dflash2::kMetaDevTaps] = 2;
+    for (int i = 0; i < n; ++i) {
+        d->h_meta[ggml_cuda_dflash2::kMetaCtxRows + i] = row_idxs[i];
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    df2_copy_i32_kernel<<<1, ggml_cuda_dflash2::kMetaSize, 0, d->cs>>>(d->m_meta, d->d_meta, ggml_cuda_dflash2::kMetaSize);
+    const dim3 ggrid((unsigned) (((d->N >> 2) + 255) / 256), (unsigned) n, (unsigned) n_layers);
+    df2_gather_taps_indirect_kernel<<<ggrid, 256, 0, d->cs>>>(d->m_tap_ptrs, d->d_meta, n_layers, d->N, n, d->ctx_taps);
+    if (!d->context_chunk_async(d->ctx_taps, n, pos0, err, slot)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return false;
+    }
+    if (cudaStreamSynchronize(d->cs) != cudaSuccess) {
+        std::fprintf(stderr, "dflash2 context_dev_rows: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return false;
+    }
+    return true;
+}
+
 bool ggml_backend_cuda_dflash2_read_dev_taps(ggml_cuda_dflash2 * d, const float * const * layers, int n_layers, int64_t row0, int n_rows, float * out_host) {
     if (!d || !layers || !out_host || n_layers != (int) d->taps.size() || n_rows <= 0 || n_rows > 64 ||
             !ggml_backend_cuda_dflash2_ptrs_local(d, layers, n_layers)) {
@@ -2303,7 +2392,10 @@ bool ggml_backend_cuda_dflash2_read_dev_taps(ggml_cuda_dflash2 * d, const float 
 static bool df2_draft_single_slot(ggml_cuda_dflash2 * d, int slot, const float * const * layers, int n_layers, int64_t row0, const float * taps_host,
                                   int n_new, int64_t pos0, int32_t anchor, const float * anchor_embd, int32_t * drafts, float * probs, int max_out,
                                   float temp = 0.0f, uint32_t seed = 0, int32_t q_stride = 0,
-                                  int32_t * q_tok = nullptr, float * q_prob = nullptr, int32_t * out_top_k = nullptr) {
+                                  int32_t * q_tok = nullptr, float * q_prob = nullptr, int32_t * out_top_k = nullptr,
+                                  const int32_t * dev_row_idxs = nullptr, bool want_tree = false,
+                                  int32_t * tree_tok = nullptr, float * tree_pair = nullptr,
+                                  int32_t * out_tree_rows = nullptr, int32_t * out_tree_k = nullptr) {
     if (!d || !d->bound || slot < 0 || slot >= d->n_slots || n_new < 0 || n_new > d->B) {
         return false;
     }
@@ -2342,9 +2434,16 @@ static bool df2_draft_single_slot(ggml_cuda_dflash2 * d, int slot, const float *
     d->h_meta[ggml_cuda_dflash2::kMetaAncPos]  = (int32_t) s;
     d->h_meta[ggml_cuda_dflash2::kMetaEpoch]   = d->slot_epoch[(size_t) slot];
     d->h_meta[ggml_cuda_dflash2::kMetaRow0]    = (int32_t) row0;
-    d->h_meta[ggml_cuda_dflash2::kMetaDevTaps] = use_dev_taps ? 1 : 0;
+    const bool use_indirect_rows = use_dev_taps && dev_row_idxs != nullptr;
+    d->h_meta[ggml_cuda_dflash2::kMetaDevTaps] = use_indirect_rows ? 2 : (use_dev_taps ? 1 : 0);
+    if (use_indirect_rows) {
+        for (int i = 0; i < n_new && i < ggml_cuda_dflash2::kMaxRows; ++i) {
+            d->h_meta[ggml_cuda_dflash2::kMetaCtxRows + i] = dev_row_idxs[i];
+        }
+    }
     d->h_meta[ggml_cuda_dflash2::kMetaDevEmbd] = use_dev_embd ? 1 : 0;
     const bool want_q = (!d->is_dspine && temp > 0.0f && q_tok != nullptr && q_prob != nullptr && q_stride >= d->top_k);
+    const bool do_tree = (!d->is_dspine && want_tree && tree_tok != nullptr && tree_pair != nullptr && d->ndraft >= 1);
     int32_t tbits = 0;
     if (want_q) {
         std::memcpy(&tbits, &temp, sizeof(int32_t));
@@ -2352,6 +2451,7 @@ static bool df2_draft_single_slot(ggml_cuda_dflash2 * d, int slot, const float *
     d->h_meta[ggml_cuda_dflash2::kMetaTempBits] = tbits;
     d->h_meta[ggml_cuda_dflash2::kMetaSeed]     = (int32_t) seed;
     d->h_meta[ggml_cuda_dflash2::kMetaWantQ]    = want_q ? 1 : 0;
+    d->h_meta[ggml_cuda_dflash2::kMetaWantTree] = do_tree ? 1 : 0;
     if (!use_dev_embd) {
         std::memcpy(d->h_embd, anchor_embd, (size_t) N * 4);
     }
@@ -2504,6 +2604,17 @@ static bool df2_draft_single_slot(ggml_cuda_dflash2 * d, int slot, const float *
     } else if (out_top_k) {
         *out_top_k = 0;
     }
+    if (do_tree) {
+        const int n_tok  = d->ndraft * d->top_k;
+        const int n_pair = (1 + (d->ndraft - 1) * d->top_k) * d->top_k;
+        if (out_tree_rows) { *out_tree_rows = d->ndraft; }
+        if (out_tree_k)    { *out_tree_k    = d->top_k; }
+        std::memcpy(tree_tok,  d->h_tree_tok,  (size_t) n_tok  * sizeof(int32_t));
+        std::memcpy(tree_pair, d->h_tree_pair, (size_t) n_pair * sizeof(float));
+    } else {
+        if (out_tree_rows) { *out_tree_rows = 0; }
+        if (out_tree_k)    { *out_tree_k    = 0; }
+    }
     d->rounds++;
     return true;
 }
@@ -2533,7 +2644,8 @@ bool ggml_backend_cuda_dflash2_draft_batch(ggml_cuda_dflash2 * d, const ggml_cud
             const auto & r = reqs[i];
             if (!df2_draft_single_slot(d, r.slot, r.use_dev_taps ? dev_layers : nullptr, r.use_dev_taps ? n_layers : 0,
                                        r.row0, r.taps_host, r.n_new, r.pos0, r.anchor, r.anchor_embd, r.drafts, r.probs, r.max_drafts,
-                                       r.temp, r.seed, r.q_stride, r.q_tok, r.q_prob, r.out_top_k)) {
+                                       r.temp, r.seed, r.q_stride, r.q_tok, r.q_prob, r.out_top_k,
+                                       r.dev_row_idxs, r.want_tree != 0, r.tree_tok, r.tree_pair, r.out_tree_rows, r.out_tree_k)) {
                 return false;
             }
         }
@@ -2557,7 +2669,8 @@ bool ggml_backend_cuda_dflash2_draft_batch(ggml_cuda_dflash2 * d, const ggml_cud
             const auto & r = reqs[i0];
             if (!df2_draft_single_slot(d, r.slot, r.use_dev_taps ? dev_layers : nullptr, r.use_dev_taps ? n_layers : 0,
                                        r.row0, r.taps_host, r.n_new, r.pos0, r.anchor, r.anchor_embd, r.drafts, r.probs, r.max_drafts,
-                                       r.temp, r.seed, r.q_stride, r.q_tok, r.q_prob, r.out_top_k)) {
+                                       r.temp, r.seed, r.q_stride, r.q_tok, r.q_prob, r.out_top_k,
+                                       r.dev_row_idxs, r.want_tree != 0, r.tree_tok, r.tree_pair, r.out_tree_rows, r.out_tree_k)) {
                 return false;
             }
         } else {

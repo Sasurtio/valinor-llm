@@ -128,6 +128,17 @@ struct llama_memory_stage_pair : public llama_memory_i {
 
     bool get_can_shift() const override { return own->get_can_shift() && first->get_can_shift(); }
 
+    bool supports_tree() const override { return own->supports_tree() && first->supports_tree(); }
+    void set_tree_mask(llama_seq_id seq_id, const uint32_t * anc_masks, int32_t n_nodes) override {
+        own->set_tree_mask(seq_id, anc_masks, n_nodes);
+        first->set_tree_mask(seq_id, anc_masks, n_nodes);
+    }
+    bool commit_tree(llama_seq_id seq_id, uint32_t keep_mask) override {
+        const bool a = own->commit_tree(seq_id, keep_mask);
+        const bool b = first->commit_tree(seq_id, keep_mask);
+        return a && b;
+    }
+
     void clear(bool data) override { own->clear(data); first->clear(data); }
 
     void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const override { own->get_lendable_kv(out); }
@@ -7686,6 +7697,37 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     }
 
     return mem->get_can_shift();
+}
+
+bool llama_memory_supports_tree(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->supports_tree();
+}
+
+void llama_memory_set_tree_mask(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+      const uint32_t * anc_masks,
+               int32_t n_nodes) {
+    if (!mem) {
+        return;
+    }
+
+    mem->set_tree_mask(seq_id, anc_masks, n_nodes);
+}
+
+bool llama_memory_commit_tree(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+              uint32_t keep_mask) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->commit_tree(seq_id, keep_mask);
 }
 
 // llama state API

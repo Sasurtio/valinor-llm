@@ -143,6 +143,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `LLAMA_DFLASH_NATIVE` | `1` | `1` | Use Valinor's native RDNA3/RDNA4 GPU DFlash2 engine (supports up to 32 concurrent slots; `0` forces ggml fallback). |
+| `LLAMA_DFLASH_TREE` | `0` | `1` (single-slot `muse-glimmer` DFlash2) | Enable 15-node branching tree speculative verification (`LLAMA_DFLASH_TREE_ALPHA`, default `0.7`; `LLAMA_DFLASH_TREE_MINP`, default `0.0`). |
 | `LLAMA_SPEC_CONC_NMAX` | auto (`3,3,0,0` dense; `7,5,3,2` MoE) | auto | Comma-separated 4-tuple of max draft tokens per active slot bucket (`S=2`, `S=3..4`, `S=5..6`, `S≥7`); `0` cleanly bypasses drafting with zero per-step overhead. |
 | `LLAMA_DECODE_DEADLINE_MS` | `0` | `200` when `--parallel > 1`, `0` otherwise | Runtime override for `--decode-deadline-ms` (`0` disables preemptive chunking). |
 | `LLAMA_DFLASH_NT` | `0` | `1` (Qwen DFlash2) | Use non-temporal loads (`HIP_NT`) in RDNA3 `Q8_0` DFlash2 GEMMs. |
@@ -165,6 +166,8 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `GGML_CUDA_RDNA_HEAD` | `1` | `1` | Enable RDNA3 Wave32 LM-head GEMV kernel optimization. |
+| `GGML_CUDA_Q4K_PLANAR` | `0` | `1` (RDNA3/4 `Q4_K`-majority `muse-glimmer`) | In-place 32-row tiled planar `Q4_K` FP16 WMMA decode/SwiGLU/multi-mat/prefill engine (`0` extra VRAM, eliminates `quantize_q8_1`). |
+| `GGML_CUDA_QUANT_WMMA` | `0` | `1` (RDNA3/4 `muse-glimmer`) | Universal 28-quant FP16 WMMA engine (25-quant in-place 64-row Planar64 with 625-pair fused SwiGLU & heterogeneous multi-mat + Tier-2 unrepacked fallback; sub-knobs: `GGML_CUDA_QUANT_WMMA_PLANAR`, `GGML_CUDA_QUANT_WMMA_GLU`, `GGML_CUDA_QUANT_WMMA_PREFILL`, `GGML_CUDA_QUANT_WMMA_TWG`). |
 | `LLAMA_FA_INLINE_KV` | `1` | `1` | Enable inline `Q8_0`/`Q4_0` and `Q8_0`/`Q8_0` KV dequantization inside the WMMA FlashAttention kernel (`0` forces legacy fallback). |
 | `LLAMA_KV_PAD` | auto (`256` on dense `muse-glimmer` multi-slot) | auto | Coarse `n_kv` padding quantum to maximize HIP Graph reuse across concurrent decode streams. |
 | `GGML_CUDA_MMVQ_MAX_BATCH` | `8` | `8` | Maximum batch-M token count routed to MMVQ before switching to MMQ/WMMA GEMM. |

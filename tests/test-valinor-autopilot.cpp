@@ -1131,20 +1131,22 @@ static void test_nextgen_perf_autopilot_profile() {
     }
 }
 
-static valinor_model_snapshot make_muse_glimmer(uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0, uint64_t mmproj_mib = 0) {
+static valinor_model_snapshot make_muse_glimmer(uint64_t dense_mib, valinor_draft_kind draft = VALINOR_DRAFT_NONE, uint64_t draft_mib = 0, uint64_t mmproj_mib = 0, uint64_t q4k_dense_mib = 0, uint64_t qwmma_dense_mib = 0) {
     valinor_model_snapshot m;
-    m.probed       = true;
-    m.path         = "/models/Muse-Glimmer-1.5-30B.gguf";
-    m.arch         = "muse-glimmer";
-    m.block_count  = 52;
-    m.expert_count = 0;
-    m.split_count  = 1;
-    m.expert_bytes = 0;
-    m.dense_bytes  = dense_mib * 1024ull * 1024ull;
-    m.total_bytes  = m.dense_bytes;
-    m.draft_kind   = draft;
-    m.draft_bytes  = draft_mib * 1024ull * 1024ull;
-    m.mmproj_bytes = mmproj_mib * 1024ull * 1024ull;
+    m.probed            = true;
+    m.path              = "/models/Muse-Glimmer-1.5-30B.gguf";
+    m.arch              = "muse-glimmer";
+    m.block_count       = 52;
+    m.expert_count      = 0;
+    m.split_count       = 1;
+    m.expert_bytes      = 0;
+    m.dense_bytes       = dense_mib * 1024ull * 1024ull;
+    m.q4k_dense_bytes   = q4k_dense_mib * 1024ull * 1024ull;
+    m.qwmma_dense_bytes = (qwmma_dense_mib > 0 ? qwmma_dense_mib : q4k_dense_mib) * 1024ull * 1024ull;
+    m.total_bytes       = m.dense_bytes;
+    m.draft_kind      = draft;
+    m.draft_bytes     = draft_mib * 1024ull * 1024ull;
+    m.mmproj_bytes    = mmproj_mib * 1024ull * 1024ull;
     if (draft != VALINOR_DRAFT_NONE) {
         m.draft_path = "/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
     }
@@ -1164,7 +1166,7 @@ static void test_muse_glimmer_quants_and_tp() {
         hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
         hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
 
-        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 1955), {});
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 1955, 14220), {});
         CHECK(plan.active);
         CHECK(plan.use_tp);
         CHECK(!plan.add_cpu_moe);
@@ -1173,17 +1175,68 @@ static void test_muse_glimmer_quants_and_tp() {
         CHECK(plan.n_ctx == 262144);
         CHECK(plan.n_batch == 4096);
         CHECK(plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
-        CHECK(plan.spec_n_max == 7);
+        CHECK(plan.spec_n_max == 15);
         CHECK(find_env(plan, "LLAMA_TP") == "1");
         CHECK(find_env(plan, "GGML_TP_FP16") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_Q4K_PLANAR") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_QUANT_WMMA") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_HEAD_Q4") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_WEIGHT_Q4") == "1");
-        CHECK(find_env(plan, "LLAMA_DFLASH_G") == "22.0,22.8,23.6,24.4,25.2,26.0,26.8,27.6");
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE_ALPHA") == "0.7");
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE_MINP") == "0.0");
+        CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN") == "15");
+        CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP") == "6");
+        CHECK(find_env(plan, "LLAMA_DFLASH_G") == "24.5,24.7,24.9,25.1,25.3,25.5,25.7,25.9");
         CHECK(find_env(plan, "GGML_CUDA_ROUTER_F16_PAIR").empty());
         CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
         CHECK(find_env(plan, "GGML_TP_EXPERT_PCT0").empty());
         CHECK(valinor_format_plan_summary(plan, false).find("TP=2 (dense)") != std::string::npos);
+    }
+    // 1b) Heterogeneous IQ3_S (12.5 GiB: ~10.0 GiB qwmma quants, ~1.4% Q4_K) + DFlash2 ->
+    //     Universal quant-wmma enabled (no Q4K planar repack), 15-node branching tree unlocked on both 1x and 2x TP!
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 128));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 128));
+
+        const auto m_iq3 = make_muse_glimmer(12820, VALINOR_DRAFT_DFLASH2, 1792, 0, 180, 10237);
+        const auto p2 = valinor_compute_plan(hw, m_iq3, {});
+        CHECK(p2.active && p2.use_tp);
+        CHECK(p2.spec_n_max == 15);
+        CHECK(find_env(p2, "GGML_CUDA_Q4K_PLANAR").empty());
+        CHECK(find_env(p2, "GGML_CUDA_QUANT_WMMA") == "1");
+        CHECK(find_env(p2, "LLAMA_DFLASH_TREE") == "1");
+        CHECK(find_env(p2, "LLAMA_DFLASH_LOOKUP_CHAIN") == "15");
+        CHECK(find_env(p2, "LLAMA_DFLASH_G") == "24.5,24.7,24.9,25.1,25.3,25.5,25.7,25.9");
+
+        hw.gpus.resize(1);
+        const auto p1 = valinor_compute_plan(hw, m_iq3, {});
+        CHECK(p1.active && !p1.use_tp);
+        CHECK(p1.n_ctx == 262144);
+        CHECK(p1.spec_n_max == 15);
+        CHECK(find_env(p1, "GGML_CUDA_QUANT_WMMA") == "1");
+        CHECK(find_env(p1, "LLAMA_DFLASH_TREE") == "1");
+        CHECK(find_env(p1, "LLAMA_DFLASH_G") == "34.5,34.7,34.9,35.1,35.3,35.5,35.7,35.9");
+
+        // Disabling GGML_CUDA_QUANT_WMMA=0 drops back to 4-node tree + non-WMMA curve
+        valinor_user_overrides ov_noqwmma;
+        ov_noqwmma.quant_wmma_off = true;
+        const auto p1_noq = valinor_compute_plan(hw, m_iq3, ov_noqwmma);
+        CHECK(p1_noq.spec_n_max == 4);
+        CHECK(find_env(p1_noq, "GGML_CUDA_QUANT_WMMA").empty());
+        CHECK(find_env(p1_noq, "LLAMA_DFLASH_LOOKUP_CHAIN") == "7");
+
+        // User LLAMA_DFLASH_TREE=0 falls back cleanly to linear n_max=7
+        valinor_user_overrides ov_notree;
+        ov_notree.dflash_tree_off = true;
+        const auto p1_lin = valinor_compute_plan(hw, m_iq3, ov_notree);
+        CHECK(p1_lin.spec_n_max == 7);
+        CHECK(find_env(p1_lin, "LLAMA_DFLASH_TREE").empty());
     }
     // 2) Dual 7900 XT (20+20 GiB) + Q8_0 (27.6 GiB) + DFlash2 -> fits in TP=2, auto enables Q4 draft weights+head
     {
@@ -1278,9 +1331,12 @@ static void test_muse_glimmer_quants_and_tp() {
         valinor_user_overrides ov;
         ov.parallel_explicit = true;
         ov.parallel_value    = 2;
-        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1790), ov);
+        const auto plan = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1790, 0, 14220), ov);
         CHECK(plan.active);
         CHECK(plan.use_tp);
+        CHECK(plan.spec_n_max == 7);
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE").empty());
+        CHECK(find_env(plan, "GGML_CUDA_Q4K_PLANAR") == "1");
         CHECK(find_env(plan, "LLAMA_TP_VOCAB_SPLIT").empty());
 
         valinor_user_overrides ov_nonat = ov;

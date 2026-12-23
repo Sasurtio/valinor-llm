@@ -379,10 +379,17 @@ void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggm
         cudaStream_t stream, const void * x16 = nullptr, const ggml_cuda_dense_f16_res * res = nullptr);
 
 void ggml_cuda_mul_mat_q(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_tensor * x_scale, const ggml_tensor * mm_node) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+    if (x_scale) {
+        GGML_ASSERT(src0->type == GGML_TYPE_NVFP4 && x_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(x_scale) &&
+            ggml_nelements(x_scale) == (ids ? src0->ne[2] : 1));
+    }
+    const ggml_tensor * mm_t = mm_node ? mm_node : dst;
+    const float * x_scale_d  = x_scale ? (const float *) x_scale->data : nullptr;
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
@@ -438,7 +445,7 @@ void ggml_cuda_mul_mat_q(
 
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
-    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0, dst, cc);
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0, mm_t, cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
@@ -447,15 +454,15 @@ void ggml_cuda_mul_mat_q(
     // the scratch the scheduler placed in the compute buffer (GGML_SCHED_SCRATCH_SRC), else pool memory;
     // a node sharing the previous node's scratch and key finds its quantized activation (and ids) there
     int64_t key[GGML_CUDA_MMQ_SCRATCH_KEY] = {0};
-    const size_t        scratch_need = ggml_cuda_mmq_scratch_size(dst, cc, key);
-    const ggml_tensor * scratch_t    = dst->src[GGML_SCHED_SCRATCH_SRC];
+    const size_t        scratch_need = ggml_cuda_mmq_scratch_size(mm_t, cc, key);
+    const ggml_tensor * scratch_t    = mm_t->src[GGML_SCHED_SCRATCH_SRC];
     char * scratch = scratch_need > 0 && scratch_t && scratch_t->data && ggml_nbytes(scratch_t) >= scratch_need ?
         (char *) scratch_t->data : nullptr;
     const bool scratch_reuse = scratch && ctx.mmq_scratch_last == scratch_t &&
         memcmp(ctx.mmq_scratch_key, key, sizeof(key)) == 0;
     ctx.mmq_scratch_last = scratch ? scratch_t : nullptr;
     memcpy(ctx.mmq_scratch_key, key, sizeof(key));
-    const mmq_scratch_layout scratch_l = scratch ? mmq_scratch_get_layout(dst, cc) : mmq_scratch_layout();
+    const mmq_scratch_layout scratch_l = scratch ? mmq_scratch_get_layout(mm_t, cc) : mmq_scratch_layout();
 
     int J_best        = 0;
     int nthreads_best = 0;
@@ -575,13 +582,14 @@ void ggml_cuda_mul_mat_q(
                                 ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
         const int64_t s13 = ne12*s12;
 
-        const mmq_args args = {
+        mmq_args args = {
             src0_d, src0->type, (const int *) src1_q8_1, nullptr, nullptr, dst_d,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ne1, J_best};
+        args.x_scale = x_scale_d;
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -608,7 +616,7 @@ void ggml_cuda_mul_mat_q(
     // opt-in negative expert id support (NemoChonk direct-VRAM TP/EP): unowned slots carry id -1
     constexpr int32_t GGML_MUL_MAT_ID_ALLOW_NEG_PARAM = 11;
     constexpr int32_t GGML_MUL_MAT_ID_ALLOW_NEG_MAGIC = 0x4e454731;
-    const bool allow_neg = ggml_get_op_params_i32(dst, GGML_MUL_MAT_ID_ALLOW_NEG_PARAM) == GGML_MUL_MAT_ID_ALLOW_NEG_MAGIC;
+    const bool allow_neg = ggml_get_op_params_i32(mm_t, GGML_MUL_MAT_ID_ALLOW_NEG_PARAM) == GGML_MUL_MAT_ID_ALLOW_NEG_MAGIC;
 
     if (!scratch_reuse) {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
@@ -670,13 +678,14 @@ void ggml_cuda_mul_mat_q(
     const int64_t s13 = ne12*s12;
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
-    const mmq_args args = {
+    mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1, ids_dst, expert_bounds, dst_d,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02, ne02, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
         ne12, J_best, ggml_cuda_moe_prefill_table(src0->data)};
+    args.x_scale = x_scale_d;
 
     // the grid over the tiles that hold rows (mmq_tile_remap): each expert's first column tile for J_best, from the
     // bounds mm_ids_helper wrote. GGML_CUDA_MMQ_COMPACT=0: every expert times the batch's tiles, as before
@@ -696,6 +705,7 @@ void ggml_cuda_mul_mat_q(
             a.x             = args.x_experts ? args.x : args.x + g0*src0->nb[2];
             a.x_experts     = args.x_experts ? args.x_experts + g0 : nullptr;
             a.expert_bounds = expert_bounds + g0;
+            a.x_scale       = args.x_scale ? args.x_scale + g0 : nullptr;
             a.nchannels_x   = G;
             a.nchannels_y   = G;
             ggml_cuda_mmq_tile_prefix(expert_bounds + g0, G, J_best, tile_prefix.get(), stream);

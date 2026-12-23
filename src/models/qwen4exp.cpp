@@ -984,6 +984,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     // a shared head without its own embeddings or LM head is built alone only for --fit to measure it, before the target
     // exists (llama_model_share_mtp_io): what the target's tensors would produce stands in, as inputs of the same shape
     ggml_tensor * tok_embd;
+    inp->use_embd = ubatch.token ? 0 : 1;
     if (ubatch.token) {
         if (model.tok_embd && (mtp_pf & 1) && n_tokens > 8 && llama_embd_raw_rows(model.tok_embd)) {
             ggml_tensor * rows = ggml_get_rows_raw(ctx0, model.tok_embd, inp->tokens);

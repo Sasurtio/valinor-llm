@@ -2264,6 +2264,24 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     sched_need_reserve = true;
 }
 
+bool llama_context::set_embeddings_layer_inp_attn(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    // only the hyper-connection graphs have an attention input that differs from the layer input
+    if (value && model.arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+
+    const int8_t mode = value ? 1 : 0;
+    if (cparams.embeddings_layer_inp_attn_mode != mode) {
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_layer_inp_attn_mode = mode;
+
+    return true;
+}
+
 void llama_context::set_embeddings_layer_inp_tail(uint32_t n_tail) {
     cparams.embeddings_layer_inp_tail = n_tail;
     sched_need_reserve = true;
@@ -7302,6 +7320,10 @@ void llama_set_embeddings_layer_inp_pre_norm(llama_context * ctx, bool pre_norm)
     if (ctx) {
         ctx->set_embeddings_layer_inp_pre_norm(pre_norm);
     }
+}
+
+bool llama_set_embeddings_layer_inp_attn(llama_context * ctx, bool value) {
+    return ctx ? ctx->set_embeddings_layer_inp_attn(value) : false;
 }
 
 void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool skip) {

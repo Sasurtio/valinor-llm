@@ -751,6 +751,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     static const char * tap_env = getenv("LLAMA_DFLASH_TAP");
     const bool tap_mix = tap_env && strcmp(tap_env, "mix")  == 0 ? true
                        : tap_env && strcmp(tap_env, "mean") == 0 ? false
+                       : cparams.embeddings_layer_inp_attn_mode >= 0 ? (cparams.embeddings_layer_inp_attn_mode != 0)
                        : model.type == LLM_TYPE_35B_A3B;
     for (int il = il0; il < il1; ++il) {
         const bool tap = !cparams.embeddings_layer_inp_skip && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];

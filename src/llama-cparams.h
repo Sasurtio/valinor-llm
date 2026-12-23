@@ -114,6 +114,9 @@ struct llama_cparams {
     // when true, wide-residual architectures (NemoChonk) emit pre-attn_norm sum_2d (DSpine post_wres_read)
     // instead of post-attn_norm readout (DFlash2 block_readout)
     bool embeddings_layer_inp_pre_norm = false;
+    // DFlash target feature tap override for hyper-connection models (qwen4exp):
+    // -1 = auto (default: attn_input for Qwen4-35B-A3B, layer_input for Qwen3.8), 0 = layer_input, 1 = attn_input
+    int8_t embeddings_layer_inp_attn_mode = -1;
     // when true, suppress emitting/extracting layer_inp tap tensors for the current graph (e.g. non-tail prefill chunks)
     bool embeddings_layer_inp_skip = false;
     // keep res->t_embd (final mixer output before lm_head) resident on GPU for DSpine2

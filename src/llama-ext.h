@@ -18,6 +18,10 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
+// Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
+// instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
+LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

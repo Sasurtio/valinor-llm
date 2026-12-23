@@ -95,6 +95,11 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
 
+// Windows: move faulted pages in a read-only mapped file range [addr, addr + size) out of the process's active
+// working set onto the OS Standby list (immediately reclaiming ullAvailPhys without discarding warm file cache).
+// No-op on non-Windows platforms.
+void llama_release_mapped_working_set(const void * addr, size_t size);
+
 size_t llama_path_max();
 
 // the host memory this process can still take without swapping: the smaller of MemAvailable and, under every cgroup v2

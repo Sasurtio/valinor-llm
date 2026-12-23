@@ -21,6 +21,7 @@
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaHostAllocDefault hipHostMallocDefault
+#define cudaMemcpy2D hipMemcpy2D
 #endif
 
 // ---- include/strata/kernels/dp4a.hpp
@@ -296,12 +297,12 @@ void df2_attention_chunk(int ck);
 /// prefer_tc: on CUDA sm_80+, run ncols <= 8 through the INT8 Tensor Core path (gemm_tc_kernel) so results are bitwise identical to ncols > 8 (gemm_batch_tc_kernel) across prefill, decode, and ring rebuild.
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc = false, bool pre_zeroed = false);
-/// Planar quantization of rows x[ncols][K].
-void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
-/// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
-void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
-/// df2_conv without residual, then quantized (k_conv = 2 or 4).
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int k_conv = 2);
+/// Planar quantization of rows x[ncols][K] (optional K_pad >= K pads each row stride to K_pad with zero blocks).
+void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream, int K_pad = 0);
+/// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized (optional N_pad >= N zero-pads xq/xd row stride).
+void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream, int N_pad = 0);
+/// df2_conv without residual, then quantized (k_conv = 2 or 4, optional H_pad >= H zero-pads xq/xd row stride).
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int k_conv = 2, int H_pad = 0);
 /// silu(gate) * up of `rows` rows of I, quantized.
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream);
 /// GGUF Q8_0 blocks (34 bytes) of a matrix with rows of n_in -> the tiled qs plane and the tiled d plane (count = rows * n_in / 32 blocks).
@@ -310,9 +311,9 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
-/// rows <= 16, H <= 8192 (H a multiple of 32), k_conv = 2 or 4.
+/// rows <= 16, H <= 8192 (H a multiple of 32), k_conv = 2 or 4 (optional H_pad >= H zero-pads xq/xd row stride).
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream, int k_conv = 2);
+                        float eps, void* xq, float* xd, void* stream, int k_conv = 2, int H_pad = 0);
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream);

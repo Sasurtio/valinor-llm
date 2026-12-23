@@ -1616,22 +1616,48 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
             // with the expert arena or the direct load of the registered experts (ggml-cuda: GGML_CUDA_MOE_ARENA_MB, auto
-            // by default on Linux, GGML_CUDA_MOE_PIN_DIRECT), the experts are read from the file with O_DIRECT: not read
-            // ahead into the page cache here (the mapping's ranges left out of its prefetch, as the lazy tensors')
-            static const bool experts_direct = [] {
+            // by default on Linux and when experts exceed free RAM on Windows, GGML_CUDA_MOE_PIN_DIRECT), the experts are
+            // read from the file with direct I/O: not read ahead into the page cache / working set here.
+            const bool experts_direct = [&] {
                 const char * a = getenv("GGML_CUDA_MOE_ARENA_MB");
                 const char * d = getenv("GGML_CUDA_MOE_PIN_DIRECT");
+                if (d && atoi(d) != 0) {
+                    return true;
+                }
 #if defined(__linux__)
-                const bool arena = !a || strcmp(a, "0") != 0;
+                return !a || strcmp(a, "0") != 0;
+#elif defined(_WIN32)
+                if (a && strcmp(a, "0") == 0) {
+                    return false;
+                }
+                if (a && strcmp(a, "auto") != 0 && atoll(a) > 0) {
+                    return true;
+                }
+                // Auto mode on Windows: skip PrefetchVirtualMemory for experts whenever total expert bytes exceed
+                // currently free RAM less margin (avoids faulting 60+ GiB into the working set during model load).
+                size_t expert_bytes = 0;
+                for (const auto & [name, w] : weights_map) {
+                    if (name.find("_exps") != std::string::npos || name.find("_chexps") != std::string::npos) {
+                        expert_bytes += ggml_nbytes(w.tensor);
+                    }
+                }
+                if (expert_bytes == 0) {
+                    return false;
+                }
+                const size_t room = llama_host_room_bytes();
+                const char * m_env = getenv("GGML_CUDA_MOE_ARENA_MARGIN_MB");
+                const size_t margin = (m_env ? (size_t) std::max<long long>(0, atoll(m_env)) : 4096ull) << 20;
+                const size_t usable = (room != SIZE_MAX && room > margin) ? (room - margin) : 0;
+                return room != SIZE_MAX && expert_bytes > usable;
 #else
-                const bool arena = a && strcmp(a, "0") != 0;
+                return a && strcmp(a, "0") != 0;
 #endif
-                return arena || (d && atoi(d) != 0);
             }();
             llama_mmap::ranges no_prefetch = lazy.for_file(idx);
             if (experts_direct) {
                 for (const auto & [name, w] : weights_map) {
-                    if (w.idx == idx && name.find("_exps") != std::string::npos) {
+                    if (w.idx == idx &&
+                            (name.find("_exps") != std::string::npos || name.find("_chexps") != std::string::npos)) {
                         no_prefetch.emplace_back(w.offs, w.offs + ggml_nbytes(w.tensor));
                     }
                 }
@@ -2136,6 +2162,20 @@ bool llama_model_loader::load_all_data(
                     }
                 }
                 LLAMA_LOG_INFO("%s: %.0f MiB of copied tensors dropped from the mapping and the page cache\n", __func__,
+                    dropped / 1048576.0);
+                mmaps_copied.clear();
+            }
+#elif defined(_WIN32)
+            static const bool keep = getenv("LLAMA_LOAD_KEEP_CACHE") && atoi(getenv("LLAMA_LOAD_KEEP_CACHE")) != 0;
+            if (!keep && !mmaps_copied.empty()) {
+                size_t dropped = 0;
+                for (const auto & r : mmaps_copied) {
+                    if (r[0] < mappings.size() && mappings.at(r[0]) && mappings.at(r[0])->addr()) {
+                        llama_release_mapped_working_set((const char *) mappings.at(r[0])->addr() + r[1], r[2]);
+                        dropped += r[2];
+                    }
+                }
+                LLAMA_LOG_INFO("%s: %.0f MiB of copied tensors released from the Windows working set\n", __func__,
                     dropped / 1048576.0);
                 mmaps_copied.clear();
             }

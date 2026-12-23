@@ -8,18 +8,16 @@ using namespace cub;
 #endif // USE_CUB
 
 #include "ssm-scan.cuh"
+#include "convert.cuh"
+#include "../ggml-dev-config.h"
 
 
 // Minimum number of tokens to use SSD (State Space Duality) matmul path instead of scan path.
 // For n_tok <= this threshold, the scan kernel is used (lower overhead for short sequences).
 #define SSM_SSD_MIN_TOKENS 128
 
-// prepare_dt kernel dimensions: one block per (head, seq), each block handles DT_MAX_ITEMS items.
+// prepare_dt kernel block size: one block per (head, seq), streams slabs of BLOCK tokens (no token cap).
 #define SSM_SSD_DT_BLOCK     256
-#define SSM_SSD_DT_MAX_ITEMS  32
-
-// Maximum tokens the SSD path supports, derived from the prepare_dt kernel block capacity.
-#define SSM_SSD_MAX_TOKENS (SSM_SSD_DT_BLOCK * SSM_SSD_DT_MAX_ITEMS)
 
 // Chunk size for chunked SSD. Caps matmul cost at O(chunk^2) per chunk.
 #define SSM_SSD_CHUNK_SIZE 256
@@ -145,11 +143,11 @@ __global__ void __launch_bounds__(d_state, 1)
     ssm_scan_f32_group(
         const float * src0_ptr, const float * src1_ptr, const float * src2_ptr,
         const float * src3_ptr, const float * src4_ptr, const float * src5_ptr,
-        const int32_t * src6_ptr, float * dst_ptr,
-        const int src0_nb2, const int src0_nb3, const int src1_nb2, const int src1_nb3,
+        const int32_t * src6_ptr, const float * dt_bias_ptr, float * dst_ptr,
+        const int src0_nb2, const int src0_nb3, const int s_dst_nb3, const int src1_nb2, const int src1_nb3,
         const int src2_nb1, const int src2_nb2, const int src3_nb1,
         const int src4_nb2, const int src4_nb3, const int src5_nb2, const int src5_nb3,
-        char * s_base, const int64_t s_slot_bytes, const int64_t n_head, const int64_t d_head, const int64_t n_group, const int64_t n_tok, const int64_t K) {
+        char * s_base, const int64_t s_slot_bytes, const int64_t n_head, const int64_t d_head, const int64_t n_group, const int64_t n_tok, const int64_t dst_n_tok, const int64_t K) {
     const float   * GGML_CUDA_RESTRICT src0 = src0_ptr;
     const float   * GGML_CUDA_RESTRICT src1 = src1_ptr;
     const float   * GGML_CUDA_RESTRICT src2 = src2_ptr;
@@ -157,6 +155,7 @@ __global__ void __launch_bounds__(d_state, 1)
     const float   * GGML_CUDA_RESTRICT src4 = src4_ptr;
     const float   * GGML_CUDA_RESTRICT src5 = src5_ptr;
     const int32_t * GGML_CUDA_RESTRICT src6 = src6_ptr;
+    const float   * GGML_CUDA_RESTRICT dt_bias = dt_bias_ptr;
     float         * GGML_CUDA_RESTRICT dst  = dst_ptr;
 
     const int warp     = threadIdx.x / WARP_SIZE;
@@ -177,14 +176,15 @@ __global__ void __launch_bounds__(d_state, 1)
     const int group_off = (head_idx / (n_head / n_group)) * d_state * sizeof(float);
 
     // TODO: refactor strides to be in elements/floats instead of bytes to be cleaner and consistent with the rest of the codebase
-    const float * s0_warp = (const float *) ((const char *) src0 + src6[seq_idx] * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
+    const int64_t s0_seq  = src6 ? (int64_t) src6[seq_idx] : (int64_t) seq_idx;
+    const float * s0_warp = (const float *) ((const char *) src0 + s0_seq * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
     const float * x_warp  = (const float *) ((const char *) src1 + (seq_idx * src1_nb3) + (warp_idx * sizeof(float)));
     const float * dt_warp = (const float *) ((const char *) src2 + (seq_idx * src2_nb2) + head_idx * sizeof(float));
     const float * A_warp  = (const float *) ((const char *) src3 + head_idx * src3_nb1);
     const float * B_warp  = (const float *) ((const char *) src4 + (seq_idx * src4_nb3) + (group_off));
     const float * C_warp  = (const float *) ((const char *) src5 + (seq_idx * src5_nb3) + (group_off));
-    float *       y_warp  = dst + (seq_idx * n_tok * n_head * d_head) + warp_idx;
-    float *       s_warp  = (float *) (s_base + seq_idx * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
+    float *       y_warp  = dst + (seq_idx * dst_n_tok * n_head * d_head) + warp_idx;
+    float *       s_warp  = (float *) (s_base + seq_idx * s_dst_nb3 + head_idx * src0_nb2 + head_off * d_state);
 
     // strides across n_seq_tokens
     const int stride_x  = src1_nb2 / sizeof(float);
@@ -201,10 +201,13 @@ __global__ void __launch_bounds__(d_state, 1)
         state[j] = s0_warp[WARP_SIZE * j + lane];
     }
 
+    const float dt_b = dt_bias != nullptr ? dt_bias[head_idx] : 0.0f;
+
     for (int64_t i = 0; i < n_tok; i++) {
         // NOTE: dt_soft_plus, dA and x_dt have the same value for a warp here.
         // Recalculation is intentional; sharing via shuffles/smem proved slower due to sync overhead.
-        const float dt_soft_plus = (dt_warp[i * stride_dt] <= 20.0f ? log1pf(expf(dt_warp[i * stride_dt])) : dt_warp[i * stride_dt]);
+        const float dt_raw = dt_warp[i * stride_dt] + dt_b;
+        const float dt_soft_plus = (dt_raw <= 20.0f ? log1pf(expf(dt_raw)) : dt_raw);
 
         state_sum = 0.0f;
         const float dA   = expf(dt_soft_plus * A_warp[0]);
@@ -243,15 +246,18 @@ __global__ void __launch_bounds__(d_state, 1)
 }
 
 static void ssm_scan_f32_cuda(const float * src0, const float * src1, const float * src2, const float * src3,
-                              const float * src4, const float * src5, const int32_t * src6, float * dst,
+                              const float * src4, const float * src5, const int32_t * src6, const float * dt_bias, float * dst,
                               const int src0_nb2, const int src0_nb3, const int src1_nb2, const int src1_nb3, const int src2_nb1,
                               const int src2_nb2, const int src3_nb1, const int src4_nb2, const int src4_nb3, const int src5_nb2,
                               const int src5_nb3, const int64_t s_off, const int64_t d_state, const int64_t head_dim,
                               const int64_t n_head, const int64_t n_group, const int64_t n_tok, const int64_t n_seq,
-                              const int64_t K, const ggml_cuda_ssm_scan_fused_cache * cache, cudaStream_t stream) {
+                              const int64_t K, const ggml_cuda_ssm_scan_fused_cache * cache, cudaStream_t stream,
+                              char * s_base_override = nullptr, int s_dst_nb3_override = 0, int64_t dst_n_tok_override = 0) {
     // when fused, the states go straight into the recurrent cache and the dst tail is left alone
-    char * const  s_base       = cache ? (char *) cache->data : (char *) dst + s_off;
-    const int64_t s_slot_bytes = cache ? cache->slot_stride * (int64_t) sizeof(float) : n_seq * (int64_t) src0_nb3;
+    const int     s_dst_nb3    = s_dst_nb3_override > 0 ? s_dst_nb3_override : src0_nb3;
+    const int64_t dst_n_tok    = dst_n_tok_override > 0 ? dst_n_tok_override : n_tok;
+    char * const  s_base       = s_base_override ? s_base_override : (cache ? (char *) cache->data : (char *) dst + s_off);
+    const int64_t s_slot_bytes = cache ? cache->slot_stride * (int64_t) sizeof(float) : n_seq * (int64_t) s_dst_nb3;
 
     // NOTE: if you change conditions here, be sure to update the corresponding supports_op condition!
     if (src3_nb1 == sizeof(float)) {
@@ -263,9 +269,9 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
             const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
             ggml_cuda_kernel_launch(ssm_scan_f32_group<96/WARP_SIZE, 96>, launch_params,
-                    src0, src1, src2, src3, src4, src5, src6, dst,
-                    src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K);
+                    src0, src1, src2, src3, src4, src5, src6, dt_bias, dst,
+                    src0_nb2, src0_nb3, s_dst_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
+                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, dst_n_tok, K);
         } else if (d_state == 128) {
             constexpr int threads   = 128;
             constexpr int num_warps = threads/WARP_SIZE;
@@ -273,9 +279,9 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
             const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
             ggml_cuda_kernel_launch(ssm_scan_f32_group<128/WARP_SIZE, 128>, launch_params,
-                    src0, src1, src2, src3, src4, src5, src6, dst,
-                    src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K);
+                    src0, src1, src2, src3, src4, src5, src6, dt_bias, dst,
+                    src0_nb2, src0_nb3, s_dst_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
+                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, dst_n_tok, K);
         } else if (d_state == 256) { // Falcon-H1
             constexpr int threads   = 256;
             constexpr int num_warps = threads/WARP_SIZE;
@@ -283,9 +289,9 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
             const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
             ggml_cuda_kernel_launch(ssm_scan_f32_group<256/WARP_SIZE, 256>, launch_params,
-                    src0, src1, src2, src3, src4, src5, src6, dst,
-                    src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K);
+                    src0, src1, src2, src3, src4, src5, src6, dt_bias, dst,
+                    src0_nb2, src0_nb3, s_dst_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
+                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, dst_n_tok, K);
         } else {
             GGML_ABORT("doesn't support d_state!=(96, 128 or 256).");
         }
@@ -362,7 +368,6 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
     }
 }
 
-#if !defined(GGML_USE_HIP)
 // ============================================================================
 // SSD (State Space Duality) kernels for Mamba-2 prefill (n_tok > SSM_SSD_MIN_TOKENS)
 //
@@ -370,13 +375,14 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
 //   Y = (L (.) (C @ B^T)) @ (X * dt)  +  decay * C @ s_init
 // where L is a causal decay mask derived from A and dt.
 //
-// This converts the O(T*N) sequential scan into parallel matmuls.
+// This converts the O(T*N) sequential scan into parallel matmuls (CUDA + AMD HIP RDNA3/4).
 // ============================================================================
-// Softplus(dt) and inclusive prefix sum per head using CUB BlockScan.
+// Softplus(dt + dt_bias) and parallel inclusive prefix sum per head, streaming slabs of BLOCK_SIZE tokens.
 // Grid: (n_head, n_seqs)
-template <int BLOCK_SIZE, int MAX_ITEMS>
+template <int BLOCK_SIZE>
 __global__ void ssm_ssd_prepare_dt_kernel(
         const float * __restrict__ dt_raw,
+        const float * __restrict__ dt_bias,
         float * __restrict__ dt_sp_out,
         float * __restrict__ cs_out,
         const int n_head, const int n_tok,
@@ -386,69 +392,87 @@ __global__ void ssm_ssd_prepare_dt_kernel(
     const int h = blockIdx.x;
     const int s = blockIdx.y;
 
-    const float * dt_seq = dt_raw + s * dt_stride_seq;
+    const float * dt_seq = dt_raw + (int64_t) s * dt_stride_seq;
+    const float   dt_b   = dt_bias != nullptr ? dt_bias[h] : 0.0f;
 
-    float * dt_sp_seq = dt_sp_out + s * n_tok * n_head;
-    float * cs_seq    = cs_out    + s * n_tok * n_head;
+    float * dt_sp_seq = dt_sp_out + (int64_t) s * n_tok * n_head;
+    float * cs_seq    = cs_out    + (int64_t) s * n_tok * n_head;
 
-    const int items_per_thread = (n_tok + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    const int n_slabs = (n_tok + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-    // Phase 1: softplus with interleaved distribution (t = i*BLOCK_SIZE + threadIdx.x).
-    // Each warp reads BLOCK_SIZE consecutive tokens, giving coalesced dt_raw loads
-    // (stride n_head between threads vs. items_per_thread*n_head in blocked layout).
-    float local_vals[MAX_ITEMS];
-    for (int i = 0; i < items_per_thread; i++) {
-        const int t = i * BLOCK_SIZE + threadIdx.x;
-        if (t < n_tok) {
-            float val = dt_seq[h + t * dt_stride_tok];
-            float sp = (val <= 20.0f) ? log1pf(expf(val)) : val;
-            local_vals[i] = sp;
-            dt_sp_seq[t * n_head + h] = sp;
-        } else {
-            local_vals[i] = 0.0f;
-        }
-    }
-
-    // Phase 2+3: per-step inclusive scan to build cs[] in token order.
-    // With interleaved distribution the per-thread total scan would not give token-order
-    // prefix sums, so we scan one BLOCK_SIZE slab at a time and carry a running total.
 #ifdef USE_CUB
     using BlockScan = cub::BlockScan<float, BLOCK_SIZE>;
     __shared__ typename BlockScan::TempStorage scan_temp;
     __shared__ float step_total;
 
     float running = 0.0f;
-    for (int i = 0; i < items_per_thread; i++) {
-        float inclusive;
-        BlockScan(scan_temp).InclusiveSum(local_vals[i], inclusive);
+    for (int i = 0; i < n_slabs; i++) {
         const int t = i * BLOCK_SIZE + threadIdx.x;
+        float sp = 0.0f;
         if (t < n_tok) {
-            cs_seq[t * n_head + h] = running + inclusive;
+            const float val = dt_seq[h + (int64_t) t * dt_stride_tok] + dt_b;
+            sp = (val <= 20.0f) ? log1pf(expf(val)) : val;
+            dt_sp_seq[(int64_t) t * n_head + h] = sp;
+        }
+        float inclusive;
+        BlockScan(scan_temp).InclusiveSum(sp, inclusive);
+        if (t < n_tok) {
+            cs_seq[(int64_t) t * n_head + h] = running + inclusive;
         }
         if (threadIdx.x == BLOCK_SIZE - 1) {
             step_total = inclusive;
         }
         __syncthreads();
         running += step_total;
+        __syncthreads();
     }
 #else
-    // Fallback: sequential prefix scan in shared memory, one slab at a time.
-    __shared__ float sdata[BLOCK_SIZE];
+    // Parallel Wave32/Wave64 warp-shuffle + LDS inclusive prefix scan (O(log N), zero register slab array).
+    constexpr int N_WARPS = BLOCK_SIZE / WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    __shared__ float s_warp[N_WARPS];
+
     float running = 0.0f;
-    for (int i = 0; i < items_per_thread; i++) {
+    for (int i = 0; i < n_slabs; i++) {
         const int t = i * BLOCK_SIZE + threadIdx.x;
-        sdata[threadIdx.x] = local_vals[i];
+        float sp = 0.0f;
+        if (t < n_tok) {
+            const float val = dt_seq[h + (int64_t) t * dt_stride_tok] + dt_b;
+            sp = (val <= 20.0f) ? log1pf(expf(val)) : val;
+            dt_sp_seq[(int64_t) t * n_head + h] = sp;
+        }
+        float v = sp;
+#pragma unroll
+        for (int offset = 1; offset < WARP_SIZE; offset <<= 1) {
+            const float n = __shfl_up_sync(0xFFFFFFFFu, v, offset, WARP_SIZE);
+            if (lane >= offset) {
+                v += n;
+            }
+        }
+        if (lane == WARP_SIZE - 1) {
+            s_warp[warp] = v;
+        }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            for (int j = 1; j < BLOCK_SIZE; j++) {
-                sdata[j] += sdata[j - 1];
+        if (warp == 0) {
+            float wt = (lane < N_WARPS) ? s_warp[lane] : 0.0f;
+#pragma unroll
+            for (int offset = 1; offset < N_WARPS; offset <<= 1) {
+                const float n = __shfl_up_sync(0xFFFFFFFFu, wt, offset, WARP_SIZE);
+                if (lane >= offset) {
+                    wt += n;
+                }
+            }
+            if (lane < N_WARPS) {
+                s_warp[lane] = wt;
             }
         }
         __syncthreads();
+        const float warp_prefix = (warp > 0) ? s_warp[warp - 1] : 0.0f;
         if (t < n_tok) {
-            cs_seq[t * n_head + h] = running + sdata[threadIdx.x];
+            cs_seq[(int64_t) t * n_head + h] = running + warp_prefix + v;
         }
-        running += sdata[BLOCK_SIZE - 1];
+        running += s_warp[N_WARPS - 1];
         __syncthreads();
     }
 #endif
@@ -501,7 +525,7 @@ __global__ void ssm_ssd_pre_matmul_kernel(
         const float x_val = x[s * x_stride_seq + (chunk_offset + t) * x_stride_tok + d + h * head_dim];
         const float dt_val = dt_sp[cs_seq_off + (chunk_offset + t) * n_head + h];
 
-        X_dt[d + t * head_dim + h * n_xdt + s * n_xdt * n_head] = (T_matmul)(x_val * dt_val);
+        X_dt[d + t * head_dim + h * n_xdt + s * n_xdt * n_head] = ggml_cuda_cast<T_matmul>(x_val * dt_val);
     }
 
     // Prepare B_weighted and C_scaled together: both share the same index space (d_state * chunk_len)
@@ -514,7 +538,7 @@ __global__ void ssm_ssd_pre_matmul_kernel(
         const float cs_t = cs[cs_seq_off + (chunk_offset + t) * n_head + h] - cs_base;
 
         const float B_val = B[s * B_stride_seq + (chunk_offset + t) * B_stride_tok + g * d_state + n];
-        B_weighted[n + t * d_state + h * n_bw + s * n_bw * n_head] = (T_matmul)(B_val * __expf(A_h * (cs_last - cs_t)));
+        B_weighted[n + t * d_state + h * n_bw + s * n_bw * n_head] = ggml_cuda_cast<T_matmul>(B_val * __expf(A_h * (cs_last - cs_t)));
 
         const float C_val = C_src[s * C_stride_seq + (chunk_offset + t) * C_stride_tok + g * d_state + n];
         C_scaled[n + t * d_state + h * n_bw + s * n_bw * n_head] = C_val * __expf(A_h * cs_t);
@@ -597,7 +621,7 @@ __global__ void ssm_ssd_init_state_kernel(
 static void ssm_scan_ssd_f32_cuda(
         ggml_backend_cuda_context & ctx,
         const float * src0_d, const float * src1_d, const float * src2_d, const float * src3_d,
-        const float * src4_d, const float * src5_d, const int32_t * src6_d, float * dst_d,
+        const float * src4_d, const float * src5_d, const int32_t * src6_d, const float * dt_bias_d, float * dst_d,
         const int64_t s0_stride_seq,                                   // state (src0) stride between seqs
         const int x_stride_tok,  const int x_stride_seq,               // x (src1) strides
         const int dt_stride_tok, const int dt_stride_seq,              // dt (src2) strides
@@ -606,8 +630,10 @@ static void ssm_scan_ssd_f32_cuda(
         const int C_stride_tok,  const int C_stride_seq,               // C (src5) strides
         float * s_cur,                                                 // state: dst state tail, or the cache when fused
         const int64_t d_state, const int64_t head_dim,
-        const int64_t n_head, const int64_t n_group, const int64_t n_tok, const int64_t n_seq) {
+        const int64_t n_head, const int64_t n_group, const int64_t n_tok, const int64_t n_seq,
+        const int64_t dst_n_tok_in = 0) {
 
+    const int64_t dst_n_tok = dst_n_tok_in > 0 ? dst_n_tok_in : n_tok;
     cudaStream_t stream = ctx.stream();
     const int64_t d_inner = head_dim * n_head;
 
@@ -632,11 +658,11 @@ static void ssm_scan_ssd_f32_cuda(
     matmul_t * B_weighted = B_w_buf.get();
     float    * C_scaled   = C_s_buf.get();
 
-    // Step 1: softplus(dt) and parallel prefix sum over full sequence
+    // Step 1: softplus(dt + dt_bias) and parallel prefix sum over full sequence
     {
         dim3 grid(n_head, n_seq);
-        ssm_ssd_prepare_dt_kernel<SSM_SSD_DT_BLOCK, SSM_SSD_DT_MAX_ITEMS><<<grid, SSM_SSD_DT_BLOCK, 0, stream>>>(
-            src2_d, dt_sp, cs, n_head, n_tok, dt_stride_tok, dt_stride_seq);
+        ssm_ssd_prepare_dt_kernel<SSM_SSD_DT_BLOCK><<<grid, SSM_SSD_DT_BLOCK, 0, stream>>>(
+            src2_d, dt_bias_d, dt_sp, cs, n_head, n_tok, dt_stride_tok, dt_stride_seq);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -718,7 +744,7 @@ static void ssm_scan_ssd_f32_cuda(
             const int64_t stride_Cs = d_state * chunk_len;
 
             for (int64_t s = 0; s < n_seq; s++) {
-                float * dst_chunk = dst_d + s * d_inner * n_tok + chunk_offset * d_inner;
+                float * dst_chunk = dst_d + s * d_inner * dst_n_tok + chunk_offset * d_inner;
 
                 CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     head_dim, chunk_len, d_state,
@@ -739,7 +765,7 @@ static void ssm_scan_ssd_f32_cuda(
             const int64_t stride_X_h = (int64_t)chunk_len * head_dim;
 
             for (int64_t s = 0; s < n_seq; s++) {
-                float * dst_chunk = dst_d + s * d_inner * n_tok + chunk_offset * d_inner;
+                float * dst_chunk = dst_d + s * d_inner * dst_n_tok + chunk_offset * d_inner;
                 CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     head_dim, chunk_len, chunk_len,
                     &alpha_one,
@@ -783,13 +809,14 @@ static void ssm_scan_ssd_f32_cuda(
         }
     }
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-                                       const ggml_cuda_ssm_scan_fused_cache * cache) {
+                                       const ggml_cuda_ssm_scan_fused_cache * cache,
+                                       const ggml_tensor * dt_override,
+                                       const ggml_tensor * dt_bias) {
     const struct ggml_tensor * src0 = dst->src[0];  // s
     const struct ggml_tensor * src1 = dst->src[1];  // x
-    const struct ggml_tensor * src2 = dst->src[2];  // dt
+    const struct ggml_tensor * src2 = dt_override ? dt_override : dst->src[2];  // dt (optional strided override)
     const struct ggml_tensor * src3 = dst->src[3];  // A
     const struct ggml_tensor * src4 = dst->src[4];  // B
     const struct ggml_tensor * src5 = dst->src[5];  // C
@@ -843,48 +870,87 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
     GGML_ASSERT(src5->nb[2] <= (size_t)INT_MAX);
     GGML_ASSERT(src5->nb[3] <= (size_t)INT_MAX);
 
-#if !defined(GGML_USE_HIP)
-    // Mamba-2 with scalar A per head: use SSD matmul path for long sequences.
-    // Requires NVIDIA Turing+ otherwise fallback to scan.
+    const float * dt_bias_d = dt_bias ? (const float *) dt_bias->data : nullptr;
+
+    // Mamba-2 with scalar A per head: use SSD matmul path for long sequences on NVIDIA Turing+ and AMD RDNA3/4.
+    // When speculative rollback snapshots are requested (K > 1, e.g. DFlash2 K=8), run SSD on the first (n_t - K)
+    // tokens and finish the final K tokens via ssm_scan_f32_cuda to populate all K rollback slots (~5 us tail).
+    GGML_DEV_ENV_BOOL(ssd_on, "GGML_CUDA_SSM_SSD", true);
     const bool is_mamba2 = (src3->nb[1] == sizeof(float));
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const bool use_ssd = is_mamba2 && n_t > SSM_SSD_MIN_TOKENS
-                      && K == 1
-                      && n_t <= SSM_SSD_MAX_TOKENS
-                      && GGML_CUDA_CC_IS_NVIDIA(cc)
-                      && cc >= GGML_CUDA_CC_TURING
-                      && nr % 8 == 0;  // cuBLAS requires 8-element (16-byte) alignment
+    const bool arch_ok = (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING) ||
+                         GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+    const int64_t n_ssd = (K > 1) ? (n_t - K) : n_t;
+    const bool use_ssd = ssd_on && is_mamba2 && n_ssd > SSM_SSD_MIN_TOKENS
+                      && arch_ok
+                      && nr % 8 == 0;  // cuBLAS/hipBLAS requires 8-element (16-byte) alignment
 
     if (use_ssd) {
+        static bool logged_ssd = false;
+        if (!logged_ssd) {
+            logged_ssd = true;
+            GGML_LOG_INFO("[valinor] ssm_scan SSD active: d_state=%lld head_dim=%lld n_head=%lld n_group=%lld n_tok=%lld n_seq=%lld K=%lld\n",
+                    (long long) nc, (long long) nr, (long long) nh, (long long) ng, (long long) n_t, (long long) n_s, (long long) K);
+        }
         // ssm_ssd_init_state_kernel uses flat linear indexing within each sequence,
         // so src0 must be fully contiguous across all inner dimensions.
         // The scan path handles non-contiguous nb[2] via src0_nb2 but does not handle nb[1].
         GGML_ASSERT(src0->nb[1] == nc         * sizeof(float));
         GGML_ASSERT(src0->nb[2] == nc * nr    * sizeof(float));
 
+        if (K == 1) {
+            ssm_scan_ssd_f32_cuda(ctx,
+                src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dt_bias_d, dst_d,
+                (int64_t)(src0->nb[3] / sizeof(float)),
+                (int)(src1->nb[2] / sizeof(float)), (int)(src1->nb[3] / sizeof(float)),
+                (int)(src2->nb[1] / sizeof(float)), (int)(src2->nb[2] / sizeof(float)),
+                (int)(src3->nb[1] / sizeof(float)),
+                (int)(src4->nb[2] / sizeof(float)), (int)(src4->nb[3] / sizeof(float)),
+                (int)(src5->nb[2] / sizeof(float)), (int)(src5->nb[3] / sizeof(float)),
+                cache ? cache->data : (float *) ((char *) dst_d + s_off), nc, nr, nh, ng, n_t, n_s);
+            return;
+        }
+
+        // Hybrid SSD prefix [0..n_ssd) + sequential K-token rollback tail [n_ssd..n_t)
+        ggml_cuda_pool_alloc<float> s_mid_buf(ctx.pool(), nc * nr * nh * n_s);
+        float * s_mid = s_mid_buf.get();
         ssm_scan_ssd_f32_cuda(ctx,
-            src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dst_d,
+            src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dt_bias_d, dst_d,
             (int64_t)(src0->nb[3] / sizeof(float)),
             (int)(src1->nb[2] / sizeof(float)), (int)(src1->nb[3] / sizeof(float)),
             (int)(src2->nb[1] / sizeof(float)), (int)(src2->nb[2] / sizeof(float)),
             (int)(src3->nb[1] / sizeof(float)),
             (int)(src4->nb[2] / sizeof(float)), (int)(src4->nb[3] / sizeof(float)),
             (int)(src5->nb[2] / sizeof(float)), (int)(src5->nb[3] / sizeof(float)),
-            cache ? cache->data : (float *) ((char *) dst_d + s_off), nc, nr, nh, ng, n_t, n_s);
+            s_mid, nc, nr, nh, ng, n_ssd, n_s, n_t);
+
+        const float * src1_tail = (const float *) ((const char *) src1_d + n_ssd * src1->nb[2]);
+        const float * src2_tail = (const float *) ((const char *) src2_d + n_ssd * src2->nb[1]);
+        const float * src4_tail = (const float *) ((const char *) src4_d + n_ssd * src4->nb[2]);
+        const float * src5_tail = (const float *) ((const char *) src5_d + n_ssd * src5->nb[2]);
+        float       * dst_tail  = dst_d + n_ssd * nh * nr;
+        char        * s_base    = cache ? (char *) cache->data : (char *) dst_d + s_off;
+        const int     s_mid_nb2 = (int) (nc * nr * sizeof(float));
+        const int     s_mid_nb3 = (int) (nc * nr * nh * sizeof(float));
+        ssm_scan_f32_cuda(s_mid, src1_tail, src2_tail, src3_d, src4_tail, src5_tail, nullptr, dt_bias_d, dst_tail,
+                          s_mid_nb2, s_mid_nb3, src1->nb[2], src1->nb[3], src2->nb[1], src2->nb[2],
+                          src3->nb[1], src4->nb[2], src4->nb[3], src5->nb[2], src5->nb[3],
+                          s_off, nc, nr, nh, ng, K, n_s, K, cache, stream, s_base, (int) src0->nb[3], n_t);
         return;
     }
-#endif
-    ssm_scan_f32_cuda(src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dst_d,
+    ssm_scan_f32_cuda(src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dt_bias_d, dst_d,
                       src0->nb[2], src0->nb[3], src1->nb[2], src1->nb[3], src2->nb[1], src2->nb[2],
                       src3->nb[1], src4->nb[2], src4->nb[3], src5->nb[2], src5->nb[3],
                       s_off, nc, nr, nh, ng, n_t, n_s, K, cache, stream);
 }
 
-void ggml_cuda_op_ssm_scan(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_ssm_scan_impl(ctx, dst, nullptr);
+void ggml_cuda_op_ssm_scan(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                           const ggml_tensor * dt_override, const ggml_tensor * dt_bias) {
+    ggml_cuda_op_ssm_scan_impl(ctx, dst, nullptr, dt_override, dt_bias);
 }
 
 void ggml_cuda_op_ssm_scan_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-                                       ggml_cuda_ssm_scan_fused_cache cache) {
-    ggml_cuda_op_ssm_scan_impl(ctx, dst, &cache);
+                                       ggml_cuda_ssm_scan_fused_cache cache,
+                                       const ggml_tensor * dt_override, const ggml_tensor * dt_bias) {
+    ggml_cuda_op_ssm_scan_impl(ctx, dst, &cache, dt_override, dt_bias);
 }

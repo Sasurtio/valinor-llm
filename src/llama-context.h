@@ -175,6 +175,10 @@ struct llama_context {
     // a state restore may write anywhere in the KV cache: take the whole of it back from the MoE expert cache, on
     // this context, (pipeline) on the first stage, and (tensor parallel) on rank 1, each with its own lent KV tail
     void kv_release_all();
+    // targeted take-back of only the KV rows needed by a state restore (preserves lent MoE expert cache slots beyond `rows`)
+    void kv_take_rows(int64_t rows);
+
+    bool has_streamed_moe_experts() const;
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
@@ -347,7 +351,7 @@ private:
     size_t state_read_data (llama_io_read_i  & io);
 
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
-    size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
+    size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags, bool deferred_kv_take = false);
 
     //
     // members
@@ -679,6 +683,9 @@ private:
 
     bool has_evaluated_once = false;
     bool is_synced          = true;
+#if defined(_WIN32)
+    uint32_t win_lazy_ws_tokens = 0;
+#endif
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

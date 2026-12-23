@@ -113,6 +113,19 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // speculative tree attention mask & selective cell commit (supported by pure KV / iSWA KV caches)
+    virtual bool supports_tree() const { return false; }
+    virtual void set_tree_mask(llama_seq_id seq_id, const uint32_t * anc_masks, int32_t n_nodes) {
+        (void) seq_id;
+        (void) anc_masks;
+        (void) n_nodes;
+    }
+    virtual bool commit_tree(llama_seq_id seq_id, uint32_t keep_mask) {
+        (void) seq_id;
+        (void) keep_mask;
+        return false;
+    }
+
     // number of sparse-attention layers whose K/V live in GPU-mapped pinned host memory (--kv-host-sparse)
     virtual uint32_t n_layers_in_host() const { return 0; }
 

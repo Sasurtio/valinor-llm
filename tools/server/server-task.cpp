@@ -11,9 +11,14 @@
 #include "server-common.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <set>
 #include <sstream>
+#include <thread>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 //
 // task_params
@@ -2011,6 +2016,43 @@ server_prompt_cache_stats server_prompt_cache::get_stats() const {
     return st;
 }
 
+void server_prompt_cache::retire_state(server_prompt_cache_state && st) {
+    // Keep up to 2 large pre-faulted buffers ready for immediate reuse by subsequent alloc() calls;
+    // release excess large buffers asynchronously so munmap() never stalls the main server thread.
+    static constexpr size_t recycle_min_bytes = (size_t) 4u << 20;
+    static constexpr size_t async_free_bytes  = (size_t) 16u << 20;
+    if (st.data.main.capacity() >= recycle_min_bytes) {
+        const size_t max_pool_bytes = limit_size > 0
+            ? std::min<size_t>(limit_size / 4, (size_t) 1024u << 20)
+            : ((size_t) 1024u << 20);
+        size_t pool_bytes = 0;
+        for (const auto & b : recycled_main) {
+            pool_bytes += b.capacity();
+        }
+        if (recycled_main.size() < 2 && pool_bytes + st.data.main.capacity() <= max_pool_bytes) {
+            recycled_main.push_back(std::move(st.data.main));
+        } else if (st.data.main.capacity() >= async_free_bytes) {
+            std::thread([gone = std::move(st.data.main)]() mutable {
+                std::vector<uint8_t>().swap(gone);
+            }).detach();
+        }
+    }
+    // Detach any unique large checkpoint payloads asynchronously as well.
+    for (auto & ckpt : st.prompt.checkpoints) {
+        if (ckpt.data_tgt_ptr && ckpt.data_tgt_ptr.use_count() == 1 &&
+            ckpt.data_tgt_ptr->capacity() >= async_free_bytes) {
+            std::thread([gone = std::move(ckpt.data_tgt_ptr)]() mutable {
+                gone.reset();
+            }).detach();
+        }
+    }
+}
+
+void server_prompt_cache::clear() {
+    states.clear();
+    recycled_main.clear();
+}
+
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache (touch as MRU!)
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -2072,7 +2114,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (len == (int) it->prompt.tokens.size()) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
+            auto gone = std::move(*it);
             it = states.erase(it);
+            retire_state(std::move(gone));
         } else {
             ++it;
         }
@@ -2085,7 +2129,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_INF("prompt cache: evict LRU (size_limit: %zu tok, %.1f MiB)\n",
                     states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
 
+            auto gone = std::move(states.front());
             states.pop_front();
+            retire_state(std::move(gone));
         }
     }
 
@@ -2095,15 +2141,48 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_INF("prompt cache: evict LRU (slot_limit=%zu: %zu tok, %.1f MiB)\n",
                     limit_slots, states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
 
+            auto gone = std::move(states.front());
             states.pop_front();
+            retire_state(std::move(gone));
         }
     }
 
     std::vector<uint8_t> state_data_tgt;
     std::vector<uint8_t> state_data_dft;
 
+    // Reuse a pre-faulted recycled buffer if one fits without excessive slack.
+    size_t best_recycled = recycled_main.size();
+    for (size_t i = 0; i < recycled_main.size(); ++i) {
+        const size_t cap = recycled_main[i].capacity();
+        if (cap >= state_size_tgt && cap <= state_size_tgt * 2 + ((size_t) 64u << 20)) {
+            if (best_recycled == recycled_main.size() || cap < recycled_main[best_recycled].capacity()) {
+                best_recycled = i;
+            }
+        }
+    }
+    if (best_recycled < recycled_main.size()) {
+        state_data_tgt = std::move(recycled_main[best_recycled]);
+        recycled_main.erase(recycled_main.begin() + best_recycled);
+    }
+
     // check if we can allocate enough memory for the new state
     try {
+        if (state_data_tgt.capacity() < state_size_tgt && state_size_tgt >= (4u << 20)) {
+            // Reserve small growth headroom so subsequent turns of a growing conversation reuse this buffer in O(1).
+            const size_t headroom = std::min<size_t>(state_size_tgt / 8, (size_t) 32u << 20);
+            const size_t res_bytes = state_size_tgt + headroom;
+            state_data_tgt.reserve(res_bytes);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+            // glibc malloc returns mmap_base + 16, which is NOT page-aligned; align down to page boundary
+            // so madvise(MADV_HUGEPAGE) succeeds instead of returning EINVAL.
+            const uintptr_t page_sz = 4096u;
+            const uintptr_t p0 = (uintptr_t) state_data_tgt.data() & ~(page_sz - 1u);
+            const uintptr_t p1 = (uintptr_t) state_data_tgt.data() + res_bytes;
+            if (p1 > p0) {
+                (void) madvise((void *) p0, (size_t) (p1 - p0), MADV_HUGEPAGE);
+            }
+#endif
+        }
         state_data_tgt.resize(state_size_tgt);
         state_data_dft.resize(state_size_dft);
     } catch (const std::bad_alloc & e) {
@@ -2235,7 +2314,9 @@ void server_prompt_cache::update() {
             SRV_INF("prompt cache: evict LRU (size_limit: %zu tok, %.1f MiB)\n",
                     states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
 
+            auto gone = std::move(states.front());
             states.pop_front();
+            retire_state(std::move(gone));
         }
     }
 
@@ -2245,7 +2326,9 @@ void server_prompt_cache::update() {
             SRV_INF("prompt cache: evict LRU (slot_limit=%zu: %zu tok, %.1f MiB)\n",
                     limit_slots, states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
 
+            auto gone = std::move(states.front());
             states.pop_front();
+            retire_state(std::move(gone));
         }
     }
 
@@ -2261,7 +2344,9 @@ void server_prompt_cache::update() {
             SRV_INF("prompt cache: evict LRU (token_limit=%zu: %zu tok, %.1f MiB)\n",
                     limit_tokens_cur, states.front().prompt.tokens.size(), states.front().size() / (1024.0 * 1024.0));
 
+            auto gone = std::move(states.front());
             states.pop_front();
+            retire_state(std::move(gone));
         }
     }
 

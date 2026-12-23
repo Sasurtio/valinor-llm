@@ -27,7 +27,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `--moe-cache-expert-parallel N` | `0` | `0` | Split cached MoE expert rows across devices (`0` = disabled; forced off under `LLAMA_TP=1`). |
 | `--moe-cache-cpu-overlap auto\|N` | `auto` | `auto` | Number of cached expert rows assigned to CPU per op (`0` keeps all cache hits on GPU, `1..8` forces a CPU share). |
 | `--moe-tail-skip R` | `7` (Qwen3.8), `0` (Qwen4) | `5` (512-expert Qwen3.8), default otherwise | Skip non-resident (missed) experts that every decode token routes only at top-k rank `R` or lower (`0` disables). |
-| `-cmoe` / `--cpu-moe` | off | on for `nemochonk` | Keep MoE expert weights in host RAM (cached dynamically on GPU via `moe-cache`). |
+| `-cmoe` / `--cpu-moe` | off | on for `nemochonk`, `nemotron_h_moe`, `qwen4exp` | Keep MoE expert weights in host RAM (cached dynamically on GPU via `moe-cache`). |
 
 ### RAM Conversation Cache & Checkpoints
 
@@ -49,7 +49,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `--decode-deadline-ms N` | `0` (off) | `0` (`--parallel 1`); `200` when `--parallel > 1` | Target max decoder inter-step gap (ms) during concurrent prefill: interleaves pure decode bursts with shortest-remaining-first bounded prefill turns (`0` disables; env `LLAMA_ARG_DECODE_DEADLINE_MS` / `LLAMA_DECODE_DEADLINE_MS`). |
 | `--kv-unified-per-slot N` | unset (`0`) | unset | Per-slot context cap when using `--kv-unified`; if `-c` is unset, sizes shared KV pool to `n_parallel × N`. |
 | `--kv-host-sparse` / `--no-kv-host-sparse` | off | **Off** on high-VRAM dual-GPU TP (`2× 20+ GiB`) through 512K (auto-on only at ≥ 3.5 GiB & ≥ 22% post-dense VRAM/GPU, e.g. 1M Qwen4/3.8); auto-on for 1× or ≤ 16 GiB/card discrete GPUs when RAM affords it and ctx > 262K (`< 32 GiB`) or sparse KV ≥ 1.5 GiB & ≥ 14% post-dense VRAM | Keep sparse attention layers' K/V cache in GPU-mapped pinned host RAM (`ROCm<n>_Mapped` / `CUDA<n>_Mapped`), freeing 1.6–8.3 GiB/GPU for `moe-cache` while keeping single-split GPU graph decode. |
-| `--ubatch-fit-nkv` / `--no-ubatch-fit-nkv` | off | Auto-enabled on MoE models (`qwen4exp`, `nemochonk`) | Scale prompt `ubatch_fit` compute-buffer estimates by live occupied `n_kv` bucket (`16K..480K/512K/1M`) instead of full `-c`, unlocking up to 3.4× faster prefill on 512K–1M servers. |
+| `--ubatch-fit-nkv` / `--no-ubatch-fit-nkv` | off | Auto-enabled on MoE models (`qwen4exp`, `nemochonk`, `nemotron_h_moe`) | Scale prompt `ubatch_fit` compute-buffer estimates by live occupied `n_kv` bucket (`16K..480K/512K/1M`) instead of full `-c`, unlocking up to 3.4× faster prefill on 512K–1M servers. |
 | `--mmproj-lazy-gpu` / `--no-mmproj-lazy-gpu` | off | Auto-enabled on discrete-GPU MoE models when RAM fits `experts + mmproj + margin + 2 GiB` | Keep multimodal projector (`--mmproj`) weights in pinned host RAM (`0 MiB` idle VRAM), staging into a transient `moe-cache` VRAM borrow on demand during image/audio encoding (`~18–140 ms` across 861–1,742 MiB projectors) and releasing afterward. |
 | `--mmproj-gpu-ttl SEC` | `0` | `0` (`10` on multi-slot dense `muse-glimmer` with `--mmproj-lazy-gpu`) | Seconds to retain lazy-loaded `--mmproj` weights in VRAM after encoding before releasing back to `moe-cache` (`0` = release immediately; polled each `pre_decode` tick). |
 
@@ -60,7 +60,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `-md`, `--spec-draft-model FNAME` | unused | — | Path to draft GGUF (DFlash2, DSpine, DSpine2, or MTP). |
 | `--spec-type LIST` | `none` | `draft-dflash`, `draft-dspine2`, or `draft-mtp` (auto-detected from `-md`) | Comma-separated speculative decoding type(s) (e.g. `draft-dflash`, `draft-dspine2`, `draft-mtp`, `ngram-simple,draft-mtp`). |
 | `--spec-draft-vocab FNAME` | unused | Auto-discovers `nemochonk-en65k.bin` / `draft-vocab.bin` for NemoChonk | Path to little-endian `int32` token ID list used to cut the draft LM head (FR-Spec). |
-| `--spec-draft-n-max N` | `16` | `6` (Qwen DFlash2), `7` (NemoChonk DFlash2 / DSpine2), `4` (Qwen MTP), `2` (NemoChonk MTP) | Maximum number of draft tokens proposed per step. |
+| `--spec-draft-n-max N` | `16` | `6` (Qwen3.8 DFlash2), `7` (Cascade-3 / Qwen4 / NemoChonk / Muse-Glimmer DFlash2 & DSpine2), `4` (Qwen MTP), `2` (NemoChonk MTP) | Maximum number of draft tokens proposed per step. |
 | `--spec-draft-n-min N` | `0` | `1` (NemoChonk), `0` otherwise | Minimum number of draft tokens proposed per step. |
 | `--spec-draft-p-min P` | `0.75` | `0.0` (DFlash2 / DSpine2 / NemoChonk MTP) | Minimum draft probability threshold for greedy speculative decoding. |
 | `-ubd`, `--ubatch-size-draft N` | `512` | `256` (Qwen DFlash2 & MTP) | Physical micro-batch size for the draft model. |
@@ -118,12 +118,17 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `GGML_CUDA_MOE_CACHE_MODE` | `auto` | `auto` | Env equivalent of `--moe-cache` (`auto`, `on`, `off`). |
-| `GGML_CUDA_MOE_CACHE_RESERVE_MB` | `400` (calculated) | `1024` (`qwen4exp`), `768` (`nemochonk`) | Extra VRAM (MiB) kept free outside the GPU expert cache. |
+| `GGML_CUDA_MOE_CACHE_RESERVE_MB` | `400` (calculated) | `1024` (`qwen4exp` & `ub ≥ 16384` MoE), `768` (`nemochonk`/`nemotron_h_moe` `ub ≤ 8192` & same-GPU TP), `1280` (Win `<11 GiB`), `1536` (Strix Halo) | Extra VRAM (MiB) kept free outside the GPU expert cache (override down to e.g. `512` to maximize decode cache at your own risk). |
+| `GGML_CUDA_OOM_SPARE_MB` | `512` (`LLAMA_TP=1`), `0` (1-GPU) | `512` (≥14 GiB free MoE, 1× & 2× TP), `256` (<14 GiB free or same-GPU TP) | Reusable emergency VRAM spare (split `1/8, 1/8, 3/4`, held back before `moe-cache` sizing; intact blocks returned after eager elided rescues). |
 | `GGML_CUDA_MOE_CACHE_PRELOAD` | unset | Auto-discovers `moe-cache-ranking*.bin` in model dir | Path to expert heat-ranking `.bin` file used to prefill the GPU cache and host arena. |
 | `GGML_CUDA_MOE_CACHE_RANKING_PRELOAD` | unset | unset | Alias for `GGML_CUDA_MOE_CACHE_PRELOAD`. |
-| `GGML_CUDA_MOE_ARENA_MARGIN_MB` | `4096` | `10240` (128 GB), `4096` (64 GB), `2048` (32 GB) | System RAM (MiB) left free when auto-sizing the host expert arena. |
-| `GGML_CUDA_MOE_ARENA_MB` | auto | auto | Fix the host expert arena to an exact size in MiB (`0` disables the arena and uses OS page cache). |
-| `LLAMA_PLE_RAM` | auto (`host + ple + 2×margin ≤ room`) | auto (emits `0` when PLE doesn't fit alongside experts + requested `--cache-ram`) | Load `per_layer_token_embd` n-gram table into RAM (`1` = force RAM, `0` = keep mmap'd in OS page cache). |
+| `GGML_CUDA_MOE_ARENA_MARGIN_MB` | `4096` | Free-RAM proportional (`8.5%` Linux / `10%` Win; `11%` / `15%` + active-pressure cushion under SSD streaming) | System RAM (MiB) left free outside the host expert arena on Linux & Windows (sized from currently free RAM). |
+| `GGML_CUDA_MOE_ARENA_MB` | `auto` (Linux & Windows) | `auto` (emitted explicitly on Windows `WIN_ARENA`) | Fix the host expert arena to an exact size in MiB (`auto` uses `O_DIRECT` / Win `FILE_FLAG_NO_BUFFERING` arena when experts exceed free RAM; `0` disables the arena and uses OS page cache). |
+| `GGML_CUDA_MOE_ARENA_PIN` | `1` | `1` | Windows arena: register committed arena pieces with `hipHostRegister` up to safe WDDM GART cap (`0` uses staged `VirtualAlloc` only). |
+| `GGML_CUDA_MOE_ARENA_PIN_MAX_MB` | `~48% RAM - 2 GiB` | unset | Windows arena: cap on pinned (`hipHostRegister`) arena MiB; any committed arena slots above this cap stay in RAM and stage through the pinned bounce buffer. |
+| `GGML_CUDA_MOE_ARENA_SEED` | `1` | `1` | Pre-fill host arena slots from SSD at startup (`0` skips startup seed and populates lazily on demand). |
+| `LLAMA_PLE_RAM` | auto (`host + ple + 2×margin ≤ room`) | auto (emits `0` when PLE doesn't fit alongside experts + requested `--cache-ram`) | Load `per_layer_token_embd` n-gram table into RAM (`1` = force RAM, `0` = keep mmap'd in OS page cache / Windows Standby). |
+| `LLAMA_WIN_KEEP_WS` | `0` | `0` | Windows diagnostic: set `1` to keep faulted disk-backed lazy tensor (PLE) pages in the active process working set instead of releasing them to Standby via `VirtualUnlock`. |
 | `GGML_CUDA_MOE_MLOCK` | `1` | `1` | Lock host-arena experts in RAM (`mlock`) so Linux compaction cannot move them (`0` disables). |
 | `GGML_CUDA_MOE_PIN` | `1` | `1` | Register host expert memory with the GPU driver for zero-copy DMA (`0` disables). |
 | `GGML_CUDA_MOE_GPU_FAST` | `1` under `LLAMA_TP=1`, `0` on 1-GPU | `1` (TP=2 & NemoChonk) | Enable GPU-direct fast-path MoE execution when all active experts are cache hits. |
@@ -143,11 +148,13 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `LLAMA_DFLASH_NATIVE` | `1` | `1` | Use Valinor's native RDNA3/RDNA4 GPU DFlash2 engine (supports up to 32 concurrent slots; `0` forces ggml fallback). |
+| `LLAMA_DFLASH_TREE` | `0` | `1` (single-slot `muse-glimmer` DFlash2) | Enable 15-node branching tree speculative verification (`LLAMA_DFLASH_TREE_ALPHA`, default `0.7`; `LLAMA_DFLASH_TREE_MINP`, default `0.0`). |
 | `LLAMA_SPEC_CONC_NMAX` | auto (`3,3,0,0` dense; `7,5,3,2` MoE) | auto | Comma-separated 4-tuple of max draft tokens per active slot bucket (`S=2`, `S=3..4`, `S=5..6`, `S≥7`); `0` cleanly bypasses drafting with zero per-step overhead. |
 | `LLAMA_DECODE_DEADLINE_MS` | `0` | `200` when `--parallel > 1`, `0` otherwise | Runtime override for `--decode-deadline-ms` (`0` disables preemptive chunking). |
-| `LLAMA_DFLASH_NT` | `0` | `1` (Qwen DFlash2) | Use non-temporal loads (`HIP_NT`) in RDNA3 `Q8_0` DFlash2 GEMMs. |
-| `LLAMA_DFLASH_HEAD_Q4` | `0` | `1` (NemoChonk DFlash2) | Quantize the DFlash2 draft LM head to `Q4_0` on load to save VRAM. |
-| `LLAMA_DFLASH_WEIGHT_Q4` | `0` | `0` | Quantize DFlash2 draft block weights to `Q4_0` on load to save VRAM. |
+| `LLAMA_DFLASH_NT` | `0` | `1` (Qwen / Cascade-3 / Muse-Glimmer DFlash2) | Use non-temporal loads (`HIP_NT`) in RDNA3 `Q8_0` DFlash2 GEMMs. |
+| `LLAMA_DFLASH_HEAD_Q4` | `0` | `1` (NemoChonk / Cascade-3 / Muse-Glimmer DFlash2) | Quantize the DFlash2 draft LM head to `Q4_0` on load to save VRAM. |
+| `LLAMA_DFLASH_WEIGHT_Q4` | `0` | `1` (Cascade-3 / Muse-Glimmer DFlash2), `0` otherwise | Quantize DFlash2 draft block weights to `Q4_0` on load to save VRAM. |
+| `LLAMA_DFLASH_G` | model default | Auto-calibrated on Cascade-3 (`5.2..6.6` 2× TP / `7.0..11.2` 1×) & Muse-Glimmer | Comma-separated verification-cost curve (ms) for adaptive DFlash2 draft length selection. |
 | `LLAMA_DFLASH_CONF` | `0` (disabled) | `0.20` (NemoChonk DFlash2) | Confidence cutoff for adaptive DFlash2 draft length. |
 | `LLAMA_DFLASH_FULL_WINDOW` | `0` | `4096` (NemoChonk DFlash2) | Full-attention KV ring window size for NemoChonk DFlash2. |
 | `LLAMA_DFLASH_CAL_FILE` | unset | unset | Optional calibration table file for sampled DFlash2 draft-length tuning. |
@@ -165,14 +172,20 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `GGML_CUDA_RDNA_HEAD` | `1` | `1` | Enable RDNA3 Wave32 LM-head GEMV kernel optimization. |
+| `GGML_CUDA_Q4K_PLANAR` | `0` | `1` (RDNA3/4 `Q4_K`-majority `muse-glimmer`) | In-place 32-row tiled planar `Q4_K` FP16 WMMA decode/SwiGLU/multi-mat/prefill engine (`0` extra VRAM, eliminates `quantize_q8_1`). |
+| `GGML_CUDA_QUANT_WMMA` | `0` | `1` (RDNA3/4 `muse-glimmer`) | Universal 28-quant FP16 WMMA engine (25-quant in-place 64-row Planar64 with 625-pair fused SwiGLU & heterogeneous multi-mat + Tier-2 unrepacked fallback; sub-knobs: `GGML_CUDA_QUANT_WMMA_PLANAR`, `GGML_CUDA_QUANT_WMMA_GLU`, `GGML_CUDA_QUANT_WMMA_PREFILL`, `GGML_CUDA_QUANT_WMMA_TWG`). |
 | `LLAMA_FA_INLINE_KV` | `1` | `1` | Enable inline `Q8_0`/`Q4_0` and `Q8_0`/`Q8_0` KV dequantization inside the WMMA FlashAttention kernel (`0` forces legacy fallback). |
 | `LLAMA_KV_PAD` | auto (`256` on dense `muse-glimmer` multi-slot) | auto | Coarse `n_kv` padding quantum to maximize HIP Graph reuse across concurrent decode streams. |
 | `GGML_CUDA_MMVQ_MAX_BATCH` | `8` | `8` | Maximum batch-M token count routed to MMVQ before switching to MMQ/WMMA GEMM. |
 | `GGML_CUDA_QWEN4_HC_DP4A` | `0` | `1` (RDNA3 `qwen4exp`) | Use DP4A quantized Hyper-Connection kernels on RDNA3. |
 | `GGML_CUDA_QWEN4_HC_REPACK` | `0` | `3` (RDNA3 `qwen4exp`) | In-place weight repacking mode for Qwen3.8/Qwen4 Hyper-Connection kernels. |
 | `GGML_CUDA_MMQ_J_MAX` | `128` | `64` (RDNA3 `qwen4exp`) | Maximum MMQ tile J-dimension on RDNA3 (`8`–`128`). |
-| `GGML_CUDA_NEMOCHONK_PREFILL_F16` | `1` | `1` | Enable fused RDNA3 FP16 WMMA streaming prefill for NemoChonk (`0` = kill switch). |
-| `GGML_CUDA_NEMOCHONK_PREFILL_CHUNK` | auto | auto | Override chunk size for NemoChonk streaming prefill. |
+| `GGML_CUDA_NEMOCHONK_PREFILL_F16` | `1` | `1` | Enable fused RDNA3/RDNA4 FP16 WMMA streaming prefill for ungated MoE (`nemochonk`, `nemotron_h_moe`; `0` = kill switch). |
+| `GGML_CUDA_NEMOCHONK_PREFILL_CHUNK` | auto | auto | Override chunk size for ungated MoE streaming prefill. |
+| `GGML_CUDA_SSM_SSD` | `1` | `1` (`nemotron_h_moe`) | Enable Mamba-2 SSD chunked matmul prefill on AMD HIP with unbounded slab-streaming parallel prefix scan and hybrid `K`-tail speculative rollback (`0` falls back to sequential `ssm_scan`; live-toggleable via `/dev/reconfigure`). |
+| `GGML_CUDA_SSM_CONV_BIAS_FUSE` | `1` | `1` (`nemotron_h_moe`) | Fuse optional `ssm_conv1d` bias add + `SiLU` directly into `ssm_conv_cached_f32` / `ssm_conv_cached_long_f32` (`0` disables; live-toggleable via `/dev/reconfigure`). |
+| `GGML_CUDA_SSM_DT_FUSE` | `1` | `1` (`nemotron_h_moe`) | Fuse strided `dt` `CONT` + `ssm_dt.bias` `ADD` directly into `SSM_SCAN` (+ optional state `CPY`) (`0` disables; live-toggleable via `/dev/reconfigure`). |
+| `GGML_CUDA_MAMBA2_POST_FUSE` | `1` | `1` (`nemotron_h_moe`) | Fuse `mul(x, ssm_d) -> add -> cont(z) -> swiglu_split -> grouped RMSNorm * ssm_norm` + direct `Q8_1` output quantization (`0` disables; live-toggleable via `/dev/reconfigure`). |
 | `LLAMA_STAGES` | auto (forced `0` under `LLAMA_TP=1`) | `0` (under TP=2) | Upstream 2-stage pipeline mode across two GPUs when `LLAMA_TP=0` (`0` = plain layer split). |
 | `LLAMA_STAGES_FULL_UBATCH_FROM` | `0` (off) | `0` | Pipeline stages: run full ubatch per stage for prompts ≥ N tokens. |
 
@@ -193,6 +206,7 @@ Useful for debugging, profiling, or verifying numerical parity (all default to `
 | `GGML_TP_FUSE_STATS` | `0` | Print fused `TP_ADD_PEER + K1` kernel statistics. |
 | `GGML_CUDA_MOE_CACHE_VERIFY` | `0` | Verify GPU expert cache contents against host source tensors. |
 | `GGML_CUDA_MOE_HOSTED_STATS` | `0` | Print hosted-MoE GPU hit / CPU miss / DMA transfer statistics. |
+| `GGML_CUDA_RESCUE_OOM_INJECT` | `0` | Force eager `ggml_cuda_elided_rescue` allocations through the OOM fallback path (transient `moe-cache` borrow / reusable spare) for testing. |
 | `LLAMA_DFLASH_STATS` | `0` | Print DFlash2 acceptance and step statistics. |
 | `LLAMA_DFLASH_ROUND_TIMING` | `0` | Print per-round DFlash2 latency breakdown. |
 | `LLAMA_MTP_STATS` | `0` | Print MTP acceptance and adaptive draft-length statistics. |

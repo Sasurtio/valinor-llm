@@ -100,6 +100,18 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
+            // For decode/speculative batches (<= 64 tokens), emit wqkv_gate immediately after Q/K/V and expand
+            // all four projections back-to-back in gf so multi-mat fusion executes Q+K+V+gate in a single GPU launch.
+            ggml_tensor * gate = nullptr;
+            if (n_tokens <= 64 && !(il == n_layer - 1 && inp_out_ids)) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s);
+                cb(gate, "attn_gate_proj", il);
+                ggml_build_forward_expand(gf, Qcur);
+                ggml_build_forward_expand(gf, Kcur);
+                ggml_build_forward_expand(gf, Vcur);
+                ggml_build_forward_expand(gf, gate);
+            }
+
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -134,8 +146,10 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
             }
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s);
-            cb(gate, "attn_gate_proj", il);
+            if (!gate) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s);
+                cb(gate, "attn_gate_proj", il);
+            }
 
             gate = ggml_sigmoid(ctx0, gate);
             cb(gate, "attn_gate_sig", il);

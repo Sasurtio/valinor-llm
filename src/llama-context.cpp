@@ -38,6 +38,12 @@ extern "C" void llama_tp_set_rank(int r);
 extern "C" void llama_tp_check(void);
 extern "C" bool llama_tp_vocab_split_on(void);
 
+namespace {
+struct llama_context_fit_warning : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+} // namespace
+
 
 static bool g_tp_child_built = false;   // recursion guard: the rank-1 child ctx must not build i
 static std::unique_ptr<llama_model>   g_tp_rank1_model;       // rank-1 target model, owned once per process
@@ -128,11 +134,23 @@ struct llama_memory_stage_pair : public llama_memory_i {
 
     bool get_can_shift() const override { return own->get_can_shift() && first->get_can_shift(); }
 
+    bool supports_tree() const override { return own->supports_tree() && first->supports_tree(); }
+    void set_tree_mask(llama_seq_id seq_id, const uint32_t * anc_masks, int32_t n_nodes) override {
+        own->set_tree_mask(seq_id, anc_masks, n_nodes);
+        first->set_tree_mask(seq_id, anc_masks, n_nodes);
+    }
+    bool commit_tree(llama_seq_id seq_id, uint32_t keep_mask) override {
+        const bool a = own->commit_tree(seq_id, keep_mask);
+        const bool b = first->commit_tree(seq_id, keep_mask);
+        return a && b;
+    }
+
     void clear(bool data) override { own->clear(data); first->clear(data); }
 
     void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const override { own->get_lendable_kv(out); }
     void set_kv_lent_from(uint32_t rows) override { own->set_kv_lent_from(rows); }
     void write_taken_kv_rows() override { own->write_taken_kv_rows(); }
+    uint32_t get_n_kv_used() const override { return std::max(own->get_n_kv_used(), first->get_n_kv_used()); }
     void sync_device(ggml_backend_sched_t sched) override { own->sync_device(sched); }
 
     bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override {
@@ -206,7 +224,7 @@ llama_context::llama_context(
     int32_t stage_b = 0;
     {
         static const bool stages_on = !getenv("LLAMA_STAGES") || atoi(getenv("LLAMA_STAGES")) != 0;
-        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER)) {
+        if (tp_on && params.stage_device < 0 && model.devices.size() == 2 && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER || model.arch == LLM_ARCH_NEMOTRON_H_MOE)) {
             LLAMA_LOG_WARN("%s: dual-GPU layout: mode=tensor-parallel(rank2), all layers on both GPUs\n", __func__);
         }
         if (stages_on && !tp_on && params.stage_device < 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -325,8 +343,7 @@ llama_context::llama_context(
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
-            // TODO: change from runtime_error to llama_exception to avoid printing error message
-            throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
+            throw llama_context_fit_warning("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
         }
 
         cparams.ctx_other = params.ctx_other;
@@ -335,7 +352,7 @@ llama_context::llama_context(
     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
         if (model.tok_embd == nullptr || model.output == nullptr) {
             if (params.ctx_other == nullptr) {
-                throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
+                throw llama_context_fit_warning(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
             }
             cparams.ctx_other = params.ctx_other;
         }
@@ -654,7 +671,7 @@ llama_context::llama_context(
         }
         const bool tp_is_mtp = (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && llama_tp_draft_on() &&
                                 llama_tp_draft_model_path() && llama_tp_draft_model_path()[0] != '\0');
-        if (tp_on && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER) && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
+        if (tp_on && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK || model.arch == LLM_ARCH_MUSE_GLIMMER || model.arch == LLM_ARCH_NEMOTRON_H_MOE) && !model.hparams.no_alloc && params.tp_child == 0 && stage_b == 0 && params.stage_device < 0 &&
                 (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT || tp_is_mtp)) {
             llama_context_params pr = params_orig;
             pr.tp_child     = 1;
@@ -1589,6 +1606,26 @@ void llama_context::synchronize() {
         t_load_us = ggml_time_us() - t_start_us;
         has_evaluated_once = true;
     }
+
+#if defined(_WIN32)
+    // Release faulted pages of disk-backed lazy tensors (e.g., 35.7 GiB PLE table) from the active
+    // Windows working set back onto the Standby list so long sessions never starve ullAvailPhys while
+    // keeping warm rows available for fast soft-fault reuse when physical RAM is free.
+    if (!model.can_prefetch.empty() && n_queued_tokens > 0) {
+        static const bool keep_ws = getenv("LLAMA_WIN_KEEP_WS") && atoi(getenv("LLAMA_WIN_KEEP_WS")) != 0;
+        if (!keep_ws) {
+            win_lazy_ws_tokens += n_queued_tokens;
+            if (n_queued_tokens >= 32 || win_lazy_ws_tokens >= 256) {
+                win_lazy_ws_tokens = 0;
+                for (const ggml_tensor * t : model.can_prefetch) {
+                    if (t && t->data) {
+                        llama_release_mapped_working_set(t->data, ggml_nbytes(t));
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
@@ -2665,6 +2702,52 @@ void llama_context::kv_release_all() {
     if (tp_rank1 && tp_rank1->sched) {
         ggml_backend_sched_moe_cache_kv_set_rows(tp_rank1->sched.get(), INT64_MAX / 2);
     }
+}
+
+void llama_context::kv_take_rows(int64_t rows) {
+    const int64_t r = rows > 0 ? GGML_PAD(rows, 16) : 0;
+    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), r);
+    kv_lent_from_update();
+    if (memory) {
+        memory->write_taken_kv_rows();
+    }
+    if (stage_first && stage_first->sched) {
+        ggml_backend_sched_moe_cache_kv_set_rows(stage_first->sched.get(), r);
+        stage_first->kv_lent_from_update();
+        if (stage_first->memory) {
+            stage_first->memory->write_taken_kv_rows();
+        }
+    }
+    if (tp_rank1 && tp_rank1->sched) {
+        ggml_backend_sched_moe_cache_kv_set_rows(tp_rank1->sched.get(), r);
+        tp_rank1->kv_lent_from_update();
+        if (tp_rank1->memory) {
+            tp_rank1->memory->write_taken_kv_rows();
+        }
+    }
+}
+
+bool llama_context::has_streamed_moe_experts() const {
+    const size_t expert_bytes = llama_model_host_expert_bytes(model);
+    if (expert_bytes == 0) {
+        return false;
+    }
+    size_t pool_total = 0;
+    auto add_pool = [&](ggml_backend_sched_t s) {
+        if (!s) {
+            return;
+        }
+        ggml_moe_cache_stats st{};
+        if (ggml_backend_sched_moe_cache_stats(s, &st)) {
+            for (int i = 0; i < st.n_devices; ++i) {
+                pool_total += st.devices[i].pool_bytes;
+            }
+        }
+    };
+    add_pool(sched.get());
+    if (tp_rank1)    { add_pool(tp_rank1->sched.get()); }
+    if (stage_first) { add_pool(stage_first->sched.get()); }
+    return pool_total == 0 || pool_total < (size_t) ((double) expert_bytes * 0.98);
 }
 
 // DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host's phases of each ubatch of more than 1024 tokens (memory, graph build,
@@ -5372,7 +5455,17 @@ public:
             uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
 
     ~llama_io_write_host() {
-        // TODO: add backend support to batch tensor_get? or some other way to speed this up
+        if (winfos.empty()) {
+            return;
+        }
+        std::vector<ggml_cuda_tensor_copy_desc> descs;
+        descs.reserve(winfos.size());
+        for (const auto & winfo : winfos) {
+            descs.push_back({ winfo.tensor, winfo.ptr, winfo.offset, winfo.size });
+        }
+        if (ggml_backend_cuda_batch_get_tensors(descs.data(), descs.size())) {
+            return;
+        }
         for (const auto & winfo : winfos) {
             ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
         }
@@ -5424,10 +5517,24 @@ public:
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
 
     ~llama_io_read_host() {
-        // flush the reads
-        for (const auto & rinfo : rinfos) {
-            ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+        flush();
+    }
+
+    void flush() {
+        if (rinfos.empty()) {
+            return;
         }
+        std::vector<ggml_cuda_tensor_copy_desc> descs;
+        descs.reserve(rinfos.size());
+        for (const auto & rinfo : rinfos) {
+            descs.push_back({ rinfo.tensor, const_cast<uint8_t *>(rinfo.ptr), rinfo.offset, rinfo.size });
+        }
+        if (!ggml_backend_cuda_batch_set_tensors(descs.data(), descs.size())) {
+            for (const auto & rinfo : rinfos) {
+                ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+            }
+        }
+        rinfos.clear();
     }
 
     void read(void * dst, size_t size) override {
@@ -6119,6 +6226,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
     std::unique_ptr<llama_io_read_i> io;
+    llama_io_read_host * io_host = nullptr;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         // create a temporary io to read the magic and the src seq_id
         io = std::make_unique<llama_io_read_host>(src, size);
@@ -6136,7 +6244,9 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
         io = std::make_unique<llama_io_read_device>(src, size, mem_storage[seq_id_read]);
     } else {
-        io = std::make_unique<llama_io_read_host>(src, size);
+        auto h = std::make_unique<llama_io_read_host>(src, size);
+        io_host = h.get();
+        io = std::move(h);
     }
 
     try {
@@ -6149,7 +6259,11 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
         llama_seq_id seq_id_read;
         io->read(&seq_id_read, sizeof(seq_id_read));
 
-        return state_seq_read_data(*io, seq_id, flags);
+        const size_t n = state_seq_read_data(*io, seq_id, flags, /*deferred_kv_take=*/ io_host != nullptr);
+        if (io_host) {
+            io_host->flush();
+        }
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io->discard();
@@ -6349,7 +6463,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     return io.n_bytes();
 }
 
-size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, bool deferred_kv_take) {
     // a partial restoration of a hybrid memory reads the recurrent state only (llama_memory_hybrid::state_read): it writes
     // no cell of the KV cache, whose rows lent to the MoE expert cache stay lent (a server restores a checkpoint this
     // way before every request: ~2 000 entries moved and ~2 100 evicted each time, 34 ms, with a context of 409 600
@@ -6367,11 +6481,21 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     };
     const bool recr_only = keep_lent && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
                            is_hybrid_memory(memory.get());
-    if (!recr_only) {
+    if (!recr_only && !deferred_kv_take) {
         kv_release_all();   // see state_read_data
     }
     if (memory) {
         memory->state_read(io, seq_id, flags);
+        if (!recr_only && deferred_kv_take) {
+            // llama_io_read_host defers all GPU writes until flush(), so we now know the exact KV high-water row
+            // needed by this restore and can reclaim only up to that row without evicting hundreds of lent MoE experts.
+            const uint32_t n_kv_need = memory->get_n_kv_used();
+            if (n_kv_need > 0) {
+                kv_take_rows((int64_t) n_kv_need);
+            } else {
+                kv_release_all();
+            }
+        }
     }
 
     return io.n_bytes();
@@ -7011,6 +7135,8 @@ llama_context * llama_init_from_model(
         }
 
         return ctx;
+    } catch (const llama_context_fit_warning & err) {
+        LLAMA_LOG_WARN("%s: %s\n", __func__, err.what());
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to initialize the context: %s\n", __func__, err.what());
     }
@@ -7688,6 +7814,37 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+bool llama_memory_supports_tree(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->supports_tree();
+}
+
+void llama_memory_set_tree_mask(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+      const uint32_t * anc_masks,
+               int32_t n_nodes) {
+    if (!mem) {
+        return;
+    }
+
+    mem->set_tree_mask(seq_id, anc_masks, n_nodes);
+}
+
+bool llama_memory_commit_tree(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+              uint32_t keep_mask) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->commit_tree(seq_id, keep_mask);
+}
+
 // llama state API
 
 // deprecated
@@ -7970,4 +8127,8 @@ int llama_context::dev_reset_graphs() {
 
 int llama_dev_reset_graphs(struct llama_context * ctx) {
     return ctx ? ctx->dev_reset_graphs() : 0;
+}
+
+bool llama_has_streamed_moe_experts(const struct llama_context * ctx) {
+    return ctx ? ctx->has_streamed_moe_experts() : false;
 }

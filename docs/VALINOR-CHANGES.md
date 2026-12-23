@@ -6,6 +6,15 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-23 — Multi-Shape Partial-Arena Zone Lending & Qwen4Exp Vision+MTP Fixes (PR #7, `@calebrio02`)
+
+- **Per-Shape Prefill Zone Lending (`ggml/src/ggml-cuda/moe-cache.cu`):**
+  - Decoupled per-arena `a.lend()` from the per-device `device->arena_zone_lent` flag via `moe_arena_lend_locked()` across all 5 lending sites (`moe_cache_prefill_sources`, `ggml_cuda_moe_ring_block`, and `ggml_cuda_nemochonk_prefill_block`), while keeping the device-level `sh.zone_lenders` refcount balanced for `LLAMA_TP=1`. Fixes a 13–15.7× partial-arena prefill stall on multi-shape models (`Qwen3.8-Flash-Next` + `draft-mtp`) where secondary arena shapes previously never lent a prefill zone and fell back to `mmap`.
+- **Qwen4Exp Vision + MTP Embedding Width & Graph Reuse Fix (`src/llama-context.cpp`, `src/llama-graph.{h,cpp}`, `src/models/qwen4exp.cpp`):**
+  - Validated pure-embedding (`LLAMA_TOKEN_NULL`) MTP batches against `model.hparams.n_embd_inp()` (`2560`) and `batch_inp.n_embd_state` against `batch_inp.n_embd_inp` (`10240`), separated `n_embd` / `n_embd_h` in `llm_graph_input_embd_h`, wired `inp->embd` in `qwen4exp::graph_mtp`, and set `inp->use_embd = ubatch.token ? 0 : 1` explicitly at graph build time (preventing cross-kind graph reuse between reserved vision and token batches). Fixes HTTP 500 crashes on `Qwen3.8-Flash-Next` / `Qwen4` vision + MTP requests.
+
+---
+
 ## 2026-12-23 — NemoChonk `PARTIAL_ARENA` Async NVMe Prefill Overlap (PR #6, `@calebrio02`)
 
 - **Intra-Layer NVMe / H2D / GPU Compute Overlap (`ggml/src/ggml-cuda/{moe-cache-nemochonk.{cuh,cu},moe-cache.cu}`):**

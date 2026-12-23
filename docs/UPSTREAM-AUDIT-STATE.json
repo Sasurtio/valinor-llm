@@ -956,6 +956,21 @@
         "pr_sha": "2f246328258699b5d1f8da3d8578fa9763f3ef5b",
         "local_sha": "e13d9d3096ecd6a5f35b3c77eee72d8f7f3323ae",
         "subject": "cuda/hip: overlap NVMe reads with H2D and GPU compute in NemoChonk PARTIAL_ARENA prefill"
+      },
+      {
+        "pr": "chaples55/valinor-llm#7",
+        "author": "calebrio02",
+        "pr_shas": [
+          "947ee7bb2bad3877e6b09540cd9e4d9857986721",
+          "a0e4eec5ff61ac11081b6e71982033c32122b71a"
+        ],
+        "local_shas": [
+          "984ebccefb8987fcdc74ec3adf858f7e263c0d59",
+          "d52e0741280faf9fcda44dc58df4495b603b2e4f",
+          "0849f8c2d8308e694ced6ec3fb4482613a2c156f"
+        ],
+        "subject": "fix(moe-cache,qwen4exp): fix partial-arena prefill stall and vision+MTP crash on Qwen3.8-Flash-Next",
+        "notes": "Cherry-picked cleanly with PR #6 ar_out adaptation at nc_prepare_misses plus 1-line review hardening commit 0849f8c2d setting inp->use_embd explicitly in qwen4exp::graph_mtp"
       }
     ],
     "validation_status": "pending_user_green_light"

@@ -1377,6 +1377,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     // GGML_CUDA_DRAFT_HEAD_SCREEN: the screening copy of a head in this buffer (mmvq.cu)
     ggml_cuda_head_screen_release(ctx->dev_ptr, buffer->size);
+    ggml_cuda_head_prune_release(ctx->dev_ptr, buffer->size);
     ggml_cuda_qwen4_hc_repack_release(ctx->device, ctx->dev_ptr, buffer->size);
     extern void ggml_cuda_router_f16_pair_release(int device, const void * base, size_t size);
     ggml_cuda_router_f16_pair_release(ctx->device, ctx->dev_ptr, buffer->size);
@@ -1714,6 +1715,10 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, st));
     CUDA_CHECK(cudaStreamSynchronize(st));
+    // GGML_CUDA_HEAD_PRUNE: the LM head in planes reads back as its Q8_0 rows
+    if (tensor->type == GGML_TYPE_Q8_0) {
+        ggml_cuda_head_prune_fix_get(tensor, data, offset, size);
+    }
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
@@ -3184,6 +3189,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc <= GGML_CUDA_CC_PASCAL) {
         return false;
     }
+    // GGML_CUDA_HEAD_PRUNE: the head in planes is read by its own kernels only
+    if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_head_prune_planar(src0)) {
+        return false;
+    }
     // up to MMVQ_MAX_BATCH_SIZE columns (the kernel fuses the gate and the GLU for each), as many as one matrix of
     // a few tokens; not batched products
     if (tensor->op == GGML_OP_MUL_MAT && (!ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) || dst->ne[2] != 1 || dst->ne[3] != 1)) {
@@ -3456,9 +3465,10 @@ static int ggml_cuda_f16_image_kind(const ggml_tensor * mm, const ggml_tensor * 
             return t == GGML_TYPE_F16 ? GGML_CUDA_IMG_F16 : t == GGML_TYPE_BF16 ? GGML_CUDA_IMG_BF16 : -1;
         }
         case GGML_CUDA_MM_MMQ: {
-            // the FP16 product (dense-f16.cu) or planar Q8_0 prefill reads the F32 activation itself: no image
+            // the FP16 product (dense-f16.cu), planar Q8_0 prefill, or pruned LM head read the F32/q8_1 activation themselves: no image
             if (ggml_cuda_dense_f16_applies(cc, src0, src1, mm) ||
-                    (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_q8_planar_lookup(device, src0->data, nullptr))) {
+                    (src0->type == GGML_TYPE_Q8_0 &&
+                        (ggml_cuda_q8_planar_lookup(device, src0->data, nullptr) || ggml_cuda_head_prune_planar(src0)))) {
                 return -1;
             }
             int64_t key[GGML_CUDA_MMQ_SCRATCH_KEY];
@@ -3663,6 +3673,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         w16_t.nb[3]    = (size_t) ne02 * w16_t.nb[2];
         ctx.mmq_scratch_last = nullptr;
         ggml_cuda_mul_mat(ctx, &w16_t, src1, dst);
+        return;
+    }
+
+    // GGML_CUDA_HEAD_PRUNE: the LM head in planes, read only by its own kernels
+    if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_head_prune_planar(src0)) {
+        ggml_cuda_head_prune_mul_mat(ctx, src0, src1, dst);
         return;
     }
 
@@ -10726,6 +10742,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const bool is_planar = w->type == GGML_TYPE_Q8_0 &&
                     ggml_cuda_q8_planar_lookup(cuda_ctx->device, w->data, nullptr);
             return mm->op == GGML_OP_MUL_MAT && w->type == node->src[0]->type && ggml_is_quantized(w->type) &&
+                   !(w->type == GGML_TYPE_Q8_0 && ggml_cuda_head_prune_planar(w)) &&
                    is_planar == first_planar &&
                    (!first_planar || (a->ne[1] <= 8 && (a->nb[1] % 16) == 0 && ((uintptr_t) a->data % 16) == 0)) &&
                    w->ne[0] == node->src[0]->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) &&
@@ -12325,7 +12342,8 @@ static size_t ggml_cuda_mul_mat_scratch_size(const ggml_tensor * dst, int device
         }
         return ggml_cuda_mmq_scratch_size(dst, cc, key);
     }
-    if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_q8_planar_lookup(device, src0->data, nullptr)) {
+    if (src0->type == GGML_TYPE_Q8_0 &&
+            (ggml_cuda_q8_planar_lookup(device, src0->data, nullptr) || ggml_cuda_head_prune_planar(src0))) {
         return 0;
     }
     switch (ggml_cuda_mul_mat_get_path(src0, src1, dst, device)) {
@@ -15339,6 +15357,20 @@ static bool ggml_backend_cuda_head_screen_prepare(const ggml_tensor * w) {
     return ggml_cuda_head_screen_prepare(w, buf_ctx->device);
 }
 
+// GGML_CUDA_HEAD_PRUNE: the 4-bit copy of a model's LM head (Q8_0), built when the model is loaded (llama, for a head
+// without d2t on a CUDA / HIP device); false when the variable is off or the head does not qualify (mmvq.cu)
+static bool ggml_backend_cuda_head_prune_prepare(const ggml_tensor * w) {
+    if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_cuda(w->buffer)) {
+        return false;
+    }
+    const ggml_backend_cuda_buffer_context * buf_ctx = (const ggml_backend_cuda_buffer_context *) w->buffer->context;
+    return ggml_cuda_head_prune_prepare(w, buf_ctx->device);
+}
+
+static bool ggml_backend_cuda_head_prune_is_planar(const ggml_tensor * w) {
+    return w != nullptr && ggml_cuda_head_prune_planar(w);
+}
+
 // see ggml_backend_cuda_context::nt_weights; GGML_CUDA_NT_WEIGHTS=0: normal loads (with GGML_CUDA_MOE_MALL_PREFETCH: in
 // case a non-temporal load, MALL NOALLOC on gfx11, does not hit what the merge's warm-up left in the infinity cache)
 static void ggml_backend_cuda_set_weights_read_once(ggml_backend_t backend, bool read_once) {
@@ -15391,6 +15423,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_head_screen_prepare") == 0) {
         return (void *)ggml_backend_cuda_head_screen_prepare;
+    }
+    if (strcmp(name, "ggml_backend_cuda_head_prune_prepare") == 0) {
+        return (void *)ggml_backend_cuda_head_prune_prepare;
+    }
+    if (strcmp(name, "ggml_backend_cuda_head_prune_is_planar") == 0) {
+        return (void *)ggml_backend_cuda_head_prune_is_planar;
     }
     if (strcmp(name, "ggml_backend_set_tensors_async") == 0) {
         return (void *)ggml_backend_cuda_set_tensors_async;

@@ -2199,6 +2199,12 @@ static void * df2_native_create(const char * pack, const llama_model * model_tgt
                 __func__, (long long) head->ne[1]);
         return nullptr;
     }
+    auto is_hp_planar = (bool (*)(const ggml_tensor *)) df2_proc("ggml_backend_cuda_head_prune_is_planar");
+    if (is_hp_planar && is_hp_planar(head)) {
+        LOG_ERR("%s: LLAMA_DFLASH_PACK: target output.weight is rewritten in place as 4-bit planes (GGML_CUDA_HEAD_PRUNE); use native GGUF DFlash2 (unset LLAMA_DFLASH_PACK) or set GGML_CUDA_HEAD_PRUNE=0\n",
+                __func__);
+        return nullptr;
+    }
     std::vector<int64_t> v64(ggml_nelements(d2t));
     ggml_backend_tensor_get(d2t, v64.data(), 0, ggml_nbytes(d2t));
     std::vector<int32_t> vocab(v64.begin(), v64.end());
@@ -2327,11 +2333,13 @@ static void * ds2_native_create_gguf(const std::string & gguf_path, const llama_
     }
 
     const ggml_tensor * to = llama_model_get_tensor_by_name(model_tgt, "output.weight");
+    auto is_hp_planar = (bool (*)(const ggml_tensor *)) df2_proc("ggml_backend_cuda_head_prune_is_planar");
+    const bool to_is_hp_planar = to && is_hp_planar && is_hp_planar(to);
     const void * lm_ptr = nullptr;
     int32_t lm_type = 0;
     size_t lm_rb = 0;
     bool lm_is_dev = false;
-    if (to && to->buffer && to->ne[1] >= n_vocab_full && to->data &&
+    if (to && !to_is_hp_planar && to->buffer && to->ne[1] >= n_vocab_full && to->data &&
             df2_dev_ordinal(reg, ggml_backend_buft_get_device(ggml_backend_buffer_get_type(to->buffer))) == dev_idx) {
         lm_ptr = to->data;
         lm_type = (int32_t) to->type;

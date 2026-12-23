@@ -6,6 +6,25 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-23 — Long-Context FlashAttention FP32 `VKQ`, `q8_1` Clamp, Sampler `NaN` Guard, Multimodal Marker Isolation & Jinja Unary Minus (Issues #8, #9)
+
+- **Long-Context FlashAttention `VKQ` FP32 Accumulation & Zero-Denom Guards (`ggml/src/ggml-cuda/{fattn-vec.cuh,fattn-mma-f16.cuh,fattn-tile.cuh,fattn-common.cuh}`, `ggml/src/ggml-cpu/ops.cpp`):**
+  - Switched `VKQ` accumulators from `half2` to `float2` / `float` in `fattn-vec.cuh` (all head sizes), `fattn-tile.cuh` (all head sizes, with zero-extra-LDS chunked FP32 combine), `fattn-mma-f16.cuh` on RDNA3/RDNA4 WMMA for `DKQ <= 192` (`DV <= 128`, preserving packed `half2` at `DKQ = 256` to avoid spilling), and CPU `ggml_compute_forward_flash_attn_ext_f16_one_chunk` (`VKQ32` instead of `VKQ16` for `F16` V, matching upstream `#29774`), and kept FP32 `VKQ_C` in FP32 through shared-memory `tile_Q` combine instead of casting unnormalized sums to `half` before dividing by `KQ_rowsum`.
+  - Prevents unnormalized `VKQ` sums exceeding `±65,504` on long-context NoPE full-attention layers (e.g., Muse-Glimmer at 55k–512k context) from overflowing to `±Inf` → `NaN`, and guards `/ rowsum` / `/ KQ_sum` / `/ VKQ_denominator` against `0/0 = NaN`.
+- **`q8_1` Activation Scale/Sum FP16 Overflow Clamp (`ggml/src/ggml-cuda/{quantize.cu,mmvq.cu}`, `ggml/src/ggml-quants.c`, `ggml/src/ggml-cpu/arch/x86/quants.c`):**
+  - Clamped `block_q8_1` `d` and `sum` to `[-65504, 65504]` across `quantize_q8_1`, `quantize_mmq_q8_1` (`DS4`), Valinor's fused SwiGLU / `mul_mat_vec_q` `q8_dst` writers in `mmvq.cu`, and CPU `quantize_row_q8_1` (matching upstream `#21652`), preventing large activations (`|sum| > 65504`) from producing `±Inf` and `0 * Inf = NaN` in `Q4_K`/`Q5_K`/`Q4_1`/`Q5_1` dot products.
+- **Sampler `NaN` Defense-in-Depth (`src/llama-sampler.cpp`):**
+  - Updated `llama_token_data_array_partial_sort{,_inplace}` to enforce strict weak ordering (`finite/+inf > NaN > -inf`, preventing `std::partial_sort` UB on `NaN` logits and keeping unmasked candidates ahead of `-inf` grammar-masked tokens) and hardened `llama_sampler_dist_apply` to log and recover from non-finite logits without falling back to `cur_p->size - 1` (which previously selected grammar-forbidden token `62` `'R'` under `--top-k 64`, causing stray `'R'` corruption and `Unexpected empty grammar stack after accepting piece: R (62)`).
+- **Muse-Glimmer Parser & SWA Live-State Reuse (`common/parsers/muse-glimmer.cpp`, `tools/server/server-context.cpp`):**
+  - Added `thinking_start_tag` (`" to=self<|message|>"`) and `thinking_end_tags` (`{"<|eom|>"}`) to `muse-glimmer.cpp` (enabling `--reasoning-budget` and `answer_room`), ported union-typed tool-argument handling (`#35590`), and accepted live SWA states with `pos_min == 0` when prompts are shorter than `n_swa` (`#35292`, preventing redundant image re-encoding on short follow-up turns).
+- **Multimodal Media-Marker Collision Fix (`tools/server/{server-common.h,server-common.cpp,server-context.h,server-context.cpp}`):**
+  - Bypassed `mtmd` marker scanning on text-only OAI/Anthropic/CLI/count-tokens requests (`allow_text_only = true` → single-part `mtmd_tokenize_from_parts`) so conversations quoting `/props`'s exposed `media_marker` never fail with `number of media markers in text (1) exceeds number of bitmaps (0)`.
+  - For OAI chat, Responses, Anthropic Messages, token-count, and multimodal embeddings requests containing actual media, generated a private per-request `<__media_...__>` sentinel guaranteed distinct from `/props`'s `get_media_marker()` and absent from request text, splitting and tokenizing via `mtmd_tokenize_from_parts` while preserving `get_media_marker()` on `/apply-template`, `/completion` (`multimodal_data`), and `/v1/audio/transcriptions`.
+- **Jinja Lexer Unary `+`/`-` After Expression Keywords (`common/jinja/lexer.cpp`):**
+  - Treated `+`/`-` following expression-introducing keywords (`else`, `if`, `elif`, `and`, `or`, `not`, `in`, `is`, `return`) as unary rather than binary subtraction, fixing `Unexpected token: -` when loading templates such as Unsloth's embedded NemoChonk chat template (`else -1`).
+
+---
+
 ## 2026-12-23 — Multi-Shape Partial-Arena Zone Lending & Qwen4Exp Vision+MTP Fixes (PR #7, `@calebrio02`)
 
 - **Per-Shape Prefill Zone Lending (`ggml/src/ggml-cuda/moe-cache.cu`):**

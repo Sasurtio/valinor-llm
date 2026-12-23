@@ -75,6 +75,66 @@ static llama_token sample_dist(llama_sampler * sampler, const std::vector<float>
     return cur_p.data[cur_p.selected].id;
 }
 
+static void test_nan_logits_grammar_masked() {
+    // Regression test for Issue #8: NaN logits combined with top-k 64, top-p 0.95, temp 1.0,
+    // and grammar masking (-INFINITY) must never select a grammar-masked token (such as token 62).
+    const size_t n_vocab = 256;
+    const float nan_val = std::nanf("");
+
+    // Case 1: All unmasked tokens have NaN logits; all other tokens (including 62) are -INFINITY.
+    for (uint32_t seed = 0; seed < 16; ++seed) {
+        std::vector<llama_token_data> cur;
+        cur.reserve(n_vocab);
+        for (llama_token id = 0; id < (llama_token) n_vocab; ++id) {
+            const bool legal = (id == 100 || id == 101 || id == 102);
+            cur.push_back({ id, legal ? nan_val : -INFINITY, 0.0f });
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+
+        auto * smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(64));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.95f, 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(1.0f));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(seed));
+
+        llama_sampler_apply(smpl, &cur_p);
+        GGML_ASSERT(cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
+        const llama_token picked = cur_p.data[cur_p.selected].id;
+        GGML_ASSERT(picked == 100 || picked == 101 || picked == 102);
+
+        llama_sampler_free(smpl);
+    }
+
+    // Case 2: Mix of finite logits, NaN logits, and -INFINITY masked tokens -> must pick finite token.
+    for (uint32_t seed = 0; seed < 16; ++seed) {
+        std::vector<llama_token_data> cur;
+        cur.reserve(n_vocab);
+        for (llama_token id = 0; id < (llama_token) n_vocab; ++id) {
+            float logit = -INFINITY;
+            if (id == 200 || id == 201) {
+                logit = 1.5f;
+            } else if (id == 10 || id == 62 || id == 100) {
+                logit = nan_val;
+            }
+            cur.push_back({ id, logit, 0.0f });
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+
+        auto * smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(64));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.95f, 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(1.0f));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(seed));
+
+        llama_sampler_apply(smpl, &cur_p);
+        GGML_ASSERT(cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
+        const llama_token picked = cur_p.data[cur_p.selected].id;
+        GGML_ASSERT(picked == 200 || picked == 201);
+
+        llama_sampler_free(smpl);
+    }
+}
+
 static void test_dist_singleton_rng() {
     llama_sampler * singleton = llama_sampler_init_dist(4242);
     llama_sampler * control   = llama_sampler_init_dist(4242);
@@ -339,6 +399,7 @@ int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_nan_logits_grammar_masked();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);

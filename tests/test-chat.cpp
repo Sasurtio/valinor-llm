@@ -6806,6 +6806,40 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I could use " + call_markup + " here")
             .expect_content("Hello!")
             .run();
+
+        // Nullable string given null - parses as JSON null, not the string "null"
+        tst.test(" to=set_nullable_str<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_nullable_str\">\n"
+                 "<atem:parameter name=\"name\">null</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ nullable_string_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_nullable_str", R"({"name":null})", {} } })
+            .run();
+
+        // Unions with string - JSON values of the other types are typed, everything else is a string
+        tst.test(" to=set_union<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_union\">\n"
+                 "<atem:parameter name=\"value\">{\"a\": 1}</atem:parameter>\n"
+                 "<atem:parameter name=\"amount\">2 dollars</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ string_union_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_union", R"({"value":{"a":1},"amount":"2 dollars"})", {} } })
+            .run();
+
+        tst.test(" to=set_union<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_union\">\n"
+                 "<atem:parameter name=\"value\">{not valid json</atem:parameter>\n"
+                 "<atem:parameter name=\"amount\">42</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ string_union_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_union", R"({"value":"{not valid json","amount":42})", {} } })
+            .run();
     }
 
     // GPT-OSS format tests

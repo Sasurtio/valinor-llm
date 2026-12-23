@@ -1263,55 +1263,36 @@ template<> struct mma_tile_sizes<512, 32> {
     using T_C_VKQ = tile<16,  4, half2>; // row-major
 };
 #elif defined(AMD_WMMA_AVAILABLE)
+// On RDNA3/RDNA4 WMMA, use FP32 VKQ accumulation for DKQ <= 192 (DV <= 128) so long-context
+// full-attention layers (e.g. NoPE at 55k-512k) never overflow FP16 (+/-65504) into Inf/NaN.
+// DKQ >= 256 retains packed half2 VKQ tiles to stay within the 256-VGPR budget without spills.
 #ifdef RDNA3
 template<int DKQ, int ncols> struct mma_tile_sizes {
+    static constexpr bool use_f32_vkq = (DKQ <= 192);
     using T_A_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // row-major
     using T_B_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // column-major
     using T_C_KQ  = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;          // column-major
-    using T_A_VKQ = tile<32,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // row-major
+    using T_A_VKQ = std::conditional_t<use_f32_vkq,
+        tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>,
+        tile<32,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>>;            // row-major
     using T_B_VKQ = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // column-major
-    using T_C_VKQ = tile<16, 16, half2, DATA_LAYOUT_I_MAJOR>;          // column-major
-};
-template<int ncols> struct mma_tile_sizes<80, ncols> {
-    using T_A_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // row-major
-    using T_B_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // column-major
-    using T_C_KQ  = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;          // column-major
-    using T_A_VKQ = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // row-major
-    using T_B_VKQ = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // column-major
-    using T_C_VKQ = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;          // column-major
-};
-template<int ncols> struct mma_tile_sizes<112, ncols> {
-    using T_A_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // row-major
-    using T_B_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // column-major
-    using T_C_KQ  = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;          // column-major
-    using T_A_VKQ = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // row-major
-    using T_B_VKQ = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>; // column-major
-    using T_C_VKQ = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;          // column-major
+    using T_C_VKQ = std::conditional_t<use_f32_vkq,
+        tile<16, 16, float, DATA_LAYOUT_I_MAJOR>,
+        tile<16, 16, half2, DATA_LAYOUT_I_MAJOR>>;                     // column-major
 };
 #else
 template<int DKQ, int ncols> struct mma_tile_sizes {
-    using T_A_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR>;           // row-major
-    using T_B_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR>;           // column-major
-    using T_C_KQ  = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;           // column-major
-    using T_A_VKQ = tile<32,  8, half2, DATA_LAYOUT_I_MAJOR>;           // row-major
-    using T_B_VKQ = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR>;           // column-major
-    using T_C_VKQ = tile<16, 16, half2, DATA_LAYOUT_I_MAJOR_SCRAMBLED>; // column-major
-};
-template<int ncols> struct mma_tile_sizes<80, ncols> {
-    using T_A_KQ  = tile<16,  8, half2>; // row-major
-    using T_B_KQ  = tile<16,  8, half2>; // column-major
-    using T_C_KQ  = tile<16, 16, float>; // column-major
-    using T_A_VKQ = tile<16,  8, half2>; // row-major
-    using T_B_VKQ = tile<16,  8, half2>; // column-major
-    using T_C_VKQ = tile<16,  8, half2>; // column-major
-};
-template<int ncols> struct mma_tile_sizes<112, ncols> {
-    using T_A_KQ  = tile<16,  8, half2>; // row-major
-    using T_B_KQ  = tile<16,  8, half2>; // column-major
-    using T_C_KQ  = tile<16, 16, float>; // column-major
-    using T_A_VKQ = tile<16,  8, half2>; // row-major
-    using T_B_VKQ = tile<16,  8, half2>; // column-major
-    using T_C_VKQ = tile<16,  8, half2>; // column-major
+    static constexpr bool use_f32_vkq = (DKQ <= 192);
+    using T_A_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR>;          // row-major
+    using T_B_KQ  = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR>;          // column-major
+    using T_C_KQ  = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;          // column-major
+    using T_A_VKQ = std::conditional_t<use_f32_vkq,
+        tile<16,  8, half2, DATA_LAYOUT_I_MAJOR>,
+        tile<32,  8, half2, DATA_LAYOUT_I_MAJOR>>;                     // row-major
+    using T_B_VKQ = tile<16,  8, half2, DATA_LAYOUT_I_MAJOR>;          // column-major
+    using T_C_VKQ = std::conditional_t<use_f32_vkq,
+        tile<16, 16, float, DATA_LAYOUT_I_MAJOR>,
+        tile<16, 16, half2, DATA_LAYOUT_I_MAJOR_SCRAMBLED>>;           // column-major
 };
 #endif // RDNA3
 #elif defined(AMD_MFMA_AVAILABLE)
@@ -1405,12 +1386,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     T_B_KQ    Q_B[(Q_in_reg ? DKQ/(2*T_B_KQ::J) : 1)];
 #if defined(TURING_MMA_AVAILABLE)
     T_C_VKQ VKQ_C[cols_per_warp == 8 ? DV/T_C_VKQ::I : DV/(2*T_C_VKQ::J)];
-#elif defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
-    T_C_VKQ VKQ_C[DV % 32 != 0       ? DV/T_C_VKQ::J : DV/(2*T_C_VKQ::J)];
-#elif defined(AMD_MFMA_AVAILABLE)
-    T_C_VKQ VKQ_C[                                     DV/T_C_VKQ::J];
-#elif defined(AMD_WMMA_AVAILABLE)
-    T_C_VKQ VKQ_C[                                     DV/(2*T_C_VKQ::J)];
+#elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+    T_C_VKQ VKQ_C[                                     DV/T_A_VKQ::I];
 #else // Volta
     T_C_VKQ VKQ_C[                                     DV/(2*T_C_VKQ::J)];
 #endif // defined(TURING_MMA_AVAILABLE)
@@ -1827,6 +1804,82 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     }
 
+    if constexpr (std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>) {
+        // Keep FP32 VKQ accumulators in FP32 through shared-memory combine so unnormalized
+        // sums > 65504 at long contexts never overflow FP16 before normalizing by KQ_rowsum.
+        // tile_Q has tile_stride = nbatch_combine + 4 32-bit slots per row, with metadata at [nbatch_combine..nbatch_combine+1].
+        constexpr int nbatch_combine_f = (nbatch_combine / T_C_VKQ::J) * T_C_VKQ::J;
+        static_assert(nbatch_combine_f >= T_C_VKQ::J && nbatch_combine_f % 2 == 0, "bad nbatch_combine_f");
+        static_assert(tile_stride % 2 == 0, "bad tile_stride");
+        float * tile_Q_f = (float *) tile_Q;
+        const float2 * tile_Q_f2 = (const float2 *) tile_Q;
+        constexpr int tile_stride_f2 = tile_stride / 2;
+        float2 * dstk_fixup_data = dstk_fixup + gridDim.x*(2*ncols) + blockIdx.x*(ncols*(DV/2));
+        const int j0 = threadIdx.y*cols_per_warp;
+
+#pragma unroll
+        for (int k00 = 0; k00 < DV; k00 += nbatch_combine_f) {
+            const int k_count    = k00 + nbatch_combine_f <= DV ? nbatch_combine_f : DV - k00;
+            const int k_count_f2 = k_count / 2;
+#pragma unroll
+            for (int k1 = 0; k1 < nbatch_combine_f; k1 += T_C_VKQ::J) {
+                if (k00 + k1 >= DV) {
+                    break;
+                }
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    const int j = j0 + T_C_VKQ::get_i(l);
+                    const int k = k1 + T_C_VKQ::get_j(l);
+
+                    tile_Q_f[j*tile_stride + k] = VKQ_C[(k00 + k1)/T_C_VKQ::J].x[l];
+                }
+            }
+
+            __syncthreads();
+
+#pragma unroll
+            for (int jc0_dst = 0; jc0_dst < ncols; jc0_dst += nwarps) {
+                const int jc_dst = jc0_dst + threadIdx.y;
+                if (jc0_dst + nwarps > ncols && jc_dst >= ncols) {
+                    break;
+                }
+
+                const int jc_tile_K = (jc_dst/cols_per_warp)*(np*cols_per_warp) + jc_dst % cols_per_warp;
+                const int j_dst = jc_dst / ncols2;
+                const int c_dst = jc_dst % ncols2;
+
+                if (!is_fixup && ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio))) {
+                    continue;
+                }
+
+                const float * meta_j = (const float *) tile_Q + jc_tile_K*tile_stride + nbatch_combine;
+                const float KQ_rowsum_inv = meta_j[1] == 0.0f ? 0.0f : 1.0f / meta_j[1];
+                for (int k = threadIdx.x; k < k_count_f2; k += warp_size) {
+                    float2 dstk_val = make_float2(0.0f, 0.0f);
+#pragma unroll
+                    for (int ip = 0; ip < np; ++ip) {
+                        const float KQ_crs = np == 1 ? 1.0f : meta_j[ip*cols_per_warp * tile_stride + 0];
+                        const float2 dstk_val_add = tile_Q_f2[(jc_tile_K + ip*cols_per_warp) * tile_stride_f2 + k];
+                        dstk_val.x += dstk_val_add.x*KQ_crs;
+                        dstk_val.y += dstk_val_add.y*KQ_crs;
+                    }
+
+                    if (!needs_fixup && !is_fixup) {
+                        dstk_val.x *= KQ_rowsum_inv;
+                        dstk_val.y *= KQ_rowsum_inv;
+                    }
+
+                    if (is_fixup) {
+                        dstk_fixup_data[jc_dst*(DV/2) + k00/2 + k] = dstk_val;
+                    } else {
+                        dstk[((jt*ncols1 + j_dst)*ne02 + c_dst)*(DV/2) + k00/2 + k] = dstk_val;
+                    }
+                }
+            }
+
+            __syncthreads();
+        }
+    } else {
 #pragma unroll
     for (int k00 = 0; k00 < DV/2; k00 += nbatch_combine) {
         if constexpr (cols_per_warp == 8) {
@@ -1845,44 +1898,30 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             }
         } else {
             const int j0 = threadIdx.y*cols_per_warp;
-            if constexpr (std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>) {
-                if constexpr (T_C_VKQ::dl == DATA_LAYOUT_I_MAJOR) {
+            static_assert(std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>, "bad VKQ type");
+            if constexpr (T_C_VKQ::dl == DATA_LAYOUT_I_MAJOR) {
 #pragma unroll
-                    for (int k1 = 0; k1 < nbatch_combine; k1 += T_C_VKQ::J) {
-#pragma unroll
-                        for (int l = 0; l < T_C_VKQ::ne; ++l) {
-                            const int j = j0 + T_C_VKQ::get_i(l);
-                            const int k = k1 + T_C_VKQ::get_j(l);
-
-                            tile_Q[j*tile_stride + k] = VKQ_C[(k00 + k1)/T_C_VKQ::J].x[l];
-                        }
-                    }
-                } else {
-                    static_assert(T_C_VKQ::dl == DATA_LAYOUT_I_MAJOR_SCRAMBLED, "bad T_C_VKQ data layout");
-                    using T_C_VKQ_us = tile<T_C_VKQ::I, T_C_VKQ::J, half2, DATA_LAYOUT_I_MAJOR>; // us == unscrambled
-#pragma unroll
-                    for (int k1 = 0; k1 < nbatch_combine; k1 += T_C_VKQ::J) {
-                        const T_C_VKQ_us VKQ_C_us = unscramble(VKQ_C[(k00 + k1)/T_C_VKQ::J]);
-#pragma unroll
-                        for (int l = 0; l < T_C_VKQ_us::ne; ++l) {
-                            const int j = j0 + T_C_VKQ_us::get_i(l);
-                            const int k = k1 + T_C_VKQ_us::get_j(l);
-
-                            tile_Q[j*tile_stride + k] = VKQ_C_us.x[l];
-                        }
-                    }
-                }
-            } else {
-                static_assert(std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>, "bad VKQ type");
-                half * tile_Q_h = (half *) tile_Q;
-#pragma unroll
-                for (int k1 = 0; k1 < nbatch_combine; k1 += T_C_VKQ::J/2) {
+                for (int k1 = 0; k1 < nbatch_combine; k1 += T_C_VKQ::J) {
 #pragma unroll
                     for (int l = 0; l < T_C_VKQ::ne; ++l) {
                         const int j = j0 + T_C_VKQ::get_i(l);
-                        const int k = 2*k1 + T_C_VKQ::get_j(l);
+                        const int k = k1 + T_C_VKQ::get_j(l);
 
-                        tile_Q_h[j*(2*tile_stride) + k] = VKQ_C[(k00 + k1)/(T_C_VKQ::J/2)].x[l];
+                        tile_Q[j*tile_stride + k] = VKQ_C[(k00 + k1)/T_C_VKQ::J].x[l];
+                    }
+                }
+            } else {
+                static_assert(T_C_VKQ::dl == DATA_LAYOUT_I_MAJOR_SCRAMBLED, "bad T_C_VKQ data layout");
+                using T_C_VKQ_us = tile<T_C_VKQ::I, T_C_VKQ::J, half2, DATA_LAYOUT_I_MAJOR>; // us == unscrambled
+#pragma unroll
+                for (int k1 = 0; k1 < nbatch_combine; k1 += T_C_VKQ::J) {
+                    const T_C_VKQ_us VKQ_C_us = unscramble(VKQ_C[(k00 + k1)/T_C_VKQ::J]);
+#pragma unroll
+                    for (int l = 0; l < T_C_VKQ_us::ne; ++l) {
+                        const int j = j0 + T_C_VKQ_us::get_i(l);
+                        const int k = k1 + T_C_VKQ_us::get_j(l);
+
+                        tile_Q[j*tile_stride + k] = VKQ_C_us.x[l];
                     }
                 }
             }
@@ -1925,7 +1964,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
                     const float * meta_j = (const float *) tile_Q + jc_tile_K*tile_stride + nbatch_combine;
                     // the row's normalization: one division per row, a product per value
-                    const float KQ_rowsum_inv = 1.0f / meta_j[1];
+                    const float KQ_rowsum_inv = meta_j[1] == 0.0f ? 0.0f : 1.0f / meta_j[1];
 #pragma unroll
                     for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                         const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
@@ -1956,6 +1995,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         if (np > 1 || nbatch_combine != DKQ/2) {
             __syncthreads();
         }
+    }
     }
 #else
     GGML_UNUSED_VARS(Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dstk_fixup,

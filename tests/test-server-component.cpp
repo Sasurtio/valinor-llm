@@ -718,6 +718,86 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+static void test_oai_private_media_marker(testing & t) {
+    // Minimal chat template that concatenates message content
+    server_chat_params opt{};
+    opt.use_jinja        = true;
+    opt.allow_image      = true;
+    opt.allow_audio      = false;
+    opt.allow_video      = false;
+    opt.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    opt.tmpls            = common_chat_templates_init(
+        nullptr,
+        "{%- for m in messages -%}{{ m.role }}: {{ m.content }}\n{%- endfor -%}",
+        "<s>",
+        "</s>");
+
+    const std::string public_marker = get_media_marker();
+    // 1x1 transparent PNG
+    const std::string tiny_png_uri =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+    t.test("text-only request containing /props media_marker leaves out_media_marker empty", [&](testing & t) {
+        json body = {
+            {"messages", json::array({
+                {{"role", "user"}, {"content", std::string("curl /props returned ") + public_marker + " ok"}}
+            })}
+        };
+        std::vector<raw_buffer> files;
+        common_chat_session session;
+        std::string media_marker = "sentinel";
+        json parsed = oaicompat_chat_params_parse(nullptr, body, opt, files, session, &media_marker);
+        t.assert_true("no files loaded", files.empty());
+        t.assert_true("media_marker cleared", media_marker.empty());
+        const std::string prompt = parsed.at("prompt").get<std::string>();
+        t.assert_true("user text preserved verbatim", prompt.find(public_marker) != std::string::npos);
+    });
+
+    t.test("multimodal request with /props media_marker in earlier turn uses distinct private sentinel", [&](testing & t) {
+        json body = {
+            {"messages", json::array({
+                {{"role", "user"}, {"content", std::string("Earlier /props output: ") + public_marker}},
+                {{"role", "assistant"}, {"content", "Got it."}},
+                {{"role", "user"}, {"content", json::array({
+                    {{"type", "text"}, {"text", "Describe this image"}},
+                    {{"type", "image_url"}, {"image_url", {{"url", tiny_png_uri}}}}
+                })}}
+            })}
+        };
+        std::vector<raw_buffer> files;
+        common_chat_session session;
+        std::string media_marker;
+        json parsed = oaicompat_chat_params_parse(nullptr, body, opt, files, session, &media_marker);
+        t.assert_equal("one image loaded", (size_t) 1, files.size());
+        t.assert_true("private marker non-empty", !media_marker.empty());
+        t.assert_true("private marker distinct from /props marker", media_marker != public_marker);
+        t.assert_true("private marker preserves <__media_...__> shape",
+            media_marker.rfind("<__media_", 0) == 0 && media_marker.size() > 12 &&
+            media_marker.compare(media_marker.size() - 3, 3, "__>") == 0);
+        const std::string prompt = parsed.at("prompt").get<std::string>();
+        t.assert_true("literal /props marker still in prompt", prompt.find(public_marker) != std::string::npos);
+        const size_t first = prompt.find(media_marker);
+        t.assert_true("private marker present in prompt", first != std::string::npos);
+        t.assert_true("private marker appears exactly once", prompt.find(media_marker, first + media_marker.size()) == std::string::npos);
+    });
+
+    t.test("apply-template path (out_media_marker == nullptr) retains public /props media_marker", [&](testing & t) {
+        json body = {
+            {"messages", json::array({
+                {{"role", "user"}, {"content", json::array({
+                    {{"type", "text"}, {"text", "Hi"}},
+                    {{"type", "image_url"}, {"image_url", {{"url", tiny_png_uri}}}}
+                })}}
+            })}
+        };
+        std::vector<raw_buffer> files;
+        common_chat_session session;
+        json parsed = oaicompat_chat_params_parse(nullptr, body, opt, files, session);
+        const std::string prompt = parsed.at("prompt").get<std::string>();
+        t.assert_true("public marker emitted", prompt.find(public_marker) != std::string::npos);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -745,6 +825,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("oai_private_media_marker",        test_oai_private_media_marker);
 
     return t.summary();
 }

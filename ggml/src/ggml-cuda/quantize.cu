@@ -102,7 +102,10 @@ static __global__ void quantize_q8_1(
         return;
     }
 
-    y[ib].ds = make_half2(d, sum);
+    // clamp d and sum to f16 range to avoid inf -> 0*inf = NaN on Q4_K/Q5_K/Q4_1/Q5_1
+    const float d_clamped   = fminf(d, 65504.0f);
+    const float sum_clamped = fminf(fmaxf(sum, -65504.0f), 65504.0f);
+    y[ib].ds = make_half2(d_clamped, sum_clamped);
 }
 
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
@@ -564,7 +567,9 @@ static __global__ void quantize_mmq_q8_1(
             }
         } else if (iqs % 32 == 0) {
             if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-                y[ib].ds4[iqs/32] = make_half2(d, sum);
+                const float d_clamped   = fminf(d, 65504.0f);
+                const float sum_clamped = fminf(fmaxf(sum, -65504.0f), 65504.0f);
+                y[ib].ds4[iqs/32] = make_half2(d_clamped, sum_clamped);
             } else {
                 y[ib].d4[iqs/32]  = d;
             }

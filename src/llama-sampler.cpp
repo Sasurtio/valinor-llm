@@ -136,7 +136,15 @@ struct ring_buffer {
 
 // writes result in res, does not mutate cur
 static void llama_token_data_array_partial_sort(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & res) {
+    // Strict weak ordering: finite/+inf > NaN > -inf (so NaN never violates strict weak ordering
+    // and never causes top-k to discard grammar-legal tokens in favor of -inf masked tokens).
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
+        if (std::isnan(a.logit)) {
+            return b.logit == -INFINITY;
+        }
+        if (std::isnan(b.logit)) {
+            return a.logit != -INFINITY;
+        }
         return a.logit > b.logit;
     };
 
@@ -155,7 +163,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
 
     for (int i = 0; i < (int)cur.size; ++i) {
         const float val = cur.data[i].logit;
-        int ib = int(bucket_scale * val + bucket_inter); //nbuckets * (val - bucket_low) / (bucket_high - bucket_low);
+        int ib = std::isnan(val) ? 0 : int(bucket_scale * val + bucket_inter); //nbuckets * (val - bucket_low) / (bucket_high - bucket_low);
         ib = std::max(0, std::min(nbuckets - 1, ib));
         bucket_idx.push_back(ib);
         ++histo[ib];
@@ -194,7 +202,15 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
 
 // reduces the size of cur_p to npartial, keeping only the top npartial elements
 static void llama_token_data_array_partial_sort_inplace(llama_token_data_array * cur_p, int npartial) {
+    // Strict weak ordering: finite/+inf > NaN > -inf (prevents UB in std::partial_sort on NaN logits
+    // and keeps unmasked NaN candidates ahead of -inf grammar-masked tokens).
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
+        if (std::isnan(a.logit)) {
+            return b.logit == -INFINITY;
+        }
+        if (std::isnan(b.logit)) {
+            return a.logit != -INFINITY;
+        }
         return a.logit > b.logit;
     };
 
@@ -1260,28 +1276,86 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
     }
 
     // apply softmax to obtain the probabilities
-    double sum_cum = 0.0f;
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        float p = expf(cur_p->data[i].logit - max_l);
-        cur_p->data[i].p = p;
-        sum_cum += p;
+    double sum_cum = 0.0;
+    if (std::isfinite(max_l)) {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const float l = cur_p->data[i].logit;
+            const float p = std::isnan(l) ? 0.0f : expf(l - max_l);
+            cur_p->data[i].p = p;
+            sum_cum += p;
+        }
+    }
+
+    const double rnd = dist(ctx->rng);
+
+    // Handle non-finite logits (e.g. NaN or +Inf from numerical overflow) without silently
+    // falling back to cur_p->size - 1, which can select a -INFINITY grammar-masked token.
+    if (!(sum_cum > 0.0) || !std::isfinite(sum_cum)) {
+        static std::atomic<int> nan_warn_count{0};
+        if (nan_warn_count.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LLAMA_LOG_ERROR("%s: non-finite logits encountered during sampling (max_l=%f, size=%zu); recovering from valid candidates\n",
+                    __func__, max_l, cur_p->size);
+        }
+
+        // First try to recover using only finite logits (if any exist).
+        float finite_max = -INFINITY;
+        bool has_finite = false;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const float l = cur_p->data[i].logit;
+            if (std::isfinite(l)) {
+                if (!has_finite || l > finite_max) {
+                    finite_max = l;
+                    has_finite = true;
+                }
+            }
+        }
+
+        if (has_finite) {
+            sum_cum = 0.0;
+            for (size_t i = 0; i < cur_p->size; ++i) {
+                const float l = cur_p->data[i].logit;
+                const float p = std::isfinite(l) ? expf(l - finite_max) : 0.0f;
+                cur_p->data[i].p = p;
+                sum_cum += p;
+            }
+        } else {
+            // No finite logits remain: distribute uniformly over unmasked (logit != -INFINITY)
+            // candidates so grammar-masked (-INFINITY) tokens are never selected.
+            size_t n_valid = 0;
+            for (size_t i = 0; i < cur_p->size; ++i) {
+                const bool valid = cur_p->data[i].logit != -INFINITY;
+                cur_p->data[i].p = valid ? 1.0f : 0.0f;
+                n_valid += valid ? 1 : 0;
+            }
+            if (n_valid > 0) {
+                sum_cum = (double) n_valid;
+            } else {
+                // Literally every candidate is -INFINITY; fall back uniformly over all entries.
+                for (size_t i = 0; i < cur_p->size; ++i) {
+                    cur_p->data[i].p = 1.0f;
+                }
+                sum_cum = (double) cur_p->size;
+            }
+        }
     }
 
 #if 1
     // sample from the obtained probabilities and normalize the probs in a single pass
     // this is ~3x faster on Mac with full gpt-oss vocab than the version below
     //
-    const double rnd = dist(ctx->rng);
-
-          double sum_run = 0.0f;
+          double sum_run = 0.0;
     const double sum_tgt = sum_cum*rnd;
 
     bool found = false;
+    size_t last_nonzero = 0;
     for (size_t i = 0; i < cur_p->size; ++i) {
+        if (cur_p->data[i].p > 0.0f) {
+            last_nonzero = i;
+        }
         if (!found) {
             // accumulate probs until we reach the target sum
             sum_run += cur_p->data[i].p;
-            if (sum_run >= sum_tgt) {
+            if (sum_run >= sum_tgt && cur_p->data[i].p > 0.0f) {
                 cur_p->selected = i;
                 found = true;
             }
@@ -1291,10 +1365,8 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
         cur_p->data[i].p /= sum_cum;
     }
 
-    // fallback to the last token (don't think this can happen)
-    assert(found);
     if (!found) {
-        cur_p->selected = cur_p->size - 1;
+        cur_p->selected = last_nonzero;
     }
 #else
     // for clarity, this is the same as above but does one pass for normalization and one extra pass for sampling

@@ -451,6 +451,20 @@ static void test_expressions(testing & t) {
         "-1.0"
     );
 
+    test_template(t, "unary minus after expression keywords",
+        "{{ 5 if false else -1 }}|{{ 5 if true else -1 }}|{{ -1 if true else 0 }}|{{ not -1 }}|{{ 1 and -2 }}|{{ 0 or -3 }}|{{ -1 in [-1, 2] }}",
+        json::object(),
+        "-1|5|-1|False|-2|-3|True"
+    );
+
+    test_template(t, "unary minus in ternary assignment (Unsloth NemoChonk pattern)",
+        "{%- set ns = namespace(strip_idx=-1) -%}"
+        "{%- set ns.strip_idx = 3 if role == 'assistant' and not think else -1 -%}"
+        "{{ ns.strip_idx }}",
+        {{"role", "user"}, {"think", false}},
+        "-1"
+    );
+
     test_template(t, "bracket notation",
         "{{ user['name'] }}",
         {{"user", {{"name", "Bob"}}}},

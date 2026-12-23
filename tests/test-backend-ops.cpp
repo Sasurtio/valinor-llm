@@ -10580,6 +10580,38 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// Long-context large-V accumulation test (Issue #8): Q=0, K=0, V=+1024, mask=0 over kv=16384 causes
+// unnormalized VKQ sums >> 65504 (FP16 max) even under multi-CU stream-k splitting and KQ_max_offset,
+// overflowing FP16 VKQ accumulators or FP16 shared-memory staging to Inf/NaN.
+struct test_flash_attn_ext_large_v : public test_flash_attn_ext {
+    static constexpr float v_const = 1024.0f;
+
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",v_const=1024";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"), 0.0f, 0.0f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "k"), 0.0f, 0.0f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "v"), v_const, v_const);
+        if (ggml_tensor * m = ggml_get_tensor(ctx, "m")) {
+            init_tensor_uniform(m, 0.0f, 0.0f);
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        for (size_t i = 0; i < n; i++) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return INFINITY;
+            }
+        }
+        return test_flash_attn_ext::err(a, b, n);
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -14168,6 +14200,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // q8_0 KV cases: decode and prompt batches, KV pad, permuted KV, feature flags, and long context
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},   113,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    // Long-context large-V VKQ accumulation overflow regression (Issue #8): vec, mma_f16 (q8_0/q4_0 & f16), and tile paths
+    test_cases.emplace_back(new test_flash_attn_ext_large_v(128, 128, 2, {16, 1}, 16384,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_large_v(128, 128, 2, {16, 1}, 16384,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_large_v(128, 128, 2, {16, 1}, 16384, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_large_v(128, 128, 2, {16, 1}, 16384, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_large_v(128, 128, 2, { 1, 1}, 16384,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1024,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1024,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 2},  1025,   1, true, true,  8, 30, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));

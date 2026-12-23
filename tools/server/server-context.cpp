@@ -2903,7 +2903,8 @@ private:
         try {
             auto & prompt = task.cli_prompt;
             if (mctx != nullptr) {
-                task.tokens = process_mtmd_prompt(mctx, prompt, task.cli_files, init_opt);
+                task.tokens = process_mtmd_prompt(mctx, prompt, task.cli_files, init_opt,
+                    /* is_placeholder */ false, /* media_marker */ "", /* allow_text_only */ true);
             } else {
                 task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true, init_opt)[0]);
             }
@@ -4649,7 +4650,7 @@ private:
                                         const llama_pos lcp_pos_next = other.prompt.tokens.pos_next(lcp_other);
                                         const llama_pos lcp_pos_eval = lcp_pos_next - (lcp_other < slot.task->n_tokens() ? 0 : 1);
                                         const llama_pos lcp_pmin_thold = std::max(0, n_swa > 0 ? lcp_pos_eval - n_swa + 2 : lcp_pos_eval);
-                                        bool usable = (other_pmin < lcp_pmin_thold);
+                                        bool usable = (other_pmin < lcp_pmin_thold) || (n_swa > 0 && other_pmin == 0);
                                         if (!usable) {
                                             for (auto it = other.prompt.checkpoints.rbegin(); it != other.prompt.checkpoints.rend(); ++it) {
                                                 if (it->n_tokens >= 512 && it->n_tokens <= lcp_other &&
@@ -4844,7 +4845,8 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold) {
+                                // Accept a live SWA state whose pos_min == 0 (prompt shorter than n_swa, nothing evicted yet).
+                                if (pos_min >= pos_min_thold && !(n_swa > 0 && pos_min == 0)) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -6346,7 +6348,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session) {
+            const common_chat_session & chat_session,
+            const std::string & media_marker) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -6379,8 +6382,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         std::vector<server_tokens> inputs;
 
         if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
-            // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            // OAI/Anthropic chat/responses paths: bypass media-marker scanning when no media files were
+            // attached (allow_text_only = true), and use the private per-request marker when media is present.
+            const bool allow_text_only = (res_type != TASK_RESPONSE_TYPE_OAI_ASR);
+            inputs.push_back(process_mtmd_prompt(
+                ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt,
+                /* is_placeholder */ false, media_marker, allow_text_only));
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
@@ -7036,6 +7043,7 @@ void server_routes::init_routes() {
     this->post_chat_completions = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
+        std::string media_marker;
         json body = json::parse(req.body);
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
@@ -7043,14 +7051,16 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &media_marker);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
-            session);
+            session,
+            media_marker);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -7097,6 +7107,7 @@ void server_routes::init_routes() {
     this->post_responses_oai = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
+        std::string media_marker;
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
@@ -7106,14 +7117,16 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &media_marker);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            session);
+            session,
+            media_marker);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
@@ -7155,6 +7168,7 @@ void server_routes::init_routes() {
     this->post_anthropic_messages = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
+        std::string media_marker;
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
@@ -7164,14 +7178,16 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &media_marker);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            session);
+            session,
+            media_marker);
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
@@ -7862,12 +7878,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     }
 
     common_chat_session session; // dummy, unused
+    std::string media_marker;
     json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &media_marker);
     json prompt = body_parsed.at("prompt");
     // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 
@@ -7877,7 +7895,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
         if (!prompt.is_string()) {
             throw std::runtime_error("for mtmd, input prompt must be a string.");
         }
-        n_tokens = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, true).size();
+        n_tokens = process_mtmd_prompt(
+            ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt,
+            /* is_placeholder */ true, media_marker, /* allow_text_only */ true).size();
     } else {
         n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
     }

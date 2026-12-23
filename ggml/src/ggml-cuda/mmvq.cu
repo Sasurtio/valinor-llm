@@ -973,7 +973,9 @@ static __global__ void mul_mat_vec_q_k32_swiglu(const void * __restrict__ vx, co
                 block_q8_1 * yq = (block_q8_1 *) fusion.q8_dst + (size_t) j*fusion.q8_stride + ib;
                 yq->qs[threadIdx.x] = q;
                 if (threadIdx.x == 0) {
-                    yq->ds = make_half2(d, sum);
+                    const float d_clamped   = fminf(d, 65504.0f);
+                    const float sum_clamped = fminf(fmaxf(sum, -65504.0f), 65504.0f);
+                    yq->ds = make_half2(d_clamped, sum_clamped);
                 }
                 if (ib == nrows/QK8_1 - 1) {
                     for (uint32_t b = nrows/QK8_1; b < fusion.q8_stride; ++b) {
@@ -1412,7 +1414,9 @@ static __global__ void mul_mat_vec_q(
                     block_q8_1 * yq = (block_q8_1 *) fusion.q8_dst + (size_t) j*fusion.q8_stride + ib;
                     yq->qs[threadIdx.x] = q;
                     if (threadIdx.x == 0) {
-                        yq->ds = make_half2(d, sum);
+                        const float d_clamped   = fminf(d, 65504.0f);
+                        const float sum_clamped = fminf(fmaxf(sum, -65504.0f), 65504.0f);
+                        yq->ds = make_half2(d_clamped, sum_clamped);
                     }
                     if (ib == nrows/QK8_1 - 1) {
                         for (uint32_t b = nrows/QK8_1; b < fusion.q8_stride; ++b) {

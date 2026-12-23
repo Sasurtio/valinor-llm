@@ -272,29 +272,39 @@ lexer_result lexer::tokenize(const std::string & source) {
             if (last_token_type == token::text || last_token_type == token::eof) {
                 throw lexer_exception(std::string("unexpected character: ") + ch, source, pos);
             }
+            bool is_binary_lhs = false;
             switch (last_token_type) {
-                case token::identifier:
+                case token::identifier: {
+                    // Keywords that introduce an expression (e.g. "else -1", "not -1", "if -1")
+                    // are followed by a unary +/- rather than a binary operator.
+                    const std::string & prev = tokens.back().value;
+                    is_binary_lhs = (prev != "else" && prev != "if" && prev != "elif" &&
+                                     prev != "and"  && prev != "or" && prev != "not"  &&
+                                     prev != "in"   && prev != "is" && prev != "return");
+                } break;
                 case token::numeric_literal:
                 case token::string_literal:
                 case token::close_paren:
                 case token::close_square_bracket:
                     // Part of a binary operator
                     // a - 1, 1 - 1, true - 1, "apple" - 1, (1) - 1, a[1] - 1
-                    // Continue parsing normally
+                    is_binary_lhs = true;
                     break;
-                default: {
-                    // Is part of a unary operator
-                    // (-1), [-1], (1 + -1), not -1, -apple
-                    ++pos; // Consume the operator
+                default:
+                    break;
+            }
+            if (!is_binary_lhs) {
+                // Is part of a unary operator
+                // (-1), [-1], (1 + -1), not -1, else -1, -apple
+                ++pos; // Consume the operator
 
-                    // Check for numbers following the unary operator
-                    std::string num = consume_numeric();
-                    std::string value = std::string(1, ch) + num;
-                    token::type t = num.empty() ? token::unary_operator : token::numeric_literal;
-                    // JJ_DEBUG("consumed unary operator or numeric literal: '%s'", value.c_str());
-                    tokens.push_back({t, value, start_pos});
-                    continue;
-                }
+                // Check for numbers following the unary operator
+                std::string num = consume_numeric();
+                std::string value = std::string(1, ch) + num;
+                token::type t = num.empty() ? token::unary_operator : token::numeric_literal;
+                // JJ_DEBUG("consumed unary operator or numeric literal: '%s'", value.c_str());
+                tokens.push_back({t, value, start_pos});
+                continue;
             }
         }
 

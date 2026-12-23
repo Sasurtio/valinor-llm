@@ -302,12 +302,16 @@ void handle_media(
 
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
+// if media_marker is non-empty, prompt is split on that exact per-request marker and tokenized via mtmd_tokenize_from_parts (preventing collisions with /props media_marker text)
+// if allow_text_only is true and files is empty, prompt is tokenized as a single text part without scanning for any media marker
 server_tokens process_mtmd_prompt(
                                         mtmd_context * mctx,
                                         const std::string & prompt,
                                         const std::vector<raw_buffer> & files,
                                         const mtmd_helper_init_opt & init_opt,
-                                        bool is_placeholder = false);
+                                        bool is_placeholder = false,
+                                        const std::string & media_marker = "",
+                                        bool allow_text_only = false);
 
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
@@ -365,12 +369,15 @@ struct server_chat_params {
 json oaicompat_completion_params_parse(const json & body);
 
 // used by /chat/completions endpoint
+// if out_media_marker is non-null, any loaded media parts use a private per-request marker
+// (distinct from get_media_marker() exposed on /props) written to *out_media_marker
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    std::string * out_media_marker = nullptr);
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(

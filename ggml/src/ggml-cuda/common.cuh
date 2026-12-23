@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -1972,7 +1973,25 @@ struct ggml_backend_cuda_context {
 
     ~ggml_backend_cuda_context();
 
+    // Host-to-device copies run on a private stream (ggml_cuda_h2d_sync_copy). Consecutive ones form a run: the first
+    // is ordered after this stream, and this stream waits for the last one, queued by stream() before anything else is
+    // put on it. A pair of waits per copy would chain the two streams: thousands of times per prompt ubatch with
+    // streamed experts.
+    std::atomic<cudaStream_t> h2d_run_stream{nullptr};   // the stream with an open run
+    void h2d_run_close();
+
     cudaStream_t stream(int device, int stream) {
+        cudaStream_t st = stream_no_flush(device, stream);
+        if (h2d_run_stream.load(std::memory_order_relaxed) == st) {
+            h2d_run_close();
+        }
+        return st;
+    }
+
+    // the stream without closing the run: only to look at it or to order a further copy after it
+    cudaStream_t stream_no_flush() { return stream_no_flush(device, curr_stream_no); }
+
+    cudaStream_t stream_no_flush(int device, int stream) {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             // with GGML_CUDA_MOE_SHEXP_STREAM: the main stream at the highest priority. HIP gives each instantiated graph a stream for its parallel branches, of normal priority,

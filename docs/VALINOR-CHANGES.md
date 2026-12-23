@@ -6,6 +6,15 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-23 — One Wait Pair per Run of Pinned H2D Copies (MoE Prefill)
+
+- **Private H2D stream ordering (`ggml/src/ggml-cuda/{common.cuh,ggml-cuda.cu}`):**
+  - `ggml_cuda_h2d_sync_copy` queued two event waits for every copy (`caller_stream -> st`, `st -> caller_stream`), so each streamed expert was chained to the one before it. Consecutive copies of one backend now form a run: the first is ordered after the caller's stream, and the caller's stream waits once for the last, queued by `ggml_backend_cuda_context::stream()` before anything else is put on it. The ordering added for reused prefetch slots is kept.
+  - Verified on 2× RX 9060 XT (`gfx1200`, 16 GiB, Linux ROCm 10.2, `LLAMA_TP=1`), Qwen4-35B-A3B `Q4_K_XL` + `draft-mtp`, `-c 524288 -ctk q8_0 -ctv q8_0`, on `c23db1f24`: 16K prefill **`2,309 → 2,566 t/s`** and 64K **`2,275 → 2,596 t/s`** with `--kv-host-sparse`; **`1,806 → 2,129 t/s`** and **`1,949 → 2,247 t/s`** with the K/V in VRAM. Same speeds within 1% on `30156a40f`; 6/6 planted facts found in a 127K prompt.
+  - No new flag or default change.
+
+---
+
 ## 2026-12-23 — Live `--api-key-file` Reload, Engine RAM / Arena Sparkline, Immediate Stop Feedback & In-Progress Recent Requests
 
 - **In-Progress Requests in Valinor Launcher Recent Requests (`tools/valinor-launcher/{log-parser.{h,cpp},launcher-core.cpp,valinor-launcher.cpp,web/{index.html,style.css,app.js}}`):**

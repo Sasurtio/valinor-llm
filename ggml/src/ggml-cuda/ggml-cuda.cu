@@ -5224,6 +5224,34 @@ static void ggml_cuda_h2d_sync_ensure(int device, ggml_cuda_h2d_sync_state & s) 
     }
 }
 
+// a slot of the event ring, its previous use over; s.mu held
+static int ggml_cuda_h2d_sync_slot(ggml_cuda_h2d_sync_state & s) {
+    const int k = s.next;
+    s.next = (k + 1) % ggml_cuda_h2d_sync_state::EV_SLOTS;
+    if (s.used[k]) {
+        if (!ggml_cuda_moe_hosted_wait(nullptr, s.done_ev[k], -1)) {
+            CUDA_CHECK(cudaEventSynchronize(s.done_ev[k]));
+        }
+        s.used[k] = false;
+    }
+    return k;
+}
+
+// the caller's stream waits for the run's copies: they run in order, one event behind the last covers them all
+void ggml_backend_cuda_context::h2d_run_close() {
+    ggml_cuda_h2d_sync_state & s = g_h2d_sync[device];
+    std::lock_guard<std::mutex> lock(s.mu);
+    cudaStream_t caller_stream = h2d_run_stream.exchange(nullptr);
+    if (caller_stream == nullptr) {
+        return;
+    }
+    ggml_cuda_set_device(device);
+    const int k = ggml_cuda_h2d_sync_slot(s);
+    CUDA_CHECK(cudaEventRecord(s.done_ev[k], s.stream));
+    CUDA_CHECK(cudaStreamWaitEvent(caller_stream, s.done_ev[k], 0));
+    s.used[k] = true;
+}
+
 static void ggml_cuda_h2d_sync_copy(
         ggml_backend_cuda_context * cuda_ctx,
         char * dst, size_t dst_stride,
@@ -5235,10 +5263,15 @@ static void ggml_cuda_h2d_sync_copy(
     }
     const int device = cuda_ctx->device;
     ggml_cuda_set_device(device);
-    cudaStream_t caller_stream = cuda_ctx->stream();
+    cudaStream_t caller_stream = cuda_ctx->stream_no_flush();
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     (void) cudaStreamIsCapturing(caller_stream, &cs);
     const bool capturing = (cs != cudaStreamCaptureStatusNone);
+
+    // a run open on another stream of this backend ends here
+    if (cuda_ctx->h2d_run_stream.load() != caller_stream) {
+        cuda_ctx->h2d_run_close();
+    }
 
     ggml_cuda_h2d_sync_state & s = g_h2d_sync[device];
     std::lock_guard<std::mutex> lock(s.mu);
@@ -5249,27 +5282,25 @@ static void ggml_cuda_h2d_sync_copy(
     const size_t sp = src_stride ? src_stride : size;
 
     if (!capturing && s.ev_ready) {
-        const int k = s.next;
-        s.next = (k + 1) % ggml_cuda_h2d_sync_state::EV_SLOTS;
-        if (s.used[k]) {
-            if (!ggml_cuda_moe_hosted_wait(nullptr, s.done_ev[k], -1)) {
-                CUDA_CHECK(cudaEventSynchronize(s.done_ev[k]));
-            }
-            s.used[k] = false;
+        if (cuda_ctx->h2d_run_stream.load() != caller_stream) {
+            // a new run: after all that is queued on the caller's stream (e.g. the prefetch slot's free event)
+            const int k = ggml_cuda_h2d_sync_slot(s);
+            CUDA_CHECK(cudaEventRecord(s.order_ev[k], caller_stream));
+            CUDA_CHECK(cudaStreamWaitEvent(st, s.order_ev[k], 0));
+            s.used[k] = true;
+            CUDA_CHECK(cudaEventRecord(s.done_ev[k], st));   // the slot is free once the wait has passed
         }
-        CUDA_CHECK(cudaEventRecord(s.order_ev[k], caller_stream));
-        CUDA_CHECK(cudaStreamWaitEvent(st, s.order_ev[k], 0));
         for (size_t i = 0; i < n_copies; i++) {
             CUDA_CHECK(cudaMemcpyAsync(dst + i*dp, src + i*sp, size, cudaMemcpyHostToDevice, st));
         }
-        CUDA_CHECK(cudaEventRecord(s.done_ev[k], st));
         if (host_sync) {
+            const int k = ggml_cuda_h2d_sync_slot(s);
+            CUDA_CHECK(cudaEventRecord(s.done_ev[k], st));
             if (!ggml_cuda_moe_hosted_wait(nullptr, s.done_ev[k], -1)) {
                 CUDA_CHECK(cudaEventSynchronize(s.done_ev[k]));
             }
         } else {
-            CUDA_CHECK(cudaStreamWaitEvent(caller_stream, s.done_ev[k], 0));
-            s.used[k] = true;
+            cuda_ctx->h2d_run_stream.store(caller_stream);
         }
         return;
     }
@@ -5573,7 +5604,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     if ((cuda_ctx->split_wait_queued &&
          ggml_cuda_host_copy_by_kernel((char *) tensor->data + offset, data, size, false, cuda_ctx->stream(), true)) ||
         ggml_cuda_host_copy_bounce((char *) tensor->data + offset, 0, (const char *) data, 0, size, 1,
-                                   cuda_ctx->stream())) {
+                                   // a pinned source is not copied here: the run stays open
+                                   ggml_cuda_host_ptr_pageable(data) ? cuda_ctx->stream() :
+                                                                       cuda_ctx->stream_no_flush())) {
         return;
     }
 #endif
@@ -5645,7 +5678,9 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
          ggml_cuda_host_copy_rows_by_kernel((char *) tensor->data + offset, stride_tensor, data, stride_data,
                                             size, n_copies, cuda_ctx->stream(), true)) ||
         ggml_cuda_host_copy_bounce((char *) tensor->data + offset, stride_tensor, (const char *) data, stride_data,
-                                   size, n_copies, cuda_ctx->stream())) {
+                                   size, n_copies,
+                                   ggml_cuda_host_ptr_pageable(data) ? cuda_ctx->stream() :
+                                                                       cuda_ctx->stream_no_flush())) {
         return;
     }
 #endif

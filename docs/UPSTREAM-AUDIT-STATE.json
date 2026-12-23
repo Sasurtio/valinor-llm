@@ -38,34 +38,16 @@
   "report_path": "C:\\Users\\Chris\\Documents\\LLM Output\\Gemini Avalon\\reports\\VALINOR-UPSTREAM-AUDIT-2026-12-22.md",
   "pending_recommendations": {
     "p0_avalon": [],
-    "p0_llama_cpp": [
-      "2cbe0ec429 (#32098)",
-      "8954f19483 (#32115)",
-      "a1a68eb797 (#32113)",
-      "e182fdad4a (#32120)",
-      "debcc4d992 (#33602)",
-      "63412d8737 (#31035)",
-      "48c9f08b7b (#31153)",
-      "46eb1742db (#32551)",
-      "dee778bd0b (#29497)",
-      "b3fa69955e (#30242)",
-      "dd3417bdc5 (#33802)"
-    ],
+    "p0_llama_cpp": [],
     "p1_avalon": [
       "5e6afe4af",
       "cad6a031c",
-      "fc185cb25",
-      "f5b355f0a",
       "7699456d2"
     ],
     "p1_llama_cpp": [
-      "b06819177d (#31751)",
-      "e73bdeb343 (#34229)",
       "c7518dbec5 (#32308)",
       "0bc838c75c (#34209)",
       "10e2aca034 (#34732)",
-      "5ce06fc71f (#31296)",
-      "2a8bf0f593 (#33136)",
       "f477c1b90a (#32385)",
       "4e3b93a467 (#32159)",
       "d4f5c26049 (#32374)",
@@ -94,8 +76,6 @@
       "749db7f034 (#31443)",
       "b046a8d2de (#34647)",
       "218c576c89 (#33853)",
-      "6d44fea7ed (#33695)",
-      "c0c90515ab (#29286)",
       "b344b48b1f (#34486)",
       "eb5ae10505 (#35226)",
       "ffed92e852 (#34254)",
@@ -113,40 +93,25 @@
       "d293b7dad1 (#30523)",
       "ab3768cdc2 (#31368)",
       "21fa9c043f (#32380)",
-      "9d340ec341 (#26014)",
-      "cb892788b8 (#34074)",
       "39039aa27f (#32545)",
       "d3c257a493 (#32378)",
-      "441d045986 (#33404)",
-      "df636cd876 (#33481)",
-      "48ac736960 (#32080)",
       "7c02357ab2 (#33901)",
       "09452cdedd (#32133)",
-      "40fe9164f4 (#30997)",
-      "c212d25ad3 (#32828)",
-      "a14280f116 (#33373)",
       "882eca0e00 (#34101)",
       "56fd8a375f (#32093)",
       "58a4a6b49c (#30367)",
-      "4e5116f476 (#32321)",
-      "0a59041a37 (#33948)",
       "0c602eb629 (#33931)",
       "9a278b02b8 (#30244)",
-      "f5a555cce1 (#31638)",
       "1945793e00 (#28697)",
       "2871678a1d (#30959)",
       "711f9f4c11 (#26145)",
       "c82b798866 (#33439)",
-      "372dc5ca15 (#31861)",
-      "c90aa996ba (#31937)",
       "66f43d51f1 (#33701)",
       "1052f7e1d6 (#31380)",
       "45c8ea8374 (#31834)",
       "6606b17dd3 (#33927)",
       "61d456a232 (#32908)",
       "e985837fb1 (#34560)",
-      "517de4be6d (#35163)",
-      "1f1e6cb26a (#33403)",
       "56354d960f (#33933)",
       "ead0e29bd6 (#34578)"
     ],
@@ -158,12 +123,13 @@
       "avalon c1e3e1063 (hrx-avalon-1222): optional runtime test",
       "avalon 9caf3ee2b, 35c9544ad, 3576ab260, 0dc8e9635: NVIDIA Ampere perf (low priority for AMD-primary Valinor)",
       "llama.cpp upstream moe-cache & --kv-offload-dir: superseded by Valinor moe-cache.cu & --kv-host-sparse",
-      "llama.cpp non-AMD/NVIDIA backends (343 commits): out of scope"
+      "llama.cpp non-AMD/NVIDIA backends (343 commits): out of scope",
+      "llama.cpp 5ce06fc71f (#31296, NVFP4 MMQ gate/up GLU fusion): depends on NVIDIA Turing+ only #29948/#31188 interleaved MMQ GLU fusion (~650 LOC) and does not activate on AMD RDNA3/4"
     ]
   },
   "implemented": [
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "avalon",
       "upstream_sha": "72baae3e64dfc3067a167c983ddf2659ca274851",
       "pr": "#147",
@@ -174,7 +140,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "avalon",
       "upstream_sha": "7a85a7469536b545a71865b7ba0a886e062d5dcb",
       "pr": "",
@@ -185,7 +151,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "avalon",
       "upstream_sha": "c72869da06e9e7519021a35f1bdfd4f9b9023c54",
       "pr": "",
@@ -196,7 +162,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "avalon",
       "upstream_sha": "3b57862ee0a1a63020d771f969ffb34cca6f1c96",
       "pr": "Kept Valinor primary=(gate?gate:up)",
@@ -207,7 +173,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "avalon",
       "upstream_sha": "09b7507c8d24d8e423b4f89fc1e058adabe01e8b",
       "pr": "Ported graph_optimize keep() hunk only; skipped Ampere defaults",
@@ -218,7 +184,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "avalon",
       "upstream_sha": "ff0cca6b573aa04da0e599249d57dfbc8edddfda",
       "pr": "Also guarded f_keep against 0/0 NaN",
@@ -229,7 +195,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "0a069810e605f3d5486bfea489164dba46647614",
       "pr": "#33778",
@@ -240,7 +206,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "76500211950d5337bc5750df4dd98e8584ed1384",
       "pr": "#33140",
@@ -251,7 +217,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "a902b6a890a9cbbe706046171c6a4c495ee26b84",
       "pr": "#35117",
@@ -262,7 +228,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "e56f006ed6b416ae8b7ccb5243b204743f09df1e",
       "pr": "#30541",
@@ -273,7 +239,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "b40e0def70e260e59b1e065c9877db04197a2b08",
       "pr": "#33777",
@@ -284,7 +250,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "cf9a9957dae4801dde95d174ec1ac1b4cac84bf8",
       "pr": "#30492",
@@ -295,7 +261,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "3b4d6ab3f79651935fba1dd93732f29022a7f5f5",
       "pr": "#31956",
@@ -306,7 +272,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "f48d38cc2985ac28cab5e6414623ddaedcee496d",
       "pr": "#34898",
@@ -317,7 +283,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "ce94c097bc2e6d8023728ce9f85de8247264d8b7",
       "pr": "#32309",
@@ -328,7 +294,7 @@
       "notes": "test-kv-cache.cpp not in repo"
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "40f4f4ac9d91f3269b7a35b6ca6cd28587e9d113",
       "pr": "Subsumed Avalon samplers.size()>1 guard",
@@ -339,7 +305,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "84250b88eeceb457539fa0b2ce7a420e2100d098",
       "pr": "#33227",
@@ -350,7 +316,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "6668410446f992b372f645730ba25ec98c2439ea",
       "pr": "#33974",
@@ -361,7 +327,7 @@
       "notes": "Also fixed argmax_f32_split/merge and added 248320-col neg_inf test"
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "10d4846a572aebf21c0482d140b00e74c0f1ad20",
       "pr": "#31005",
@@ -372,7 +338,7 @@
       "notes": "Applied to topk-moe.cuh::topk_moe_warp"
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "679d8677b2042e9ad2b6569b78127f5e1b0e0ffd",
       "pr": "#30318",
@@ -383,7 +349,7 @@
       "notes": "tests/llama-context/cases-kv.cpp not in repo"
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "d9fdc03b8f4b7848a272fe196297f2e7c38ff630",
       "pr": "#33772",
@@ -394,7 +360,7 @@
       "notes": "Adapted to p.ac() API"
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "a89559540d6dec7ac9d01e3bddd0e0a004dec1c9",
       "pr": "#25584",
@@ -405,7 +371,7 @@
       "notes": ""
     },
     {
-      "batch": "B1",
+      "batch": "Batch 1",
       "upstream": "llama_cpp",
       "upstream_sha": "4f4b5b261909eadb92758631c13506a7291b0c87",
       "pr": "#33716",
@@ -416,7 +382,29 @@
       "notes": "test-backend-sched.cpp not in repo"
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
+      "upstream": "llama.cpp",
+      "upstream_sha": "e73bdeb3436c60a96ed02f8649078298ee5deea1",
+      "pr": "#34229",
+      "local_sha": "7f0eb0632",
+      "subject": "HIP: raise the RDNA3 mmf cutoff from 8 to 14 columns (#34229)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "clean"
+    },
+    {
+      "batch": "Batch 2",
+      "upstream": "llama.cpp",
+      "upstream_sha": "2a8bf0f593472159d8805e9c2a6efb482634db05",
+      "pr": "#33136",
+      "local_sha": "d400d10ba",
+      "subject": "cuda : fix NVFP4 MMQ y_scale over-read in the stream-k fixup (#33136)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "clean"
+    },
+    {
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "b06819177df7a0d97d7dbe69a9247c018278393d",
       "pr": "#31751",
@@ -427,7 +415,7 @@
       "notes": "Already covered more strongly by Avalon/Valinor mmq-vec-dot.cuh:168 (#pragma unroll J <= 16 ? ... : 1, preventing spills at both J=24 and J=32)."
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "432433637b6d06ece7d134d9d779c307969fd75b",
       "pr": "#31838",
@@ -438,7 +426,7 @@
       "notes": "Honors ROCBLAS_DEVICE_MEMORY_SIZE (64 KiB default; 32 MiB if unset/0)"
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "30b900181be8193ff2e5267a28e9259eba5d1b0c",
       "pr": "#32930",
@@ -449,7 +437,7 @@
       "notes": "Preserved DKQ!=40&&DKQ!=72 guard; includes RDNA3 ALiBi slope fix"
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "054a1babf3f57074b0f63f415fc34bdf13435a64",
       "pr": "#32407",
@@ -460,7 +448,7 @@
       "notes": "Adapted for Valinor kv_q template arg; active on multi-stage CUDA paths, compile-time no-op on HIP"
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "0d69255c5205c3af9eb15d8a7fc027594848041f",
       "pr": "#26048",
@@ -471,7 +459,7 @@
       "notes": "Standalone port without NVIDIA-only #29948/#31188; passes mm_node so MMQ scratch sizing reads MUL_MAT srcs"
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "5ce06fc71f5e938301f7dc51697a59ae308bd6b7",
       "pr": "#31296",
@@ -482,7 +470,7 @@
       "notes": "Depends on NVIDIA-only #29948/#31188 interleaved MMQ gate/up GLU fusion (~650 LOC); does not activate on AMD RDNA3/4"
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "f863e4313525bee97d44bd79749cb347f129d511",
       "pr": "#35103",
@@ -493,7 +481,7 @@
       "notes": "Added ggml_hip_perm in vendors/hip.h; updated mmq_get_q8_1_ds_layout(type, cc) across mmq.cuh/mmq.cu/ggml-cuda.cu/quantize.cu"
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "ca6e2e460e78f6f2ae2771ceb532136a3b4f1db2",
       "pr": "#35144",
@@ -504,7 +492,7 @@
       "notes": "Added unpack_scales_q3_K helper; keeps AMD WMMA on q8_0_16 per upstream"
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "18e1bd7e513971330432b4d0f5b217cf5237dbc1",
       "pr": "#35243",
@@ -515,7 +503,7 @@
       "notes": ""
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "llama_cpp",
       "upstream_sha": "9a618ae3ffc12abc4a205b6413cd7935d1c617c1",
       "pr": "#35307",
@@ -526,7 +514,7 @@
       "notes": "Preserved Avalon fast DP4A #else branch"
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "avalon",
       "upstream_sha": "79655bb891b0d18006462ecbb3bf6677ed8ec216",
       "pr": "",
@@ -537,7 +525,7 @@
       "notes": ""
     },
     {
-      "batch": "B2",
+      "batch": "Batch 2",
       "upstream": "avalon",
       "upstream_sha": "6dbc434b435877d3b78ff15b15ce2e65ab8efe8b",
       "pr": "",
@@ -601,7 +589,359 @@
       "mode": "adapted",
       "status": "implemented",
       "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "2cbe0ec429b849a88664e0f62388fc92a5abd699",
+      "pr": "#32098",
+      "local_sha": "3c7fe18bd",
+      "subject": "server: fix --cors-origins handling + protect against DNS rebinding (#32098)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Dropped proxy_ws hunk (upstream realtime transcription not in Valinor)"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "e182fdad4a2241ff2022067292a94cba88835824",
+      "pr": "#32120",
+      "local_sha": "962d16574",
+      "subject": "server: disallow direct access child instance from browser (#32120)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "a1a68eb797fb1c336547696d7e11e33ec7b65cde",
+      "pr": "#32113",
+      "local_sha": "172be3518",
+      "subject": "server: explicit opt-in tools via non-loopback addr, check cors host port (#32113)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Adjusted error return from false to 1 to match int llama_server() signature"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "8954f194837d2ec4d5f67f20c81b84abe63883ba",
+      "pr": "#32115",
+      "local_sha": "96f71acb0",
+      "subject": "server: fix SSRF for CORS proxy and media URLs (#32115)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Dropped upstream multimodal rerank/TTS hunk not in Valinor; guarded WIN32_LEAN_AND_MEAN redef"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "debcc4d99206ddf15a21d9be636c39f2b0c2e5a7",
+      "pr": "#33602",
+      "local_sha": "821bfe4b3",
+      "subject": "ui: answer a list of CORS origins with the origin that asked (#33602)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "b3fa69955ea81c3b60e77e3c1e2224c4a826ffb9",
+      "pr": "#30242",
+      "local_sha": "01160adfa",
+      "subject": "chat : reject JSON nested more than 128 levels before walking it (#30242)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Kept RECURSIVE_LIMIT on all 4 existing decision JSON walkers + jinja/json-schema + test-chat.cpp; dropped upstream h2o-lightning/rerank hunks not in Valinor"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "63412d87372bb95cf65c6760b290b9e566c96c2d",
+      "pr": "#31035",
+      "local_sha": "3449e259c",
+      "subject": "llama: fix exhausting CPU and MEM caused by dry sequence breaker (#31035)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "48c9f08b7b0e89dc4b0f6b9f4e904d6c01f07919",
+      "pr": "#31153",
+      "local_sha": "1132d5377",
+      "subject": "common, grammar: add recursive depth limit, make it a requirement (#31153)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "46eb1742db6d2caec1bfa848c5702b1bdcc815e5",
+      "pr": "#32551",
+      "local_sha": "21d4b8ff5",
+      "subject": "llama-grammar: Fix integer overflow (#32551)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "dee778bd0bac5f93c62d428678c785be93018b62",
+      "pr": "#29497",
+      "local_sha": "9ad4a6118",
+      "subject": "grammar : fix builder crash on invalid minItems/maxItems (#29462) (#29497)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "dd3417bdc5072487e8d3b2e2e631de29eefd3c23",
+      "pr": "#33802",
+      "local_sha": "9948aacfb",
+      "subject": "vocab: fix the int32 overflow of the detokenized length (#33802)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "372dc5ca157276beb6c67b2e92477e8d662e964a",
+      "pr": "#31861",
+      "local_sha": "cf92e5ed5",
+      "subject": "common : sanitize invalid UTF-8 in PEG tool call arguments (#31861)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "c90aa996bab649751c065a7a27b77f53f5141e66",
+      "pr": "#31937",
+      "local_sha": "0bad3ec44",
+      "subject": "common : escape control characters in tool argument strings (#31937)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "4e5116f47619dac4180c3007ef02a383f347554c",
+      "pr": "#32321",
+      "local_sha": "43a6cc52d",
+      "subject": "server : fix output_config.effort being dropped in /v1/messages (#32321)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "c212d25ad34ff1fdf775793cda07e009560cf66b",
+      "pr": "#32828",
+      "local_sha": "",
+      "subject": "server : preserve a prompt-cache entry until restores succeed (#32828)",
+      "mode": "already_covered",
+      "status": "already_covered",
+      "notes": "Valinor server-task.cpp:2185 already uses non-destructive const data refs and retains parked entries on restore"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "40fe9164f43b4e7b4bf2a261813eed768c367468",
+      "pr": "#30997",
+      "local_sha": "894a727dd",
+      "subject": "server : retry prompt cache restore after clearing idle slots (#30997)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Preserved spec.get() in cache_idle_slots and retry prompt_load"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "48ac7369600b7b760c91bd87d1527cadda9df517",
+      "pr": "#32080",
+      "local_sha": "80b6c5dff",
+      "subject": "server : handle CTRL_BREAK_EVENT on Windows for clean shutdown (#32080)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Dropped scripts/moe-cache-tune.py hunk (not in Valinor)"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "441d0459869d534e94919e61c2193b4b7e8ef4a4",
+      "pr": "#33404",
+      "local_sha": "9edbba567",
+      "subject": "server : unblock server_response readers on termination (#33404)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "clean"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "a14280f11636444c1d6efeff5fa522f31a2e58dd",
+      "pr": "#33373",
+      "local_sha": "ff92b972c",
+      "subject": "server : avoid re-verifying tokens on checkpoint replay at temp 0 (#33373)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Preserved Valinor slot.spec_i_batch member"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "df636cd876f25b5be76f37db0f40e37a42d5ca5b",
+      "pr": "#33481",
+      "local_sha": "6a1705a02",
+      "subject": "server: making signal handler async-signal-safe (#33481)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Adapted server_signal_handlers RAII placement into Valinor llama_server()"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "0a59041a3752400c360516cfbf32ff956e17912c",
+      "pr": "#33948",
+      "local_sha": "f1ca8e568",
+      "subject": "server : normalize single Anthropic text blocks for prompt caching (#33948)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "clean"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "f5a555cce150809e845ff7aa885e6c3f054cf18c",
+      "pr": "#31638",
+      "local_sha": "c04fc3553",
+      "subject": "server : fix Responses tool call completion (#30773) (#31638)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "clean"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "9d340ec3410ef12a6b23d5aa22a2a0b4a9cf4191",
+      "pr": "#26014",
+      "local_sha": "2a45c40ce",
+      "subject": "Windows unbuffered model load (#26014)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "clean"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "cb892788b819849d83c893471d0c2e907471f71c",
+      "pr": "#34074",
+      "local_sha": "13abd7af4",
+      "subject": "load_tensors: disable mmap prefetch on oversized models (#34074)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "clean"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "Avalon",
+      "upstream_sha": "fc185cb25f154e0551de93546903010a8550b540",
+      "pr": "",
+      "local_sha": "e86f788a3",
+      "subject": "ggml-cuda : build on Windows with nvcc + MSVC host compiler",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "clean"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "Avalon",
+      "upstream_sha": "f5b355f0a5304242c4b32e37564d1f05878e4f8d",
+      "pr": "",
+      "local_sha": "d410fef35",
+      "subject": "ggml-cuda : moe-cache Windows build (MSVC __atomic shim)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "clean"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "1f1e6cb26a58e13f8e40b1511b2ef156a5ef0e1c",
+      "pr": "#33403",
+      "local_sha": "241cf8ecc",
+      "subject": "unicode : fix \\p{Lu} and \\p{Ll} (#33403)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "Prerequisite for #35163"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "517de4be6d22b2a9d6612a384d8d4520ba519cd5",
+      "pr": "#35163",
+      "local_sha": "9aedc8535",
+      "subject": "vocab : fix Unicode case splitting for GPT4O and TEKKEN (#35163)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Added UCAT_LT/TITLECASE in unicode.cpp and replaced ASCII case lookaheads in llama-vocab.cpp for GPT4O/MINIMAX_M2/GRANITE_EMB_MULTI/TEKKEN"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "c0c90515ab6c9f3c891e6a8e138d6f5a55d83c61",
+      "pr": "#29286",
+      "local_sha": "43e460ffb",
+      "subject": "llama: sanity check for dflash n_embd_inp_enc and qwen4 ple_n_heads (#29286)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Dropped upstream ple_embd_token line not in Valinor"
+    },
+    {
+      "batch": "Batch 3",
+      "upstream": "llama.cpp",
+      "upstream_sha": "6d44fea7edb4770532ca2e11ddb2b9cc37841959",
+      "pr": "#33695",
+      "local_sha": "bdbbae226",
+      "subject": "qwen4 : Qwen4-35B-A3B - fix Dflash2 support (#33695)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Tri-state embeddings_layer_inp_attn_mode preserves backward compat with existing RadixArk/Avalon GGUFs and LLAMA_DFLASH_TAP override"
     }
   ],
-  "worktree_branch": "feat/upstream-audit-2026-12-22"
+  "worktree_branch": "feat/upstream-audit-2026-12-22",
+  "port_summary": {
+    "worktree_path": "C:\\Users\\Chris\\Documents\\GitHub\\valinor-upstream-sync",
+    "branch": "feat/upstream-audit-2026-12-22",
+    "base_commit": "61c5755d34807158105087714f9692d1f11a33ec",
+    "batches_completed": [
+      "Batch 1",
+      "Batch 2",
+      "Batch 3"
+    ],
+    "counts": {
+      "implemented": 69,
+      "already_covered": 2,
+      "deferred": 1
+    },
+    "by_batch": {
+      "Batch 1": 23,
+      "Batch 2": 19,
+      "Batch 3": 30
+    },
+    "test_plan": "C:\\Users\\Chris\\Documents\\LLM Output\\Gemini Avalon\\reports\\VALINOR-UPSTREAM-PORT-TEST-PLAN-2026-12-22.md",
+    "validation_status": "pending_user_green_light"
+  }
 }

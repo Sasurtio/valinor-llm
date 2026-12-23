@@ -1,0 +1,12 @@
+#pragma once
+
+#include <cstddef>
+
+struct ValinorLauncherAsset {
+    const char          * path;
+    const char          * content_type;
+    const unsigned char * data;
+    size_t                size;
+};
+
+const ValinorLauncherAsset * valinor_launcher_find_asset(const char * path);

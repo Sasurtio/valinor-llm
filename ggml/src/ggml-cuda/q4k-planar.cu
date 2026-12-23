@@ -1046,9 +1046,12 @@ void ggml_cuda_q4k_planar_prepare(ggml_backend_cuda_context & ctx, const ggml_cg
                 forbidden.insert(src->view_src->data);
             }
             if (src->type == GGML_TYPE_Q4_K && src->data) {
+                const ggml_prec acc_p = (ggml_prec) ggml_get_op_params_i32(n, 0);
+                const ggml_prec src_p = (ggml_prec) ggml_get_op_params_i32(n, 3);
                 const bool is_standard_mm_w = (n->op == GGML_OP_MUL_MAT && s == 0 &&
                         n->src[1] && n->src[1]->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 &&
-                        ggml_get_op_params_i32(n, 3) == GGML_PREC_DEFAULT &&
+                        (acc_p == GGML_PREC_DEFAULT || acc_p == GGML_PREC_F16) &&
+                        (src_p == GGML_PREC_DEFAULT || src_p == GGML_PREC_F16) &&
                         src->ne[2] == 1 && src->ne[3] == 1 &&
                         n->src[1]->ne[2] == 1 && n->src[1]->ne[3] == 1);
                 if (!is_standard_mm_w) {
@@ -1152,6 +1155,15 @@ bool ggml_cuda_q4k_planar_decode_applies(
         int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
         const ggml_cuda_q4k_planar_info & info) {
 #if defined(Q4K_PLANAR_HIP)
+    if (!dst) {
+        return false;
+    }
+    const ggml_prec acc_p = (ggml_prec) ggml_get_op_params_i32(dst, 0);
+    const ggml_prec src_p = (ggml_prec) ggml_get_op_params_i32(dst, 3);
+    if ((acc_p != GGML_PREC_DEFAULT && acc_p != GGML_PREC_F16) ||
+        (src_p != GGML_PREC_DEFAULT && src_p != GGML_PREC_F16)) {
+        return false;
+    }
     return (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
         src0 && src1 && dst &&
         src0->ne[0] == info.K && src0->ne[1] == info.N &&
@@ -1305,6 +1317,15 @@ bool ggml_cuda_q4k_planar_prefill_applies(
         int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
         const ggml_cuda_q4k_planar_info & info) {
 #if defined(Q4K_PLANAR_HIP)
+    if (!dst) {
+        return false;
+    }
+    const ggml_prec acc_p = (ggml_prec) ggml_get_op_params_i32(dst, 0);
+    const ggml_prec src_p = (ggml_prec) ggml_get_op_params_i32(dst, 3);
+    if ((acc_p != GGML_PREC_DEFAULT && acc_p != GGML_PREC_F16) ||
+        (src_p != GGML_PREC_DEFAULT && src_p != GGML_PREC_F16)) {
+        return false;
+    }
     return (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
         src0 && src1 && dst &&
         src0->ne[0] == info.K && src0->ne[1] == info.N &&

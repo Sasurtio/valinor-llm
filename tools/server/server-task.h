@@ -224,6 +224,15 @@ struct server_task {
         bool wait               = true;
         // value == std::nullopt means unsetenv(key)
         std::map<std::string, std::optional<std::string>> env;
+        // Optional live runtime chat/speculative settings (applied while idle)
+        std::optional<std::string> reasoning;           // "on", "off", "auto"
+        std::optional<std::string> reasoning_effort;    // "default", "minimal", "low", "medium", "high"
+        std::optional<int32_t>     reasoning_budget;    // -1 unrestricted, 0 immediate end, >0 budget
+        std::optional<std::string> reasoning_preserve;  // "on", "off", "auto"
+        std::optional<int32_t>     draft_n_max;         // -1 unset (use boot default), >=0 clamped <= boot n_max
+        std::optional<int32_t>     decode_deadline_ms;  // >=0
+        // Live default sampling overrides (key -> numeric value, or nullopt to restore engine default)
+        std::map<std::string, std::optional<double>> sampling;
     };
     dev_reconfigure_params dev_reconfigure;
 

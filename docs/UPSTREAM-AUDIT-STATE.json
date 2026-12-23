@@ -930,8 +930,8 @@
     "worktree_path": "C:\\Users\\Chris\\Documents\\GitHub\\valinor-upstream-sync",
     "branch": "feat/upstream-audit-2026-12-22",
     "base_commit": "61c5755d34807158105087714f9692d1f11a33ec",
-    "merged_main_commit": "b67e08cab45e02cac00a28771ab98b5e5eac9b3b",
-    "merged_main_subject": "fix(server,cuda/hip): fix mixed prefill+decode collapse and fragmented KV park/restore stalls",
+    "merged_main_commit": "ab8a64d40",
+    "merged_main_subject": "docs(hardware-reports): add dual 7900 XTX Qwen3.8-Flash-Next NVMe offload report",
     "batches_completed": [
       "Batch 1",
       "Batch 2",

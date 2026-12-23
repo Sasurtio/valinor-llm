@@ -874,10 +874,25 @@ size_t ggml_cuda_dense_f16_min_bytes(const ggml_tensor * src0) {
     return (size_t) std::min<int64_t>(src0->ne[1], 256)*src0->ne[0]*sizeof(half);
 }
 
+#if defined(DENSE_F16_HIP)
+// FP16-activation WMMA kernels cannot represent values outside ±65,504 or honor F32-only src1 constraints.
+// Respect ggml_prec_set_acc (op_params[0]: e.g. Pixtral / Muse-Glimmer ViT GGML_PREC_BF16, GGML_PREC_F32)
+// and ggml_prec_set_src (op_params[3]: GGML_PREC_F32 / GGML_PREC_BF16).
+static inline bool dense_f16_prec_ok(const ggml_tensor * dst) {
+    const ggml_prec acc = (ggml_prec) ggml_get_op_params_i32(dst, 0);
+    const ggml_prec src = (ggml_prec) ggml_get_op_params_i32(dst, 3);
+    return (acc == GGML_PREC_DEFAULT || acc == GGML_PREC_F16) &&
+           (src == GGML_PREC_DEFAULT || src == GGML_PREC_F16);
+}
+#endif
+
 // a 2D Q8_0 weight against the F32 rows of a prompt batch, on RDNA3
 bool ggml_cuda_dense_f16_applies(const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 #if defined(DENSE_F16_HIP)
     GGML_DEV_ENV_BOOL(on, "GGML_CUDA_DENSE_F16", true);
+    if (!on || !dst || !dense_f16_prec_ok(dst)) {
+        return false;
+    }
     GGML_DEV_ENV_INT64(min_rows, "GGML_CUDA_DENSE_F16_MIN_ROWS", 512);
     // BF16 weights (the MoE router, the indexer's projections): any width, in place of hipBLAS, whose calls each wait
     // ~1.6 ms on the host after converting the activation to BF16 (72 a ubatch); GGML_CUDA_DENSE_F16_BF16=0: hipBLAS
@@ -907,6 +922,9 @@ bool ggml_cuda_dense_f16_applies(const int cc, const ggml_tensor * src0, const g
 bool ggml_cuda_dense_f16_image_applies(const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 #if defined(DENSE_F16_HIP)
     GGML_DEV_ENV_BOOL(on, "GGML_CUDA_DENSE_F16", true);
+    if (!on || !dst || !dense_f16_prec_ok(dst)) {
+        return false;
+    }
     // or a BF16 one, contiguous (Qwen4-35B-A3B's hc_ffn_down, 256 rows x 8192)
     const bool w_ok = src0->type == GGML_TYPE_Q8_0 ? src0->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0]) :
                       src0->type == GGML_TYPE_BF16 && src0->nb[0] == sizeof(uint16_t) && src0->nb[1] == (size_t) src0->ne[0]*sizeof(uint16_t);
@@ -1013,7 +1031,7 @@ size_t ggml_cuda_router_f16_pair_min_bytes(const ggml_tensor * src0) {
 bool ggml_cuda_router_f16_pair_applies(const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 #if defined(DENSE_F16_HIP)
     GGML_DEV_ENV_BOOL(on, "GGML_CUDA_ROUTER_F16_PAIR", false);
-    if (!on) {
+    if (!on || !dst || !dense_f16_prec_ok(dst)) {
         return false;
     }
     return (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
@@ -1247,7 +1265,7 @@ void ggml_cuda_q8_planar_prepare(ggml_backend_cuda_context & ctx, const ggml_cgr
             if (src->type == GGML_TYPE_Q8_0 && src->data) {
                 const bool is_standard_mm_w = (n->op == GGML_OP_MUL_MAT && s == 0 &&
                         n->src[1] && n->src[1]->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 &&
-                        ggml_get_op_params_i32(n, 3) == GGML_PREC_DEFAULT &&
+                        dense_f16_prec_ok(n) &&
                         src->ne[2] == 1 && src->ne[3] == 1 &&
                         n->src[1]->ne[2] == 1 && n->src[1]->ne[3] == 1);
                 if (!is_standard_mm_w) {
@@ -1437,7 +1455,7 @@ bool ggml_cuda_q8_planar_prefill_applies(
         const ggml_tensor * dst, const ggml_cuda_q8_planar_info & info) {
 #if defined(DENSE_F16_HIP)
     return (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
-        src0 && src1 && dst &&
+        src0 && src1 && dst && dense_f16_prec_ok(dst) &&
         src0->ne[0] == info.K && src0->ne[1] == info.N && (info.K % BK) == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&

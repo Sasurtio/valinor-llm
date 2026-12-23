@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Valinor Launcher
+GenericName=Local AI Inference Engine
+Comment=Configure, launch, monitor, and auto-update Valinor (AMD ROCm/HIP llama-server)
+Exec=%HOME%/.local/bin/valinor-launcher
+Icon=valinor
+Terminal=false
+Categories=Development;Science;Utility;
+Keywords=AI;LLM;ROCm;HIP;Valinor;llama;GGUF;
+StartupWMClass=valinor-launcher

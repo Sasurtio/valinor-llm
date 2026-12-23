@@ -2048,7 +2048,7 @@ private:
 
             if (ret != nullptr) {
                 const size_t lcp_live = ret->prompt.tokens.get_common_prefix(task.tokens);
-                const float f_keep = float(lcp_live) / ret->prompt.tokens.size();
+                const float f_keep = ret->prompt.tokens.empty() ? 0.0f : float(lcp_live) / ret->prompt.tokens.size();
                 const size_t unique_tail = ret->prompt.tokens.size() > lcp_live ? (ret->prompt.tokens.size() - lcp_live) : 0;
 
                 if (task.id_slot == -1) {
@@ -2066,6 +2066,12 @@ private:
                     update_cache = true;
                 }
             }
+        }
+
+        // a requested slot that was emptied (e.g. saved and cleared by --cache-idle-slots on a unified KV)
+        // must still be restored from the prompt cache: above, its f_keep is 0/0 and never sets update_cache
+        if (ret != nullptr && task.id_slot != -1 && ret->prompt.tokens.empty()) {
+            update_cache = true;
         }
 
         // find the slot that has been least recently used

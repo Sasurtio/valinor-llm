@@ -1151,7 +1151,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
-llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
+llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont, bool from_start) const {
 
     if (debug > 0) {
         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
@@ -1254,11 +1254,11 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         const auto & cells = v_cells[seq_to_stream[seq_id]];
 
-        uint32_t head_cur = v_heads[seq_to_stream[seq_id]];
+        uint32_t head_cur = from_start ? 0u : v_heads[seq_to_stream[seq_id]];
 
         // if we have enough unused cells before the current head ->
         //   better to start searching from the beginning of the cache, hoping to fill it
-        if (head_cur > cells.get_used() + 2*n_tokens) {
+        if (!from_start && head_cur > cells.get_used() + 2*n_tokens) {
             head_cur = 0;
         }
 
@@ -2989,7 +2989,22 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 }
             }
         } else {
-            sinfo = find_slot(ubatch, false);
+            // Prefer a lowest-index contiguous placement when restoring a sequence in unified KV mode so
+            // restored prompts do not scatter into 1-cell checkerboard holes left by concurrent decoders.
+            // Keep KV tail lending intact by accepting contiguous placement only when it stays within the
+            // already-unlent region or within one sequence length of the current high-water mark.
+            slot_info sinfo_cont;
+            if (cell_count > 1) {
+                sinfo_cont = find_slot(ubatch, true, /*from_start=*/ true);
+                if (!sinfo_cont.empty()) {
+                    const uint32_t cont_end = sinfo_cont.idxs[0].back() + 1;
+                    const uint32_t max_ok   = std::max<uint32_t>(kv_lent_from, cells.used_max_p1() + cell_count);
+                    if (kv_lent_from > 0 && cont_end > max_ok) {
+                        sinfo_cont = {};
+                    }
+                }
+            }
+            sinfo = !sinfo_cont.empty() ? std::move(sinfo_cont) : find_slot(ubatch, false);
             if (sinfo.empty()) {
                 LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
                 return false;

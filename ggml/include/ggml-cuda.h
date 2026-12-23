@@ -110,6 +110,18 @@ GGML_BACKEND_API const ggml_cuda_gumbel_row * ggml_backend_cuda_gumbel_sample_as
 
 // Synchronize and clear all captured CUDA/HIP graphs on this backend (returns number of captured graphs cleared).
 GGML_BACKEND_API int ggml_backend_cuda_reset_graphs(ggml_backend_t backend);
+
+// Batched multi-slice tensor D2H / H2D transfer for state save/restore (avoids per-fragment synchronous copies
+// on fragmented unified KV caches across TP GPUs). Returns true if handled; false falls back to per-slice transfer.
+typedef struct ggml_cuda_tensor_copy_desc {
+    struct ggml_tensor * tensor;
+    void               * host_ptr;
+    size_t               offset;
+    size_t               size;
+} ggml_cuda_tensor_copy_desc;
+
+GGML_BACKEND_API bool ggml_backend_cuda_batch_get_tensors(const struct ggml_cuda_tensor_copy_desc * descs, size_t n);
+GGML_BACKEND_API bool ggml_backend_cuda_batch_set_tensors(const struct ggml_cuda_tensor_copy_desc * descs, size_t n);
 #ifdef __cplusplus
 }
 #endif

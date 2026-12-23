@@ -106,6 +106,7 @@
 #include <set>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <cstdarg>
 #include <cstdio>
@@ -1723,6 +1724,369 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     cudaStream_t st = ggml_cuda_once_stream(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, st));
     CUDA_CHECK(cudaStreamSynchronize(st));
+}
+
+// Batched multi-slice D2H / H2D state transfer for fragmented unified KV caches (prompt_save / prompt_load).
+// Uses per-device double-buffered mapped pinned staging (0 extra VRAM) with 1-launch grid-stride GPU
+// gather/scatter for fragmented runs and SDMA cudaMemcpyAsync for large contiguous runs, overlapped across TP GPUs.
+static __global__ void k_ggml_cuda_h2d_scatter_grid(
+        const ggml_cuda_h2d_desc * __restrict__ descs,
+        const char * __restrict__ stage,
+        int n_descs) {
+    const uint32_t tid = threadIdx.x;
+    for (int idx = blockIdx.x; idx < n_descs; idx += gridDim.x) {
+        const ggml_cuda_h2d_desc d = descs[idx];
+        char * dst = (char *) d.dst;
+        const char * src = stage + d.off;
+        const uint32_t n = d.size;
+        if ((((uintptr_t) dst | (uintptr_t) src) & 15u) == 0u) {
+            const uint32_t n16 = n >> 4;
+            for (uint32_t i = tid; i < n16; i += blockDim.x) {
+                ((int4 *) dst)[i] = ((const int4 *) src)[i];
+            }
+            for (uint32_t i = (n16 << 4) + tid; i < n; i += blockDim.x) {
+                dst[i] = src[i];
+            }
+        } else {
+            for (uint32_t i = tid; i < n; i += blockDim.x) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
+static __global__ void k_ggml_cuda_d2h_gather_grid(
+        const ggml_cuda_h2d_desc * __restrict__ descs,
+        char * __restrict__ stage,
+        int n_descs) {
+    const uint32_t tid = threadIdx.x;
+    for (int idx = blockIdx.x; idx < n_descs; idx += gridDim.x) {
+        const ggml_cuda_h2d_desc d = descs[idx];
+        const char * src = (const char *) d.dst;
+        char * dst = stage + d.off;
+        const uint32_t n = d.size;
+        if ((((uintptr_t) dst | (uintptr_t) src) & 15u) == 0u) {
+            const uint32_t n16 = n >> 4;
+            for (uint32_t i = tid; i < n16; i += blockDim.x) {
+                ((int4 *) dst)[i] = ((const int4 *) src)[i];
+            }
+            for (uint32_t i = (n16 << 4) + tid; i < n; i += blockDim.x) {
+                dst[i] = src[i];
+            }
+        } else {
+            for (uint32_t i = tid; i < n; i += blockDim.x) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
+namespace {
+constexpr int    GGML_CUDA_SIO_SLOTS       = 2;
+constexpr int    GGML_CUDA_SIO_MAX_DESCS   = 16384;
+constexpr size_t GGML_CUDA_SIO_DESC_BYTES  = (size_t) GGML_CUDA_SIO_MAX_DESCS * sizeof(ggml_cuda_h2d_desc);
+constexpr size_t GGML_CUDA_SIO_STAGE_BYTES = 8u << 20;
+
+struct ggml_cuda_state_io_dev {
+    std::mutex  mu;
+    bool        oom = false;
+    void      * h_desc[GGML_CUDA_SIO_SLOTS]  = {};
+    void      * d_desc[GGML_CUDA_SIO_SLOTS]  = {};
+    void      * h_stage[GGML_CUDA_SIO_SLOTS] = {};
+    void      * d_stage[GGML_CUDA_SIO_SLOTS] = {};
+    cudaEvent_t ev[GGML_CUDA_SIO_SLOTS]      = {};
+};
+
+static ggml_cuda_state_io_dev g_state_io[GGML_CUDA_MAX_DEVICES];
+
+static bool ggml_cuda_state_io_ensure(int device, ggml_cuda_state_io_dev & st) {
+    if (st.h_stage[0] && st.h_stage[1]) {
+        return true;
+    }
+    if (st.oom) {
+        return false;
+    }
+    ggml_cuda_set_device(device);
+    const size_t total = GGML_CUDA_SIO_DESC_BYTES + GGML_CUDA_SIO_STAGE_BYTES;
+    for (int s = 0; s < GGML_CUDA_SIO_SLOTS; ++s) {
+        void * h = nullptr;
+        void * d = nullptr;
+#if defined(GGML_USE_HIP)
+        if (hipHostMalloc(&h, total, hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable) != hipSuccess ||
+            hipHostGetDevicePointer(&d, h, 0) != hipSuccess) {
+            if (h) { (void) hipHostFree(h); }
+            (void) hipGetLastError();
+            st.oom = true;
+            return false;
+        }
+#else
+        if (cudaHostAlloc(&h, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+            if (h) { (void) cudaFreeHost(h); }
+            (void) cudaGetLastError();
+            st.oom = true;
+            return false;
+        }
+#endif
+        if (cudaEventCreateWithFlags(&st.ev[s], cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            st.oom = true;
+            return false;
+        }
+        st.h_desc[s]  = h;
+        st.d_desc[s]  = d;
+        st.h_stage[s] = (char *) h + GGML_CUDA_SIO_DESC_BYTES;
+        st.d_stage[s] = (char *) d + GGML_CUDA_SIO_DESC_BYTES;
+    }
+    return true;
+}
+
+struct ggml_cuda_sio_item {
+    void * dev_ptr;
+    void * host_ptr;
+    size_t size;
+};
+
+static bool ggml_cuda_state_io_run_dev(int dev, const std::vector<ggml_cuda_sio_item> & items, bool is_get) {
+    ggml_cuda_state_io_dev & st_dev = g_state_io[dev];
+    std::lock_guard<std::mutex> lk(st_dev.mu);
+    if (!ggml_cuda_state_io_ensure(dev, st_dev)) {
+        return false;
+    }
+    ggml_cuda_set_device(dev);
+    cudaStream_t stream = ggml_cuda_once_stream(dev);
+
+    struct host_unpack {
+        void   * host_ptr;
+        uint32_t off;
+        uint32_t size;
+    };
+    std::vector<host_unpack> unpack[GGML_CUDA_SIO_SLOTS];
+    bool inflight[GGML_CUDA_SIO_SLOTS] = { false, false };
+
+    int      slot  = 0;
+    int      n_cur = 0;
+    uint32_t u_cur = 0;
+
+    auto wait_slot = [&](int s) {
+        if (!inflight[s]) {
+            return;
+        }
+        CUDA_CHECK(cudaEventSynchronize(st_dev.ev[s]));
+        inflight[s] = false;
+        if (is_get && !unpack[s].empty()) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const char * src_base = (const char *) st_dev.h_stage[s];
+            for (const auto & u : unpack[s]) {
+                memcpy(u.host_ptr, src_base + u.off, u.size);
+            }
+            unpack[s].clear();
+        }
+    };
+
+    auto launch_slot = [&](int s, int n_d) {
+        if (n_d <= 0) {
+            return;
+        }
+        auto * hd = (ggml_cuda_h2d_desc *) st_dev.h_desc[s];
+        // Use hardware SDMA cudaMemcpyAsync when the slot holds a small number of large contiguous
+        // slices (e.g. Mamba-2/GDN recurrent state tensors or large contiguous KV runs >= 64 KiB);
+        // use the 1-launch grid-stride GPU gather/scatter kernel for fragmented multi-slice KV caches.
+        bool all_large = (n_d <= 16);
+        if (all_large) {
+            for (int k = 0; k < n_d; ++k) {
+                if (hd[k].size < (64u << 10)) {
+                    all_large = false;
+                    break;
+                }
+            }
+        }
+        if (all_large) {
+            char * stage = (char *) st_dev.h_stage[s];
+            for (int k = 0; k < n_d; ++k) {
+                if (is_get) {
+                    CUDA_CHECK(cudaMemcpyAsync(stage + hd[k].off, hd[k].dst, hd[k].size, cudaMemcpyDeviceToHost, stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(hd[k].dst, stage + hd[k].off, hd[k].size, cudaMemcpyHostToDevice, stream));
+                }
+            }
+        } else {
+            std::atomic_thread_fence(std::memory_order_release);
+            const int blocks = std::min(n_d, 1024);
+            if (is_get) {
+                k_ggml_cuda_d2h_gather_grid<<<blocks, 256, 0, stream>>>(
+                    (const ggml_cuda_h2d_desc *) st_dev.d_desc[s], (char *) st_dev.d_stage[s], n_d);
+            } else {
+                k_ggml_cuda_h2d_scatter_grid<<<blocks, 256, 0, stream>>>(
+                    (const ggml_cuda_h2d_desc *) st_dev.d_desc[s], (const char *) st_dev.d_stage[s], n_d);
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+        CUDA_CHECK(cudaEventRecord(st_dev.ev[s], stream));
+        inflight[s] = true;
+    };
+
+    for (const auto & it : items) {
+        size_t rem = it.size;
+        size_t pos = 0;
+        while (rem > 0) {
+            const uint32_t chunk = (uint32_t) std::min(rem, GGML_CUDA_SIO_STAGE_BYTES);
+            const uint32_t off   = (u_cur + 15u) & ~15u;
+            if (n_cur >= GGML_CUDA_SIO_MAX_DESCS || (size_t) off + chunk > GGML_CUDA_SIO_STAGE_BYTES) {
+                launch_slot(slot, n_cur);
+                slot ^= 1;
+                wait_slot(slot);
+                n_cur = 0;
+                u_cur = 0;
+            }
+            const uint32_t off2 = (u_cur + 15u) & ~15u;
+            auto * hd = (ggml_cuda_h2d_desc *) st_dev.h_desc[slot];
+            hd[n_cur++] = { (char *) it.dev_ptr + pos, off2, chunk };
+            if (is_get) {
+                unpack[slot].push_back({ (char *) it.host_ptr + pos, off2, chunk });
+            } else {
+                memcpy((char *) st_dev.h_stage[slot] + off2, (const char *) it.host_ptr + pos, chunk);
+            }
+            u_cur = off2 + chunk;
+            pos += chunk;
+            rem -= chunk;
+        }
+    }
+
+    if (n_cur > 0) {
+        launch_slot(slot, n_cur);
+    }
+    wait_slot(0);
+    wait_slot(1);
+    if (!is_get) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    return true;
+}
+
+static bool ggml_backend_cuda_batch_transfer_impl(const ggml_cuda_tensor_copy_desc * descs, size_t n, bool is_get) {
+    const char * ev_batch = getenv("GGML_CUDA_BATCH_STATE_IO");
+    const bool enabled = !ev_batch || !ev_batch[0] || atoi(ev_batch) != 0;
+    if (!enabled || !descs || n == 0) {
+        return false;
+    }
+    std::vector<ggml_cuda_sio_item> per_dev[GGML_CUDA_MAX_DEVICES];
+    std::vector<size_t> fallback_idx;
+    size_t total_cuda_bytes = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        const auto & d = descs[i];
+        if (!d.tensor || d.size == 0) {
+            continue;
+        }
+        ggml_backend_buffer_t buf = d.tensor->view_src ? d.tensor->view_src->buffer : d.tensor->buffer;
+        if (!buf || !ggml_backend_buffer_is_cuda(buf)) {
+            fallback_idx.push_back(i);
+            continue;
+        }
+        auto * bctx = (ggml_backend_cuda_buffer_context *) buf->context;
+        const int dev = bctx->device;
+        if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+            fallback_idx.push_back(i);
+            continue;
+        }
+        per_dev[dev].push_back({ (char *) d.tensor->data + d.offset, d.host_ptr, d.size });
+        total_cuda_bytes += d.size;
+    }
+
+    std::vector<int> active_devs;
+    for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
+        if (!per_dev[dev].empty()) {
+            // Flush thread-local H2D scatter batch and pre-init per-device once_stream on calling thread
+            // before spawning device workers.
+            ggml_cuda_h2d_batch_flush_dev(dev);
+            (void) ggml_cuda_once_stream(dev);
+            active_devs.push_back(dev);
+        }
+    }
+
+    bool ok_all = true;
+    if (active_devs.size() > 1 && total_cuda_bytes >= (1u << 20)) {
+        std::vector<std::thread> workers;
+        std::vector<char> ok_vec(active_devs.size(), 1);
+        workers.reserve(active_devs.size() - 1);
+        for (size_t k = 1; k < active_devs.size(); ++k) {
+            const int dev = active_devs[k];
+            workers.emplace_back([&, k, dev]() {
+                if (!ggml_cuda_state_io_run_dev(dev, per_dev[dev], is_get)) {
+                    ok_vec[k] = 0;
+                }
+            });
+        }
+        if (!ggml_cuda_state_io_run_dev(active_devs[0], per_dev[active_devs[0]], is_get)) {
+            ok_vec[0] = 0;
+        }
+        for (auto & t : workers) {
+            t.join();
+        }
+        for (char v : ok_vec) {
+            if (!v) { ok_all = false; }
+        }
+    } else {
+        for (int dev : active_devs) {
+            if (!ggml_cuda_state_io_run_dev(dev, per_dev[dev], is_get)) {
+                ok_all = false;
+                break;
+            }
+        }
+    }
+
+    if (!ok_all) {
+        return false;
+    }
+
+    for (size_t idx : fallback_idx) {
+        const auto & d = descs[idx];
+        if (is_get) {
+            ggml_backend_tensor_get(d.tensor, d.host_ptr, d.offset, d.size);
+        } else {
+            ggml_backend_tensor_set(d.tensor, d.host_ptr, d.offset, d.size);
+        }
+    }
+    const char * ev_verify = getenv("GGML_CUDA_BATCH_STATE_IO_VERIFY");
+    if (ev_verify && atoi(ev_verify) != 0) {
+        size_t n_bad = 0;
+        size_t tot_bytes = 0;
+        std::vector<uint8_t> ref;
+        for (size_t i = 0; i < n; ++i) {
+            const auto & d = descs[i];
+            if (!d.tensor || d.size == 0) {
+                continue;
+            }
+            tot_bytes += d.size;
+            ref.resize(d.size);
+            ggml_backend_tensor_get(d.tensor, ref.data(), d.offset, d.size);
+            if (memcmp(ref.data(), d.host_ptr, d.size) != 0) {
+                if (n_bad < 5) {
+                    size_t first_diff = 0;
+                    const uint8_t * hp = (const uint8_t *) d.host_ptr;
+                    while (first_diff < d.size && ref[first_diff] == hp[first_diff]) {
+                        ++first_diff;
+                    }
+                    fprintf(stderr, "[state-io] MISMATCH is_get=%d desc=%zu/%zu tensor=%s off=%zu size=%zu first_diff=%zu ref=0x%02x got=0x%02x\n",
+                            (int) is_get, i, n, d.tensor->name, d.offset, d.size, first_diff, ref[first_diff], hp[first_diff]);
+                }
+                ++n_bad;
+            }
+        }
+        fprintf(stderr, "[state-io] VERIFY is_get=%d descs=%zu bytes=%zu mismatches=%zu\n",
+                (int) is_get, n, tot_bytes, n_bad);
+    }
+    return true;
+}
+} // namespace
+
+bool ggml_backend_cuda_batch_get_tensors(const ggml_cuda_tensor_copy_desc * descs, size_t n) {
+    return ggml_backend_cuda_batch_transfer_impl(descs, n, /*is_get=*/ true);
+}
+
+bool ggml_backend_cuda_batch_set_tensors(const ggml_cuda_tensor_copy_desc * descs, size_t n) {
+    return ggml_backend_cuda_batch_transfer_impl(descs, n, /*is_get=*/ false);
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,

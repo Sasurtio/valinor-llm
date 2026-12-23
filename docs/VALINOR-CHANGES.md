@@ -6,6 +6,31 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-22 — Elided-Rescue OOM/Leak Fixes & Safer Autopilot Reserve/Spare Defaults (#5)
+
+- **Fix monotonic VRAM leak in eager elided-node rescues (`ggml/src/ggml-cuda/{common.cuh,ggml-cuda.cu}`):**
+  - Previously, every eager (non-captured) graph—including prompt prefills—used `rescue_mem_eager` as a monotonic append-only pool that skipped too-small entries without freeing them and held every entry until context teardown, gradually draining VRAM over hours of long-running serving across varying prompt lengths.
+  - Bounded `rescue_mem_eager` to small (`< 8 MiB`, `≤ 16` entries) plain `cudaMalloc` rescues with best-fit reuse so small eager decode/MTP steps retain zero sync overhead; large prompt rescues (`≥ 8 MiB`) and all transient borrows are now released/returned at end-of-graph in `ggml_cuda_elided_release` (after `ggml_cuda_moe_hosted_wait` + compute-stream sync).
+- **Transient `moe-cache` borrow fallback & reusable `oom_spare` return (`ggml/src/ggml-cuda/{moe-cache.cuh,moe-cache.cu,ggml-cuda.cu}`):**
+  - Added `ggml_cuda_moe_cache_borrow_transient` / `ggml_cuda_moe_cache_give_back_transient`: when an eager `ggml_cuda_elided_rescue` hits `cudaErrorMemoryAllocation`, it drains hosted MoE + syncs the compute stream and transiently borrows `need` bytes from the active `moe-cache` `band_slab` (working under both single-GPU and `LLAMA_TP=1`, unlike `ggml_moe_cache_trim`), returning 100% of the bytes and arming rewarm at end-of-graph instead of `SIGABRT`ing.
+  - Added `ggml_cuda_oom_spare_return`: when an eager rescue falls back to `g_oom_spare`, the intact block is returned to `g_oom_spare` on release instead of calling `cudaFree` and permanently exhausting the spare.
+  - Added diagnostic `GGML_CUDA_RESCUE_OOM_INJECT=1` and `GGML_CUDA_CONV_FORCE_RESCUE=N` test hooks to exercise the eager elided-rescue OOM fallback paths deterministically.
+- **Safer Autopilot VRAM reserve & OOM spare defaults (`common/valinor-autopilot.{h,cpp}`, `tests/test-valinor-autopilot.cpp`, `docs/VALINOR-{AUTOPILOT,FLAGS-REFERENCE}.md`):**
+  - Reordered `valinor_compute_plan` so `n_batch`/`n_ubatch` are resolved before `cache_reserve_mib`, `oom_spare_mib`, and `tp_expert_pct0` (accounting for additive `reserve + spare` in `slab0`/`slab1`).
+  - Removed the aggressive `512 MiB` Linux `qwen38` reserve carve-out: Autopilot now defaults `GGML_CUDA_MOE_CACHE_RESERVE_MB` to **`1024 MiB`** for `qwen4exp` and any large-batch (`ub ≥ 16384`) MoE config (`768` for `ub ≤ 8192` NemoChonk/Cascade-3 and same-GPU TP, `1280` Win `<11 GiB`, `1536` Strix Halo) while keeping `-b/-ub 32768` prefill throughput on 20+ GiB cards.
+  - Generalized `GGML_CUDA_OOM_SPARE_MB` across all MoE architectures on both 1× GPU and TP=2: **`512 MiB`** on `≥ 14 GiB`-free cards (`256 MiB` on `< 14 GiB` or same-GPU TP), parsed in overrides and surfaced as `spare=<N> MiB` in `[valinor-auto] plan:` / `--valinor-auto-dry-run`. Users pushing for bleeding-edge decode cache can override explicitly via `GGML_CUDA_MOE_CACHE_RESERVE_MB` / `GGML_CUDA_OOM_SPARE_MB`.
+- **Fit-probe log severity (`src/llama-context.cpp`):**
+  - Downgraded the benign `Gemma4Assistant`/`dflash`/`eagle3` `"requires ctx_other to be set (this warning is normal during memory fitting)"` exception log in `llama_init_from_model` from `LLAMA_LOG_ERROR` (`E`) to `LLAMA_LOG_WARN` (`W`).
+- **Verified on RX 9070 XT (16 GiB Windows ROCm 10.2) & Unit Tests:**
+  - `test-valinor-autopilot`: all suites PASS (`exit 0`).
+  - Autopilot boot (`Cascade-3-30B-A3B-IQ4_NL_M` + `DFlash2`): resolved `reserve=768 MiB, spare=512 MiB`, held `512 MiB` OOM spare, zero `E`-level fit-probe logs, decoded at `90.8 t/s`.
+  - Eager rescue leak / OOM recovery (`NemoChonk-Nano-UD-IQ2_XXS`, 100% RAM-resident):
+    - **Zero VRAM leak:** 93 large (`>= 8 MiB`) rescues across 3 growing prompts (`23.3 → 46.3 → 92.3 MiB`, `~5.0 GiB` cumulative) kept steady-state free VRAM flat (`988 → 988 → 988 MiB`, 0 MiB leaked) with exact greedy parity.
+    - **Transient `moe-cache` borrow:** 93/93 OOM-injected rescues borrowed transiently from `band_slab` (including concurrent `2 × 92 MiB` borrows per sub-graph in `0.03–0.69 ms`) and gave back 93/93 cleanly (`988 MiB` flat, exact greedy parity).
+    - **Reusable `g_oom_spare`:** with `GGML_MOE_CACHE_BAND_MB=0`, 116/116 consecutive OOM-injected rescues across 4 prompts reused both the `64 MiB` (`58×`) and sole `384 MiB` (`58×`) spare blocks intact (`returned to the spare, 512 MiB available`), `988 MiB` flat, exact greedy parity.
+
+---
+
 ## 2026-12-22 — Nemotron-Labs-Cascade-3-30B-A3B (`nemotron_h_moe`) Full Support, Mamba-2 Kernels, TP=2 & Autopilot
 
 - **Upstream Grouped-RMSNorm `q8_1_out` Corruption Fix (`ggml/src/ggml-cuda/{ggml-cuda.cu,quantize.cu,norm.cu}`):**

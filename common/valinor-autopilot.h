@@ -140,6 +140,8 @@ struct valinor_user_overrides {
     bool        ple_ram_env_value       = false;
     bool        reserve_env_explicit    = false;
     int32_t     reserve_env_value       = 0;
+    bool        oom_spare_env_explicit  = false;
+    int32_t     oom_spare_env_value     = 0;
     bool        shexp_stream_env_explicit = false;
     bool        hw_queues_env_explicit  = false;
     bool        dflash_env_explicit     = false;
@@ -185,6 +187,8 @@ struct valinor_plan {
     bool        emit_ple_ram_env        = false; // emit LLAMA_PLE_RAM=0 when Autopilot keeps PLE on disk
     int32_t     cache_reserve_mib       = 1024;
     bool        reserve_from_user       = false;
+    int32_t     oom_spare_mib           = 0;
+    bool        oom_spare_from_user     = false;
     int32_t     cache_ram_mib           = 0;
     bool        cache_ram_from_user     = false;
     int32_t     ctx_checkpoints         = 8;

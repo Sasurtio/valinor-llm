@@ -1848,15 +1848,20 @@ struct ggml_backend_cuda_context {
     std::unordered_set<const ggml_tensor *> conv_out_f16;
     // GGML_TENSOR_FLAG_ELIDED nodes that had to be computed after all (their fusion refused at run time): device memory
     // of their own until the end of the graph, the data pointers (theirs and their views') to put back
-    struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; bool pooled = false; };
+    struct elided_rescue {
+        void * mem = nullptr;
+        std::vector<std::pair<ggml_tensor *, void *>> saved;
+        bool   pooled            = false;
+        void * moe_cache_session = nullptr; // non-null when transiently borrowed from moe-cache
+        size_t spare_size        = 0;       // non-zero when transiently borrowed from g_oom_spare
+    };
     std::vector<elided_rescue> elided_rescues;
     // the captured graph's own rescue memory (ggml_cuda_graph::rescue_mem) while it is captured, the next of it to use
     std::vector<std::pair<void *, size_t>> * rescue_pool = nullptr;
     size_t rescue_pool_next = 0;
-    // the rescue memory of a graph evaluated without a capture (a replay-less graph, the MTP draft's after a prompt-cache
-    // restore): pooled as well, kept until the context goes, so that no rescue is ever freed after its graph. Freeing it
-    // took a cudaDeviceSynchronize, which waits on the MoE kernels that spin on flags only this thread sets: a deadlock,
-    // GPU at 100% and the server stuck in hipDeviceSynchronize (5 Dec., Run 2)
+    // bounded pool for small (< 8 MiB) rescues of graphs evaluated without a capture (e.g. decode/MTP eager runs),
+    // avoiding per-graph sync/free overhead; large prompt rescues (>= 8 MiB) are always released at end of graph
+    // (or returned to moe-cache / g_oom_spare) so long-running servers never leak VRAM across growing prompts
     std::vector<std::pair<void *, size_t>> rescue_mem_eager;
     // nodes another kernel computes (the shared expert's gate, in the hosted MoE block's merge): skipped
     std::unordered_set<const ggml_tensor *> absorbed;

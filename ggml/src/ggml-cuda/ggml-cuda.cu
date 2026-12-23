@@ -310,7 +310,8 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
 
 // The out-of-memory spare: device memory held back when the expert cache is sized and handed to an allocation that
 // fails. Taking it frees nothing and waits for nothing, so it works in the middle of a prompt and in a graph capture.
-// Three blocks (1/8, 1/8, 3/4), each given once and then freed like any other buffer.
+// Three blocks (1/8, 1/8, 3/4): permanent callers (buffer pool, captured graphs) free them normally, while transient
+// eager elided rescues return the intact block via ggml_cuda_oom_spare_return so the spare stays reusable.
 // GGML_CUDA_OOM_SPARE_MB: its size, 512 under LLAMA_TP and 0 (none) otherwise
 static constexpr int ggml_cuda_oom_spare_blocks = 3;
 struct ggml_cuda_oom_spare_block {
@@ -378,6 +379,27 @@ static void * ggml_cuda_oom_spare_take(int device, size_t need, size_t * size) {
     }
     fprintf(stderr, "ggml_cuda: CUDA%d: %zu MiB of the spare given to it, %zu MiB left\n", device, *size >> 20, left >> 20);
     return ptr;
+}
+
+// Return an intact (unsplit) spare block back to g_oom_spare[device] so transient rescues never exhaust the spare.
+static bool ggml_cuda_oom_spare_return(int device, void * ptr, size_t size) {
+    if (!ptr || size == 0 || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_oom_spare_mu);
+    for (auto & b : g_oom_spare[device]) {
+        if (b.ptr == nullptr) {
+            b = { ptr, size };
+            size_t total = 0;
+            for (const auto & s : g_oom_spare[device]) {
+                total += s.size;
+            }
+            fprintf(stderr, "ggml_cuda: CUDA%d: %zu MiB returned to the spare, %zu MiB available\n",
+                    device, size >> 20, total >> 20);
+            return true;
+        }
+    }
+    return false;
 }
 
 // an allocation failed: said on stderr (the server's log drops the library's INFO and DEBUG lines)
@@ -5996,6 +6018,10 @@ static bool ggml_cuda_conv_absorbs_gather(const ggml_cgraph * cgraph, int idx) {
     for (int k = idx + 1; k < cgraph->n_nodes; k++) {
         const ggml_tensor * n = cgraph->nodes[k];
         if (n->op == GGML_OP_CONCAT && ggml_cuda_view_root(n->src[0]) == gr) {
+            static const bool force_conv_rescue_on = getenv("GGML_CUDA_CONV_FORCE_RESCUE") && atoi(getenv("GGML_CUDA_CONV_FORCE_RESCUE")) > 0;
+            if (force_conv_rescue_on && (n->flags & GGML_TENSOR_FLAG_ELIDED) != 0) {
+                return false;
+            }
             ggml_cuda_conv_cached_match m;
             if (!ggml_cuda_match_conv_cached(cgraph, k, m, true)) {
                 return false;
@@ -8497,7 +8523,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_tensor * conv_node = cgraph->nodes[conv_ci];
         ggml_cuda_conv_cached_match m;
         const bool gathered = cuda_ctx->gdn_gathers.count(ggml_cuda_view_root(conv_node->src[0])) > 0;
-        if (ggml_cuda_match_conv_cached(cgraph, conv_ci, m, gathered) && (conv_ci == i || m.cc1_idx == i)) {
+        // DIAGNOSTIC GGML_CUDA_CONV_FORCE_RESCUE=N: decline cached conv fusion for the first N elided conv windows
+        // per graph (when single-concat & no row_tail) to exercise eager elided-rescue paths on any SSM/GDN model.
+        static const int force_conv_rescue = getenv("GGML_CUDA_CONV_FORCE_RESCUE") ? atoi(getenv("GGML_CUDA_CONV_FORCE_RESCUE")) : 0;
+        const bool conv_matched = ggml_cuda_match_conv_cached(cgraph, conv_ci, m, gathered) && (conv_ci == i || m.cc1_idx == i);
+        const bool conv_forced_rescue = conv_matched && force_conv_rescue > 0 && !gathered &&
+                conv_ci == i && m.cc1_idx < 0 && !m.has_row_tail &&
+                (conv_node->flags & GGML_TENSOR_FLAG_ELIDED) != 0 &&
+                (int) cuda_ctx->elided_rescues.size() < force_conv_rescue;
+        if (conv_matched && !conv_forced_rescue) {
             const ggml_tensor * state = conv_node->src[0];
             const float *   st  = gathered ? (const float *) m.root->src[0]->data : (const float *) m.root->data;
             const int32_t * ids = gathered ? (const int32_t *) m.root->src[1]->data : nullptr;
@@ -11240,7 +11274,7 @@ bool ggml_cuda_elided_rescued(ggml_backend_cuda_context * cuda_ctx, const ggml_t
     return false;
 }
 
-// a rescue's memory: from the spare when the card is full
+// a rescue's memory for captured graphs (must outlive the graph): from the spare when the card is full
 static void * ggml_cuda_rescue_malloc(int device, size_t need) {
     void * ptr = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, need);
@@ -11256,6 +11290,55 @@ static void * ggml_cuda_rescue_malloc(int device, size_t need) {
     return ptr;
 }
 
+// a rescue's memory for eager (non-captured) graphs: on OOM, first try transiently borrowing from moe-cache's slab
+// (evacuating just 'need' bytes and returning 100% at end of graph, safe under both 1-GPU and LLAMA_TP=1), then fall
+// back to a reusable g_oom_spare block returned intact at end of graph.
+static void * ggml_cuda_rescue_malloc_eager(
+        ggml_backend_cuda_context * cuda_ctx,
+        size_t                      need,
+        void                     ** out_moe_session,
+        size_t                    * out_spare_size) {
+    *out_moe_session = nullptr;
+    *out_spare_size  = 0;
+    const int device = cuda_ctx->device;
+    void * ptr = nullptr;
+    static const bool inject_oom = getenv("GGML_CUDA_RESCUE_OOM_INJECT") && atoi(getenv("GGML_CUDA_RESCUE_OOM_INJECT")) != 0;
+    const cudaError_t err = inject_oom ? cudaErrorMemoryAllocation : cudaMalloc(&ptr, need);
+    if (err == cudaErrorMemoryAllocation) {
+        if (!inject_oom) {
+            (void) cudaGetLastError();
+        }
+        ggml_cuda_oom_report(device, "an elided node's rescue", need, 0);
+
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        const bool not_capturing = cudaStreamIsCapturing(cuda_ctx->stream(), &capture) == cudaSuccess &&
+                                   capture == cudaStreamCaptureStatusNone;
+        if (not_capturing) {
+            // Drain any pending hosted MoE mailbox and sync the compute stream so no kernel still reads band_slab
+            // before moe_cache_borrow_transient evacuates slots on moe_cache_zone_stream.
+            (void) ggml_cuda_moe_hosted_wait((void *) cuda_ctx->stream(), nullptr, device);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            void * mc_session = nullptr;
+            if (void * borrowed = ggml_cuda_moe_cache_borrow_transient(device, need, &mc_session)) {
+                ggml_cuda_set_device(device);
+                fprintf(stderr, "ggml_cuda: CUDA%d: elided rescue borrowed %.1f MiB transiently from moe-cache\n",
+                        device, need / 1048576.0);
+                *out_moe_session = mc_session;
+                return borrowed;
+            }
+            ggml_cuda_set_device(device);
+        }
+
+        size_t spare_size = 0;
+        if (void * spare = ggml_cuda_oom_spare_take(device, need, &spare_size)) {
+            *out_spare_size = spare_size;
+            return spare;
+        }
+    }
+    CUDA_CHECK(err);
+    return ptr;
+}
+
 void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
     if (ggml_cuda_elided_rescued(cuda_ctx, node)) {
@@ -11263,11 +11346,12 @@ void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph *
     }
     ggml_backend_cuda_context::elided_rescue r;
     ggml_cuda_set_device(cuda_ctx->device);
+    const size_t need = ggml_nbytes(node);
+    const bool is_eager_pool = (cuda_ctx->rescue_pool == &cuda_ctx->rescue_mem_eager);
     // in a graph being captured: memory of the graph's own, kept for its replays (freed with it, it was freed at the end
     // of the capture and the replays then wrote freed memory: an illegal memory access, 1 Dec., the MTP draft's graph
     // with GGML_ALLOC_PLAN=0). The same buffers at its next captures (no allocation, which synchronizes, in a capture)
-    if (auto * pool = cuda_ctx->rescue_pool) {
-        const size_t need = ggml_nbytes(node);
+    if (auto * pool = cuda_ctx->rescue_pool; pool != nullptr && !is_eager_pool) {
         while (cuda_ctx->rescue_pool_next < pool->size() && (*pool)[cuda_ctx->rescue_pool_next].second < need) {
             cuda_ctx->rescue_pool_next++;   // too small for this one: left to the graph, freed with it
         }
@@ -11280,7 +11364,42 @@ void ggml_cuda_elided_rescue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph *
         }
         r.pooled = true;
     } else {
-        r.mem = ggml_cuda_rescue_malloc(cuda_ctx->device, ggml_nbytes(node));
+        // Eager (non-captured) graph: only pool small (< 8 MiB, <= 16 entries) plain cudaMalloc rescues in
+        // rescue_mem_eager using best-fit reuse so decode/MTP eager graphs avoid per-graph sync overhead.
+        // Large prompt rescues (>= 8 MiB) and any transient moe-cache / spare borrows are NEVER retained in
+        // rescue_mem_eager; they are released/returned at end of graph so long-running servers cannot leak VRAM.
+        static constexpr size_t eager_pool_max_bytes   = (size_t) 8 << 20;
+        static constexpr size_t eager_pool_max_entries = 16;
+        auto * eager_pool = is_eager_pool ? cuda_ctx->rescue_pool : nullptr;
+        if (eager_pool != nullptr && need < eager_pool_max_bytes) {
+            size_t best_idx  = SIZE_MAX;
+            size_t best_size = SIZE_MAX;
+            for (size_t j = cuda_ctx->rescue_pool_next; j < eager_pool->size(); ++j) {
+                if ((*eager_pool)[j].second >= need && (*eager_pool)[j].second < best_size) {
+                    best_idx  = j;
+                    best_size = (*eager_pool)[j].second;
+                }
+            }
+            if (best_idx != SIZE_MAX) {
+                if (best_idx != cuda_ctx->rescue_pool_next) {
+                    std::swap((*eager_pool)[cuda_ctx->rescue_pool_next], (*eager_pool)[best_idx]);
+                }
+                r.mem    = (*eager_pool)[cuda_ctx->rescue_pool_next++].first;
+                r.pooled = true;
+            } else {
+                r.mem = ggml_cuda_rescue_malloc_eager(cuda_ctx, need, &r.moe_cache_session, &r.spare_size);
+                if (r.moe_cache_session == nullptr && r.spare_size == 0 && eager_pool->size() < eager_pool_max_entries) {
+                    eager_pool->push_back({ r.mem, need });
+                    if (eager_pool->size() - 1 != cuda_ctx->rescue_pool_next) {
+                        std::swap((*eager_pool)[cuda_ctx->rescue_pool_next], eager_pool->back());
+                    }
+                    cuda_ctx->rescue_pool_next++;
+                    r.pooled = true;
+                }
+            }
+        } else {
+            r.mem = ggml_cuda_rescue_malloc_eager(cuda_ctx, need, &r.moe_cache_session, &r.spare_size);
+        }
     }
     r.saved.push_back({ node, node->data });
     node->data = r.mem;
@@ -11320,16 +11439,23 @@ static void ggml_cuda_elided_release(ggml_backend_cuda_context * cuda_ctx) {
             s.first->data = s.second;
         }
         if (!r.pooled) {
-            // not reached from ggml_cuda_graph_evaluate_and_capture (always pooled): the compute stream only, never
-            // the whole device (the MoE kernels waiting on the host are on other streams)
+            // Compute stream only, never the whole device (hosted MoE kernels waiting on the host may run on
+            // other streams; serve hosted MoE mailboxes first so stream sync can never deadlock).
             if (!sync) {
-                // a hosted MoE block launched outside a capture may still wait for its mailbox: served here first,
-                // a plain stream wait would never end (4 slots, a prompt's last ubatch with other slots decoding)
+                ggml_cuda_set_device(cuda_ctx->device);
                 (void) ggml_cuda_moe_hosted_wait((void *) cuda_ctx->stream(), nullptr, cuda_ctx->device);
                 CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
                 sync = true;
             }
-            CUDA_CHECK(cudaFree(r.mem));
+            if (r.moe_cache_session != nullptr) {
+                ggml_cuda_moe_cache_give_back_transient(r.moe_cache_session, cuda_ctx->device, r.mem);
+            } else if (r.spare_size > 0) {
+                if (!ggml_cuda_oom_spare_return(cuda_ctx->device, r.mem, r.spare_size)) {
+                    CUDA_CHECK(cudaFree(r.mem));
+                }
+            } else {
+                CUDA_CHECK(cudaFree(r.mem));
+            }
         }
     }
     cuda_ctx->elided_rescues.clear();

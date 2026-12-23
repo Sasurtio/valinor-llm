@@ -38,6 +38,12 @@ extern "C" void llama_tp_set_rank(int r);
 extern "C" void llama_tp_check(void);
 extern "C" bool llama_tp_vocab_split_on(void);
 
+namespace {
+struct llama_context_fit_warning : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+} // namespace
+
 
 static bool g_tp_child_built = false;   // recursion guard: the rank-1 child ctx must not build i
 static std::unique_ptr<llama_model>   g_tp_rank1_model;       // rank-1 target model, owned once per process
@@ -325,8 +331,7 @@ llama_context::llama_context(
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
-            // TODO: change from runtime_error to llama_exception to avoid printing error message
-            throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
+            throw llama_context_fit_warning("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
         }
 
         cparams.ctx_other = params.ctx_other;
@@ -335,7 +340,7 @@ llama_context::llama_context(
     if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
         if (model.tok_embd == nullptr || model.output == nullptr) {
             if (params.ctx_other == nullptr) {
-                throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
+                throw llama_context_fit_warning(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
             }
             cparams.ctx_other = params.ctx_other;
         }
@@ -7011,6 +7016,8 @@ llama_context * llama_init_from_model(
         }
 
         return ctx;
+    } catch (const llama_context_fit_warning & err) {
+        LLAMA_LOG_WARN("%s: %s\n", __func__, err.what());
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to initialize the context: %s\n", __func__, err.what());
     }

@@ -16,6 +16,18 @@ void ggml_moe_cache_register(const void * owner) {
     (void) owner;
 }
 
+void * ggml_cuda_moe_cache_borrow_transient(int device, size_t bytes, void ** out_session) {
+    (void) device; (void) bytes;
+    if (out_session) {
+        *out_session = nullptr;
+    }
+    return nullptr;
+}
+
+void ggml_cuda_moe_cache_give_back_transient(void * session, int device, void * ptr) {
+    (void) session; (void) device; (void) ptr;
+}
+
 int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     (void) ctx; (void) cgraph; (void) i;
     return -1;
@@ -9123,6 +9135,36 @@ static void moe_cache_give_back_transient(void * opaque, int logical, void * ptr
                     device->physical, (b - a) >> 20, a >> 20);
             return;
         }
+    }
+}
+
+void * ggml_cuda_moe_cache_borrow_transient(int device, size_t bytes, void ** out_session) {
+    if (out_session) {
+        *out_session = nullptr;
+    }
+    if (bytes == 0 || g_session_count.load(std::memory_order_acquire) == 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> registry_lock(g_registry_mu);
+    for (moe_cache_session * session : g_sessions) {
+        if (void * ptr = moe_cache_borrow_transient(session, device, bytes)) {
+            if (out_session) {
+                *out_session = session;
+            }
+            return ptr;
+        }
+    }
+    return nullptr;
+}
+
+void ggml_cuda_moe_cache_give_back_transient(void * session, int device, void * ptr) {
+    if (!session || !ptr || g_session_count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> registry_lock(g_registry_mu);
+    auto * s = (moe_cache_session *) session;
+    if (g_sessions.find(s) != g_sessions.end()) {
+        moe_cache_give_back_transient(session, device, ptr);
     }
 }
 

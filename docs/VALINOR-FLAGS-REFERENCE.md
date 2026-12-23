@@ -118,7 +118,8 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `GGML_CUDA_MOE_CACHE_MODE` | `auto` | `auto` | Env equivalent of `--moe-cache` (`auto`, `on`, `off`). |
-| `GGML_CUDA_MOE_CACHE_RESERVE_MB` | `400` (calculated) | `1024` (`qwen4exp`), `768` (`nemochonk`) | Extra VRAM (MiB) kept free outside the GPU expert cache. |
+| `GGML_CUDA_MOE_CACHE_RESERVE_MB` | `400` (calculated) | `1024` (`qwen4exp` & `ub ≥ 16384` MoE), `768` (`nemochonk`/`nemotron_h_moe` `ub ≤ 8192` & same-GPU TP), `1280` (Win `<11 GiB`), `1536` (Strix Halo) | Extra VRAM (MiB) kept free outside the GPU expert cache (override down to e.g. `512` to maximize decode cache at your own risk). |
+| `GGML_CUDA_OOM_SPARE_MB` | `512` (`LLAMA_TP=1`), `0` (1-GPU) | `512` (≥14 GiB free MoE, 1× & 2× TP), `256` (<14 GiB free or same-GPU TP) | Reusable emergency VRAM spare (split `1/8, 1/8, 3/4`, held back before `moe-cache` sizing; intact blocks returned after eager elided rescues). |
 | `GGML_CUDA_MOE_CACHE_PRELOAD` | unset | Auto-discovers `moe-cache-ranking*.bin` in model dir | Path to expert heat-ranking `.bin` file used to prefill the GPU cache and host arena. |
 | `GGML_CUDA_MOE_CACHE_RANKING_PRELOAD` | unset | unset | Alias for `GGML_CUDA_MOE_CACHE_PRELOAD`. |
 | `GGML_CUDA_MOE_ARENA_MARGIN_MB` | `4096` | `10240` (128 GB), `4096` (64 GB), `2048` (32 GB) | System RAM (MiB) left free when auto-sizing the host expert arena. |
@@ -198,6 +199,7 @@ Useful for debugging, profiling, or verifying numerical parity (all default to `
 | `GGML_TP_FUSE_STATS` | `0` | Print fused `TP_ADD_PEER + K1` kernel statistics. |
 | `GGML_CUDA_MOE_CACHE_VERIFY` | `0` | Verify GPU expert cache contents against host source tensors. |
 | `GGML_CUDA_MOE_HOSTED_STATS` | `0` | Print hosted-MoE GPU hit / CPU miss / DMA transfer statistics. |
+| `GGML_CUDA_RESCUE_OOM_INJECT` | `0` | Force eager `ggml_cuda_elided_rescue` allocations through the OOM fallback path (transient `moe-cache` borrow / reusable spare) for testing. |
 | `LLAMA_DFLASH_STATS` | `0` | Print DFlash2 acceptance and step statistics. |
 | `LLAMA_DFLASH_ROUND_TIMING` | `0` | Print per-round DFlash2 latency breakdown. |
 | `LLAMA_MTP_STATS` | `0` | Print MTP acceptance and adaptive draft-length statistics. |

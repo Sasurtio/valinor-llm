@@ -5030,22 +5030,6 @@ struct ggml_cuda_host_bounce {
 };
 static ggml_cuda_host_bounce g_host_bounce[GGML_CUDA_MAX_DEVICES];
 
-// A private stream for host-to-device copies that must complete before a graph replays: ROCclr
-// rejects such copies on the compute stream (graph-adjacent, invalid argument) and on the legacy
-// null stream (implicit-sync semantics, unsupported next to a graph)
-static cudaStream_t g_h2d_sync_stream[GGML_CUDA_MAX_DEVICES] = {};
-static std::mutex g_h2d_sync_mu;
-static cudaStream_t ggml_cuda_h2d_sync_stream(int device) {
-    std::lock_guard<std::mutex> lock(g_h2d_sync_mu);
-    if (!g_h2d_sync_stream[device]) {
-        if (hipStreamCreate(&g_h2d_sync_stream[device]) != hipSuccess) {
-            (void) hipGetLastError();
-            return ggml_cuda_once_stream(device);   // legacy DMA, better than nothing
-        }
-    }
-    return g_h2d_sync_stream[device];
-}
-
 static void ggml_cuda_host_bounce_wait(cudaEvent_t event) {
     if (!ggml_cuda_moe_hosted_wait(nullptr, event, -1)) {
         CUDA_CHECK(cudaEventSynchronize(event));
@@ -5158,6 +5142,115 @@ bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, siz
     return true;
 }
 #endif
+
+// A private stream for host-to-device copies that must complete before a graph replays: ROCclr
+// rejects such copies on the compute stream (graph-adjacent, invalid argument) and on the legacy
+// null stream (implicit-sync semantics, unsupported next to a graph).
+// When the caller's stream is not capturing, copies on this stream must first wait for work and
+// events already queued on the caller's stream (e.g. prefetch slot free events), otherwise the
+// DMA overwrites the destination while the compute stream is still reading it.
+struct ggml_cuda_h2d_sync_state {
+    static constexpr int EV_SLOTS = 64;
+    std::mutex   mu;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t  order_ev[EV_SLOTS] = {};
+    cudaEvent_t  done_ev[EV_SLOTS]  = {};
+    bool         used[EV_SLOTS]     = {};
+    int          next               = 0;
+    bool         ev_ready           = false;
+    bool         ev_failed          = false;
+};
+static ggml_cuda_h2d_sync_state g_h2d_sync[GGML_CUDA_MAX_DEVICES];
+
+static void ggml_cuda_h2d_sync_ensure(int device, ggml_cuda_h2d_sync_state & s) {
+    if (!s.stream) {
+        if (cudaStreamCreateWithFlags(&s.stream, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            s.stream = ggml_cuda_once_stream(device);   // legacy DMA, better than nothing
+        }
+    }
+    if (!s.ev_ready && !s.ev_failed) {
+        bool ok = true;
+        for (int k = 0; k < ggml_cuda_h2d_sync_state::EV_SLOTS; k++) {
+            if (cudaEventCreateWithFlags(&s.order_ev[k], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&s.done_ev[k],  cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            s.ev_ready = true;
+        } else {
+            for (int k = 0; k < ggml_cuda_h2d_sync_state::EV_SLOTS; k++) {
+                if (s.order_ev[k]) { (void) cudaEventDestroy(s.order_ev[k]); s.order_ev[k] = nullptr; }
+                if (s.done_ev[k])  { (void) cudaEventDestroy(s.done_ev[k]);  s.done_ev[k]  = nullptr; }
+            }
+            s.ev_failed = true;
+        }
+    }
+}
+
+static void ggml_cuda_h2d_sync_copy(
+        ggml_backend_cuda_context * cuda_ctx,
+        char * dst, size_t dst_stride,
+        const char * src, size_t src_stride,
+        size_t size, size_t n_copies,
+        bool host_sync) {
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+    const int device = cuda_ctx->device;
+    ggml_cuda_set_device(device);
+    cudaStream_t caller_stream = cuda_ctx->stream();
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    (void) cudaStreamIsCapturing(caller_stream, &cs);
+    const bool capturing = (cs != cudaStreamCaptureStatusNone);
+
+    ggml_cuda_h2d_sync_state & s = g_h2d_sync[device];
+    std::lock_guard<std::mutex> lock(s.mu);
+    ggml_cuda_h2d_sync_ensure(device, s);
+    cudaStream_t st = s.stream;
+
+    const size_t dp = dst_stride ? dst_stride : size;
+    const size_t sp = src_stride ? src_stride : size;
+
+    if (!capturing && s.ev_ready) {
+        const int k = s.next;
+        s.next = (k + 1) % ggml_cuda_h2d_sync_state::EV_SLOTS;
+        if (s.used[k]) {
+            if (!ggml_cuda_moe_hosted_wait(nullptr, s.done_ev[k], -1)) {
+                CUDA_CHECK(cudaEventSynchronize(s.done_ev[k]));
+            }
+            s.used[k] = false;
+        }
+        CUDA_CHECK(cudaEventRecord(s.order_ev[k], caller_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(st, s.order_ev[k], 0));
+        for (size_t i = 0; i < n_copies; i++) {
+            CUDA_CHECK(cudaMemcpyAsync(dst + i*dp, src + i*sp, size, cudaMemcpyHostToDevice, st));
+        }
+        CUDA_CHECK(cudaEventRecord(s.done_ev[k], st));
+        if (host_sync) {
+            if (!ggml_cuda_moe_hosted_wait(nullptr, s.done_ev[k], -1)) {
+                CUDA_CHECK(cudaEventSynchronize(s.done_ev[k]));
+            }
+        } else {
+            CUDA_CHECK(cudaStreamWaitEvent(caller_stream, s.done_ev[k], 0));
+            s.used[k] = true;
+        }
+        return;
+    }
+
+    if (!capturing) {
+        if (!ggml_cuda_moe_hosted_wait((void *) caller_stream, nullptr, device)) {
+            CUDA_CHECK(cudaStreamSynchronize(caller_stream));
+        }
+    }
+    for (size_t i = 0; i < n_copies; i++) {
+        CUDA_CHECK(cudaMemcpyAsync(dst + i*dp, src + i*sp, size, cudaMemcpyHostToDevice, st));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st));
+}
 
 // The scheduler's small inputs from pinned host memory (ggml_backend_cuda_host_buffer_type, mapped at the same address
 // on the device), copied by one kernel launch per split instead of one copy each (~30 per MTP step, ~1.9 us of host time
@@ -5272,19 +5365,23 @@ static void ggml_cuda_bounce_pinned_copy(ggml_backend_cuda_context * cuda_ctx, c
         }
     }
     if (!bounce_buf) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        cudaStream_t caller_stream = cuda_ctx->stream();
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        (void) cudaStreamIsCapturing(caller_stream, &cs);
+        if (cs == cudaStreamCaptureStatusNone) {
+            if (!ggml_cuda_moe_hosted_wait((void *) caller_stream, nullptr, cuda_ctx->device)) {
+                CUDA_CHECK(cudaStreamSynchronize(caller_stream));
+            }
+        }
         for (size_t i = 0; i < n_copies; i++) {
             CUDA_CHECK(cudaMemcpy(dst + i*dst_stride, (const char *) src + i*src_stride, size, cudaMemcpyHostToDevice));
         }
         return;
     }
-    ggml_cuda_set_device(cuda_ctx->device);
-    cudaStream_t st = ggml_cuda_h2d_sync_stream(cuda_ctx->device);
     if (total <= bounce_cap) {
         memcpy(bounce_buf, src, total);
-        for (size_t i = 0; i < n_copies; i++) {
-            CUDA_CHECK(cudaMemcpyAsync(dst + i*dst_stride, (const char *) bounce_buf + i*src_stride, size, cudaMemcpyHostToDevice, st));
-        }
-        CUDA_CHECK(cudaStreamSynchronize(st));
+        ggml_cuda_h2d_sync_copy(cuda_ctx, dst, dst_stride, (const char *) bounce_buf, src_stride, size, n_copies, /*host_sync =*/ true);
         return;
     }
     for (size_t i = 0; i < n_copies; i++) {
@@ -5292,8 +5389,7 @@ static void ggml_cuda_bounce_pinned_copy(ggml_backend_cuda_context * cuda_ctx, c
         while (off < size) {
             const size_t chunk = std::min(bounce_cap, size - off);
             memcpy(bounce_buf, src + i*src_stride + off, chunk);
-            CUDA_CHECK(cudaMemcpyAsync(dst + i*dst_stride + off, bounce_buf, chunk, cudaMemcpyHostToDevice, st));
-            CUDA_CHECK(cudaStreamSynchronize(st));
+            ggml_cuda_h2d_sync_copy(cuda_ctx, dst + i*dst_stride + off, 0, (const char *) bounce_buf, 0, chunk, 1, /*host_sync =*/ true);
             off += chunk;
         }
     }
@@ -5448,23 +5544,10 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
         return;
     }
 #endif
-    hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
-    (void) hipStreamIsCapturing((hipStream_t) cuda_ctx->stream(), &cs);
-    if (cs != hipStreamCaptureStatusNone) {
-        // graph-capture context: a host-to-device memcpy cannot be captured (ROCclr rejects it with
-        // invalid argument) while the graph's input tensors are set here, once: run it synchronously on
-        // the device's once stream, so the data is in device memory before the capture replays
-        cudaStream_t st = ggml_cuda_h2d_sync_stream(cuda_ctx->device);
-        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, st));
-        CUDA_CHECK(cudaStreamSynchronize(st));
-        return;
-    }
-    
     // ROCclr rejects a host-to-device DMA queued on the compute stream (graph-adjacent, pinned sources
-    // included, invalid argument); the device's once stream with a synchronous DMA is the proven path
-    cudaStream_t st = ggml_cuda_h2d_sync_stream(cuda_ctx->device);
-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaStreamSynchronize(st));
+    // included, invalid argument) and during graph capture; order the private sync stream after
+    // cuda_ctx->stream() when not capturing so prior stream work/events (e.g. pf.free[slot]) complete first.
+    ggml_cuda_h2d_sync_copy(cuda_ctx, (char *) tensor->data + offset, 0, (const char *) data, 0, size, 1, /*host_sync =*/ false);
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -5533,27 +5616,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
         return;
     }
 #endif
-    hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
-    (void) hipStreamIsCapturing((hipStream_t) cuda_ctx->stream(), &cs);
-    if (cs != hipStreamCaptureStatusNone) {
-        cudaStream_t st = ggml_cuda_h2d_sync_stream(cuda_ctx->device);
-        const size_t dp = stride_tensor ? stride_tensor : size;
-        const size_t sp = stride_data   ? stride_data   : size;
-        for (size_t i = 0; i < n_copies; i++) {
-        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset + i*dp, (const char *) data + i*sp, size,
-                                   cudaMemcpyHostToDevice, st));
-    }
-    CUDA_CHECK(cudaStreamSynchronize(st));
-        return;
-    }
-    cudaStream_t st = ggml_cuda_h2d_sync_stream(cuda_ctx->device);
-    const size_t dp = stride_tensor ? stride_tensor : size;
-    const size_t sp = stride_data   ? stride_data   : size;
-    for (size_t i = 0; i < n_copies; i++) {
-        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset + i*dp, (const char *) data + i*sp, size,
-                                   cudaMemcpyHostToDevice, st));
-    }
-    CUDA_CHECK(cudaStreamSynchronize(st));
+    ggml_cuda_h2d_sync_copy(cuda_ctx, (char *) tensor->data + offset, stride_tensor, (const char *) data, stride_data, size, n_copies, /*host_sync =*/ false);
 }
 
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,

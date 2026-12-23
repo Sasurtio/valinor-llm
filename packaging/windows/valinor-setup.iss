@@ -36,6 +36,7 @@ WizardStyle=modern
 DisableProgramGroupPage=yes
 OutputDir={#OutputDir}
 OutputBaseFilename=Valinor-Setup-win-x64
+SetupIconFile=..\..\tools\valinor-launcher\valinor.ico
 UninstallDisplayIcon={app}\valinor-launcher.exe
 CloseApplications=yes
 CloseApplicationsFilter=valinor-launcher.exe,llama-server.exe

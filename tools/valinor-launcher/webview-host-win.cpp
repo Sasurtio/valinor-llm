@@ -354,10 +354,19 @@ int valinor_run_webview_window(const ValinorWindowOptions & opts, std::atomic<bo
     st.should_exit = &should_exit;
 
     HINSTANCE hinst = GetModuleHandleW(nullptr);
+    HICON h_icon_big = static_cast<HICON>(LoadImageW(
+        hinst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    HICON h_icon_sm = static_cast<HICON>(LoadImageW(
+        hinst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+
     WNDCLASSEXW wc = {};
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = host_wnd_proc;
     wc.hInstance     = hinst;
+    wc.hIcon         = h_icon_big;
+    wc.hIconSm       = h_icon_sm;
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = CreateSolidBrush(RGB(6, 13, 9));
     wc.lpszClassName = L"ValinorWebViewHost";
@@ -381,6 +390,8 @@ int valinor_run_webview_window(const ValinorWindowOptions & opts, std::atomic<bo
     }
     st.hwnd = hwnd;
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+    if (h_icon_big) SendMessageW(hwnd, WM_SETICON, ICON_BIG,   reinterpret_cast<LPARAM>(h_icon_big));
+    if (h_icon_sm)  SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(h_icon_sm));
 
     // Enable Windows 10/11 dark title bar (DWMWA_USE_IMMERSIVE_DARK_MODE = 20)
     BOOL dark = TRUE;
@@ -436,6 +447,8 @@ int valinor_run_webview_window(const ValinorWindowOptions & opts, std::atomic<bo
     KillTimer(hwnd, 1);
 
     if (wc.hbrBackground) DeleteObject(wc.hbrBackground);
+    if (h_icon_big) DestroyIcon(h_icon_big);
+    if (h_icon_sm)  DestroyIcon(h_icon_sm);
     if (SUCCEEDED(com_hr)) CoUninitialize();
     return 0;
 }

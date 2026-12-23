@@ -60,7 +60,7 @@ set(LAUNCHER_SOURCES
 )
 
 if (WIN32)
-    list(APPEND LAUNCHER_SOURCES hw-monitor.cpp webview-host-win.cpp)
+    list(APPEND LAUNCHER_SOURCES hw-monitor.cpp webview-host-win.cpp valinor-launcher.rc)
     add_executable(${TARGET} WIN32 ${LAUNCHER_SOURCES})
 else()
     # On Linux, compile valinor-autopilot.cpp + log.cpp directly against ggml-base ONLY
@@ -129,7 +129,7 @@ if (WIN32)
     endif()
 
     # Standalone zero-DLL Windows self-update swap & rollback helper
-    add_executable(valinor-updater WIN32 valinor-updater.cpp)
+    add_executable(valinor-updater WIN32 valinor-updater.cpp valinor-launcher.rc)
     target_compile_definitions(valinor-updater PRIVATE UNICODE _UNICODE)
     target_compile_features(valinor-updater PRIVATE cxx_std_17)
     target_link_libraries(valinor-updater PRIVATE shell32)

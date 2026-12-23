@@ -37,6 +37,8 @@ using json = common_json;
 #define SRV_ERR(fmt, ...) LOG_ERR("srv  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SRV_CNT(fmt, ...) LOG_CNT(""              fmt,               __VA_ARGS__)
 
+#define SERVER_ENV_ROUTER_PORT "LLAMA_SERVER_ROUTER_PORT"
+
 using raw_buffer = std::vector<uint8_t>;
 
 template <typename T>

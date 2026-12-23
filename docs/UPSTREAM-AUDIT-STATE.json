@@ -37,10 +37,7 @@
   },
   "report_path": "C:\\Users\\Chris\\Documents\\LLM Output\\Gemini Avalon\\reports\\VALINOR-UPSTREAM-AUDIT-2026-12-22.md",
   "pending_recommendations": {
-    "p0_avalon": [
-      "4875434a0",
-      "afa316034"
-    ],
+    "p0_avalon": [],
     "p0_llama_cpp": [
       "2cbe0ec429 (#32098)",
       "8954f19483 (#32115)",
@@ -55,11 +52,6 @@
       "dd3417bdc5 (#33802)"
     ],
     "p1_avalon": [
-      "79655bb89",
-      "6dbc434b4",
-      "8079ff57c",
-      "a5b626a61",
-      "1480abcb9",
       "5e6afe4af",
       "cad6a031c",
       "fc185cb25",
@@ -68,20 +60,12 @@
     ],
     "p1_llama_cpp": [
       "b06819177d (#31751)",
-      "432433637b (#31838)",
-      "30b900181b (#32930)",
-      "054a1babf3 (#32407)",
       "e73bdeb343 (#34229)",
       "c7518dbec5 (#32308)",
       "0bc838c75c (#34209)",
       "10e2aca034 (#34732)",
-      "0d69255c52 (#26048)",
       "5ce06fc71f (#31296)",
       "2a8bf0f593 (#33136)",
-      "f863e43135 (#35103)",
-      "ca6e2e460e (#35144)",
-      "18e1bd7e51 (#35243)",
-      "9a618ae3ff (#35307)",
       "f477c1b90a (#32385)",
       "4e3b93a467 (#32159)",
       "d4f5c26049 (#32374)",
@@ -430,6 +414,193 @@
       "mode": "adapted",
       "status": "implemented",
       "notes": "test-backend-sched.cpp not in repo"
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "b06819177df7a0d97d7dbe69a9247c018278393d",
+      "pr": "#31751",
+      "local_sha": "61c5755d34807158105087714f9692d1f11a33ec",
+      "subject": "CUDA: avoid J=32 MMQ register spills on RDNA3 (#31751)",
+      "mode": "skipped",
+      "status": "already_covered",
+      "notes": "Already covered more strongly by Avalon/Valinor mmq-vec-dot.cuh:168 (#pragma unroll J <= 16 ? ... : 1, preventing spills at both J=24 and J=32)."
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "432433637b6d06ece7d134d9d779c307969fd75b",
+      "pr": "#31838",
+      "local_sha": "c24333f851b62b2b5678fcb1f60a86f8cc4a3ee9",
+      "subject": "ROCm/HIP: fixed BLAS workspace instead of rocBLAS allocating one per call (#31838)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Honors ROCBLAS_DEVICE_MEMORY_SIZE (64 KiB default; 32 MiB if unset/0)"
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "30b900181be8193ff2e5267a28e9259eba5d1b0c",
+      "pr": "#32930",
+      "local_sha": "0f3af6e12ed5518adcfd885c841fea1311560628",
+      "subject": "CUDA/HIP: Use the MMA FA kernel for maskless attention on RDNA (#32930)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Preserved DKQ!=40&&DKQ!=72 guard; includes RDNA3 ALiBi slope fix"
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "054a1babf3f57074b0f63f415fc34bdf13435a64",
+      "pr": "#32407",
+      "local_sha": "00cbb670ef936652c654a15bc736e3573cf0baf4",
+      "subject": "Rotate K/V read order for better L2 cache hit rates (#32407)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Adapted for Valinor kv_q template arg; active on multi-stage CUDA paths, compile-time no-op on HIP"
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "0d69255c5205c3af9eb15d8a7fc027594848041f",
+      "pr": "#26048",
+      "local_sha": "6cbfb95b9e17021b3e697cb7d54f0c140187a88c",
+      "subject": "CUDA: Optimize prefill via fuse of w_s scale in epilogue MMQ for nvfp4 checkpoints (#26048)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Standalone port without NVIDIA-only #29948/#31188; passes mm_node so MMQ scratch sizing reads MUL_MAT srcs"
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "5ce06fc71f5e938301f7dc51697a59ae308bd6b7",
+      "pr": "#31296",
+      "local_sha": "0000000000000000000000000000000000000000",
+      "subject": "CUDA: fuse NVFP4 gate/up matmuls and GLU in MMQ (#31296)",
+      "mode": "deferred",
+      "status": "deferred",
+      "notes": "Depends on NVIDIA-only #29948/#31188 interleaved MMQ gate/up GLU fusion (~650 LOC); does not activate on AMD RDNA3/4"
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "f863e4313525bee97d44bd79749cb347f129d511",
+      "pr": "#35103",
+      "local_sha": "179fcdafdcc6c0c60d788256a78b7e1d366e1993",
+      "subject": "CUDA: MMQ re-quant of q2_k to q8_0 on load (#35103)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Added ggml_hip_perm in vendors/hip.h; updated mmq_get_q8_1_ds_layout(type, cc) across mmq.cuh/mmq.cu/ggml-cuda.cu/quantize.cu"
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "ca6e2e460e78f6f2ae2771ceb532136a3b4f1db2",
+      "pr": "#35144",
+      "local_sha": "0a871e94ba2f2bcdd5714890bc69f122847d4da7",
+      "subject": "cuda: upcast Q3_K to Q8_0 on load for MMQ MMA path (#35144)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Added unpack_scales_q3_K helper; keeps AMD WMMA on q8_0_16 per upstream"
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "18e1bd7e513971330432b4d0f5b217cf5237dbc1",
+      "pr": "#35243",
+      "local_sha": "f45edb7c580f0f51ac047c695f47308417712ea1",
+      "subject": "CUDA: MMQ re-quant iq2_xs to q8_0 on load (#35243)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "B2",
+      "upstream": "llama_cpp",
+      "upstream_sha": "9a618ae3ffc12abc4a205b6413cd7935d1c617c1",
+      "pr": "#35307",
+      "local_sha": "66be67f81e68bdbdb7848dea109243740aae5c02",
+      "subject": "CUDA: MMQ re-quant iq2_s to q8_0 on load (#35307)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": "Preserved Avalon fast DP4A #else branch"
+    },
+    {
+      "batch": "B2",
+      "upstream": "avalon",
+      "upstream_sha": "79655bb891b0d18006462ecbb3bf6677ed8ec216",
+      "pr": "",
+      "local_sha": "0066bb49f87a31c619622e7635472e810329af5b",
+      "subject": "ggml-cuda : MOE4 decodes each K-quant weight block once for every token, Q6_K in MOE4",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "B2",
+      "upstream": "avalon",
+      "upstream_sha": "6dbc434b435877d3b78ff15b15ce2e65ab8efe8b",
+      "pr": "",
+      "local_sha": "c47decd9f1f54b23b97d6000270b24ac7ade6087",
+      "subject": "ggml-cuda : Q4_K experts take the fused gate-up + down kernel",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 2",
+      "upstream": "Avalon",
+      "upstream_sha": "a5b626a61bacd59479d5c4643e3c43855abd8727",
+      "pr": "Marks both mmvq_multi and Valinor q8_planar_multi_f32 for hipExtAnyOrderLaunch overlap",
+      "local_sha": "28ac03fa0",
+      "subject": "ggml-cuda : GDN float products launched without the barrier behind the quantized ones (GGML_CUDA_MM_AO)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 2",
+      "upstream": "Avalon",
+      "upstream_sha": "1480abcb9ce5c20d0c2fa6cde5cde0e491c0d314",
+      "pr": "#145",
+      "local_sha": "b0c75b13d",
+      "subject": "ggml-cuda : GDN float products launched without the barrier by default under HIP (#145)",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": "HIP default ON; disable via GGML_CUDA_MM_AO=0"
+    },
+    {
+      "batch": "Batch 2",
+      "upstream": "Avalon",
+      "upstream_sha": "4875434a0e03cb122e58f6f7dafafadf64ffb114",
+      "pr": "Separated gpu_fast conditional-mailbox blocks via server_fast_pending (cleared on stream sync) to prevent 100% CPU idle spin on GPU-hit passes",
+      "local_sha": "006b06130",
+      "subject": "fix(ggml-cuda): track hosted MoE blocks in CUDA graphs and notify server on launch",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 2",
+      "upstream": "Avalon",
+      "upstream_sha": "afa3160345b8869b46109d937822b49f3dc1074c",
+      "pr": "HIP stream capture status check fix for moe_hosted_launched",
+      "local_sha": "8f6e6a655",
+      "subject": "fix(ggml-cuda): use cudaStreamCaptureStatusNone for HIP compatibility",
+      "mode": "cherry-pick",
+      "status": "implemented",
+      "notes": ""
+    },
+    {
+      "batch": "Batch 2",
+      "upstream": "Avalon",
+      "upstream_sha": "8079ff57cc3ec1595e79abd746d5c62221c2f2ba",
+      "pr": "Added Valinor guards for q8-planar, f16_image/scratch, TP vtopk (!llama_tp_vocab_split_on), DSpine2 fallback to llama_model_read_output_rows, and LLAMA_DFLASH_PACK guard",
+      "local_sha": "7d991a249",
+      "subject": "ggml-cuda : exact pruned LM head, the Q8_0 head rewritten in place as bit planes (on by default under HIP)",
+      "mode": "adapted",
+      "status": "implemented",
+      "notes": ""
     }
   ],
   "worktree_branch": "feat/upstream-audit-2026-12-22"

@@ -23,7 +23,7 @@
 //          GGML_CUDA_GDP_WMMA_MIN_T=N overrides the minimum token count (default 32).
 
 #if defined(GGML_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-                              defined(__gfx1150__) || defined(__gfx1151__))
+                              defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx11_generic__) || defined(__GFX11__))
 #define GDP_WMMA_DEVICE 1
 #endif
 

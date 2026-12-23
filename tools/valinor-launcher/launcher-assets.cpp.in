@@ -1,0 +1,25 @@
+#include "launcher-assets.h"
+
+#include <cstring>
+
+namespace {
+
+@LAUNCHER_ASSET_ARRAYS@
+
+static const ValinorLauncherAsset k_assets[] = {
+@LAUNCHER_ASSET_ENTRIES@
+};
+
+} // namespace
+
+const ValinorLauncherAsset * valinor_launcher_find_asset(const char * path) {
+    if (!path || !path[0] || std::strcmp(path, "/") == 0) {
+        path = "/index.html";
+    }
+    for (size_t i = 0; i < @LAUNCHER_ASSET_COUNT@; ++i) {
+        if (std::strcmp(k_assets[i].path, path) == 0) {
+            return &k_assets[i];
+        }
+    }
+    return nullptr;
+}

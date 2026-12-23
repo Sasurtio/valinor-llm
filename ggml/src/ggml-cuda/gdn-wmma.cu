@@ -20,11 +20,11 @@
 // block per value head and a wave per 16 value columns, the state in the waves' WMMA accumulators (FP32). k, q, T, P,
 // D and the state as an operand are rounded to FP16.
 
-#if defined(GGML_USE_HIP) && (defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(GGML_USE_HIP) && (defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__) || defined(__GFX12__))
 #define GDN_WMMA_GFX12 1
 #define GDN_WMMA_DEVICE 1
 #elif defined(GGML_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-                                defined(__gfx1150__) || defined(__gfx1151__))
+                                defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx11_generic__) || defined(__GFX11__))
 #define GDN_WMMA_DEVICE 1
 #endif
 

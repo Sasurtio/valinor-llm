@@ -606,7 +606,12 @@ struct server_slot {
 
         // and the configured length, which sized the batch's outputs (server_output_limits): 0 drafts nothing, where
         // an implementation reads it as no limit (#161)
-        n_draft_max = std::min(n_draft_max, common_speculative_n_max(spec));
+        int configured_n_max = common_speculative_n_max(spec);
+        if (const char * ev = std::getenv("LLAMA_DEV_DRAFT_N_MAX"); ev && ev[0]) {
+            const int override_n_max = std::max(0, std::atoi(ev));
+            configured_n_max = std::min(configured_n_max, override_n_max);
+        }
+        n_draft_max = std::min(n_draft_max, configured_n_max);
         if (warm_k >= 0) {
             n_draft_max = std::min(n_draft_max, warm_k);
         }
@@ -3654,6 +3659,52 @@ private:
                         return env_obj;
                     };
 
+                    auto snapshot_runtime = [&]() -> json {
+                        std::string reas = params_base.enable_reasoning > 0 ? "on"
+                                         : (params_base.enable_reasoning == 0 ? "off" : "auto");
+                        std::string effort = "default";
+                        if (auto it = chat_params.chat_template_kwargs.find("reasoning_effort");
+                            it != chat_params.chat_template_kwargs.end()) {
+                            try {
+                                effort = json::parse(it->second).get<std::string>();
+                            } catch (...) {
+                                effort = it->second;
+                            }
+                        }
+                        int32_t boot_draft_max = spec ? common_speculative_n_max(spec.get()) : 0;
+                        int32_t eff_draft_max = boot_draft_max;
+                        if (const char * ev = std::getenv("LLAMA_DEV_DRAFT_N_MAX"); ev && ev[0]) {
+                            eff_draft_max = std::min(boot_draft_max, std::max(0, std::atoi(ev)));
+                        }
+                        int32_t eff_deadline = params_base.decode_deadline_ms;
+                        if (const char * ev = std::getenv("LLAMA_DECODE_DEADLINE_MS"); ev && ev[0]) {
+                            eff_deadline = std::max(0, std::atoi(ev));
+                        }
+                        return json {
+                            { "reasoning",          reas },
+                            { "enable_thinking",    chat_params.enable_thinking },
+                            { "reasoning_effort",   effort },
+                            { "reasoning_budget",   chat_params.reasoning_budget },
+                            { "boot_draft_n_max",   boot_draft_max },
+                            { "draft_n_max",        eff_draft_max },
+                            { "decode_deadline_ms", eff_deadline },
+                            { "sampling", {
+                                { "temp",              params_base.sampling.temp },
+                                { "top_p",             params_base.sampling.top_p },
+                                { "top_k",             params_base.sampling.top_k },
+                                { "min_p",             params_base.sampling.min_p },
+                                { "repeat_penalty",    params_base.sampling.penalty_repeat },
+                                { "repeat_last_n",     params_base.sampling.penalty_last_n },
+                                { "presence_penalty",  params_base.sampling.penalty_present },
+                                { "frequency_penalty", params_base.sampling.penalty_freq },
+                                { "dry_multiplier",    params_base.sampling.dry_multiplier },
+                                { "xtc_probability",   params_base.sampling.xtc_probability },
+                                { "typical_p",         params_base.sampling.typ_p },
+                                { "seed",              params_base.sampling.seed },
+                            } },
+                        };
+                    };
+
                     if (cfg.query_only) {
                         auto res = std::make_unique<server_task_result_dev_reconfigure>();
                         res->id   = task.id;
@@ -3663,6 +3714,7 @@ private:
                             { "busy_slots", busy_slots },
                             { "n_slots",    (int) slots.size() },
                             { "env",        snapshot_env() },
+                            { "runtime",    snapshot_runtime() },
                         };
                         queue_results.send(std::move(res));
                         break;
@@ -3706,6 +3758,108 @@ private:
 
                     const uint64_t new_epoch = ggml_dev_config_bump_epoch();
 
+                    auto set_env_var = [&](const std::string & k, const std::optional<std::string> & v_opt) {
+#if defined(_WIN32)
+                        if (v_opt.has_value()) {
+                            _putenv_s(k.c_str(), v_opt->c_str());
+                        } else {
+                            _putenv_s(k.c_str(), "");
+                        }
+#else
+                        if (v_opt.has_value()) {
+                            setenv(k.c_str(), v_opt->c_str(), 1);
+                        } else {
+                            unsetenv(k.c_str());
+                        }
+#endif
+                        dev_reconfigure_env_keys.insert(k);
+                    };
+
+                    // Live runtime chat/speculative settings (applied cleanly while all slots are idle)
+                    if (cfg.reasoning.has_value()) {
+                        const std::string & rv = *cfg.reasoning;
+                        const bool tmpl_supports = params_base.use_jinja && chat_params.tmpls &&
+                            common_chat_templates_support_enable_thinking(chat_params.tmpls.get());
+                        if (rv == "on") {
+                            params_base.enable_reasoning = 1;
+                            params_base.default_template_kwargs["enable_thinking"] = "true";
+                            chat_params.chat_template_kwargs["enable_thinking"]    = "true";
+                            chat_params.enable_thinking = tmpl_supports;
+                        } else if (rv == "off") {
+                            params_base.enable_reasoning = 0;
+                            params_base.default_template_kwargs["enable_thinking"] = "false";
+                            chat_params.chat_template_kwargs["enable_thinking"]    = "false";
+                            chat_params.enable_thinking = false;
+                        } else {
+                            params_base.enable_reasoning = -1;
+                            params_base.default_template_kwargs.erase("enable_thinking");
+                            chat_params.chat_template_kwargs.erase("enable_thinking");
+                            chat_params.enable_thinking = tmpl_supports;
+                        }
+                    }
+                    if (cfg.reasoning_effort.has_value()) {
+                        const std::string & ev = *cfg.reasoning_effort;
+                        if (ev.empty() || ev == "default") {
+                            params_base.default_template_kwargs.erase("reasoning_effort");
+                            chat_params.chat_template_kwargs.erase("reasoning_effort");
+                        } else {
+                            const std::string dumped = json(ev).dump();
+                            params_base.default_template_kwargs["reasoning_effort"] = dumped;
+                            chat_params.chat_template_kwargs["reasoning_effort"]    = dumped;
+                        }
+                    }
+                    if (cfg.reasoning_budget.has_value()) {
+                        params_base.sampling.reasoning_budget_tokens = *cfg.reasoning_budget;
+                        chat_params.reasoning_budget                 = *cfg.reasoning_budget;
+                    }
+                    if (cfg.reasoning_preserve.has_value()) {
+                        const std::string & pv = *cfg.reasoning_preserve;
+                        if (pv == "on") {
+                            params_base.default_template_kwargs["preserve_reasoning"] = "true";
+                            chat_params.chat_template_kwargs["preserve_reasoning"]    = "true";
+                        } else if (pv == "off") {
+                            params_base.default_template_kwargs["preserve_reasoning"] = "false";
+                            chat_params.chat_template_kwargs["preserve_reasoning"]    = "false";
+                        } else {
+                            params_base.default_template_kwargs.erase("preserve_reasoning");
+                            chat_params.chat_template_kwargs.erase("preserve_reasoning");
+                        }
+                    }
+                    if (cfg.decode_deadline_ms.has_value()) {
+                        const int32_t d = std::max<int32_t>(0, *cfg.decode_deadline_ms);
+                        params_base.decode_deadline_ms = d;
+                        set_env_var("LLAMA_DECODE_DEADLINE_MS", std::to_string(d));
+                    }
+                    if (cfg.draft_n_max.has_value()) {
+                        const int32_t n = *cfg.draft_n_max;
+                        if (n < 0) {
+                            set_env_var("LLAMA_DEV_DRAFT_N_MAX", std::nullopt);
+                        } else {
+                            set_env_var("LLAMA_DEV_DRAFT_N_MAX", std::to_string(n));
+                        }
+                    }
+                    if (!cfg.sampling.empty()) {
+                        const common_params_sampling defs{};
+                        auto & s = params_base.sampling;
+                        for (const auto & [k, ov] : cfg.sampling) {
+                            if      (k == "temp")              s.temp            = ov ? (float)   *ov : defs.temp;
+                            else if (k == "top_p")             s.top_p           = ov ? (float)   *ov : defs.top_p;
+                            else if (k == "top_k")             s.top_k           = ov ? (int32_t) *ov : defs.top_k;
+                            else if (k == "min_p")             s.min_p           = ov ? (float)   *ov : defs.min_p;
+                            else if (k == "repeat_penalty")    s.penalty_repeat  = ov ? (float)   *ov : defs.penalty_repeat;
+                            else if (k == "repeat_last_n")     s.penalty_last_n  = ov ? (int32_t) *ov : defs.penalty_last_n;
+                            else if (k == "presence_penalty")  s.penalty_present = ov ? (float)   *ov : defs.penalty_present;
+                            else if (k == "frequency_penalty") s.penalty_freq    = ov ? (float)   *ov : defs.penalty_freq;
+                            else if (k == "dry_multiplier")    s.dry_multiplier  = ov ? (float)   *ov : defs.dry_multiplier;
+                            else if (k == "xtc_probability")   s.xtc_probability = ov ? (float)   *ov : defs.xtc_probability;
+                            else if (k == "typical_p")         s.typ_p           = ov ? (float)   *ov : defs.typ_p;
+                            else if (k == "seed") {
+                                if (!ov || *ov < 0.0) s.seed = LLAMA_DEFAULT_SEED;
+                                else                  s.seed = (uint32_t) *ov;
+                            }
+                        }
+                    }
+
                     if (cfg.clear_kv) {
                         for (auto & slot : slots) {
                             slot.prompt_clear();
@@ -3743,6 +3897,7 @@ private:
                         { "ok",                   true },
                         { "epoch",                new_epoch },
                         { "applied_env",          applied },
+                        { "runtime",              snapshot_runtime() },
                         { "graphs_cleared",       graphs_cleared },
                         { "kv_cleared",           cfg.clear_kv },
                         { "prompt_cache_cleared", prompt_cache_cleared },
@@ -7376,6 +7531,34 @@ void server_routes::init_routes() {
             }
         }
 
+        if (body.contains("reasoning") && body.at("reasoning").is_string()) {
+            task.dev_reconfigure.reasoning = body.at("reasoning").get<std::string>();
+        }
+        if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()) {
+            task.dev_reconfigure.reasoning_effort = body.at("reasoning_effort").get<std::string>();
+        }
+        if (body.contains("reasoning_budget") && body.at("reasoning_budget").is_number_integer()) {
+            task.dev_reconfigure.reasoning_budget = body.at("reasoning_budget").get<int32_t>();
+        }
+        if (body.contains("reasoning_preserve") && body.at("reasoning_preserve").is_string()) {
+            task.dev_reconfigure.reasoning_preserve = body.at("reasoning_preserve").get<std::string>();
+        }
+        if (body.contains("draft_n_max") && body.at("draft_n_max").is_number_integer()) {
+            task.dev_reconfigure.draft_n_max = body.at("draft_n_max").get<int32_t>();
+        }
+        if (body.contains("decode_deadline_ms") && body.at("decode_deadline_ms").is_number_integer()) {
+            task.dev_reconfigure.decode_deadline_ms = body.at("decode_deadline_ms").get<int32_t>();
+        }
+        if (body.contains("sampling") && body.at("sampling").is_object()) {
+            for (const auto & [k, v] : body.at("sampling").items()) {
+                if (v.is_null()) {
+                    task.dev_reconfigure.sampling[k] = std::nullopt;
+                } else if (v.is_number()) {
+                    task.dev_reconfigure.sampling[k] = v.get<double>();
+                }
+            }
+        }
+
         auto & rd = res->rd;
         task.id = rd.get_new_id();
         rd.post_task(std::move(task));
@@ -7388,6 +7571,12 @@ void server_routes::init_routes() {
         if (result->is_error()) {
             res->error(result->to_json());
             return res;
+        }
+        // Sync updated chat_params into server_routes::meta so subsequent OAI chat requests pick up changes immediately
+        if (this->meta) {
+            this->meta->chat_params.enable_thinking      = ctx_server.chat_params.enable_thinking;
+            this->meta->chat_params.chat_template_kwargs = ctx_server.chat_params.chat_template_kwargs;
+            this->meta->chat_params.reasoning_budget     = ctx_server.chat_params.reasoning_budget;
         }
         GGML_ASSERT(dynamic_cast<server_task_result_dev_reconfigure*>(result.get()) != nullptr);
         res->ok(result->to_json());

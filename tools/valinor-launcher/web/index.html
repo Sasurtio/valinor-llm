@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valinor Launcher</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<script>try{var t=localStorage.getItem('valinor-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- TOP HEADER BAR -->
+<header class="top-bar">
+  <div class="brand-wrap">
+    <div class="brand" id="brand"></div>
+    <span class="pill" id="status-pill"><i></i><span id="status-text">Stopped</span></span>
+    <span class="hw-sub" id="hw-banner">Detecting hardware…</span>
+  </div>
+  <div class="top-spacer"></div>
+  <div class="top-actions">
+    <button type="button" id="btn-start-stop" class="primary">▶ Start Server</button>
+    <button type="button" id="btn-hot-reload" class="gold" hidden>⚡ Hot Reload</button>
+    <button type="button" id="btn-apply-restart" class="gold" hidden>↻ Apply &amp; Restart</button>
+    <button type="button" id="btn-open-webui" disabled>Open WebUI</button>
+    <div class="theme-picker" id="theme-picker"></div>
+    <button type="button" id="btn-open-settings" class="btn-dot">⚙ Settings<span class="dot" id="update-dot" hidden></span></button>
+  </div>
+</header>
+
+<!-- DYNAMIC BANNERS (Updates & ROCm Missing) -->
+<div class="banners" id="banners">
+  <div class="alert-bar" id="banner-update" hidden>
+    <div class="alert-msg">
+      <span class="tag hot-tag">Update</span>
+      <span id="banner-update-text">New build available on main</span>
+    </div>
+    <div class="alert-actions">
+      <div style="width:160px" id="banner-update-prog-wrap" hidden><div class="progress-bar"><span id="banner-update-prog" style="width:0%"></span></div></div>
+      <button type="button" id="btn-banner-update" class="gold sm">Update &amp; Restart</button>
+      <button type="button" id="btn-banner-dismiss" class="sm">Later</button>
+    </div>
+  </div>
+  <div class="alert-bar danger" id="banner-rocm" hidden>
+    <div class="alert-msg">
+      <span class="tag" style="color:var(--danger-ink);border-color:var(--danger-line)">ROCm Missing</span>
+      <span id="banner-rocm-text">AMD ROCm runtime not detected.</span>
+    </div>
+    <div class="alert-actions">
+      <div style="width:160px" id="banner-rocm-prog-wrap" hidden><div class="progress-bar"><span id="banner-rocm-prog" style="width:0%"></span></div></div>
+      <button type="button" id="btn-rocm-auto" class="gold sm">Auto-Download ROCm 10.2</button>
+      <button type="button" id="btn-rocm-browse" class="sm">Select Folder…</button>
+      <button type="button" id="btn-rocm-guide" class="sm">Install Guide</button>
+      <button type="button" id="btn-rocm-recheck" class="sm">Re-check</button>
+    </div>
+  </div>
+</div>
+
+<!-- MAIN 2-COLUMN WORKSPACE (Equal Height Columns Aligned at Bottom) -->
+<main class="workspace">
+
+  <!-- LEFT COLUMN: Profile Bar + Local Model Files + Configuration -->
+  <div class="col">
+
+    <!-- Profile Bar -->
+    <section class="panel" style="padding:10px 14px">
+      <div class="profile-bar">
+        <label for="prof-select" style="display:inline-flex;align-items:center;gap:5px">Profile <span class="tip-q" data-tip="profile" tabindex="0">?</span></label>
+        <div class="prof-combo">
+          <select id="prof-select" aria-label="Saved profile"><option value="">— Select profile —</option></select>
+          <input type="text" id="prof-name" placeholder="Profile name to save…" aria-label="Profile name">
+        </div>
+        <button type="button" id="btn-prof-save" class="sm">Save</button>
+        <button type="button" id="btn-prof-del" class="sm danger" disabled>Delete</button>
+        <button type="button" id="btn-reset-safe" class="sm" title="Reset tuning knobs to Autopilot safe defaults">Reset</button>
+      </div>
+    </section>
+
+    <!-- Model, Drafter & Vision Files (Local GGUF Auto-Discovery) -->
+    <section class="panel">
+      <div class="panel-hdr">
+        <h2>Model, Drafter &amp; Vision Files</h2>
+        <div style="display:flex;gap:6px;align-items:center">
+          <small id="scan-count">Scanning local GGUFs…</small>
+          <button type="button" id="btn-rescan" class="sm" title="Rescan local folders for GGUF files">↻ Rescan</button>
+        </div>
+      </div>
+
+      <div class="file-rows">
+        <div class="file-row">
+          <div class="file-lbl">Model (-m) <span class="tip-q" data-tip="model_path" tabindex="0">?</span></div>
+          <div class="file-combo">
+            <select id="sel-model"></select>
+            <div class="file-path-hint" id="hint-model"></div>
+          </div>
+          <div class="file-btns">
+            <button type="button" class="sm" data-browse="model_path" data-filter="gguf">Browse…</button>
+            <button type="button" class="icon-btn" data-clear="model_path" title="Clear" aria-label="Clear model"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
+          </div>
+        </div>
+
+        <div class="file-row" id="row-draft">
+          <div class="file-lbl">Drafter (-md) <span class="tip-q" data-tip="draft_path" tabindex="0">?</span></div>
+          <div class="file-combo">
+            <select id="sel-draft"></select>
+            <div class="file-path-hint" id="hint-draft"></div>
+          </div>
+          <div class="file-btns">
+            <button type="button" class="sm" data-browse="draft_path" data-filter="gguf">Browse…</button>
+            <button type="button" class="icon-btn" data-clear="draft_path" title="Clear" aria-label="Clear drafter"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
+          </div>
+        </div>
+
+        <div class="file-row" id="row-vocab">
+          <div class="file-lbl">Draft Vocab <span class="tip-q" data-tip="vocab_path" tabindex="0">?</span></div>
+          <div class="file-combo">
+            <select id="sel-vocab"></select>
+            <div class="file-path-hint" id="hint-vocab"></div>
+          </div>
+          <div class="file-btns">
+            <button type="button" class="sm" data-browse="vocab_path" data-filter="bin">Browse…</button>
+            <button type="button" class="icon-btn" data-clear="vocab_path" title="Clear" aria-label="Clear draft vocab"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
+          </div>
+        </div>
+
+        <div class="file-row" id="row-mmproj">
+          <div class="file-lbl">Vision (mmproj) <span class="tip-q" data-tip="mmproj_path" tabindex="0">?</span></div>
+          <div class="file-combo">
+            <select id="sel-mmproj"></select>
+            <div class="file-path-hint" id="hint-mmproj"></div>
+          </div>
+          <div class="file-btns">
+            <button type="button" class="sm" data-browse="mmproj_path" data-filter="gguf">Browse…</button>
+            <button type="button" class="icon-btn" data-clear="mmproj_path" title="Clear" aria-label="Clear vision projector"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Configuration Card -->
+    <section class="panel grow" id="card-config">
+      <div class="panel-hdr">
+        <h2>Configuration <small>(Hardware-Safe Defaults)</small></h2>
+        <div style="display:flex;align-items:center;gap:6px">
+          <span class="tag dec" id="model-family-badge" hidden></span>
+        </div>
+      </div>
+
+      <div class="cfg-top-row">
+        <label class="check-lbl">
+          <input type="checkbox" id="cfg-autopilot">
+          <span>Valinor Autopilot (auto kernels &amp; defaults)</span>
+          <span class="tip-q" data-tip="autopilot" tabindex="0">?</span>
+        </label>
+        <div id="wrap-ple-ram" style="display:flex;align-items:center;gap:6px">
+          <span class="field-lbl"><span class="name">PLE Table</span> <span class="tip-q" data-tip="ple_ram" tabindex="0">?</span></span>
+          <select id="cfg-ple-ram" style="width:128px">
+            <option value="0">Auto</option>
+            <option value="1">Force RAM</option>
+            <option value="2">Force Disk</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="cfg-grid">
+        <div class="cfg-field">
+          <div class="field-lbl"><span class="name">Context (-c)</span> <span class="tip-q" data-tip="n_ctx" tabindex="0">?</span></div>
+          <select id="cfg-ctx">
+            <option value="16384">16,384 (16K)</option>
+            <option value="32768">32,768 (32K)</option>
+            <option value="65536">65,536 (64K)</option>
+            <option value="131072">131,072 (128K)</option>
+            <option value="262144">262,144 (256K)</option>
+            <option value="524288">524,288 (512K)</option>
+            <option value="1048576">1,048,576 (1M)</option>
+          </select>
+        </div>
+
+        <div class="cfg-field">
+          <div class="field-lbl"><span class="name">Cache RAM (MiB)</span> <span class="tip-q" data-tip="cache_ram" tabindex="0">?</span></div>
+          <select id="cfg-cache-ram">
+            <option value="0">0 (Off)</option>
+            <option value="1024">1024 (1 GiB)</option>
+            <option value="2048">2048 (2 GiB)</option>
+            <option value="4096">4096 (4 GiB)</option>
+            <option value="8192">8192 (8 GiB)</option>
+            <option value="16384">16384 (16 GiB)</option>
+            <option value="32768">32768 (32 GiB)</option>
+          </select>
+        </div>
+
+        <div class="cfg-field">
+          <div class="field-lbl"><span class="name">KV Cache</span> <span class="tip-q" data-tip="kv_preset" tabindex="0">?</span></div>
+          <select id="cfg-kv-preset">
+            <option value="q8_0 / q4_0">q8_0 / q4_0 (Recommended)</option>
+            <option value="q8_0 / q8_0">q8_0 / q8_0</option>
+            <option value="f16 / f16">f16 / f16 (Full)</option>
+          </select>
+        </div>
+
+        <div class="cfg-field">
+          <div class="field-lbl"><span class="name">Topology</span> <span class="tip-q" data-tip="topology" tabindex="0">?</span></div>
+          <select id="cfg-topology">
+            <option value="0">Auto (Autopilot)</option>
+            <option value="1">Single GPU</option>
+            <option value="2">Dual-GPU TP=2</option>
+            <option value="3">Same-GPU TP=2 (Diag)</option>
+          </select>
+        </div>
+
+        <div class="cfg-field">
+          <div class="field-lbl"><span class="name">Draft n_max</span> <span class="tag hot-tag">⚡</span> <span class="tip-q" data-tip="draft_nmax" tabindex="0">?</span></div>
+          <select id="cfg-draft-nmax">
+            <option value="Auto">Auto</option>
+            <option value="7">7</option>
+            <option value="6">6</option>
+            <option value="5">5</option>
+            <option value="4">4</option>
+            <option value="2">2</option>
+            <option value="0">0 (Pause Draft)</option>
+          </select>
+        </div>
+
+        <div class="cfg-field">
+          <div class="field-lbl"><span class="name">Host &amp; Port</span> <span class="tip-q" data-tip="host" tabindex="0">?</span> <span class="tip-q" data-tip="port" tabindex="0">?</span></div>
+          <div style="display:grid;grid-template-columns:1.4fr 1fr;gap:6px">
+            <input type="text" id="cfg-host" class="mono" placeholder="127.0.0.1">
+            <input type="number" id="cfg-port" min="1" max="65535" placeholder="18480">
+          </div>
+        </div>
+      </div>
+
+      <!-- DYNAMIC THINKING & REASONING SECTION (shown only when selected model supports it) -->
+      <div class="reasoning-box" id="box-reasoning" hidden>
+        <div class="reasoning-hdr">
+          <span>✦ Thinking &amp; Reasoning Controls</span>
+          <span class="tag hot-tag">⚡ Hot-Reloadable</span>
+        </div>
+        <div class="cfg-grid">
+          <div class="cfg-field" id="wrap-reasoning">
+            <div class="field-lbl"><span class="name">Thinking Mode</span> <span class="tip-q" data-tip="reasoning" tabindex="0">?</span></div>
+            <select id="cfg-reasoning">
+              <option value="auto">Auto (Model Default)</option>
+              <option value="on">On (Enable Thinking)</option>
+              <option value="off">Off (Direct Answers)</option>
+            </select>
+          </div>
+          <div class="cfg-field" id="wrap-reasoning-effort" hidden>
+            <div class="field-lbl"><span class="name">Default Reasoning Level</span> <span class="tip-q" data-tip="reasoning_effort" tabindex="0">?</span></div>
+            <select id="cfg-reasoning-effort"></select>
+          </div>
+          <div class="cfg-field" id="wrap-reasoning-budget">
+            <div class="field-lbl"><span class="name">Thinking Token Budget</span> <span class="tip-q" data-tip="reasoning_budget" tabindex="0">?</span></div>
+            <select id="cfg-reasoning-budget">
+              <option value="-1">Unrestricted (-1)</option>
+              <option value="0">0 (Immediate End)</option>
+              <option value="1024">1,024 tokens</option>
+              <option value="4096">4,096 tokens</option>
+              <option value="8192">8,192 tokens</option>
+              <option value="16384">16,384 tokens</option>
+            </select>
+          </div>
+          <div class="cfg-field" id="wrap-reasoning-preserve" hidden>
+            <div class="field-lbl"><span class="name">Preserve Thinking</span> <span class="tip-q" data-tip="reasoning_preserve" tabindex="0">?</span></div>
+            <select id="cfg-reasoning-preserve">
+              <option value="auto">Auto</option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- Button to open Advanced Model Configuration Popup Window -->
+      <div class="adv-launch-row">
+        <small style="color:var(--mute)">Sampling, Batch, UBatch, GPU Layers, Valinor VRAM/MoE flags, Extra Args &amp; CLI</small>
+        <button type="button" id="btn-open-advanced" class="sm">⚙ Advanced Model Config…</button>
+      </div>
+
+      <!-- Safe Plan Summary Strip -->
+      <div class="plan-strip-wrap">
+        <div class="plan-strip" id="plan-summary">Detecting hardware…</div>
+      </div>
+    </section>
+
+  </div>
+
+  <!-- RIGHT COLUMN: Live Telemetry + Recent Requests (aligned flush with left column bottom) -->
+  <div class="col">
+    <section class="panel featured">
+      <div class="panel-hdr">
+        <h2>Live Inference &amp; Hardware Telemetry</h2>
+        <small id="telem-sub">1 Hz monitor</small>
+      </div>
+
+      <div class="kpi-row">
+        <div class="kpi-card">
+          <div class="k-lbl">Decode Speed</div>
+          <div class="k-val dec" id="kpi-tg">—</div>
+          <div class="k-sub" id="kpi-tg-sub">Idle</div>
+        </div>
+        <div class="kpi-card">
+          <div class="k-lbl">Prefill Speed</div>
+          <div class="k-val pre" id="kpi-pp">—</div>
+          <div class="k-sub" id="kpi-pp-sub">Idle</div>
+        </div>
+        <div class="kpi-card">
+          <div class="k-lbl">Draft Accept</div>
+          <div class="k-val aqua" id="kpi-draft">—</div>
+          <div class="k-sub" id="kpi-draft-sub">No drafter</div>
+        </div>
+        <div class="kpi-card">
+          <div class="k-lbl">MoE Cache Hit</div>
+          <div class="k-val" id="kpi-moe">—</div>
+          <div class="k-sub" id="kpi-moe-sub">Pool idle</div>
+        </div>
+      </div>
+
+      <div class="hw-meters" id="hw-meters">
+        <div class="meter-row">
+          <div class="meter-head"><span>CPU Utilization</span><b id="m-cpu-val">0%</b></div>
+          <div class="bar-wrap">
+            <div class="bar cpu"><span id="m-cpu-bar" style="width:0%"></span></div>
+            <svg class="spark" id="sp-cpu" viewBox="0 0 84 20"></svg>
+          </div>
+        </div>
+        <div class="meter-row">
+          <div class="meter-head"><span>System RAM</span><b id="m-ram-val">0 / 0 GiB</b></div>
+          <div class="bar-wrap">
+            <div class="bar ram"><span id="m-ram-bar" style="width:0%"></span></div>
+            <svg class="spark" id="sp-ram" viewBox="0 0 84 20"></svg>
+          </div>
+        </div>
+        <div id="gpu-meters" style="display:flex;flex-direction:column;gap:9px"></div>
+      </div>
+    </section>
+
+    <section class="panel grow" id="card-requests">
+      <div class="panel-hdr">
+        <h2>Recent Requests <small>(newest first)</small></h2>
+        <small id="req-count">0 requests</small>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Time</th><th>Prompt</th><th>PP t/s</th><th>Gen</th><th>Decode t/s</th><th>Draft</th><th>Total</th></tr>
+          </thead>
+          <tbody id="req-tbody">
+            <tr><td colspan="7" style="text-align:center;color:var(--mute);padding:20px">No completed requests yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+</main>
+
+<!-- INDEPENDENT COLLAPSIBLE SERVER OUTPUT LOG CARD -->
+<section class="log-dock" id="log-dock">
+  <div class="log-dock-hdr" id="log-dock-toggle">
+    <span class="chev">▶</span>
+    <span class="log-dock-title">Server Output Log</span>
+    <span class="tag" id="log-count">0 lines</span>
+    <span class="log-preview" id="log-preview">Server stopped.</span>
+    <label class="check-lbl" style="font-size:11.5px;margin-right:4px" onclick="event.stopPropagation()">
+      <input type="checkbox" id="chk-autoscroll" checked><span>Auto-scroll</span>
+    </label>
+    <button type="button" id="btn-log-copy" class="sm" onclick="event.stopPropagation()">Copy</button>
+    <button type="button" id="btn-log-clear" class="sm" onclick="event.stopPropagation()">Clear</button>
+  </div>
+  <div class="log-body">
+    <pre class="log-pre" id="log-pre"></pre>
+  </div>
+</section>
+
+<!-- ADVANCED MODEL CONFIGURATION POPUP MODAL -->
+<div class="modal-backdrop" id="modal-advanced">
+  <div class="modal-box" role="dialog" aria-modal="true" aria-label="Advanced Model Configuration">
+    <div class="modal-hdr">
+      <h2>⚙ Advanced Model Configuration</h2>
+      <button type="button" class="icon-btn" data-close-modal="modal-advanced" title="Close" aria-label="Close"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
+    </div>
+    <div class="modal-tabs" id="adv-tabs">
+      <button type="button" class="active" data-atab="compute">Compute &amp; Offload</button>
+      <button type="button" data-atab="sampling">Sampling</button>
+      <button type="button" data-atab="valinor">Valinor VRAM &amp; MoE</button>
+      <button type="button" data-atab="kernels">⚡ Live Kernel Toggles</button>
+      <button type="button" data-atab="cli">Extra Args &amp; CLI</button>
+    </div>
+    <div class="modal-body">
+      <div class="atab-pane" id="atab-sampling" hidden>
+        <div class="modal-section">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <h3 style="margin:0">Default Sampling Parameters <span class="tag hot-tag">⚡ Hot-Reloadable</span></h3>
+            <button type="button" id="btn-reset-sampling" class="sm">Reset to Defaults</button>
+          </div>
+          <small style="color:var(--mute)">Leave any field blank to use the engine/model default. Clients can still override per request.</small>
+          <div class="cfg-grid">
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Temperature (--temp)</span> <span class="tip-q" data-tip="samp_temp" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-temp" step="0.05" min="0" max="5" placeholder="Auto (0.80)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Top-P (--top-p)</span> <span class="tip-q" data-tip="samp_top_p" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-top-p" step="0.01" min="0" max="1" placeholder="Auto (0.95)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Top-K (--top-k)</span> <span class="tip-q" data-tip="samp_top_k" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-top-k" step="1" min="0" placeholder="Auto (40)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Min-P (--min-p)</span> <span class="tip-q" data-tip="samp_min_p" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-min-p" step="0.01" min="0" max="1" placeholder="Auto (0.05)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Repeat Penalty (--repeat-penalty)</span> <span class="tip-q" data-tip="samp_repeat_penalty" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-repeat-penalty" step="0.05" min="0" max="5" placeholder="Auto (1.00 = Off)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Repeat Last N (--repeat-last-n)</span> <span class="tip-q" data-tip="samp_repeat_last_n" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-repeat-last-n" step="1" min="-1" placeholder="Auto (64)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Presence Penalty (--presence-penalty)</span> <span class="tip-q" data-tip="samp_presence_penalty" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-presence-penalty" step="0.05" min="-2" max="2" placeholder="Auto (0.00)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Frequency Penalty (--frequency-penalty)</span> <span class="tip-q" data-tip="samp_frequency_penalty" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-frequency-penalty" step="0.05" min="-2" max="2" placeholder="Auto (0.00)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">DRY Multiplier (--dry-multiplier)</span> <span class="tip-q" data-tip="samp_dry_multiplier" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-dry-multiplier" step="0.05" min="0" max="5" placeholder="Auto (0.00 = Off)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">XTC Probability (--xtc-probability)</span> <span class="tip-q" data-tip="samp_xtc_probability" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-xtc-probability" step="0.05" min="0" max="1" placeholder="Auto (0.00 = Off)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Typical-P (--typical)</span> <span class="tip-q" data-tip="samp_typical_p" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-typical-p" step="0.05" min="0" max="1" placeholder="Auto (1.00 = Off)">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Seed (--seed)</span> <span class="tip-q" data-tip="samp_seed" tabindex="0">?</span></div>
+              <input type="number" id="cfg-samp-seed" step="1" min="-1" placeholder="Auto (-1 = Random)">
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="atab-pane" id="atab-compute">
+        <div class="modal-section">
+          <h3>Core Compute, Batching &amp; Offload</h3>
+          <div class="cfg-grid">
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Batch (-b)</span> <span class="tip-q" data-tip="n_batch" tabindex="0">?</span></div>
+              <select id="cfg-batch">
+                <option value="1024">1024</option><option value="2048">2048</option><option value="4096">4096</option>
+                <option value="8192">8192</option><option value="16384">16384</option><option value="32768">32768</option>
+              </select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">UBatch (-ub)</span> <span class="tip-q" data-tip="n_ubatch" tabindex="0">?</span></div>
+              <select id="cfg-ubatch">
+                <option value="512">512</option><option value="1024">1024</option><option value="2048">2048</option>
+                <option value="4096">4096</option><option value="8192">8192</option><option value="16384">16384</option>
+              </select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">GPU Layers (-ngl)</span> <span class="tip-q" data-tip="n_gpu_layers" tabindex="0">?</span></div>
+              <input type="number" id="cfg-ngl" min="0" max="999" value="99">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Flash Attention (-fa)</span> <span class="tip-q" data-tip="flash_attn" tabindex="0">?</span></div>
+              <select id="cfg-fa">
+                <option value="on">On (Recommended)</option><option value="auto">Auto</option><option value="off">Off</option>
+              </select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Parallel Slots (-np)</span> <span class="tip-q" data-tip="parallel" tabindex="0">?</span></div>
+              <select id="cfg-parallel">
+                <option value="0">Auto</option><option value="1">1</option><option value="2">2</option>
+                <option value="4">4</option><option value="8">8</option>
+              </select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">CPU Threads (-t)</span> <span class="tip-q" data-tip="threads" tabindex="0">?</span></div>
+              <input type="number" id="cfg-threads" min="0" max="256" value="0" placeholder="0 = Auto">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Decode Deadline (ms)</span> <span class="tag hot-tag">⚡</span> <span class="tip-q" data-tip="decode_deadline_ms" tabindex="0">?</span></div>
+              <select id="cfg-deadline">
+                <option value="-1">Auto</option><option value="0">0 (Off)</option>
+                <option value="100">100 ms</option><option value="200">200 ms</option><option value="500">500 ms</option>
+              </select>
+            </div>
+            <div class="cfg-field" style="justify-content:flex-end">
+              <div style="display:flex;gap:16px;flex-wrap:wrap;padding-bottom:4px">
+                <label class="check-lbl"><input type="checkbox" id="cfg-mlock"><span>--mlock</span><span class="tip-q" data-tip="mlock" tabindex="0">?</span></label>
+                <label class="check-lbl"><input type="checkbox" id="cfg-no-mmap"><span>--no-mmap</span><span class="tip-q" data-tip="no_mmap" tabindex="0">?</span></label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="atab-pane" id="atab-valinor" hidden>
+        <div class="modal-section">
+          <h3>Valinor VRAM Reclamation, MoE Cache &amp; Speculative Tuning</h3>
+          <div class="cfg-grid">
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Host Sparse KV</span> <span class="tip-q" data-tip="kv_host_sparse" tabindex="0">?</span></div>
+              <select id="cfg-kv-host-sparse"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Force Off</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Dynamic UBatch (n_kv)</span> <span class="tip-q" data-tip="ubatch_fit_nkv" tabindex="0">?</span></div>
+              <select id="cfg-ubatch-fit-nkv"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Force Off</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Drafter Prefill Evict</span> <span class="tip-q" data-tip="spec_prefill_evict" tabindex="0">?</span></div>
+              <select id="cfg-spec-evict">
+                <option value="-1">Auto</option><option value="0">Off (0)</option>
+                <option value="8192">8,192 tokens</option><option value="16384">16,384 tokens</option><option value="32768">32,768 tokens</option>
+              </select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Skip Prefill Taps</span> <span class="tip-q" data-tip="spec_skip_taps" tabindex="0">?</span></div>
+              <select id="cfg-spec-skip-taps"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Force Off</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Lazy Vision GPU</span> <span class="tip-q" data-tip="mmproj_lazy_gpu" tabindex="0">?</span></div>
+              <select id="cfg-mmproj-lazy"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Force Off</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">MoE Expert Cache</span> <span class="tip-q" data-tip="moe_cache" tabindex="0">?</span></div>
+              <select id="cfg-moe-cache"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">MoE Tail Skip</span> <span class="tip-q" data-tip="moe_tail_skip" tabindex="0">?</span></div>
+              <select id="cfg-moe-tail-skip">
+                <option value="-1">Auto</option><option value="0">0 (Exact / Off)</option>
+                <option value="5">Rank 5</option><option value="6">Rank 6</option><option value="7">Rank 7</option>
+              </select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">CPU MoE (-cmoe)</span> <span class="tip-q" data-tip="cpu_moe" tabindex="0">?</span></div>
+              <select id="cfg-cpu-moe"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Off</option></select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="atab-pane" id="atab-kernels" hidden>
+        <div class="modal-section">
+          <h3>⚡ Live Kernel Toggles <span class="tag hot-tag">Hot-Reloadable via /dev/reconfigure</span></h3>
+          <small style="color:var(--mute)">Changes here can be applied live to a running server in ~10–40 ms without reloading weights or VRAM.</small>
+          <div class="cfg-grid">
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">HIP Graphs</span> <span class="tip-q" data-tip="env_disable_graphs" tabindex="0">?</span></div>
+              <select id="cfg-env-graphs"><option value="auto">Auto (Enabled)</option><option value="0">Force On</option><option value="1">Disable Graphs</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Kernel Fusion</span> <span class="tip-q" data-tip="env_disable_fusion" tabindex="0">?</span></div>
+              <select id="cfg-env-fusion"><option value="auto">Auto (Enabled)</option><option value="0">Force On</option><option value="1">Disable Fusion</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Dense FP16 WMMA</span> <span class="tip-q" data-tip="env_dense_f16" tabindex="0">?</span></div>
+              <select id="cfg-env-dense-f16"><option value="auto">Auto</option><option value="1">Force On</option><option value="0">Force Off</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">WRES Fusion</span> <span class="tip-q" data-tip="env_wres_fuse" tabindex="0">?</span></div>
+              <select id="cfg-env-wres"><option value="auto">Auto</option><option value="1">Force On</option><option value="0">Force Off</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">MoE Shadow Patch</span> <span class="tip-q" data-tip="env_moe_shadow_patch" tabindex="0">?</span></div>
+              <select id="cfg-env-moe-shadow"><option value="auto">Auto</option><option value="1">Force On</option><option value="0">Force Off</option></select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="atab-pane" id="atab-cli" hidden>
+        <div class="modal-section">
+          <h3>Extra CLI Arguments &amp; Command Preview</h3>
+          <div class="cfg-field">
+            <div class="field-lbl"><span class="name">Extra Args</span> <span class="tip-q" data-tip="extra_args" tabindex="0">?</span></div>
+            <input type="text" id="cfg-extra-args" class="mono" placeholder="e.g. --temp 0.6 --api-key mysecret">
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px">
+            <small style="color:var(--mute);font-weight:600">Resolved Launch Command</small>
+            <small style="color:var(--mute)">Updates live as settings change</small>
+          </div>
+          <div class="cli-preview-box" id="cli-preview">Select a model to preview CLI…</div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="btn-copy-cli" class="sm">📋 Copy CLI</button>
+      <button type="button" class="sm primary" data-close-modal="modal-advanced">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- SETTINGS POPUP MODAL (Consistent Fixed Height Across All Tabs) -->
+<div class="modal-backdrop" id="modal-settings">
+  <div class="modal-box" role="dialog" aria-modal="true" aria-label="Launcher Settings">
+    <div class="modal-hdr">
+      <h2>⚙ Valinor Launcher Settings</h2>
+      <button type="button" class="icon-btn" data-close-modal="modal-settings" title="Close" aria-label="Close"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
+    </div>
+    <div class="modal-tabs" id="settings-tabs">
+      <button type="button" class="active" data-stab="appearance">Appearance</button>
+      <button type="button" data-stab="folders">Model Folders</button>
+      <button type="button" data-stab="updates">Updates (main)</button>
+      <button type="button" data-stab="rocm">ROCm Runtime</button>
+      <button type="button" data-stab="dev">Hot Reload &amp; Engine</button>
+    </div>
+    <div class="modal-body">
+      <div class="stab-pane" id="stab-appearance">
+        <div class="modal-section">
+          <h3>Color Theme (matches Valinor Monitor &amp; Chat WebUI)</h3>
+          <div class="theme-cards" id="settings-theme-cards"></div>
+        </div>
+      </div>
+
+      <div class="stab-pane" id="stab-folders" hidden>
+        <div class="modal-section">
+          <h3>Local GGUF Auto-Discovery Folders</h3>
+          <div id="scan-dirs-list" style="display:flex;flex-direction:column;gap:6px"></div>
+          <div style="display:flex;gap:8px">
+            <input type="text" id="new-scan-dir" class="mono" placeholder="Folder path containing .gguf models…">
+            <button type="button" id="btn-browse-scan-dir" class="sm">Browse…</button>
+            <button type="button" id="btn-add-scan-dir" class="sm primary">Add</button>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            <small style="color:var(--mute)">Folders are scanned recursively up to depth 4; multi-shard models are collapsed automatically.</small>
+            <button type="button" id="btn-settings-rescan" class="sm">↻ Rescan Now</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="stab-pane" id="stab-updates" hidden>
+        <div class="modal-section">
+          <h3>Self-Updater (Tracks GitHub Releases)</h3>
+          <div class="cfg-grid">
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Installed Build</span></div>
+              <div id="upd-cur-info" class="mono" style="font-size:12px;padding:5px 0"></div>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Update Channel</span></div>
+              <select id="set-upd-channel">
+                <option value="main">main (Rolling Latest)</option>
+                <option value="stable">Stable Releases Only</option>
+              </select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">GitHub Repository</span></div>
+              <input type="text" id="set-upd-repo" class="mono" value="chaples55/valinor-llm">
+            </div>
+            <div class="cfg-field" style="justify-content:flex-end">
+              <label class="check-lbl" style="padding-bottom:6px">
+                <input type="checkbox" id="set-upd-auto">
+                <span>Check for updates automatically on startup</span>
+              </label>
+            </div>
+          </div>
+          <div id="upd-status-box" style="font-size:12.5px;color:var(--mute);padding:8px 10px;background:var(--panel);border-radius:8px;border:1px solid var(--line-soft)"></div>
+          <div id="upd-prog-wrap" hidden><div class="progress-bar"><span id="upd-prog" style="width:0%"></span></div></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" id="btn-upd-check" class="sm">Check Now</button>
+            <button type="button" id="btn-upd-apply" class="sm gold" disabled>Download &amp; Update</button>
+            <button type="button" id="btn-upd-rollback" class="sm danger" disabled>↩ Roll Back Previous Version</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="stab-pane" id="stab-rocm" hidden>
+        <div class="modal-section">
+          <h3>AMD ROCm / TheRock 10.2 Runtime</h3>
+          <div id="rocm-status-detail" style="font-size:12.5px"></div>
+          <div style="display:flex;gap:8px">
+            <input type="text" id="set-rocm-dir" class="mono" placeholder="Auto-discovered (or specify custom ROCm path)">
+            <button type="button" id="btn-set-rocm-browse" class="sm">Browse…</button>
+            <button type="button" id="btn-set-rocm-save" class="sm primary">Apply</button>
+          </div>
+          <div id="rocm-dl-prog-wrap" hidden>
+            <div style="font-size:12px;margin-bottom:4px" id="rocm-dl-msg"></div>
+            <div class="progress-bar"><span id="rocm-dl-prog" style="width:0%"></span></div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" id="btn-set-rocm-auto" class="sm gold">Auto-Download AMD ROCm 10.2</button>
+            <button type="button" id="btn-set-rocm-recheck" class="sm">Re-check ROCm</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="stab-pane" id="stab-dev" hidden>
+        <div class="modal-section">
+          <h3>Hot Reload &amp; Rapid Development</h3>
+          <label class="check-lbl">
+            <input type="checkbox" id="set-hot-reload">
+            <span>Enable sub-second Hot Reload (sets VALINOR_DEV_RECONFIGURE=1 on spawned llama-server)</span>
+          </label>
+          <div id="wrap-memd" hidden style="display:flex;flex-direction:column;gap:8px;margin-top:6px;padding-top:8px;border-top:1px solid var(--line-soft)">
+            <label class="check-lbl">
+              <input type="checkbox" id="set-use-memd">
+              <span>Attach to Linux valinor-memd persistent RAM model holder (zero SSD I/O restarts)</span>
+            </label>
+            <div style="display:flex;gap:8px">
+              <input type="text" id="set-memd-sock" class="mono" placeholder="/run/valinor-memd.sock">
+              <button type="button" id="btn-save-dev" class="sm primary">Save</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <small style="color:var(--mute)" id="settings-foot-info"></small>
+      <button type="button" class="sm primary" data-close-modal="modal-settings">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- FLOATING TOOLTIP & TOAST -->
+<div id="valinor-tooltip" role="tooltip"></div>
+<div class="toast" id="toast"></div>
+
+<script src="/tooltips.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

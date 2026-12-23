@@ -347,7 +347,7 @@ size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int cc, int64_t key[G
     }
     key[0] = (int64_t) (intptr_t) src1;
     key[1] = (int64_t) (intptr_t) ids;
-    key[2] = (int64_t) mmq_get_q8_1_ds_layout(src0->type);
+    key[2] = (int64_t) mmq_get_q8_1_ds_layout(src0->type, cc);
     for (int i = 0; i < 4; i++) {
         key[3 + i] = src1->ne[i];
     }
@@ -818,7 +818,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) {
             return true;
         }
-        if (ne11 <= 256 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+        if (ne11 <= 256 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
             return true;
         }
         return false;
@@ -836,8 +836,6 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             // For some quantization types MMQ can have lower peak TOPS than hipBLAS
             //     so it's only faster for sufficiently small batch sizes:
             switch (type) {
-                case GGML_TYPE_Q2_K:
-                    return ne11 <= 128;
                 case GGML_TYPE_Q6_K:
                     return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
                 case GGML_TYPE_IQ2_XS:

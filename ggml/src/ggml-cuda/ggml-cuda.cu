@@ -3462,7 +3462,7 @@ static int ggml_cuda_f16_image_kind(const ggml_tensor * mm, const ggml_tensor * 
                 return -1;
             }
             int64_t key[GGML_CUDA_MMQ_SCRATCH_KEY];
-            const bool ok = mmq_get_q8_1_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_D4 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            const bool ok = mmq_get_q8_1_ds_layout(src0->type, cc) == MMQ_Q8_1_DS_LAYOUT_D4 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
                 src1->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_cuda_mmq_scratch_size(mm, cc, key) > 0;
             return ok ? GGML_CUDA_IMG_Q8_1_D4 : -1;
         }

@@ -1,0 +1,13 @@
+[Unit]
+Description=Valinor Launcher Web UI (Headless Mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/valinor-launcher --headless --ui-host 0.0.0.0 --ui-port 18479
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

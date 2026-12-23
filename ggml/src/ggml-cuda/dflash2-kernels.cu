@@ -92,11 +92,11 @@ __device__ __forceinline__ void df2_reduce_store_cols(float (&acc)[R][MAX_COLS],
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__) || defined(__GFX12__))
 #define STRATA_DF2_WMMA_GFX12 1
 #define STRATA_DF2_WMMA_GFX11 1
 #elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx11_generic__) || defined(__GFX11__))
 #define STRATA_DF2_WMMA_GFX12 0
 #define STRATA_DF2_WMMA_GFX11 1
 #else

@@ -6,6 +6,15 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-23 — Fix TP=2 `s_mine[32]` LDS Overflow & Eager P2P GPU-Spin vs `module_mu` ABBA Deadlock
+
+- **TP=2 Direct P2P Decode & 1-Block Exchange Fixes (`ggml/src/ggml-cuda/tp-add-peer.cu`):**
+  - Sized `__shared__ uint32_t s_mine[GGML_CUDA_TP_P2P_DEC_MAX_TOK]` (`64`, up from `32`) in `tp_exchange_spin_1blk_kernel`, `tp_exchange_spin_1blk_p2p_kernel`, and `tp_exchange_spin_1blk_q8_kernel`, preventing out-of-bounds LDS writes into `s_ok` for `33 <= n_tokens <= 53` on narrow-width exchanges (e.g. NemoChonk `n_embd = 768` during `post_spec_warmup` and short prompt chunks).
+  - Added `tp_eager_spin_drain()` on all uncaptured (`!is_capturing`) GPU-spin and fused P2P TP exchanges (`ggml_cuda_op_tp_add_peer`, Pass 3C `rms_norm_mul`, Pass 3D `wres_write_read`, Pass 3F `post_add_pre_norm`) and restricted `ggml_cuda_tp_fusable` (K1 fusion) to captured streams. Eliminates the 4-way ABBA deadlock where an eager GPU-spin P2P kernel stayed active on GPU 0 while Rank 0 acquired `ggml_cuda_compute_forward`'s `module_mu` and hit a device-synchronizing `hipblasSetWorkspace` → `hipFree` or `hipModuleLoadData`, blocking Rank 1 on `module_mu` (zero overhead on captured HIP graphs).
+  - Extended P2P initial device-ordinal handshake wait from `500 ms` to `min(timeout_ms, 10 s)` with release semantics, and clamped `block_q8_1` `d`/`sum` to `[-65504, 65504]` in Pass 3C/3D/3F fused Q8_1 stores.
+
+---
+
 ## 2026-12-23 — Long-Context FlashAttention FP32 `VKQ`, `q8_1` Clamp, Sampler `NaN` Guard, Multimodal Marker Isolation & Jinja Unary Minus (Issues #8, #9)
 
 - **Long-Context FlashAttention `VKQ` FP32 Accumulation & Zero-Denom Guards (`ggml/src/ggml-cuda/{fattn-vec.cuh,fattn-mma-f16.cuh,fattn-tile.cuh,fattn-common.cuh}`, `ggml/src/ggml-cpu/ops.cpp`):**

@@ -1011,7 +1011,7 @@ static __global__ void tp_exchange_spin_1blk_kernel(
         }
     }
 
-    __shared__ uint32_t s_mine[32];
+    __shared__ uint32_t s_mine[GGML_CUDA_TP_P2P_DEC_MAX_TOK];
     __shared__ int      s_ok;
     if (tid < n_tokens) {
 #if defined(GGML_USE_HIP)
@@ -1258,7 +1258,7 @@ static __global__ void tp_exchange_spin_1blk_p2p_kernel(
         }
     }
 
-    __shared__ uint32_t s_mine[32];
+    __shared__ uint32_t s_mine[GGML_CUDA_TP_P2P_DEC_MAX_TOK];
     __shared__ int      s_ok;
     if (tid < n_tokens) {
         const uint32_t next_v = my_mine[tid] + 1u;
@@ -1609,7 +1609,7 @@ tp_exchange_p2p_rms_norm_mul_q8_kernel(
             const float d    = amax / 127.0f;
             q8_row[blk].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(y / d);
             if (lane == 0) {
-                q8_row[blk].ds = make_half2(d, sum);
+                q8_row[blk].ds = make_half2(fminf(d, 65504.0f), fminf(fmaxf(sum, -65504.0f), 65504.0f));
             }
         }
     }
@@ -1653,7 +1653,7 @@ static __device__ __forceinline__ void tp_wres_store_q8_1_vec4(
     qs[2] = amax == 0.0f ? 0 : (int8_t) roundf(v.z / d);
     qs[3] = amax == 0.0f ? 0 : (int8_t) roundf(v.w / d);
     if (sub == 0) {
-        dst_q8[blk_idx].ds = make_half2(d, sum);
+        dst_q8[blk_idx].ds = make_half2(fminf(d, 65504.0f), fminf(fmaxf(sum, -65504.0f), 65504.0f));
     }
 }
 
@@ -2325,7 +2325,7 @@ static __global__ void tp_exchange_spin_1blk_q8_kernel(
         }
     }
 
-    __shared__ uint32_t s_mine[32];
+    __shared__ uint32_t s_mine[GGML_CUDA_TP_P2P_DEC_MAX_TOK];
     __shared__ int      s_ok;
     if (tid < n_tokens) {
 #if defined(GGML_USE_HIP)
@@ -2557,6 +2557,29 @@ void ggml_cuda_tp_same_gpu_unlock() {
     }
 }
 
+static inline bool tp_stream_is_capturing(cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    return hipStreamIsCapturing(stream, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone;
+#endif
+}
+
+// Eager (uncaptured) passes must never leave an unmatched GPU-spin TP kernel in flight on the stream:
+// a later op in the same eager graph acquires ggml_cuda_compute_forward's module_mu and may invoke a
+// device-synchronizing HIP/rocBLAS call (e.g. hipblasSetWorkspace -> hipFree or hipModuleLoadData),
+// which would ABBA-deadlock with the peer rank waiting on module_mu before submitting its TP kernel.
+static inline void tp_eager_spin_drain(ggml_backend_cuda_context & ctx, bool is_capturing) {
+    if (is_capturing) {
+        return;
+    }
+    if (!ggml_cuda_moe_hosted_wait((void *) ctx.stream(), nullptr, ctx.device)) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    }
+}
+
 bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, ggml_cuda_tp_xargs * out) {
     static const bool fuse_on = !getenv("GGML_TP_FUSE_K1") || atoi(getenv("GGML_TP_FUSE_K1")) != 0;
     if (!fuse_on || !g_tp_mem || dst->op != GGML_OP_TP_ADD_PEER || tp_same_gpu_mode()) {
@@ -2569,7 +2592,6 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     static const bool fp16_all   = !getenv("GGML_TP_FP16") || atoi(getenv("GGML_TP_FP16")) != 0;
     static const bool dec_q8     = getenv("GGML_TP_DECODE_Q8") && atoi(getenv("GGML_TP_DECODE_Q8")) != 0;
     static const bool one_blk    = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
-    static const bool force_spin = getenv("GGML_TP_FORCE_SPIN") && atoi(getenv("GGML_TP_FORCE_SPIN")) != 0;
     GGML_DEV_ENV_BOOL(p2p_dec_env, "GGML_TP_DECODE_P2P", false);
     static const uint64_t spin_cap_ms = getenv("GGML_TP_SPIN_CAP_MS") ? (uint64_t) atoll(getenv("GGML_TP_SPIN_CAP_MS")) : 15000ull;
     if (self->type != GGML_TYPE_F32 || !ggml_is_contiguous(self) || (self_idx != 0 && self_idx != 1) ||
@@ -2590,16 +2612,9 @@ bool ggml_cuda_tp_fusable(ggml_backend_cuda_context & ctx, const ggml_tensor * d
         return false;
 #endif
     }
-    bool is_capturing = false;
-#if defined(GGML_USE_HIP)
-    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
-    is_capturing = hipStreamIsCapturing(ctx.stream(), &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone;
-#else
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    is_capturing = cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone;
-#endif
-    if (!is_capturing && !force_spin) {
-        return false;   // the eager form waits on the host (or initializes P2P on first pass)
+    const bool is_capturing = tp_stream_is_capturing(ctx.stream());
+    if (!is_capturing) {
+        return false;   // only fuse inside captured graphs; eager passes drain outside module_mu
     }
     g_tp_rank_dev[self_idx].store(ctx.device, std::memory_order_relaxed);
     out->self         = (const float *) self->data;
@@ -2692,6 +2707,7 @@ void ggml_cuda_op_tp_add_peer_rms_norm_mul(ggml_backend_cuda_context & ctx, cons
         default: GGML_ABORT("tp_exchange_p2p_rms_norm_mul_q8_kernel unsupported n_embd=%d", n_embd);
     }
     CUDA_CHECK(cudaGetLastError());
+    tp_eager_spin_drain(ctx, tp_stream_is_capturing(ctx.stream()));
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
         fprintf(stderr, "[tp-peer] Pass 3C fused P2P AllReduce+RMSNorm+Mul+Q8_1 active (n_embd=%d, q8=%d)\n",
@@ -2797,6 +2813,7 @@ void ggml_cuda_op_tp_add_peer_wres_write_read(ggml_backend_cuda_context & ctx,
     if (fp16_all) { dispatch_du.template operator()<true>(); }
     else          { dispatch_du.template operator()<false>(); }
     CUDA_CHECK(cudaGetLastError());
+    tp_eager_spin_drain(ctx, tp_stream_is_capturing(ctx.stream()));
 
     static std::atomic<int> logged_mask{0};
     const int bit = (dual ? 2 : 1) | (add_u2 ? 4 : 0);
@@ -2885,6 +2902,7 @@ void ggml_cuda_op_tp_add_peer_post_add_pre_norm(ggml_backend_cuda_context & ctx,
     if (fp16_all) { dispatch_q8.template operator()<true>(); }
     else          { dispatch_q8.template operator()<false>(); }
     CUDA_CHECK(cudaGetLastError());
+    tp_eager_spin_drain(ctx, tp_stream_is_capturing(ctx.stream()));
 
     static std::atomic<bool> logged_pp{false};
     if (!logged_pp.exchange(true)) {
@@ -2928,31 +2946,22 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const bool time_on           = tp_time_enabled();
     const uint64_t timeout_ms    = tp_timeout_ms();
 
-    bool is_capturing = false;
-#if defined(GGML_USE_HIP)
-    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
-    if (hipStreamIsCapturing(ctx.stream(), &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) {
-        is_capturing = true;
-    }
-#else
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
-        is_capturing = true;
-    }
-#endif
+    const bool is_capturing = tp_stream_is_capturing(ctx.stream());
 
-    // Capture path (or GGML_TP_FORCE_SPIN=1 for small decode batches): single fused GPU-spin kernel.
-    // All Tensile/rocBLAS modules were pre-loaded during the eager warmup pass.
+    // Capture path (or GGML_TP_FORCE_SPIN=1 / P2P decode for small batches): fused GPU-spin kernel.
+    // On eager (uncaptured) passes, tp_eager_spin_drain() drains the stream outside module_mu so a
+    // subsequent op's hipFree/hipModuleLoadData cannot ABBA-deadlock against the peer rank.
     // Never spin-wait on GPU when both TP ranks share one physical GPU (LLAMA_TP_SAME_GPU=1) to avoid single-GPU deadlock.
-    g_tp_rank_dev[self_idx].store(ctx.device, std::memory_order_relaxed);
+    g_tp_rank_dev[self_idx].store(ctx.device, std::memory_order_release);
 #if defined(GGML_USE_HIP)
     GGML_DEV_ENV_BOOL(p2p_dec_env, "GGML_TP_DECODE_P2P", false);
     if (!is_capturing && p2p_dec_env && !tp_same_gpu_mode() && !g_tp_p2p_dec_ready.load(std::memory_order_acquire)) {
-        // Wait briefly for peer rank to register its device ordinal so both ranks agree on P2P init
+        // Wait for peer rank to register its device ordinal so both ranks agree on P2P init
         const uint64_t tw0 = tp_now_ms();
+        const uint64_t init_wait_ms = std::min<uint64_t>(timeout_ms, 10000ull);
         while ((g_tp_rank_dev[0].load(std::memory_order_acquire) < 0 ||
                 g_tp_rank_dev[1].load(std::memory_order_acquire) < 0) &&
-               tp_now_ms() - tw0 < 500) {
+               tp_now_ms() - tw0 < init_wait_ms) {
 #if defined(__x86_64__)
             __builtin_ia32_pause();
 #endif
@@ -2963,7 +2972,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 #else
     const bool p2p_dec_active = false;
 #endif
-    // When P2P decode is active, BOTH captured and eager n_tokens<=32 passes MUST use the P2P kernel so a
+    // When P2P decode is active, BOTH captured and eager n_tokens<=64 passes MUST use the P2P wire protocol so a
     // rank that invalidated its graph and re-runs eagerly stays 100% lockstep with a peer replaying a graph.
     if ((is_capturing || force_spin || p2p_dec_active) && !tp_same_gpu_mode() && n_tokens <= GGML_CUDA_TP_P2P_DEC_MAX_TOK && n_tokens <= (int) g_tp_n_max) {
         static const bool one_blk = !getenv("GGML_TP_SPIN_1BLK") || atoi(getenv("GGML_TP_SPIN_1BLK")) != 0;
@@ -2993,6 +3002,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 default: launch_q8.template operator()<5>(); break;
             }
             CUDA_CHECK(cudaGetLastError());
+            tp_eager_spin_drain(ctx, is_capturing);
             return;
         }
 #if defined(GGML_USE_HIP)
@@ -3034,6 +3044,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 default: launch_p2p.template operator()<5>(); break;
             }
             CUDA_CHECK(cudaGetLastError());
+            tp_eager_spin_drain(ctx, is_capturing);
             return;
         }
         if (p2p_dec_env && g_tp_p2p_dec_ready.load(std::memory_order_acquire) &&
@@ -3051,6 +3062,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     hdr, n_embd, n_tokens, self_idx, wait_ticks);
             }
             CUDA_CHECK(cudaGetLastError());
+            tp_eager_spin_drain(ctx, is_capturing);
             return;
         }
 #endif
@@ -3082,6 +3094,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 default: launch_1blk.template operator()<5>(); break;
             }
             CUDA_CHECK(cudaGetLastError());
+            tp_eager_spin_drain(ctx, is_capturing);
             return;
         }
         const int block = use_fp16 ? std::min(n_embd / 8, 256) : std::min(n_embd / 4, 256);
@@ -3103,6 +3116,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             }
         }
         CUDA_CHECK(cudaGetLastError());
+        tp_eager_spin_drain(ctx, is_capturing);
         return;
     }
 

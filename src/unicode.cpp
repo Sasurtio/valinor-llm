@@ -1478,22 +1478,23 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
         return {};
     }
 
-    // collapsed categories: LETTER alone means a letter that is not Lu or Ll
+    // collapsed categories: LETTER alone means a letter that is not Lu, Ll, or Lt
     static constexpr int UCAT_LU = unicode_cpt_flags::LETTER | unicode_cpt_flags::UPPERCASE;
     static constexpr int UCAT_LL = unicode_cpt_flags::LETTER | unicode_cpt_flags::LOWERCASE;
+    static constexpr int UCAT_LT = unicode_cpt_flags::LETTER | unicode_cpt_flags::TITLECASE;
     static constexpr int UCAT_LX = unicode_cpt_flags::LETTER;
 
     // unicode categories
-    // Lt, Lm and Lo share one collapsed category, so \p{Lt} also matches Lm and Lo letters
+    // Lm and Lo share one collapsed category
     static const std::map<std::string, std::vector<int>> k_ucat_enum = {
         { "\\p{N}",  { unicode_cpt_flags::NUMBER } },
-        { "\\p{L}",  { UCAT_LU, UCAT_LL, UCAT_LX } },
+        { "\\p{L}",  { UCAT_LU, UCAT_LL, UCAT_LT, UCAT_LX } },
         { "\\p{P}",  { unicode_cpt_flags::PUNCTUATION } },
         { "\\p{M}",  { unicode_cpt_flags::ACCENT_MARK } },
         { "\\p{S}",  { unicode_cpt_flags::SYMBOL } },
         { "\\p{Lu}", { UCAT_LU } }, // Uppercase letter
         { "\\p{Ll}", { UCAT_LL } }, // Lowercase letter
-        { "\\p{Lt}", { UCAT_LX } }, // Titlecase letter
+        { "\\p{Lt}", { UCAT_LT } }, // Titlecase letter
         { "\\p{Lm}", { UCAT_LX } }, // Modifier letter
         { "\\p{Lo}", { UCAT_LX } }, // Other letter
     };
@@ -1506,6 +1507,7 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
         { unicode_cpt_flags::SYMBOL,      0xD5 },
         { UCAT_LU,                        0xD6 },
         { UCAT_LL,                        0xD7 },
+        { UCAT_LT,                        0xD8 },
     };
 
     static const std::map<int, std::string> k_ucat_map = {
@@ -1513,6 +1515,7 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
         { UCAT_LX,                        "" }, // no sub-128 codepoints
         { UCAT_LU,                        "\x41-\x5A" }, // A-Z
         { UCAT_LL,                        "\x61-\x7A" }, // a-z
+        { UCAT_LT,                        "" }, // no sub-128 codepoints
         { unicode_cpt_flags::PUNCTUATION, "\x21-\x23\x25-\x2A\x2C-\x2F\x3A-\x3B\x3F-\x40\\\x5B-\\\x5D\x5F\\\x7B\\\x7D" }, // !-#%-*,-/:-;?-@\[-\]_\{\}
         { unicode_cpt_flags::ACCENT_MARK, "" }, // no sub-128 codepoints
         { unicode_cpt_flags::SYMBOL,      "\\\x24\\\x2B\x3C-\x3E\x5E\x60\\\x7C\\\x7E" }, // $+<=>^`|~
@@ -1547,7 +1550,7 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
             }
 
             const auto flags = unicode_cpt_flags_from_cpt(cpts[i]);
-            const int  ucat  = flags.as_uint() & (unicode_cpt_flags::MASK_CATEGORIES | unicode_cpt_flags::UPPERCASE | unicode_cpt_flags::LOWERCASE);
+            const int  ucat  = flags.as_uint() & (unicode_cpt_flags::MASK_CATEGORIES | unicode_cpt_flags::UPPERCASE | unicode_cpt_flags::LOWERCASE | unicode_cpt_flags::TITLECASE);
 
             if (flags.is_whitespace) {
                 //NOTE: C++ std::regex \s does not mach 0x85, Rust and Python regex does.

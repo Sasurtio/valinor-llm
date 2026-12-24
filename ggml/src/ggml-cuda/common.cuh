@@ -1973,16 +1973,18 @@ struct ggml_backend_cuda_context {
 
     ~ggml_backend_cuda_context();
 
-    // Host-to-device copies run on a private stream (ggml_cuda_h2d_sync_copy). Consecutive ones form a run: the first
-    // is ordered after this stream, and this stream waits for the last one, queued by stream() before anything else is
-    // put on it. A pair of waits per copy would chain the two streams: thousands of times per prompt ubatch with
-    // streamed experts.
+    // Host-to-device copies on graph-capable streams run on a private stream (ggml_cuda_h2d_sync_copy).
+    // Consecutive copies of one backend form a run: the first is ordered after this stream, and this
+    // stream waits once for the last, queued by stream() before anything else is put on it.
+    // Contexts that have never captured or launched a graph (e.g. scheduler prefetch backends) issue
+    // stream-ordered cudaMemcpyAsync directly on their own stream with zero cross-stream waits.
     std::atomic<cudaStream_t> h2d_run_stream{nullptr};   // the stream with an open run
+    std::atomic<bool>         used_for_graph{false};     // set before graph capture or launch on this context
     void h2d_run_close();
 
     cudaStream_t stream(int device, int stream) {
         cudaStream_t st = stream_no_flush(device, stream);
-        if (h2d_run_stream.load(std::memory_order_relaxed) == st) {
+        if (h2d_run_stream.load(std::memory_order_acquire) == st) {
             h2d_run_close();
         }
         return st;

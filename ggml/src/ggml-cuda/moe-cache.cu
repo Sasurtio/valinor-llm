@@ -3643,9 +3643,6 @@ static bool moe_cache_pin_tensor(const moe_cache_session & session, moe_cache_de
     // platform has it: some refuse the flag (cudaDevAttrHostRegisterReadOnlySupported 0, a rented RTX 4090 with HMM
     // addressing), which then registered nothing at all, read as KFD's limit
     const unsigned flags = cudaHostRegisterPortable | cudaHostRegisterMapped;
-    // plan phase 3 step 1: register the pinned span so the async copies can bounce only the ones
-    // that cross its end (a DMA reading past a registration aborts on ROCm 10.x)
-    ggml_cuda_pinned_range_add((const void *) ib, ie - ib);
     cudaError_t err = cudaHostRegister((void *) ib, ie - ib, flags | cudaHostRegisterReadOnly);
     if (err == cudaErrorNotSupported) {
         (void) cudaGetLastError();
@@ -3657,6 +3654,7 @@ static bool moe_cache_pin_tensor(const moe_cache_session & session, moe_cache_de
     if (err == cudaErrorHostMemoryAlreadyRegistered) {
 #endif
         (void) cudaGetLastError();
+        ggml_cuda_pinned_range_add((const void *) ib, ie - ib);
         return true;
     }
     if (err != cudaSuccess) {
@@ -3666,6 +3664,8 @@ static bool moe_cache_pin_tensor(const moe_cache_session & session, moe_cache_de
         device.pin_err = err;
         return false;
     }
+    // plan phase 3 step 1: register the pinned span only after cudaHostRegister succeeds
+    ggml_cuda_pinned_range_add((const void *) ib, ie - ib);
     moe_cache_mlock((const void *) ib, ie - ib);
     device.pinned.push_back({ib, ie});
     bytes += ie - ib;

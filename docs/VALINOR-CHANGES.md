@@ -6,11 +6,21 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
-## 2026-12-23 — One Wait Pair per Run of Pinned H2D Copies (MoE Prefill)
+## 2026-12-24 — Direct Non-Graph H2D Fast Path, Run-Batched Private H2D Waits & Pinned-Range Classifier (PR #11, `@Sasurtio`)
 
-- **Private H2D stream ordering (`ggml/src/ggml-cuda/{common.cuh,ggml-cuda.cu}`):**
-  - `ggml_cuda_h2d_sync_copy` queued two event waits for every copy (`caller_stream -> st`, `st -> caller_stream`), so each streamed expert was chained to the one before it. Consecutive copies of one backend now form a run: the first is ordered after the caller's stream, and the caller's stream waits once for the last, queued by `ggml_backend_cuda_context::stream()` before anything else is put on it. The ordering added for reused prefetch slots is kept.
-  - Verified on 2× RX 9060 XT (`gfx1200`, 16 GiB, Linux ROCm 10.2, `LLAMA_TP=1`), Qwen4-35B-A3B `Q4_K_XL` + `draft-mtp`, `-c 524288 -ctk q8_0 -ctv q8_0`, on `c23db1f24`: 16K prefill **`2,309 → 2,566 t/s`** and 64K **`2,275 → 2,596 t/s`** with `--kv-host-sparse`; **`1,806 → 2,129 t/s`** and **`1,949 → 2,247 t/s`** with the K/V in VRAM. Same speeds within 1% on `30156a40f`; 6/6 planted facts found in a 127K prompt.
+- **Pinned Host-to-Device Prefill Optimization (`ggml/src/ggml-cuda/{common.cuh,ggml-cuda.cu,moe-cache.cu,moe-cache.cuh}`):**
+  - Replaced per-copy two-event ping-pong waits in `ggml_cuda_h2d_sync_copy` (from `d9fc81b57`) with two complementary paths:
+    1. **Direct stream-ordered H2D for non-graph contexts (`!host_sync && !used_for_graph`):** Backends that never capture or launch a CUDA/HIP graph (such as the scheduler's MoE prefetch backend `pf.backend`) issue `cudaMemcpyAsync` directly on their own stream with zero private-stream mutex traffic, zero `order_ev`/`done_ev` cross-stream waits, zero `EV_SLOTS` host waits, and zero `cudaStreamIsCapturing` calls, preserving strict GPU stream ordering behind `pf.free[slot]`.
+    2. **Run-batched private-stream waits for graph-capable contexts (`used_for_graph || capturing || host_sync`, from PR #11):** Consecutive copies on a graph-capable stream form a run with one `order_ev` at run start and one `done_ev` closed by `stream()` (and `~ggml_backend_cuda_context()`), with `acquire`/`release` atomics, cleared open-run state after `host_sync` / fallback drains, and no redundant mutex lock when opening a new run.
+  - Added a lock-free `thread_local` generation-cached `ggml_cuda_pinned_classify()` (overflow-safe range test) and passed `known_pageable` into `ggml_cuda_host_copy_bounce`, eliminating cross-rank `g_pinned_rng_mu` contention and redundant `hipPointerGetAttributes` calls on hot expert copies (and fixing premature run-closing on `<= 16 KiB` copies).
+  - Fixed a pre-existing registration-order bug in `moe_cache_pin_tensor` (`moe-cache.cu`) that recorded ranges in `g_pinned_ranges` before checking `cudaHostRegister` success (polluting the pinned registry when registration failed on Windows read-only mmap).
+  - Verified on Windows 11 **RX 9070 XT** (`gfx1201`, ROCm 10.2):
+    - `test-backend-ops` (`ROCm0`): `CPY` 251/251, `SET_ROWS` 159/159, `MUL_MAT_ID` 1,026/1,026 passed (`1,436/1,436`).
+    - `Qwen4-35B-A3B UD-Q4_K_XL` pinned `WIN_ARENA` (`-ub 8192`, compute-bound): 18.4K prefill **`1,476 → 6,101 t/s`** (`4.1×` over `main`), 73.4K **`6,000 t/s`**, `4/4` planted facts, `0` NaN logprobs.
+    - `Qwen4-35B-A3B UD-Q4_K_XL` pinned `WIN_ARENA` (`-ub 2048`, DMA-bound): 19K prefill **`348 → 4,174` (PR #11) → `4,429 t/s`** (`+6.1%` over PR #11, `12.7×` over `main`), 75.8K **`4,282 t/s`**, `4/4` facts, `0` NaN logprobs.
+    - `Qwen4-35B-A3B UD-Q4_K_XL` + DFlash2 (`WIN_PAGE_CACHE`, `-c 262144`): 75.8K prefill **`3,213 t/s`**, decode **`114–128 t/s`**, `4/4` facts, `0` NaN logprobs.
+    - `NemoChonk-Nano-95B UD-IQ2_XXS` (`d9fc81b57` repro, `-c 131072 -b 4096 -ub 2048`): 31K prefill **`460 → 3,048 t/s`** (`6.6×` over `main`), 123K × 2 **`2,985` / `2,970 t/s`**, `4/4` facts and `0` NaN logprobs across all passes.
+  - Verified by PR #11 author on 2× RX 9060 XT (`gfx1200`, 16 GiB, Linux ROCm 10.2, `LLAMA_TP=1`), Qwen4-35B-A3B `Q4_K_XL` + `draft-mtp`, `-c 524288 -ctk q8_0 -ctv q8_0` (on `c23db1f24`, same within 1% on `30156a40f`): 16K prefill **`2,309 → 2,566 t/s`** and 64K **`2,275 → 2,596 t/s`** with `--kv-host-sparse`; **`1,806 → 2,129 t/s`** and **`1,949 → 2,247 t/s`** with K/V in VRAM; `6/6` planted facts found in a 127K prompt.
   - No new flag or default change.
 
 ---

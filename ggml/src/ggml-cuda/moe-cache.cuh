@@ -91,7 +91,7 @@ void ggml_cuda_pinned_range_add(const void * ptr, size_t size);
 void ggml_cuda_pinned_range_del(const void * ptr);
 
 bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, size_t spitch,
-                                size_t width, size_t height, void * stream);
+                                size_t width, size_t height, void * stream, bool known_pageable = false);
 #endif
 
 // Prefill: the table of expert addresses of a prefetched MUL_MAT_ID weight (one per expert: its entry in the cache,

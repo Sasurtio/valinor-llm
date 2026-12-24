@@ -1324,6 +1324,7 @@ static bool ggml_cuda_side_mixer_enabled(int device) {
 
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    h2d_run_close();
     delete mk_owned;
     ggml_cuda_unregister_context(this);
     {
@@ -5072,10 +5073,10 @@ static void ggml_cuda_host_bounce_wait(cudaEvent_t event) {
 // copies rows of 'width' bytes (strided in src and dst) from pageable host memory; true when done.
 // Small copies stay with cudaMemcpyAsync, whose staged path returns
 bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, size_t spitch,
-                                size_t width, size_t height, void * stream_v) {
+                                size_t width, size_t height, void * stream_v, bool known_pageable) {
     cudaStream_t stream = (cudaStream_t) stream_v;
-    if (width == 0 || height == 0 || width * height <= ggml_cuda_host_copy_kernel_min ||
-        !ggml_cuda_host_ptr_pageable(src)) {
+    if (width == 0 || height == 0 || width <= ggml_cuda_host_copy_kernel_min / height ||
+        (!known_pageable && !ggml_cuda_host_ptr_pageable(src))) {
         return false;
     }
     int device = 0;
@@ -5176,12 +5177,14 @@ bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, siz
 }
 #endif
 
-// A private stream for host-to-device copies that must complete before a graph replays: ROCclr
-// rejects such copies on the compute stream (graph-adjacent, invalid argument) and on the legacy
-// null stream (implicit-sync semantics, unsupported next to a graph).
+// A private stream for host-to-device copies on graph-capable streams: ROCclr rejects such copies
+// on a compute stream that captures or replays graphs (invalid argument) and on the legacy null
+// stream (implicit-sync semantics, unsupported next to a graph).
 // When the caller's stream is not capturing, copies on this stream must first wait for work and
 // events already queued on the caller's stream (e.g. prefetch slot free events), otherwise the
 // DMA overwrites the destination while the compute stream is still reading it.
+// Contexts that have never captured or launched a graph (such as scheduler prefetch backends) bypass
+// the private stream and issue stream-ordered cudaMemcpyAsync directly on their own stream.
 struct ggml_cuda_h2d_sync_state {
     static constexpr int EV_SLOTS = 64;
     std::mutex   mu;
@@ -5239,9 +5242,12 @@ static int ggml_cuda_h2d_sync_slot(ggml_cuda_h2d_sync_state & s) {
 
 // the caller's stream waits for the run's copies: they run in order, one event behind the last covers them all
 void ggml_backend_cuda_context::h2d_run_close() {
+    if (h2d_run_stream.load(std::memory_order_acquire) == nullptr) {
+        return;
+    }
     ggml_cuda_h2d_sync_state & s = g_h2d_sync[device];
     std::lock_guard<std::mutex> lock(s.mu);
-    cudaStream_t caller_stream = h2d_run_stream.exchange(nullptr);
+    cudaStream_t caller_stream = h2d_run_stream.exchange(nullptr, std::memory_order_acq_rel);
     if (caller_stream == nullptr) {
         return;
     }
@@ -5264,13 +5270,30 @@ static void ggml_cuda_h2d_sync_copy(
     const int device = cuda_ctx->device;
     ggml_cuda_set_device(device);
     cudaStream_t caller_stream = cuda_ctx->stream_no_flush();
+
+    const size_t dp = dst_stride ? dst_stride : size;
+    const size_t sp = src_stride ? src_stride : size;
+
+    // Non-graph contexts (such as scheduler MoE prefetch backends) never capture or replay a graph,
+    // so stream-ordered cudaMemcpyAsync runs directly on caller_stream with zero cross-stream waits,
+    // zero private-stream mutex traffic, and zero event-ring host stalls.
+    if (!host_sync && !cuda_ctx->used_for_graph.load(std::memory_order_relaxed)) {
+        for (size_t i = 0; i < n_copies; i++) {
+            CUDA_CHECK(cudaMemcpyAsync(dst + i*dp, src + i*sp, size, cudaMemcpyHostToDevice, caller_stream));
+        }
+        return;
+    }
+
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     (void) cudaStreamIsCapturing(caller_stream, &cs);
     const bool capturing = (cs != cudaStreamCaptureStatusNone);
 
     // a run open on another stream of this backend ends here
-    if (cuda_ctx->h2d_run_stream.load() != caller_stream) {
-        cuda_ctx->h2d_run_close();
+    {
+        cudaStream_t open_st = cuda_ctx->h2d_run_stream.load(std::memory_order_acquire);
+        if (open_st != nullptr && open_st != caller_stream) {
+            cuda_ctx->h2d_run_close();
+        }
     }
 
     ggml_cuda_h2d_sync_state & s = g_h2d_sync[device];
@@ -5278,11 +5301,8 @@ static void ggml_cuda_h2d_sync_copy(
     ggml_cuda_h2d_sync_ensure(device, s);
     cudaStream_t st = s.stream;
 
-    const size_t dp = dst_stride ? dst_stride : size;
-    const size_t sp = src_stride ? src_stride : size;
-
     if (!capturing && s.ev_ready) {
-        if (cuda_ctx->h2d_run_stream.load() != caller_stream) {
+        if (cuda_ctx->h2d_run_stream.load(std::memory_order_relaxed) != caller_stream) {
             // a new run: after all that is queued on the caller's stream (e.g. the prefetch slot's free event)
             const int k = ggml_cuda_h2d_sync_slot(s);
             CUDA_CHECK(cudaEventRecord(s.order_ev[k], caller_stream));
@@ -5299,8 +5319,10 @@ static void ggml_cuda_h2d_sync_copy(
             if (!ggml_cuda_moe_hosted_wait(nullptr, s.done_ev[k], -1)) {
                 CUDA_CHECK(cudaEventSynchronize(s.done_ev[k]));
             }
+            // st is now drained on host: clear any open run so stream() does not queue a redundant wait
+            cuda_ctx->h2d_run_stream.store(nullptr, std::memory_order_release);
         } else {
-            cuda_ctx->h2d_run_stream.store(caller_stream);
+            cuda_ctx->h2d_run_stream.store(caller_stream, std::memory_order_release);
         }
         return;
     }
@@ -5314,6 +5336,7 @@ static void ggml_cuda_h2d_sync_copy(
         CUDA_CHECK(cudaMemcpyAsync(dst + i*dp, src + i*sp, size, cudaMemcpyHostToDevice, st));
     }
     CUDA_CHECK(cudaStreamSynchronize(st));
+    cuda_ctx->h2d_run_stream.store(nullptr, std::memory_order_release);
 }
 
 // The scheduler's small inputs from pinned host memory (ggml_backend_cuda_host_buffer_type, mapped at the same address
@@ -5377,32 +5400,62 @@ static bool ggml_backend_cuda_set_tensors_async(ggml_backend_t backend, int n, g
 // moe-cache.cu where a model-file mapping is pinned.
 static std::mutex g_pinned_rng_mu;
 static std::map<uintptr_t, size_t> g_pinned_ranges;   // base -> size
+static std::atomic<uint64_t> g_pinned_rng_gen{1};
 
 void ggml_cuda_pinned_range_add(const void * ptr, size_t size) {
+    if (size == 0) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_pinned_rng_mu);
-    g_pinned_ranges[(uintptr_t) ptr] = size;
+    auto & cur = g_pinned_ranges[(uintptr_t) ptr];
+    if (size > cur) {
+        cur = size;
+        g_pinned_rng_gen.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void ggml_cuda_pinned_range_del(const void * ptr) {
     std::lock_guard<std::mutex> lock(g_pinned_rng_mu);
-    g_pinned_ranges.erase((uintptr_t) ptr);
+    if (g_pinned_ranges.erase((uintptr_t) ptr) > 0) {
+        g_pinned_rng_gen.fetch_add(1, std::memory_order_release);
+    }
 }
 
-static bool ggml_cuda_pinned_overruns(const void * src, size_t len) {
-    std::lock_guard<std::mutex> lock(g_pinned_rng_mu);
+// Lock-free read-mostly classification against registered pinned host spans (avoids global mutex
+// contention across TP ranks and skips hipPointerGetAttributes for registered arena/file copies):
+// 0 = not in registered ranges, 1 = strictly inside a registered pinned range, 2 = crosses past end
+static int ggml_cuda_pinned_classify(const void * src, size_t len) {
+    struct tl_cache {
+        uint64_t gen = 0;
+        std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    };
+    static thread_local tl_cache tc;
+    const uint64_t cur = g_pinned_rng_gen.load(std::memory_order_acquire);
+    if (tc.gen != cur) {
+        std::lock_guard<std::mutex> lock(g_pinned_rng_mu);
+        tc.ranges.clear();
+        tc.ranges.reserve(g_pinned_ranges.size());
+        for (const auto & kv : g_pinned_ranges) {
+            tc.ranges.emplace_back(kv.first, kv.first + kv.second);
+        }
+        tc.gen = g_pinned_rng_gen.load(std::memory_order_acquire);
+    }
+    if (tc.ranges.empty()) {
+        return 0;
+    }
     const uintptr_t p = (uintptr_t) src;
-    auto it = g_pinned_ranges.upper_bound(p);
-    if (it != g_pinned_ranges.begin()) {
+    auto it = std::upper_bound(tc.ranges.begin(), tc.ranges.end(), p,
+        [](uintptr_t val, const std::pair<uintptr_t, uintptr_t> & r) { return val < r.first; });
+    if (it != tc.ranges.begin()) {
         --it;
         // a source that starts inside the registration and runs past its end; one past the end of the registration
         // below it (another pinned buffer, the indexer's cell positions) does not cross it (it took the synchronous
         // bounce copy: ~85 us before every decode graph)
-        const uintptr_t end = it->first + it->second;
-        if (p < end && p + len > end) {
-            return true;
+        if (p < it->second) {
+            return (len > it->second - p) ? 2 : 1;
         }
     }
-    return false;
+    return 0;
 }
 
 static void ggml_cuda_bounce_pinned_copy(ggml_backend_cuda_context * cuda_ctx, char * dst, size_t dst_stride,
@@ -5562,17 +5615,26 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     static long long st_n = 0;
     const int64_t st0 = st_t ? ggml_time_us() : 0;
     // plan phase 3 step 1: narrow bounce guard (see the registry above)
-    if (ggml_cuda_pinned_overruns(data, size)) {
+    const int pin_cls = ggml_cuda_pinned_classify(data, size);
+    if (pin_cls == 2) {
         ggml_cuda_bounce_pinned_copy(cuda_ctx, (char *) tensor->data + offset, 0, (const char *) data, 0, size, 1, size);
         return;
     }
     const int64_t st1 = st_t ? ggml_time_us() : 0;
 
     if (size > 0 && size <= GGML_CUDA_SET_RING_MAX && ggml_cuda_set_small_on()) {
-        cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
         ggml_cuda_set_device(cuda_ctx->device);
         const int64_t st2 = st_t ? ggml_time_us() : 0;
-        if (cudaStreamIsCapturing(cuda_ctx->stream(), &cs0) == cudaSuccess && cs0 == cudaStreamCaptureStatusNone) {
+        bool capturing = false;
+        if (cuda_ctx->used_for_graph.load(std::memory_order_relaxed)) {
+            cudaStreamCaptureStatus cs0 = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(cuda_ctx->stream_no_flush(), &cs0) != cudaSuccess ||
+                cs0 != cudaStreamCaptureStatusNone) {
+                (void) cudaGetLastError();
+                capturing = true;
+            }
+        }
+        if (!capturing) {
             if (size <= GGML_CUDA_SET_SMALL_MAX) {
                 const int64_t st3 = st_t ? ggml_time_us() : 0;
                 ggml_cuda_set_small_payload p;
@@ -5594,19 +5656,19 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
                 return;
             }
         }
-        (void) cudaGetLastError();
     }
 
 #if defined(GGML_USE_HIP)
     // a pinned source by a kernel only while a hosted MoE block is queued (a DMA would wait behind its kernels on the
     // SDMA ring), else the DMA engine, faster; a pageable source by the bounce buffer (ROCclr would stage it on the ring)
     ggml_cuda_set_device(cuda_ctx->device);   // the kernel paths launch on this device's stream
-    if ((cuda_ctx->split_wait_queued &&
-         ggml_cuda_host_copy_by_kernel((char *) tensor->data + offset, data, size, false, cuda_ctx->stream(), true)) ||
+    if (cuda_ctx->split_wait_queued &&
+        ggml_cuda_host_copy_by_kernel((char *) tensor->data + offset, data, size, false, cuda_ctx->stream(), true)) {
+        return;
+    }
+    if (size > ggml_cuda_host_copy_kernel_min && pin_cls == 0 && ggml_cuda_host_ptr_pageable(data) &&
         ggml_cuda_host_copy_bounce((char *) tensor->data + offset, 0, (const char *) data, 0, size, 1,
-                                   // a pinned source is not copied here: the run stays open
-                                   ggml_cuda_host_ptr_pageable(data) ? cuda_ctx->stream() :
-                                                                       cuda_ctx->stream_no_flush())) {
+                                   cuda_ctx->stream(), /*known_pageable =*/ true)) {
         return;
     }
 #endif
@@ -5659,10 +5721,12 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     // plan phase 3 step 1: narrow bounce guard (see the registry above)
+    int pin_cls = 0;
     {
         const size_t sp = stride_data ? stride_data : size;
         const size_t total = (n_copies > 1 ? (n_copies - 1) * sp : 0) + size;
-        if (ggml_cuda_pinned_overruns(data, total)) {
+        pin_cls = ggml_cuda_pinned_classify(data, total);
+        if (pin_cls == 2) {
             ggml_cuda_bounce_pinned_copy(cuda_ctx, (char *) tensor->data + offset,
                 stride_tensor ? stride_tensor : size, (const char *) data, sp, size, n_copies, total);
             return;
@@ -5674,13 +5738,15 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     // experts of a packed layer, an entry apart: by kernel 1723 t/s against 2652 by DMA, a 19k prompt without the
     // prefill ring on an RX 7900 XT), a pageable one by the bounce buffer
     ggml_cuda_set_device(cuda_ctx->device);   // the kernel paths launch on this device's stream
-    if ((cuda_ctx->split_wait_queued &&
-         ggml_cuda_host_copy_rows_by_kernel((char *) tensor->data + offset, stride_tensor, data, stride_data,
-                                            size, n_copies, cuda_ctx->stream(), true)) ||
+    if (cuda_ctx->split_wait_queued &&
+        ggml_cuda_host_copy_rows_by_kernel((char *) tensor->data + offset, stride_tensor, data, stride_data,
+                                           size, n_copies, cuda_ctx->stream(), true)) {
+        return;
+    }
+    if (n_copies > 0 && size > ggml_cuda_host_copy_kernel_min / n_copies &&
+        pin_cls == 0 && ggml_cuda_host_ptr_pageable(data) &&
         ggml_cuda_host_copy_bounce((char *) tensor->data + offset, stride_tensor, (const char *) data, stride_data,
-                                   size, n_copies,
-                                   ggml_cuda_host_ptr_pageable(data) ? cuda_ctx->stream() :
-                                                                       cuda_ctx->stream_no_flush())) {
+                                   size, n_copies, cuda_ctx->stream(), /*known_pageable =*/ true)) {
         return;
     }
 #endif
@@ -13130,6 +13196,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (graph->moe_gpu_fast) {
             ggml_cuda_moe_hosted_prepare_graph(cuda_ctx->device, cuda_ctx->stream(), graph->moe_nosplit, graph->moe_guest_only);
         }
+        cuda_ctx->used_for_graph.store(true, std::memory_order_relaxed);
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
         cuda_ctx->split_wait_queued |= graph->split_wait;
 #else
@@ -13249,6 +13316,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
         }
 
+        cuda_ctx->used_for_graph.store(true, std::memory_order_relaxed);
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
         ggml_cuda_moe_split_capture_begin(cuda_ctx->device, cuda_ctx->cuda_graph(graph_key));
         ggml_cuda_moe_hosted_capture_begin(cuda_ctx->cuda_graph(graph_key));
